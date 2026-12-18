@@ -16,7 +16,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +41,27 @@ const COMPACT_RUN_ENV = 'MUSE_COMPACT_RUN';
 // v3.5: temporary per-run model patch files live inside the isolated DSH home
 // (never in the web tree); fall back to the OS temp dir if that is unwritable.
 const DSH_TMP_DIR = path.join(DSH_HOME, 'tmp');
+// v58-delivery: per-run delivery-only state file. Its path is passed to the
+// DSH child (and from there, via scrubbed parent env, to the MCP browser
+// child) as MUSE_DELIVERY_STATE_FILE. The MCP server refuses browser_* calls
+// once the file reports finalizing / its soft deadline has passed.
+const DELIVERY_STATE_DIR = path.join(DSH_TMP_DIR, 'delivery');
+
+/** Atomically publish the run's delivery state so the MCP child can read it. */
+function writeDeliveryState(file, state) {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(
+      tmp,
+      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), ...state }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    renameSync(tmp, file);
+  } catch {
+    // Best effort: the prompt budget and hard timeout still apply.
+  }
+}
 
 // Real browser tasks (multi-step search/navigate/read/click) routinely take
 // more than 3 minutes. A too-short hard timeout kills the DSH child mid-flush
@@ -344,6 +365,27 @@ export async function runAgentTask(opts = {}) {
   args.push('-'); // read task from stdin
 
   const env = buildDshEnv(extraEnv || {});
+  // v58-delivery: publish the budget to the DSH + MCP browser children.
+  // The env names deliberately avoid DSH's credential scrub pattern
+  // (/KEY|PASSWORD|SECRET|TOKEN/i) so they survive into the MCP child.
+  const deliveryStateFile = path.join(
+    DELIVERY_STATE_DIR,
+    `delivery-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}.json`,
+  );
+  const deliveryState = {
+    finalizing: false,
+    paused: false,
+    softDeadlineAt: startedAt + softDeadlineMs,
+    hardDeadlineAt: startedAt + timeout,
+    startedAt,
+  };
+  writeDeliveryState(deliveryStateFile, deliveryState);
+  env.MUSE_DELIVERY_STATE_FILE = deliveryStateFile;
+  env.MUSE_SOFT_DEADLINE_AT = String(deliveryState.softDeadlineAt);
+  env.MUSE_HARD_DEADLINE_AT = String(deliveryState.hardDeadlineAt);
+  const cleanupDeliveryState = () => {
+    try { rmSync(deliveryStateFile, { force: true }); } catch { /* best effort */ }
+  };
   const events = [];
   let stderr = '';
   let finalText = '';
@@ -419,8 +461,22 @@ export async function runAgentTask(opts = {}) {
       if (settled) return;
       softDeadlineState = { fired: true, sent: false, atMs: Date.now() - startedAt };
       softDeadlineState.sent = sendFollowup(SOFT_DEADLINE_FOLLOWUP_TEXT);
+      // v58-delivery: this is the runtime switch to delivery-only. The MCP
+      // browser child sees `finalizing:true` on its next tool call and refuses
+      // every browser_* call with a TIME_UP tool error, so the model is forced
+      // to answer with the evidence it already has (no followup channel exists).
+      deliveryState.finalizing = true;
+      deliveryState.finalizingAt = Date.now();
+      writeDeliveryState(deliveryStateFile, deliveryState);
       if (typeof opts.onSoftDeadline === 'function') {
-        try { opts.onSoftDeadline({ ...softDeadlineState, message: SOFT_DEADLINE_FOLLOWUP_TEXT }); } catch { /* ignore */ }
+        try {
+          opts.onSoftDeadline({
+            ...softDeadlineState,
+            message: SOFT_DEADLINE_FOLLOWUP_TEXT,
+            deliveryOnly: true,
+            lastAgentText,
+          });
+        } catch { /* ignore */ }
       }
     };
     const armTimer = () => {
@@ -455,6 +511,12 @@ export async function runAgentTask(opts = {}) {
       if (!signalChild('SIGSTOP')) return false;
       paused = true;
       disarmTimer();
+      // Paused timers are suspended; clear the wall-clock deadlines so the
+      // MCP child does not start refusing tools while the run is parked.
+      deliveryState.paused = true;
+      deliveryState.softDeadlineAt = null;
+      deliveryState.hardDeadlineAt = null;
+      writeDeliveryState(deliveryStateFile, deliveryState);
       if (control) control.paused = true;
       return true;
     };
@@ -463,6 +525,11 @@ export async function runAgentTask(opts = {}) {
       if (!signalChild('SIGCONT')) return false;
       paused = false;
       armTimer();
+      const now = Date.now();
+      deliveryState.paused = false;
+      deliveryState.softDeadlineAt = deliveryState.finalizing ? null : now + softTimerRemaining;
+      deliveryState.hardDeadlineAt = now + timerRemaining;
+      writeDeliveryState(deliveryStateFile, deliveryState);
       if (control) control.paused = false;
       return true;
     };
@@ -569,6 +636,20 @@ export async function runAgentTask(opts = {}) {
         finalText = lastAgentText;
       }
 
+      // v58-delivery: a run that crossed the soft deadline is reported as a
+      // budget hit. If DSH still emitted a completed final answer in the
+      // remaining window, ok stays true but partial=true and budgetHit='time'
+      // (it was delivered in delivery-only mode). If the hard timeout killed
+      // it, ok is already false and finalText is the last assistant text.
+      const budgetHit = softDeadlineState.fired || timedOut ? 'time' : null;
+      const hasPartialText = typeof finalText === 'string' && finalText.trim().length > 0;
+      const partial = Boolean(budgetHit) && hasPartialText;
+      const deliveryOnly = {
+        entered: Boolean(softDeadlineState.fired),
+        finalizing: Boolean(softDeadlineState.fired || timedOut),
+        atMs: softDeadlineState.fired ? softDeadlineState.atMs : null,
+        budgetHit,
+      };
       resolve({
         ok,
         sessionId,
@@ -578,12 +659,18 @@ export async function runAgentTask(opts = {}) {
         ...(error ? { error } : {}),
         ...(timedOut ? { timedOut: true } : {}),
         softDeadline: softDeadlineState,
+        budgetHit,
+        partial,
+        deliveryOnly,
         ...(stderr && !ok ? { stderr } : {}),
         durationMs: Date.now() - startedAt,
         ...(mkdirError ? { workspaceError: mkdirError.message } : {}),
       });
     });
-  }).finally(() => cleanupModelPatch());
+  }).finally(() => {
+    cleanupModelPatch();
+    cleanupDeliveryState();
+  });
 }
 
 function killChild(child) {

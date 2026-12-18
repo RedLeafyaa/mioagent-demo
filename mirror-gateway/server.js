@@ -1620,7 +1620,7 @@ async function buildPromptPrefix(ctx, task) {
   const timeBudgetHint =
     '[时间预算]\n' +
     '一个任务总时限约 8 分钟（网关硬超时约 10 分钟）。请在完成时尽快给出结论；如果 6 分钟内仍进不了目标页面/拿不到关键信息，停止继续尝试，直接输出已确认的结果（官网、已确认的场次/票价等），并诚实说明哪些未确认、为什么。' +
-    '约 8.5 分钟时网关会尝试提醒你收尾；收到收尾提示后必须立即停止调用工具，用一段话给出已确认结论。' +
+    '约 8.5 分钟（预算到点）后网关会进入「只交付」模式：所有 browser_* 调用会立即返回 {"ok":false,"code":"TIME_UP",...} 错误；收到 TIME_UP 后必须立即停止调用任何工具，用一段话给出已确认结论并列出未确认项。' +
     '你无法直接看钟时以步数估算：信息查询类任务（查票/场次/票价/资料）目标 15–20 步、约 2–3 分钟完成；约 15 步或连续 3 次失败仍未拿到关键信息，就视为已到截止时间，不要再为了「再试一次」继续猜选择器或反复搜索；40 步是硬上限。\n' +
     '[信息查询收尾]\n' +
     '只要 browser_extract_page 返回了官方页面，且包含用户要的关键事实（如片名、场次、票价）和 URL，就视为关键信息已到手：先规划 1–2 步内收尾。需要补第二个官方来源时，只做必要导航与 extract，不要为了「更全」穷尽所有影院/制式，也不要再截图确认已经读到的文字；补完立即收尾。答案注明来源 URL 与查询时刻即可。';
@@ -1872,6 +1872,57 @@ function receiptNavigateTitle(raw) {
   return '';
 }
 
+// v58-delivery: budget passed to the runner so the soft deadline (delivery-only
+// switch) fires at ~85% of the hard timeout. MIRROR_TASK_TIMEOUT_MS is shared
+// with agent-runner's default; tests may shorten it.
+const DELIVERY_DEFAULT_TIMEOUT_MS = 600_000;
+const DELIVERY_SOFT_DEADLINE_RATIO = 0.85;
+function taskBudgetTimeoutMs() {
+  const n = Number(process.env.MIRROR_TASK_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DELIVERY_DEFAULT_TIMEOUT_MS;
+}
+function taskBudgetSoftDeadlineMs(timeoutMs) {
+  const raw = Number(process.env.MIRROR_SOFT_DEADLINE_RATIO);
+  const ratio = Number.isFinite(raw) && raw > 0.5 && raw < 1 ? raw : DELIVERY_SOFT_DEADLINE_RATIO;
+  return Math.max(1, Math.min(timeoutMs - 1, Math.floor(timeoutMs * ratio)));
+}
+// Normalize the runner's budget outcome into the shape the task record, task
+// API and receipts consume. A budget hit is `'time'`; `partial` means there is
+// a deliverable answer/finding but the run crossed the delivery-only deadline.
+function normalizeDeliveryOutcome(result, task) {
+  const safe = result && typeof result === 'object' ? result : {};
+  const softFired = safe.softDeadline?.fired === true;
+  const budgetHit = safe.budgetHit === 'time' || safe.timedOut === true || softFired ? 'time' : null;
+  const finalText = typeof safe.finalText === 'string' ? safe.finalText : '';
+  const checkpointText = typeof task?.partialCheckpoint?.text === 'string' ? task.partialCheckpoint.text : '';
+  const partial = Boolean(budgetHit) && (
+    safe.partial === true || finalText.trim().length > 0 || checkpointText.trim().length > 0
+  );
+  const deliveryOnly = safe.deliveryOnly && typeof safe.deliveryOnly === 'object'
+    ? { ...safe.deliveryOnly, budgetHit }
+    : {
+        entered: softFired,
+        finalizing: Boolean(softFired || safe.timedOut === true),
+        atMs: softFired ? (safe.softDeadline?.atMs ?? null) : null,
+        budgetHit,
+      };
+  return {
+    result: {
+      ...safe,
+      budgetHit,
+      partial,
+      deliveryOnly,
+      // On a hard timeout with no `final` event the runner already backs
+      // finalText with its last assistant text; keep the checkpoint as a
+      // fallback for older/custom runners.
+      ...(budgetHit && !finalText.trim() && checkpointText.trim() ? { finalText: checkpointText } : {}),
+    },
+    budgetHit,
+    partial,
+    deliveryOnly,
+  };
+}
+
 // Run the agent brain in the background. Never throws to the HTTP handler.
 // `browserSessionId` may be null in auto mode (no browser created up front);
 // in that case all agent events flow through the conversation control channel.
@@ -2080,6 +2131,10 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     const modelOverride = task.model
       ? { provider: 'deepseek-official', model: task.model }
       : null;
+    // v58-delivery: explicit budget -> runner switches to delivery-only at the
+    // soft deadline and the MCP child rejects browser_* until the final answer.
+    const taskTimeoutMs = taskBudgetTimeoutMs();
+    const taskSoftDeadlineMs = taskBudgetSoftDeadlineMs(taskTimeoutMs);
     result = await core.runAgentTask({
       prompt: task.prompt,
       userId: ctx.userId,
@@ -2095,6 +2150,26 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       onEvent,
       control: task.control,
       signal: task.controller?.signal,
+      timeout: taskTimeoutMs,
+      softDeadlineMs: taskSoftDeadlineMs,
+      // v58-delivery: surface the switch in the task log and keep a partial
+      // checkpoint of the last assistant text in case the hard timeout kills
+      // DSH before it can finish its answer.
+      onSoftDeadline: (info) => {
+        try {
+          task.partialCheckpoint = {
+            at: new Date().toISOString(),
+            atMs: info?.atMs ?? null,
+            text: typeof info?.lastAgentText === 'string' ? info.lastAgentText : '',
+          };
+          tenantRegistry.appendLog(ctx, task.taskId, {
+            type: 'delivery.only',
+            atMs: info?.atMs ?? null,
+            budgetHit: 'time',
+            text: typeof info?.lastAgentText === 'string' ? info.lastAgentText.slice(0, 500) : '',
+          });
+        } catch { /* diagnostics only */ }
+      },
       // Inject the already-created browser session into the DSH/MCP child only
       // on the legacy ask path. In auto mode no session exists here: the agent
       // calls browser_session_open itself, which triggers sandbox.acquire.
@@ -2126,17 +2201,50 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     }
   }
 
+  // v58-delivery: normalize budget outcome (budgetHit/partial/deliveryOnly)
+  // before it is persisted on the task record and the receipt.
+  const deliveryOutcome = normalizeDeliveryOutcome(result, task);
+  const budgetHit = deliveryOutcome.budgetHit;
+  const partialOutcome = deliveryOutcome.partial;
+  const deliveryOnly = deliveryOutcome.deliveryOnly;
+  result = deliveryOutcome.result;
+
   const finalRecord = tenantRegistry.finish(ctx, task.taskId, {
     ok: Boolean(result?.ok),
     sessionId: result?.sessionId,
     finalText: result?.finalText,
     error: result?.error,
+    budgetHit,
+    partial: partialOutcome,
+    ...(result?.timedOut ? { timedOut: true } : {}),
+    deliveryOnly,
   });
 
   // v3.8 task-control finish and plan draft persistence (best effort).
   trackTaskFinish(ctx, task, result, finalRecord);
   // v52: durable task receipt (best effort; never affects the task outcome).
   try {
+    const receiptHasPartial = partialOutcome === true
+      || budgetHit === 'time' && (
+        receiptSteps.some((step) => step.status === 'ok')
+        || receiptSources.length > 0
+        || (typeof result?.finalText === 'string' && result.finalText.trim().length > 0)
+      );
+    // The receipt schema has no budgetHit column: budget truncation is recorded
+    // as a timeout-kind diagnosis (partial=true when anything was confirmed or
+    // delivered), while task records carry the exact budgetHit flag.
+    const budgetDiagnosis = budgetHit === 'time'
+      ? {
+          kind: 'timeout',
+          hints: [
+            result?.ok
+              ? '时间预算到点：已切换到只交付模式，用已确认信息给出最终答复（结果可能不完整）。'
+              : '时间预算到点且未能产出最终答复：已保留最后的已确认文本与步骤，任务按超时失败。',
+            '可基于已确认部分人工补充；不建议整任务直接重跑。',
+          ],
+          partial: Boolean(receiptHasPartial),
+        }
+      : undefined;
     const saved = receiptStore.add(ctx, {
       taskId: task.taskId,
       conversationId: ctx.conversationId,
@@ -2145,6 +2253,10 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       steps: receiptSteps,
       sources: receiptSources,
       finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+      ...(receiptHasPartial ? { partial: true } : {}),
+      ...(result?.timedOut ? { timedOut: true } : {}),
+      ...(result?.error ? { error: result.error } : {}),
+      ...(budgetDiagnosis ? { diagnosis: budgetDiagnosis } : {}),
     });
     if (saved && saved.ok === false) {
       logger.warn('[receipt] save rejected', { error: saved.error, message: saved.message });
@@ -2226,6 +2338,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       taskId: task.taskId,
       conversationId: ctx.conversationId,
       sessionId: browserSessionId,
+      ...(budgetHit === 'time' ? { budgetHit, partial: partialOutcome === true } : {}),
       ts: new Date().toISOString(),
     };
     if (phase === 'error') {
@@ -3190,7 +3303,7 @@ async function handleContextPreview(req, res) {
     key: 'budget',
     title: '时间预算',
     count: 1,
-    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟时网关会提醒收尾，收到后必须停止调用工具并给出已确认结论；信息查询类任务目标 15–20 步、约 2–3 分钟完成，40 步硬上限；browser_extract_page 已拿到官方页面关键事实与 URL 后，1–2 步内收尾，不再重复截图或穷尽来源。',
+    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟（预算到点）后网关进入「只交付」模式，拒绝所有 browser_* 调用并返回 TIME_UP 错误，收到后必须立即停止调用工具并给出已确认结论与未确认项；信息查询类任务目标 15–20 步、约 2–3 分钟完成，40 步硬上限；browser_extract_page 已拿到官方页面关键事实与 URL 后，1–2 步内收尾，不再重复截图或穷尽来源。',
   });
   sections.push({
     key: 'hint',
@@ -3979,7 +4092,27 @@ async function handleTaskList(req, res, url) {
   const conversationId = parseConversationFilter(
     url.searchParams.get('conversationId') || req.headers['x-conversation-id'] || null,
   );
-  const tasks = tenantRegistry.list(ctx, { conversationId, includeLog: false });
+  const rawTasks = tenantRegistry.list(ctx, { conversationId, includeLog: false });
+  // v58-delivery: expose the budget outcome on the task API. The registry's
+  // public view omits `result`, so read it from the owner-scoped record.
+  const tasks = rawTasks.map((task) => {
+    try {
+      const record = tenantRegistry.getOwned(ctx, task.taskId);
+      const result = record && record.result && typeof record.result === 'object' ? record.result : null;
+      if (!result) return { ...task, budgetHit: null, partial: false };
+      return {
+        ...task,
+        budgetHit: result.budgetHit === 'time' ? 'time' : null,
+        partial: result.partial === true,
+        ...(result.timedOut === true ? { timedOut: true } : {}),
+        ...(result.deliveryOnly && typeof result.deliveryOnly === 'object'
+          ? { deliveryOnly: result.deliveryOnly }
+          : {}),
+      };
+    } catch {
+      return { ...task, budgetHit: null, partial: false };
+    }
+  });
   sendJson(res, 200, {
     ok: true,
     userId: ctx.userId,
