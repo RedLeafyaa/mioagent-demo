@@ -37,6 +37,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
   const steps = Array.isArray(source.steps) ? source.steps : [];
   const status = String(source.status || 'draft');
   const resolved = status === 'approved' || status === 'rejected';
+  const decidable = status === 'draft';
 
   const textarea = el('textarea', {
     class: 'plan-review__editor',
@@ -101,6 +102,17 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
         }),
       ),
     );
+  } else if (!decidable) {
+    // v44: any non-draft state other than the two known resolutions must not
+    // offer approve/reject again (the gateway also rejects such transitions).
+    children.push(
+      el(
+        'div',
+        { class: 'plan-review__resolved plan-review__resolved--stale' },
+        svgIcon('info', 15),
+        el('span', { text: `计划状态为「${status}」，不可再审批。` }),
+      ),
+    );
   } else {
     children.push(
       el(
@@ -111,7 +123,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
           {
             class: 'btn btn--primary btn--sm',
             type: 'button',
-            disabled,
+            disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:approve` },
             attrs: { title: '按当前计划开始执行（可先修改计划内容）' },
             on: {
@@ -128,7 +140,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
           {
             class: 'btn btn--secondary btn--sm',
             type: 'button',
-            disabled,
+            disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:edit` },
             attrs: { title: '修改计划内容后再批准' },
             on: {
@@ -147,7 +159,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
           {
             class: 'btn btn--danger btn--sm',
             type: 'button',
-            disabled,
+            disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:reject` },
             attrs: { title: '拒绝该计划，不执行任何操作' },
             on: { click: () => { if (typeof onReject === 'function') onReject(); } },
@@ -185,6 +197,18 @@ export function createPlanReview(ctx) {
   let lastSignature = '';
   let submitting = false;
 
+  /** The plan payload may arrive bare or wrapped in { plan }. */
+  function currentPlanObject() {
+    return currentPlan && currentPlan.plan && typeof currentPlan.plan === 'object'
+      ? currentPlan.plan
+      : currentPlan;
+  }
+
+  function currentStatus() {
+    const plan = currentPlanObject();
+    return String((plan && plan.status) || 'draft');
+  }
+
   function signature(plan) {
     if (!plan || typeof plan !== 'object') return '';
     const source = plan.plan && typeof plan.plan === 'object' ? plan.plan : plan;
@@ -200,7 +224,7 @@ export function createPlanReview(ctx) {
   function render() {
     host.replaceChildren();
     if (!currentPlan) return;
-    const plan = currentPlan.plan && typeof currentPlan.plan === 'object' ? currentPlan.plan : currentPlan;
+    const plan = currentPlanObject();
     const id = String(plan.id || '');
     host.append(
       renderPlanReview(plan, {
@@ -225,13 +249,27 @@ export function createPlanReview(ctx) {
       return;
     }
     if (submitting) return;
+    // v44: never fire a second decision for an already-resolved plan. The
+    // gateway also rejects invalid state transitions (409 INVALID_STATE).
+    if (currentStatus() !== 'draft') {
+      notify(ctx, '该计划已处理，不能重复批准。', 'warn');
+      return;
+    }
     setSubmitting(true);
     try {
       const result = await api.approvePlan(id, editedPlanText);
       if (result && result.ok === false) throw new Error(result.message || result.error || '批准失败');
-      currentPlan = result && result.plan && typeof result.plan === 'object'
-        ? result.plan
-        : { ...(currentPlan || {}), id, planText: editedPlanText, status: 'approved' };
+      const previous = currentPlanObject();
+      const returned = result && result.plan && typeof result.plan === 'object' ? result.plan : {};
+      currentPlan = {
+        ...(previous && typeof previous === 'object' ? previous : {}),
+        ...returned,
+        id,
+        ...(typeof editedPlanText === 'string' && editedPlanText.trim()
+          ? { planText: editedPlanText.trim() }
+          : {}),
+        status: 'approved',
+      };
       notify(ctx, '计划已批准，正在按计划执行。', 'success');
     } catch (error) {
       const message = `批准失败：${(error && error.message) || '未知错误'}`;
@@ -248,13 +286,22 @@ export function createPlanReview(ctx) {
       return;
     }
     if (submitting) return;
+    if (currentStatus() !== 'draft') {
+      notify(ctx, '该计划已处理，不能重复拒绝。', 'warn');
+      return;
+    }
     setSubmitting(true);
     try {
       const result = await api.rejectPlan(id);
       if (result && result.ok === false) throw new Error(result.message || result.error || '拒绝失败');
-      currentPlan = result && result.plan && typeof result.plan === 'object'
-        ? result.plan
-        : { ...(currentPlan || {}), id, status: 'rejected' };
+      const previous = currentPlanObject();
+      const returned = result && result.plan && typeof result.plan === 'object' ? result.plan : {};
+      currentPlan = {
+        ...(previous && typeof previous === 'object' ? previous : {}),
+        ...returned,
+        id,
+        status: 'rejected',
+      };
       notify(ctx, '计划已拒绝，未执行任何操作。', 'info');
     } catch (error) {
       const message = `拒绝失败：${(error && error.message) || '未知错误'}`;

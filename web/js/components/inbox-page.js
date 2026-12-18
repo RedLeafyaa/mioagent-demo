@@ -72,14 +72,26 @@ export function createInboxPage(ctx) {
   let unreadOnly = false;
   let lastLoadedAt = 0;
   let loading = false;
+  let pendingRefresh = false;
+
+  /** Push the gateway's unread count to app state for the rail/drawer badge. */
+  function reportUnread(payload, items) {
+    const actions = (ctx && ctx.actions) || {};
+    if (typeof actions.setInboxUnread !== 'function') return;
+    const numeric = Number(payload && payload.unreadCount);
+    const count = Number.isFinite(numeric)
+      ? numeric
+      : (Array.isArray(items) ? items.filter((item) => item && !item.readAt).length : 0);
+    actions.setInboxUnread(count);
+  }
 
   // --- Toolbar -------------------------------------------------------------
   const filterBtn = el(
     'button',
     {
-      class: 'v37-chip is-active',
+      class: 'v37-chip',
       type: 'button',
-      attrs: { 'aria-pressed': 'true', title: '只看未读' },
+      attrs: { 'aria-pressed': 'false', title: '只看未读' },
       on: {
         click: () => {
           unreadOnly = !unreadOnly;
@@ -268,20 +280,44 @@ export function createInboxPage(ctx) {
   }
 
   async function load(force) {
-    if (loading) return;
+    if (loading) {
+      if (force) pendingRefresh = true;
+      return;
+    }
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL_MS) return;
     loading = true;
     lastLoadedAt = Date.now();
     statusNode.textContent = '载入中…';
     try {
       const payload = await call('listInbox', { unreadOnly });
-      render(asList(payload, 'items'));
+      const items = asList(payload, 'items');
+      render(items);
+      reportUnread(payload, items);
       statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = '';
       notify(`载入收件箱失败：${errorText(error)}`, 'error');
     } finally {
       loading = false;
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        void load(true);
+      }
+    }
+  }
+
+  /** Force a reload (used by the inbox.item WS event). */
+  async function refresh() {
+    await load(true);
+  }
+
+  /** Fetch only the unread count for the badge without touching the list. */
+  async function refreshUnread() {
+    try {
+      const payload = await call('listInbox', { unreadOnly: true });
+      reportUnread(payload, asList(payload, 'items'));
+    } catch {
+      /* the unread badge is best effort */
     }
   }
 
@@ -290,5 +326,5 @@ export function createInboxPage(ctx) {
     void load(false);
   }
 
-  return { el: root, update };
+  return { el: root, update, refresh, refreshUnread };
 }

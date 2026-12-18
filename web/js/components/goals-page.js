@@ -59,6 +59,9 @@ function asNumber(value) {
 }
 
 function percentOf(item) {
+  // The gateway forces a done goal to 100% (goals/store.js); mirror that here
+  // so a completed goal does not show a stale current/target ratio.
+  if (item && item.status === 'done') return 100;
   const current = asNumber(item.current);
   const target = asNumber(item.target);
   if (current !== null && target !== null && target !== 0) {
@@ -406,14 +409,26 @@ export function createGoalsPage(ctx) {
         notify(ctx, '请输入目标标题。', 'warn');
         return;
       }
-      const percent = Number(percentField.value);
+      // Progress is stored in two shapes by the gateway: current/target when a
+      // numeric target exists, and progress otherwise. percentOf() renders the
+      // current/target ratio first, so a progress-only patch was invisible.
+      // Mirror the percentage into current when a target exists; the gateway
+      // accepts both fields (goals/store.js update()).
+      const rawPercent = Number(percentField.value);
+      const percent = Number.isFinite(rawPercent)
+        ? Math.min(100, Math.max(0, Math.round(rawPercent)))
+        : 0;
       const patch = {
         title,
         description: String(descField.value || '').trim(),
         status: statusField.value,
-        progress: Number.isFinite(percent) ? percent : 0,
+        progress: percent,
         targetDate: String(dateField.value || '').trim() || null,
       };
+      const target = asNumber(item.target);
+      if (target !== null && target !== 0) {
+        patch.current = Number(((target * percent) / 100).toFixed(4));
+      }
       saveBtn.disabled = true;
       void patchGoal(String(item.id || ''), patch).then(close);
     });

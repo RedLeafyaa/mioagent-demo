@@ -333,6 +333,12 @@ function trackTaskFinish(ctx, task, result, finalRecord) {
   } catch (error) {
     logger.warn('[task-control] finish failed', { error: errorText(error) });
   }
+  // v44-back: the child is gone; drop the live pause handle.
+  try {
+    const control = taskControlHandles.get(task.taskId);
+    if (control) control.paused = false;
+    taskControlHandles.delete(task.taskId);
+  } catch { /* ignore */ }
 }
 
 // v3.5d: account passwords are opt-in. Accounts without a password keep the
@@ -347,6 +353,51 @@ const pendingSandboxTasks = new Map();
 // A tool-level acquire parks until a human approves/denies (or TTL expires).
 const pendingAcquires = new Map();
 const agentControllers = new Map(); // taskId -> AbortController
+// v44-back P1-1: taskId -> live pause/resume handle. Created at task start so
+// a pause requested before the DSH child exists still parks it on spawn;
+// agent-runner populates pause()/resume()/terminate() with the real child.
+const taskControlHandles = new Map();
+
+function createTaskControl(taskId) {
+  return {
+    taskId,
+    paused: false,
+    child: null,
+    pid: null,
+    pause: null,
+    resume: null,
+    terminate: null,
+  };
+}
+
+/** Apply a pause/resume to the live process behind taskId (best effort). */
+function applyTaskControl(taskId, paused) {
+  const control = taskControlHandles.get(taskId);
+  if (!control) return false;
+  if (paused) {
+    control.paused = true;
+    if (typeof control.pause === 'function') {
+      try { return Boolean(control.pause()); } catch { return false; }
+    }
+    return false;
+  }
+  control.paused = false;
+  if (typeof control.resume === 'function') {
+    try { return Boolean(control.resume()); } catch { return false; }
+  }
+  return false;
+}
+
+/** Kill the live child (SIGCONT -> SIGTERM) and forget the handle. */
+function terminateTaskControl(taskId) {
+  const control = taskControlHandles.get(taskId);
+  taskControlHandles.delete(taskId);
+  if (!control) return;
+  control.paused = false;
+  if (typeof control.terminate === 'function') {
+    try { control.terminate(); } catch { /* ignore */ }
+  }
+}
 // controlToken -> identity for conversation-scoped control WS connections.
 // Tokens are HMAC-signed (sid = conversationId); this map ties them to the
 // tenant/user that requested them so no cross-user event delivery is possible.
@@ -1360,10 +1411,14 @@ function startAgentTask(ctx, { prompt, model = null, attachments = [], mode = nu
   task.model = model || null;
   task.attachments = Array.isArray(attachments) ? attachments : [];
   task.planMode = planMode === 'draft' ? 'draft' : null;
+  // v44-back P1-1: live pause/resume handle, wired to the DSH child by agent-runner.
+  task.control = createTaskControl(taskId);
+  taskControlHandles.set(taskId, task.control);
   agentControllers.set(taskId, controller);
   trackTaskCreate(ctx, taskId, prompt);
   void loadAgentCore().then((core) => {
     if (!core || typeof core.runAgentTask !== 'function') {
+      terminateTaskControl(taskId);
       tenantRegistry.finish(ctx, taskId, {
         ok: false,
         sessionId: dshSessionId || '',
@@ -1444,6 +1499,22 @@ async function runSchedulerTick() {
           userId: rawCtx.userId || 'default',
           conversationId: rawCtx.conversationId || item.conversationId || 'default',
         };
+        const nextRunAt = computeNextRunAt(item.schedule, Date.now());
+        // v44-back P2-13: claim the run (advance nextRunAt / disable once)
+        // BEFORE starting the agent. A crash or re-entrant tick can then never
+        // launch the same once-schedule twice (at-most-once claim).
+        const claimed = await schedulerStore.markRun(ctx, item.id, nextRunAt);
+        if (!claimed || claimed.ok === false) {
+          logger.warn('[scheduler] claim failed', { id: item.id, error: claimed?.error || 'UNKNOWN' });
+          continue;
+        }
+        if (item.schedule && item.schedule.type === 'once') {
+          try {
+            await schedulerStore.setEnabled(ctx, item.id, false);
+          } catch {
+            // best effort: markRun already cleared nextRunAt and enabled=false
+          }
+        }
         startAgentTask(ctx, { prompt: `[排定任務] ${String(item.prompt || '')}` });
         // v3.7: notify that a scheduled task has fired.
         try {
@@ -1458,15 +1529,6 @@ async function runSchedulerTick() {
           }
         } catch (error) {
           logger.warn('[inbox] scheduled notification failed', { error: errorText(error) });
-        }
-        const nextRunAt = computeNextRunAt(item.schedule, Date.now());
-        await schedulerStore.markRun(ctx, item.id, nextRunAt);
-        if (item.schedule && item.schedule.type === 'once') {
-          try {
-            await schedulerStore.setEnabled(ctx, item.id, false);
-          } catch {
-            // best effort: nextRunAt is already null
-          }
         }
       } catch (error) {
         logger.warn('[scheduler] tick item failed', { error: errorText(error) });
@@ -1483,6 +1545,16 @@ async function runSchedulerTick() {
 // `browserSessionId` may be null in auto mode (no browser created up front);
 // in that case all agent events flow through the conversation control channel.
 async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
+  // v44-back P1-1: every task gets a control handle (covers the sandbox-gated
+  // path too), and a pause requested before this point is honored on spawn.
+  if (!task.control) task.control = createTaskControl(task.taskId);
+  if (!taskControlHandles.has(task.taskId)) taskControlHandles.set(task.taskId, task.control);
+  try {
+    const tc = taskControlStore.get(ctx, task.taskId);
+    if (tc && tc.status === 'paused') task.control.paused = true;
+  } catch (error) {
+    logger.warn('[task-control] pause state read failed', { error: errorText(error) });
+  }
   const broadcastTaskEvent = (event) => {
     if (!event) return;
     if (browserSessionId) wsGateway.broadcast(browserSessionId, event);
@@ -1609,6 +1681,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       ...(task.dshSessionId ? { sessionId: task.dshSessionId } : {}),
       browserSessionId,
       onEvent,
+      control: task.control,
       signal: task.controller?.signal,
       // Inject the already-created browser session into the DSH/MCP child only
       // on the legacy ask path. In auto mode no session exists here: the agent
@@ -1762,6 +1835,12 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   } catch (error) {
     logger.warn('[sandbox] idle broadcast failed', { taskId: task.taskId, error: errorText(error) });
   }
+  // v44-back: run fully settled; release the live pause handle.
+  try {
+    const control = taskControlHandles.get(task.taskId);
+    if (control) control.paused = false;
+    taskControlHandles.delete(task.taskId);
+  } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -1932,6 +2011,7 @@ function finishDeniedSandboxTask(requestId) {
   pendingSandboxTasks.delete(requestId);
   if (!descriptor) return;
   const { ctx, task } = descriptor;
+  terminateTaskControl(task.taskId);
   const result = { ok: false, status: 'denied', error: 'USER_DENIED_SANDBOX' };
   sandboxStore.setTaskResult(requestId, result);
   tenantRegistry.finish(ctx, task.taskId, {
@@ -1975,6 +2055,7 @@ async function startApprovedSandboxTask(requestId) {
   } catch (error) {
     const mapped = createErrorToHttp(error);
     const message = mapped ? mapped.body.message : errorText(error);
+    terminateTaskControl(task.taskId);
     const result = { ok: false, status: 'failed', error: 'SANDBOX_SESSION_FAILED', message };
     sandboxStore.setTaskResult(requestId, result);
     tenantRegistry.finish(ctx, task.taskId, {
@@ -2034,6 +2115,7 @@ async function startApprovedSandboxTask(requestId) {
 
   void loadAgentCore().then((core) => {
     if (!core || typeof core.runAgentTask !== 'function') {
+      terminateTaskControl(task.taskId);
       tenantRegistry.finish(ctx, task.taskId, {
         ok: false,
         sessionId: dshSessionId || '',
@@ -2324,6 +2406,9 @@ async function handleTaskCreate(req, res) {
     });
     task.model = model;
     task.attachments = attachments;
+    // v44-back P1-1: control handle so a paused sandbox-gated task parks on start.
+    task.control = createTaskControl(taskId);
+    taskControlHandles.set(taskId, task.control);
     agentControllers.set(taskId, controller);
     trackTaskCreate(ctx, taskId, prompt);
     const host = sandboxRequestHost(body);
@@ -3263,6 +3348,8 @@ async function handleAgentCancel(req, res) {
   try { taskControlStore.cancel(ctx, taskId); } catch (error) {
     logger.warn('[task-control] cancel failed', { error: errorText(error) });
   }
+  // v44-back: wake and kill a parked (SIGSTOPped) DSH child on cancel too.
+  terminateTaskControl(taskId);
   const record = tenantRegistry.getOwned(ctx, taskId);
   if (record) {
     wsGateway.broadcast(record.browserSessionId, {
@@ -3313,8 +3400,15 @@ async function handleTaskControlAction(req, res, taskId, action) {
   else if (action === 'resume') result = taskControlStore.resume(ctx, taskId);
   else result = taskControlStore.cancel(ctx, taskId);
   if (!result || !result.ok) return taskControlNotFound(res);
-  // Cancel also aborts a live agent run (best effort).
-  if (action === 'cancel') {
+  // v44-back P1-1: pause/resume must actually park/resume the DSH child
+  // (SIGSTOP/SIGCONT), not just flip the store record.
+  if (action === 'pause') {
+    applyTaskControl(taskId, true);
+  } else if (action === 'resume') {
+    applyTaskControl(taskId, false);
+  } else {
+    // Cancel: kill a parked/stopped child first, then abort the run.
+    terminateTaskControl(taskId);
     const controller = agentControllers.get(taskId);
     if (controller) {
       try { controller.abort(); } catch { /* ignore */ }
@@ -3375,6 +3469,16 @@ async function handlePlanApprove(req, res, id) {
   const ctx = taskContextFrom(req, body);
   const plan = planStore.approve(ctx, id, { editedPlanText: body.editedPlanText });
   if (!plan) return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '计划不存在' });
+  // v44-back P2-1/P2-12: only a draft plan can be approved; never start a
+  // second agent task for an already approved/rejected plan.
+  if (plan.ok === false) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: plan.error || 'INVALID_STATE',
+      message: plan.message || '计划已处理，不能重复批准',
+      ...(plan.status ? { status: plan.status } : {}),
+    });
+  }
   const prompt = `[已批准计划]\n${plan.planText}`;
   const { taskId } = startAgentTask(ctx, {
     prompt,
@@ -3390,6 +3494,14 @@ async function handlePlanReject(req, res, id) {
   const ctx = taskContextFrom(req, body);
   const plan = planStore.reject(ctx, id);
   if (!plan) return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '计划不存在' });
+  if (plan.ok === false) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: plan.error || 'INVALID_STATE',
+      message: plan.message || '计划已处理，不能重复拒绝',
+      ...(plan.status ? { status: plan.status } : {}),
+    });
+  }
   return sendJson(res, 200, { ok: true });
 }
 
@@ -4157,10 +4269,6 @@ async function handleApi(req, res, pathname, method) {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     return handleModelsList(req, res);
   }
-  if (pathname === '/api/mirror/sandbox/acquire') {
-    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
-    return handleSandboxAcquire(req, res);
-  }
   if (pathname === '/api/mirror/sandbox/request') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleSandboxRequest(req, res);
@@ -4355,6 +4463,7 @@ manager.on('sessionClosed', ({ sessionId }) => {
   for (const [taskId, controller] of agentControllers) {
     const record = tenantRegistry.getByIdUnsafe(taskId);
     if (record && record.browserSessionId === sessionId) {
+      terminateTaskControl(taskId);
       try { controller.abort(); } catch { /* ignore */ }
       agentControllers.delete(taskId);
     }
@@ -4396,6 +4505,13 @@ async function shutdown(signal) {
     wsGateway.closeAll(1001, 'gateway shutting down');
   } catch {
     // ignore
+  }
+  // v44-back: never leave a SIGSTOPped DSH child behind on shutdown.
+  for (const taskId of [...taskControlHandles.keys()]) {
+    try { terminateTaskControl(taskId); } catch { /* ignore */ }
+  }
+  for (const controller of agentControllers.values()) {
+    try { controller.abort(); } catch { /* ignore */ }
   }
   try {
     server.close();

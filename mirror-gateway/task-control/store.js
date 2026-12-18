@@ -48,6 +48,9 @@ function readStore() {
 }
 
 function writeStore(store) {
+  // v44-back P2-16: methods are synchronous read-modify-write inside one
+  // event-loop turn, so single-process updates cannot interleave; sharing
+  // MIRROR_DATA_DIR across processes still needs an OS file lock (unchanged).
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${STORE_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');

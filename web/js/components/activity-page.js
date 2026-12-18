@@ -64,16 +64,6 @@ function entriesFor(state, segment) {
         ts: approval.receivedAt || Date.now(),
       });
     }
-  } else if (segment === 'browser') {
-    for (const session of state.localSessions.slice().reverse()) {
-      entries.push({
-        id: `session:${session.sessionId}`,
-        title: session.label || '浏览器会话',
-        body: `${session.status || 'active'} · ${session.sessionId}`,
-        meta: [session.runtime || 'local-chrome', formatRelative(session.createdAt)],
-        ts: session.createdAt || Date.now(),
-      });
-    }
   } else if (segment === 'permissions') {
     entries.push({
       icon: 'lock',
@@ -225,8 +215,10 @@ export function createActivityPage(ctx) {
     let status;
     if (state.connection === 'offline' || state.agentPhase === 'error') status = '连接错误';
     else if (state.agentPhase === 'planning') status = '正在规划';
+    else if (state.agentPhase === 'running') status = '执行中';
     else if (state.agentPhase === 'browsing') status = '浏览网页中';
     else if (state.agentPhase === 'awaiting_approval') status = '等待批准';
+    else if (state.agentPhase === 'cancelling') status = '正在取消';
     else if (state.owner === 'human') status = '你正在接管';
     else if (state.agentPhase === 'idle' || state.agentPhase === 'done') {
       status = state.activeSessionId ? '已连接' : '空闲中';
@@ -280,10 +272,11 @@ export function createActivityPage(ctx) {
     const ordered = ['今天', '昨天', '较早'].filter((group) => groups.has(group));
     for (const group of ordered) {
       const section = el('section', { class: 'activity-group' });
+      const count = groups.get(group).length;
       section.append(
         el('div', {
           class: 'activity-group__title',
-          text: group === '今天' && activeSegment === 'tasks' ? '1 项排定任务 · 今天' : group,
+          text: activeSegment === 'tasks' ? `${count} 项 · ${group}` : group,
         }),
       );
       for (const entry of groups.get(group)) section.append(cardNode(entry));

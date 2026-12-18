@@ -31,6 +31,10 @@ function readStore() {
 }
 
 function writeStore(store) {
+  // v44-back P2-16: every public method is a synchronous read-modify-write
+  // under a single Node event loop turn, so one gateway process cannot
+  // interleave two updates; multi-process sharing of MIRROR_DATA_DIR would
+  // still need an OS file lock (known limitation, unchanged).
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${STORE_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
@@ -103,31 +107,47 @@ export class PlanStore {
     return { ...item };
   }
 
-  /** Approve a draft, optionally replacing the plan text the user edited. */
+  /**
+   * Approve a draft, optionally replacing the plan text the user edited.
+   * Returns the plan record, null when absent, or { ok:false, error:'INVALID_STATE' }
+   * when the plan is no longer a draft (v44-back P2-1/P2-12: one-shot state
+   * machine so an approved/rejected plan can never start a second task).
+   */
   approve(ctx, id, { editedPlanText } = {}) {
     const store = readStore();
     const key = ownerKey(ctx);
     const list = Array.isArray(store.users[key]) ? store.users[key] : [];
     const index = list.findIndex((item) => item && item.id === id);
     if (index === -1) return null;
-    let planText = typeof list[index].planText === 'string' ? list[index].planText : '';
+    const existing = list[index];
+    if ((existing.status || 'draft') !== 'draft') {
+      return { ok: false, error: 'INVALID_STATE', message: '计划已处理，不能重复批准', status: existing.status };
+    }
+    let planText = typeof existing.planText === 'string' ? existing.planText : '';
     if (typeof editedPlanText === 'string' && editedPlanText.trim()) {
       planText = editedPlanText.trim().slice(0, MAX_PLAN_TEXT);
     }
-    const item = { ...list[index], status: 'approved', planText, updatedAt: nowIso() };
+    const item = { ...existing, status: 'approved', planText, updatedAt: nowIso() };
     store.users[key] = list.map((entry, i) => (i === index ? item : entry));
     writeStore(store);
     return { ...item };
   }
 
-  /** Reject a plan so it can never be executed. */
+  /**
+   * Reject a plan so it can never be executed. Same one-shot guard as approve:
+   * only a draft can be rejected; otherwise { ok:false, error:'INVALID_STATE' }.
+   */
   reject(ctx, id) {
     const store = readStore();
     const key = ownerKey(ctx);
     const list = Array.isArray(store.users[key]) ? store.users[key] : [];
     const index = list.findIndex((item) => item && item.id === id);
     if (index === -1) return null;
-    const item = { ...list[index], status: 'rejected', updatedAt: nowIso() };
+    const existing = list[index];
+    if ((existing.status || 'draft') !== 'draft') {
+      return { ok: false, error: 'INVALID_STATE', message: '计划已处理，不能重复拒绝', status: existing.status };
+    }
+    const item = { ...existing, status: 'rejected', updatedAt: nowIso() };
     store.users[key] = list.map((entry, i) => (i === index ? item : entry));
     writeStore(store);
     return { ...item };

@@ -14,6 +14,7 @@ import {
 import { renderMarkdown, isImageFileUrl } from '../utils/markdown.js';
 import { createAskUserCard } from './ask-user-card.js';
 import { createPlanReview } from './plan-review.js';
+import { createArtifactStrip } from './artifact-strip.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -429,16 +430,28 @@ function runGroupNode(group, state) {
             'aria-label': paused ? '继续' : '暂停',
           },
           on: {
-            click: (event) => {
+            click: async (event) => {
               event.stopPropagation();
-              if (pausedTasks.has(taskId)) {
-                pausedTasks.delete(taskId);
-                void ctxActions?.resumeTask?.(taskId);
-              } else {
-                pausedTasks.add(taskId);
-                void ctxActions?.pauseTask?.(taskId);
-              }
+              const wasPaused = pausedTasks.has(taskId);
+              // v44: no silent optional-chaining success. If the action is not
+              // wired (or the gateway rejects it), leave the icon untouched /
+              // roll the optimistic toggle back.
+              const action = wasPaused ? ctxActions?.resumeTask : ctxActions?.pauseTask;
+              if (typeof action !== 'function') return;
+              if (wasPaused) pausedTasks.delete(taskId);
+              else pausedTasks.add(taskId);
               if (typeof forceUpdateRef === 'function') forceUpdateRef();
+              let ok = true;
+              try {
+                ok = (await action(taskId)) !== false;
+              } catch {
+                ok = false;
+              }
+              if (!ok) {
+                if (wasPaused) pausedTasks.add(taskId);
+                else pausedTasks.delete(taskId);
+                if (typeof forceUpdateRef === 'function') forceUpdateRef();
+              }
             },
           },
         },
@@ -698,6 +711,7 @@ let forceUpdateRef = null;
 // moved into the run group whose taskId matches the question / draft plan.
 let askCard = null;
 let planReview = null;
+let artifactStrip = null;
 const pausedTasks = new Set();
 
 function groupTaskId(group) {
@@ -711,7 +725,8 @@ function groupTaskId(group) {
 function v38Cards() {
   if (!askCard && ctxRef) askCard = createAskUserCard(ctxRef);
   if (!planReview && ctxRef) planReview = createPlanReview(ctxRef);
-  return { askCard, planReview };
+  if (!artifactStrip && ctxRef) artifactStrip = createArtifactStrip(ctxRef);
+  return { askCard, planReview, artifactStrip };
 }
 
 export function createChatStream(ctx, { scrollRoot } = {}) {
@@ -757,7 +772,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         built.push({ type: entry.kind, payload: entry.payload, seq: entry.seq });
       }
     }
-    const running = ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);
+    const running = ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(state.agentPhase);
     for (let i = built.length - 1; i >= 0; i -= 1) {
       if (built[i].type === 'run') {
         if (running) built[i].group.active = true;
@@ -871,6 +886,28 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     }
   }
 
+  // v44 — one artifact strip, mounted under the latest agent bubble. The
+  // gateway is the source of truth (state.artifacts, refreshed on load/end).
+  function syncArtifactStrip(state) {
+    const pair = v38Cards();
+    const strip = pair.artifactStrip;
+    if (!strip) return;
+    const items = Array.isArray(state.artifacts) ? state.artifacts : [];
+    if (!items.length) {
+      strip.update({ artifacts: [] });
+      if (strip.el.parentNode) strip.el.remove();
+      return;
+    }
+    const bodies = root.querySelectorAll('.msg--agent > .msg__body');
+    const host = bodies.length ? bodies[bodies.length - 1] : null;
+    if (!host) {
+      if (strip.el.parentNode) strip.el.remove();
+      return;
+    }
+    strip.update({ artifacts: items });
+    if (strip.el.parentNode !== host) host.append(strip.el);
+  }
+
   function update(state, prev, force = false) {
     ctxActions = ctx.actions;
     ctxState = state;
@@ -888,6 +925,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       state.owner,
       JSON.stringify(state.questions || {}),
       JSON.stringify(state.planReviews || {}),
+      JSON.stringify(state.artifacts || []),
     ];
     const unchanged = lastSlices && slices.every((value, index) => value === lastSlices[index]);
     if (unchanged && !force) {
@@ -902,6 +940,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     clear(root);
     for (const item of buildItems(state)) root.append(item.create());
     syncV38Cards(state);
+    syncArtifactStrip(state);
     restoreFocusKey(root, focusKey);
 
     let forceScroll = false;

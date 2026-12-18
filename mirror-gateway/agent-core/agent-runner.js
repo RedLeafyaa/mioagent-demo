@@ -26,7 +26,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PROJECT_ROOT = '/home/aoi/bishe/dockerdemo';
-const DSH_BIN = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-runtime/node_modules/.bin/dsh');
+// v44-back: MIRROR_DSH_BIN lets tests point at a fake DSH binary without
+// touching the real runtime; production keeps the bundled path below.
+const DSH_BIN = process.env.MIRROR_DSH_BIN || path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-runtime/node_modules/.bin/dsh');
 const DSH_HOME = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-home');
 const NPM_CACHE = path.join(PROJECT_ROOT, 'dsh-standalone/.npm-cache');
 const MODEL_ENV = path.join(PROJECT_ROOT, 'dsh-standalone/config/model.env');
@@ -212,6 +214,10 @@ function writeModelPatch(model) {
  * @param {string} [opts.extraPatchPath]       path to a --patch overlay (MCP browser config)
  * @param {AbortSignal} [opts.signal]          cancellation
  * @param {number} [opts.timeout=600000]       hard timeout in ms
+ * @param {object} [opts.control]              caller-owned handle; populated with
+ *                                             pause()/resume()/terminate()/pid/child
+ *                                             so the gateway can SIGSTOP the DSH child
+ * @param {boolean} [opts.startPaused]         spawn the child already stopped
  * @param {function(object):void} [opts.onEvent] called once per raw NDJSON event
  * @param {object} [opts.env]                  extra child env vars
  * @returns {Promise<{ok:boolean,sessionId:string,finalText:string,reason:object|null,events:object[],error?:string,stderr?:string,durationMs:number}>}
@@ -358,9 +364,63 @@ export async function runAgentTask(opts = {}) {
       // Child may have exited early; exit handling reports it.
     }
 
-    const timer = setTimeout(() => { timedOut = true; killChild(child); }, timeout);
-    if (typeof timer.unref === 'function') timer.unref();
+    // v44-back P1-1: real pause/resume. The control handle parks the DSH child
+    // with SIGSTOP and resumes it with SIGCONT; the hard timeout is suspended
+    // while parked so a long pause never turns into a TIMEOUT kill.
+    const control = opts.control && typeof opts.control === 'object' ? opts.control : null;
+    let paused = false;
+    let timer = null;
+    let timerRemaining = timeout;
+    let timerStartedAt = Date.now();
+    const armTimer = () => {
+      if (timer || settled || timerRemaining <= 0) return;
+      timerStartedAt = Date.now();
+      timer = setTimeout(() => { timer = null; timedOut = true; killChild(child); }, timerRemaining);
+      if (typeof timer.unref === 'function') timer.unref();
+    };
+    const disarmTimer = () => {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = null;
+      timerRemaining = Math.max(0, timerRemaining - (Date.now() - timerStartedAt));
+    };
+    const signalChild = (sig) => {
+      if (!child || !child.pid) return false;
+      try { process.kill(child.pid, sig); return true; } catch { return false; }
+    };
+    const pauseRun = () => {
+      if (settled || paused) return false;
+      if (!signalChild('SIGSTOP')) return false;
+      paused = true;
+      disarmTimer();
+      if (control) control.paused = true;
+      return true;
+    };
+    const resumeRun = () => {
+      if (settled || !paused) return false;
+      if (!signalChild('SIGCONT')) return false;
+      paused = false;
+      armTimer();
+      if (control) control.paused = false;
+      return true;
+    };
+    if (control) {
+      control.child = child;
+      control.pid = child.pid || null;
+      control.isPaused = () => paused;
+      control.alive = () => !settled;
+      control.signal = signalChild;
+      control.pause = pauseRun;
+      control.resume = resumeRun;
+      control.terminate = () => { paused = false; killChild(child); };
+    }
+    armTimer();
     if (aborted) killChild(child);
+    // A pause requested before the child existed sticks: park it right away.
+    if ((control && control.paused === true) || opts.startPaused === true) {
+      if (control) control.paused = true;
+      pauseRun();
+    }
 
     const ingest = (event) => {
       if (!event || typeof event !== 'object') return;
@@ -406,8 +466,13 @@ export async function runAgentTask(opts = {}) {
     if (typeof abortTimer.unref === 'function') abortTimer.unref();
 
     child.on('close', (code) => {
-      clearTimeout(timer);
+      disarmTimer();
       clearInterval(abortTimer);
+      if (control) {
+        control.paused = false;
+        control.child = null;
+        control.pid = null;
+      }
       if (signal) signal.removeEventListener('abort', onAbort);
       if (settled) return;
       settled = true;
@@ -446,8 +511,11 @@ export async function runAgentTask(opts = {}) {
 }
 
 function killChild(child) {
+  const alreadyKilled = Boolean(child.killed);
+  // A SIGSTOPped child would leave SIGTERM pending forever; wake it first.
+  try { child.kill('SIGCONT'); } catch { /* already gone */ }
   try {
-    if (!child.killed) child.kill('SIGTERM');
+    if (!alreadyKilled) child.kill('SIGTERM');
   } catch { /* already gone */ }
   const t = setTimeout(() => {
     try { child.kill('SIGKILL'); } catch { /* already gone */ }

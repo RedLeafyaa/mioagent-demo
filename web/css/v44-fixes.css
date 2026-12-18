@@ -1,0 +1,44 @@
+/* ==========================================================================
+   MioAgent v44 — front-end audit fixes
+   Loaded last so it can decorate the existing rail / drawer without editing
+   their components. Only additive, low-specificity rules live here.
+   ========================================================================== */
+
+/* Unread notification badge (desktop rail + mobile drawer). The buttons are
+   static per page load; app.js injects/removes the badge node on state change. */
+.rail-item.v44-has-unread,
+.drawer-nav-item.v44-has-unread {
+  position: relative;
+}
+
+.v44-inbox-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--red, #c9352a);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  box-shadow: 0 0 0 2px var(--color-surface-2, #fff);
+  pointer-events: none;
+}
+
+.drawer-nav-item.v44-has-unread .v44-inbox-badge {
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+}
+
+.rail-collapsed .rail-item.v44-has-unread .v44-inbox-badge {
+  top: 2px;
+  right: 2px;
+}

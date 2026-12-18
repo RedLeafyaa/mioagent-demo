@@ -251,9 +251,13 @@ const initialState = {
   // v3.8 — taskId -> clarification questions; planId -> draft plan review.
   questions: {},
   planReviews: {},
+  // v44 — conversation deliverables (refreshed after a task ends / on load).
+  artifacts: [],
   approvals: [],
   activity: [],
   activityUnread: 0,
+  // v44 — unread notification count for the rail / drawer badge.
+  inboxUnread: 0,
   unreadCases: {},
   agentPhase: 'idle',
   phaseLabel: '',
@@ -1090,6 +1094,13 @@ function conversationStateFor(conversation) {
     steps: snapshot.steps,
     thinking: snapshot.thinking,
     plans: {},
+    // v44 — plan drafts / pending questions are re-fetched from the gateway
+    // (listPlans / getTaskControl) because the local snapshot does not store
+    // them. Reset here so a conversation switch never leaks the previous
+    // conversation's cards.
+    planReviews: {},
+    questions: {},
+    artifacts: [],
     approvals: snapshot.approvals,
     activity: snapshot.activity,
     activityUnread: 0,
@@ -1207,6 +1218,96 @@ async function syncConversationTasks() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v44 — gateway-backed extras that are not part of the local snapshot
+// ---------------------------------------------------------------------------
+/** Rebuild pending plan reviews / clarification cards from the gateway. */
+async function restoreConversationCards() {
+  const conversationId = store.getState().activeConversationId;
+  if (!conversationId || store.getState().connection !== 'online') return;
+  try {
+    const [plansPayload, controlPayload] = await Promise.all([
+      api.listPlans(conversationId).catch(() => null),
+      api.getTaskControl({ conversationId }).catch(() => null),
+    ]);
+    if (store.getState().activeConversationId !== conversationId) return;
+    const planReviews = {};
+    const planItems = plansPayload && Array.isArray(plansPayload.items) ? plansPayload.items : [];
+    for (const item of planItems) {
+      if (!item || typeof item !== 'object') continue;
+      const id = sanitizeId(item.id, 180);
+      // Only plans that still need a decision are worth restoring: resolved
+      // plans have no action buttons and would only clutter the stream.
+      if (!id || item.status !== 'draft') continue;
+      const steps = [];
+      for (const raw of Array.isArray(item.steps) ? item.steps.slice(0, 80) : []) {
+        const text = sanitizeText(
+          raw && typeof raw === 'object' ? (raw.content !== undefined ? raw.content : raw.text) : raw,
+          1200,
+        ).trim();
+        if (text) steps.push({ content: text });
+      }
+      planReviews[id] = {
+        id,
+        taskId: sanitizeId(item.taskId) || '',
+        planText: sanitizeText(item.planText, 12000),
+        steps,
+        status: 'draft',
+        updatedAt: Date.now(),
+      };
+    }
+    const questions = {};
+    const controlItems = controlPayload && Array.isArray(controlPayload.items) ? controlPayload.items : [];
+    for (const task of controlItems) {
+      if (!task || typeof task !== 'object' || !Array.isArray(task.questions)) continue;
+      const taskId = sanitizeId(task.taskId) || '';
+      if (!taskId) continue;
+      const pending = [];
+      for (const question of task.questions) {
+        if (!question || typeof question !== 'object' || question.answer != null) continue;
+        const text = sanitizeText(question.question, 2000).trim();
+        if (!text) continue;
+        pending.push({
+          id: sanitizeId(question.id, 180),
+          question: text,
+          options: Array.isArray(question.options) ? question.options : [],
+          allowFreeText: question.allowFreeText !== false,
+        });
+      }
+      if (pending.length) {
+        questions[taskId] = { taskId, questions: pending, updatedAt: Date.now() };
+      }
+    }
+    // Merge (live WS events that landed during these awaits win) instead of
+    // replacing state outright.
+    store.setState((current) => ({
+      planReviews: { ...planReviews, ...(current.planReviews || {}) },
+      questions: { ...questions, ...(current.questions || {}) },
+    }));
+  } catch {
+    /* restoring cards is best effort; the WS path still fills them live */
+  }
+}
+
+/** Fetch the active conversation's deliverables into state.artifacts. */
+async function refreshConversationArtifacts() {
+  const conversationId = store.getState().activeConversationId;
+  if (!conversationId || store.getState().connection !== 'online') return;
+  try {
+    const payload = await api.listArtifacts(conversationId);
+    if (store.getState().activeConversationId !== conversationId) return;
+    const items = payload && Array.isArray(payload.items) ? payload.items : [];
+    store.setState({ artifacts: items });
+  } catch {
+    /* artifacts are optional; a failure must not disturb the conversation */
+  }
+}
+
+function syncConversationExtras() {
+  void restoreConversationCards();
+  void refreshConversationArtifacts();
+}
+
 function switchConversation(conversationId) {
   const state = store.getState();
   const target = state.conversations.find((item) => item.id === conversationId);
@@ -1243,6 +1344,7 @@ function switchConversation(conversationId) {
   composer.clear();
   restartControlWs();
   void syncConversationTasks();
+  syncConversationExtras();
   return true;
 }
 
@@ -1286,6 +1388,8 @@ function createConversation(rawTitle) {
   }));
   composer.clear();
   restartControlWs();
+  void syncConversationTasks();
+  syncConversationExtras();
   toast(`已建立新会话「${chosen.title}」。`, 'success');
   return true;
 }
@@ -1807,6 +1911,13 @@ function handleServerMessage(message) {
       break;
     }
     case 'status': {
+      // v4.2 / v44: gateway back-pressure notices arrive wrapped as a generic
+      // status event (input_throttled). They are informational, never failures.
+      // This used to be a second, unreachable `case 'status'`.
+      if (message.status === 'input_throttled' || message.code === 'RATE_LIMITED') {
+        addActivity('debug', message.message || '输入频率限流，已丢弃部分输入。', { source: 'server' });
+        break;
+      }
       const status = sanitizeInline(message.status, 40) || 'unknown';
       const session = getLocalSession(state.activeSessionId);
       if (session) updateLocalSession(session.sessionId, { status });
@@ -1825,14 +1936,21 @@ function handleServerMessage(message) {
       break;
     }
     case 'agent.phase': {
-      const allowed = ['idle', 'planning', 'browsing', 'awaiting_approval', 'human_control', 'done', 'error'];
+      // v44: the gateway also emits `running` (task started) and `cancelling`
+      // (cancel requested). They used to be filtered down to idle.
+      const allowed = [
+        'idle', 'planning', 'running', 'browsing', 'awaiting_approval',
+        'human_control', 'cancelling', 'done', 'error',
+      ];
       const phase = allowed.includes(message.phase) ? message.phase : 'idle';
       const labels = {
         idle: '就绪',
         planning: '正在回复',
+        running: '执行中',
         browsing: '浏览网页中',
         awaiting_approval: '等待你的确认',
         human_control: '你正在接管',
+        cancelling: '正在取消',
         done: '已完成',
         error: '发生错误',
       };
@@ -1843,6 +1961,8 @@ function handleServerMessage(message) {
       if (phase === 'done' || phase === 'error' || message.final === true) {
         clearPendingUser();
         void flushPendingPrompt();
+        // v44: a finished task may have produced deliverables.
+        void refreshConversationArtifacts();
         // v3.2 tool-level sandbox: keep the browser card mounted on task end.
         // The backend emits `sandbox.idle` with a 10-minute TTL; only
         // `sandbox.release` (user reclaim) actually unmounts the card.
@@ -2109,6 +2229,13 @@ function handleServerMessage(message) {
       toast(owner === 'human' ? '你已接管浏览器。' : '控制权已交回 MioAgent。', 'success');
       break;
     }
+    case 'inbox.item': {
+      // v44: a notification was stored (approval / scheduled task / task done).
+      // Reload the inbox immediately instead of waiting for the page poll, and
+      // let inbox-page report the new unread count for the rail/drawer badge.
+      if (inboxPage && typeof inboxPage.refresh === 'function') void inboxPage.refresh();
+      break;
+    }
     case 'error': {
       const code = sanitizeInline(message.code, 80);
       const text = sanitizeText(message.message, 800) || '实时通道返回错误。';
@@ -2126,13 +2253,6 @@ function handleServerMessage(message) {
       store.setState({ agentPhase: 'error', phaseLabel: text });
       addSystemMessage('任务失败：' + (code ? code + ' · ' : '') + text, 'error');
       if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
-      break;
-    }
-    case 'status': {
-      // v4.2: gateway back-pressure notices are informational, never failures.
-      if (message.status === 'input_throttled' || message.code === 'RATE_LIMITED') {
-        addActivity('debug', message.message || '输入频率限流，已丢弃部分输入。', { source: 'server' });
-      }
       break;
     }
     case 'pong':
@@ -2250,7 +2370,7 @@ async function switchSession(sessionId) {
 }
 
 function isAgentRunningState(state) {
-  return ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);
+  return ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(state.agentPhase);
 }
 
 function toggleSendMode() {
@@ -2841,6 +2961,8 @@ function switchUser(next) {
   refreshSessions();
   refreshHealth();
   restartControlWs();
+  void syncConversationTasks();
+  syncConversationExtras();
   toast(`已切换到 ${userId}，已载入其会话工作区。`, 'success');
   return true;
 }
@@ -3686,6 +3808,49 @@ async function refreshAll() {
   await Promise.all([refreshHealth(), loadCases(), refreshSessions()]);
 }
 
+// v44 — task-control pause/resume. The buttons live on each run group; these
+// actions talk to /api/mirror/task-control/:id/{pause,resume}. They return a
+// boolean so the caller can roll back its optimistic UI on failure.
+async function pauseTask(taskId) {
+  const id = sanitizeId(taskId);
+  if (!id) {
+    toast('找不到要暂停的任务。', 'warn');
+    return false;
+  }
+  try {
+    const result = await api.pauseTask(id);
+    if (result && result.ok === false) throw new Error(result.message || result.error || '暂停失败');
+    addActivity('info', `已暂停任务 ${shortId(id, 8)}`, { source: 'client' });
+    return true;
+  } catch (error) {
+    toast(`暂停失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+async function resumeTask(taskId) {
+  const id = sanitizeId(taskId);
+  if (!id) {
+    toast('找不到要继续的任务。', 'warn');
+    return false;
+  }
+  try {
+    const result = await api.resumeTask(id);
+    if (result && result.ok === false) throw new Error(result.message || result.error || '继续失败');
+    addActivity('info', `已继续任务 ${shortId(id, 8)}`, { source: 'client' });
+    return true;
+  } catch (error) {
+    toast(`继续失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+function setInboxUnread(count) {
+  const value = Math.max(0, Math.floor(Number(count) || 0));
+  if (store.getState().inboxUnread === value) return;
+  store.setState({ inboxUnread: value });
+}
+
 ctx.actions = {
   setView,
   toggleRail,
@@ -3940,6 +4105,9 @@ ctx.actions = {
   newConversation,
   toggleTask,
   cancelTask,
+  pauseTask,
+  resumeTask,
+  setInboxUnread,
   toggleSendMode,
   toggleThinking,
   toggleTool,
@@ -3951,6 +4119,32 @@ ctx.actions = {
 };
 
 // ---------------------------------------------------------------------------
+// v44 — unread notification badge on the desktop rail and mobile drawer.
+// The rail/drawer components are not owned by this change, so decorate their
+// existing 收件箱 buttons in place (they are static per page load).
+let lastInboxBadge = -1;
+function syncInboxBadges(count) {
+  const value = Math.max(0, Math.floor(Number(count) || 0));
+  if (value === lastInboxBadge) return;
+  lastInboxBadge = value;
+  const buttons = document.querySelectorAll('button[aria-label="收件箱"], button[data-v44-inbox="1"]');
+  for (const button of buttons) {
+    if (!button.getAttribute('data-v44-inbox')) button.setAttribute('data-v44-inbox', '1');
+    let badge = button.querySelector('.v44-inbox-badge');
+    if (value > 0) {
+      if (!badge) {
+        badge = el('span', { class: 'v44-inbox-badge', attrs: { 'aria-hidden': 'true' } });
+        button.append(badge);
+      }
+      badge.textContent = value > 99 ? '99+' : String(value);
+      button.classList.add('v44-has-unread');
+    } else {
+      if (badge) badge.remove();
+      button.classList.remove('v44-has-unread');
+    }
+  }
+}
+
 // Render loop
 // ---------------------------------------------------------------------------
 function render(state) {
@@ -3991,6 +4185,7 @@ function render(state) {
   inboxPage.update(state);
   connectorsPage.update(state);
   drawer.update(state);
+  syncInboxBadges(state.inboxUnread);
 
   mountBrowser(Boolean(state.ui.browserExpanded) && !state.ui.activityOpen);
   if (dom.browserSlot) {
@@ -4067,6 +4262,9 @@ async function boot() {
   // v3.2: listen for tool-level sandbox events from the moment the app boots.
   connectControlWs();
   void syncConversationTasks();
+  syncConversationExtras();
+  // v44: show the unread badge immediately, even before the inbox page is opened.
+  void inboxPage.refreshUnread();
 
   setInterval(() => {
     const state = store.getState();
