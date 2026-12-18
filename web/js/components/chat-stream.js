@@ -347,6 +347,569 @@ function toolLabel(tool) {
   return value.slice(0, 22) || '工具';
 }
 
+/* --------------------------------------------------------------------------
+   v6.0 chat timeline — run-group state derivation (P0 #8–#13)
+
+   The pure state helpers live in ../state/timeline.js when that module has
+   been loaded (it is optional: this file ships safe local fallbacks with the
+   same contracts, so the stream renders correctly before/without it).
+   -------------------------------------------------------------------------- */
+
+let timelineModule = null;
+let timelineImportStarted = false;
+let timelineReadyCallback = null;
+
+function parseTimelineText(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object') {
+    const raw = value.text ?? value.summary ?? value.label ?? value.title ?? value.message ?? '';
+    return typeof raw === 'string' ? raw.trim() : '';
+  }
+  return '';
+}
+
+function timelineLoadedInPage() {
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const entries = performance.getEntriesByType('resource') || [];
+      if (entries.some((entry) => /\/state\/timeline\.js(\?|$)/.test(String((entry && entry.name) || '')))) {
+        return true;
+      }
+    }
+  } catch {
+    /* performance may be unavailable in isolated tests */
+  }
+  return false;
+}
+
+// Only import when the page already knows the module (app.js loaded it).
+// Probing a missing URL would produce a 404 network error during boot; the
+// local fallbacks are behaviour-compatible until timeline.js ships.
+function ensureTimeline() {
+  if (timelineImportStarted || timelineModule) return;
+  if (!timelineLoadedInPage()) return;
+  timelineImportStarted = true;
+  try {
+    import('../state/timeline.js')
+      .then((mod) => {
+        timelineModule = mod && typeof mod === 'object' ? mod : null;
+        const cb = timelineReadyCallback;
+        timelineReadyCallback = null;
+        if (typeof cb === 'function') {
+          try {
+            cb();
+          } catch {
+            /* ignore */
+          }
+        }
+      })
+      .catch(() => {
+        timelineModule = null;
+      });
+  } catch {
+    /* optional module */
+  }
+}
+
+function timelineFn(name) {
+  if (!timelineModule) return null;
+  const fn = timelineModule[name];
+  return typeof fn === 'function' ? fn : null;
+}
+
+function sequenceOf(value) {
+  const seq = Number(value);
+  return Number.isFinite(seq) ? seq : 0;
+}
+
+/** Normalize a taskRun from state.taskRuns (tolerates legacy status-only rows). */
+function normalizeRunState(run) {
+  if (!run || typeof run !== 'object') return null;
+  const status = String(run.status || '');
+  let terminal = Boolean(run.terminal) || status === 'done' || status === 'error';
+  let outcome = run.outcome ? String(run.outcome) : '';
+  if (!outcome) {
+    if (status === 'done') outcome = 'done';
+    else if (status === 'error') {
+      const hay = `${run.errorCode || ''} ${run.errorText || ''}`;
+      outcome = /timeout|timed[_\s-]?out|超时/i.test(hay) ? 'timeout' : 'failed';
+    }
+  }
+  if (outcome === 'done' || outcome === 'failed' || outcome === 'cancelled' || outcome === 'timeout') {
+    terminal = true;
+  }
+  return { ...run, status, terminal, outcome: outcome || null };
+}
+
+function fallbackFormatDuration(ms) {
+  const total = Number(ms);
+  if (!Number.isFinite(total) || total < 0) return '';
+  const seconds = Math.round(total / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes} 分 ${seconds % 60} 秒`;
+}
+
+function formatDurationMs(ms) {
+  const fn = timelineFn('formatDuration');
+  if (fn) {
+    try {
+      const out = parseTimelineText(fn(ms));
+      if (out) return out;
+    } catch {
+      /* fall through */
+    }
+  }
+  return fallbackFormatDuration(ms);
+}
+
+function formatElapsedClock(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function fallbackSummarizeActivity(entries) {
+  const counts = new Map();
+  let thinkCount = 0;
+  for (const entry of entries || []) {
+    if (!entry) continue;
+    if (entry.kind === 'think') {
+      thinkCount += 1;
+      continue;
+    }
+    if (entry.kind !== 'step') continue;
+    const payload = entry.payload || {};
+    const name = toolLabel(payload.tool || payload.title || '');
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const ordered = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const parts = ordered.slice(0, 3).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+  if (parts.length) return parts.join('、');
+  if (thinkCount > 0) return '思考';
+  return '';
+}
+
+function summarizeEntries(entries) {
+  let out = '';
+  const fn = timelineFn('summarizeActivity');
+  if (fn) {
+    try {
+      out = parseTimelineText(fn(entries));
+    } catch {
+      out = '';
+    }
+  }
+  if (!out) out = fallbackSummarizeActivity(entries);
+  // Never present the old "思考 1" count as a primary summary.
+  if (/^思考\s*\d+$/.test(out)) out = '思考';
+  return out;
+}
+
+function activityCountsDetail(entries) {
+  const counts = new Map();
+  let thinkCount = 0;
+  let toolCount = 0;
+  for (const entry of entries || []) {
+    if (!entry) continue;
+    if (entry.kind === 'think') {
+      thinkCount += 1;
+      continue;
+    }
+    if (entry.kind !== 'step') continue;
+    toolCount += 1;
+    const payload = entry.payload || {};
+    const name = toolLabel(payload.tool || payload.title || '');
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const parts = [];
+  if (thinkCount) parts.push(`思考 ×${thinkCount}`);
+  if (toolCount) parts.push(`工具 ×${toolCount}`);
+  for (const [name, count] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
+    parts.push(`${name} ×${count}`);
+  }
+  return parts.join(' · ');
+}
+
+function fallbackDescribeRunError(code, message) {
+  const text = String(message || '').trim();
+  if (text) return text;
+  const value = String(code || '').toUpperCase();
+  if (/TIMEOUT|TIMED_OUT|TIMEDOUT|STUCK|超时/.test(value)) return '任务执行超时，请稍后重试。';
+  if (/RATE|THROTTL|LIMIT/.test(value)) return '请求过于频繁，请稍后重试。';
+  if (/QUOTA|CREDIT|BALANCE|USAGE|额度/.test(value)) return '额度不足或已用尽，请检查后重试。';
+  if (/NETWORK|CONNECTION|SOCKET|OFFLINE|UNREACHABLE|DNS/.test(value)) return '网络连接异常，请检查网络后重试。';
+  if (/MODEL|LLM|PROVIDER|UPSTREAM/.test(value)) return '模型服务暂时不可用，请稍后重试。';
+  if (/SANDBOX|BROWSER|BROWSERLESS|PAGE/.test(value)) return '浏览器沙箱异常，请稍后重试。';
+  return '任务执行失败，请稍后重试。';
+}
+
+function describeRunErrorText(code, run) {
+  const errorCode = String(code || (run && run.errorCode) || '');
+  const errorText = String((run && run.errorText) || '');
+  const fn = timelineFn('describeRunError');
+  if (fn) {
+    try {
+      const out = fn(errorCode, errorText);
+      const text = parseTimelineText(out);
+      if (text) return text;
+      if (out && typeof out === 'object') {
+        const extra = out.detail || out.description || out.reason || '';
+        if (extra) return String(extra);
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  return fallbackDescribeRunError(errorCode, errorText);
+}
+
+function fallbackGroupState(group, run) {
+  if (!run) return 'done';
+  if (!run.terminal && group.isTrailingOfTask && !group.closed) return 'running';
+  if (run.outcome === 'cancelled' && group.isTrailingOfTask) return 'cancelled';
+  if (run.outcome === 'failed' && group.isTrailingOfTask && group.containsActiveStep) return 'failed';
+  return 'done';
+}
+
+function deriveGroupState(group, run) {
+  let state = '';
+  const fn = timelineFn('groupState');
+  if (fn) {
+    try {
+      state = String(fn(group, run) || '');
+    } catch {
+      state = '';
+    }
+  }
+  if (!state) state = fallbackGroupState(group, run);
+  // An explicit terminal outcome on the tail group must never read as success.
+  if (run && run.terminal && group.isTrailingOfTask && state === 'done') {
+    if (run.outcome === 'failed' || run.outcome === 'timeout') state = 'failed';
+    else if (run.outcome === 'cancelled') state = 'cancelled';
+  }
+  if (state !== 'running' && state !== 'done' && state !== 'failed' && state !== 'cancelled') {
+    state = 'done';
+  }
+  // Running requires a live run owning the open tail group of its task.
+  if (state === 'running' && (!run || run.terminal || !group.isTrailingOfTask || group.closed)) {
+    if (run && run.outcome === 'cancelled') state = 'cancelled';
+    else if (run && (run.outcome === 'failed' || run.outcome === 'timeout')) state = 'failed';
+    else state = 'done';
+  }
+  return state;
+}
+
+/**
+ * Build the ordered chat items from state, replacing the old "split on every
+ * message" grouping with turn/task-aware run groups.
+ *   - thinking/steps belong to the turn recorded in taskTurns (legacy fallback:
+ *     the nearest preceding user message);
+ *   - a group never spans two taskIds; a non-empty agent reply, approval, or
+ *     user message closes the current group;
+ *   - only the trailing, still-open group of a live taskRun can be running.
+ */
+function deriveChatItems(state) {
+  const runs = {};
+  if (state && state.taskRuns && typeof state.taskRuns === 'object') {
+    for (const [taskId, run] of Object.entries(state.taskRuns)) {
+      if (!taskId || !run) continue;
+      const normalized = normalizeRunState(run);
+      if (normalized) runs[String(taskId)] = normalized;
+    }
+  }
+  const taskTurns =
+    state && state.taskTurns && typeof state.taskTurns === 'object' ? state.taskTurns : {};
+  const messages = Array.isArray(state && state.messages) ? state.messages : [];
+  const thinking = Array.isArray(state && state.thinking) ? state.thinking : [];
+  const steps = Array.isArray(state && state.steps) ? state.steps : [];
+  const approvals = Array.isArray(state && state.approvals) ? state.approvals : [];
+
+  // ---- retry attempts: several taskIds may share one userMessageId --------
+  const attemptsByTurn = new Map();
+  for (const [taskId, run] of Object.entries(runs)) {
+    const turnKey = String(run.userMessageId || taskTurns[taskId] || '');
+    if (!turnKey) continue;
+    if (!attemptsByTurn.has(turnKey)) attemptsByTurn.set(turnKey, []);
+    attemptsByTurn.get(turnKey).push({ taskId, startedAt: Number(run.startedAt) || 0 });
+  }
+  const attemptByTask = new Map();
+  for (const list of attemptsByTurn.values()) {
+    list.sort((a, b) => a.startedAt - b.startedAt || String(a.taskId).localeCompare(String(b.taskId)));
+    list.forEach((item, index) => {
+      attemptByTask.set(item.taskId, { index, count: list.length });
+    });
+  }
+
+  // ---- fallback turn attribution: nearest preceding user message ----------
+  const userMarkers = messages
+    .filter((message) => message && message.role === 'user')
+    .map((message) => ({ id: message.id ? String(message.id) : '', seq: sequenceOf(message.seq) }))
+    .sort((a, b) => a.seq - b.seq);
+  function fallbackTurn(seq) {
+    let id = '';
+    for (const marker of userMarkers) {
+      if (marker.seq <= seq) id = marker.id;
+      else break;
+    }
+    return id;
+  }
+  function turnForEntry(kind, payload, seq) {
+    if (kind === 'message' && payload && payload.role === 'user') {
+      return payload.id ? String(payload.id) : '';
+    }
+    const taskId = payload && payload.taskId ? String(payload.taskId) : '';
+    if (taskId && taskTurns[taskId]) return String(taskTurns[taskId]);
+    if (taskId && runs[taskId] && runs[taskId].userMessageId) return String(runs[taskId].userMessageId);
+    return fallbackTurn(seq);
+  }
+
+  const raw = [];
+  for (const message of messages) {
+    if (!message) continue;
+    const seq = sequenceOf(message.seq);
+    raw.push({ seq, kind: 'message', payload: message, turnKey: turnForEntry('message', message, seq) });
+  }
+  for (const thought of thinking) {
+    if (!thought) continue;
+    // Empty / whitespace-only reasoning never enters a group (no empty groups).
+    if (!String(thought.text || '').trim()) continue;
+    const seq = sequenceOf(thought.seq);
+    raw.push({ seq, kind: 'think', payload: thought, turnKey: turnForEntry('think', thought, seq) });
+  }
+  for (const step of steps) {
+    if (!step) continue;
+    const seq = sequenceOf(step.seq);
+    raw.push({ seq, kind: 'step', payload: step, turnKey: turnForEntry('step', step, seq) });
+  }
+  for (const approval of approvals) {
+    if (!approval) continue;
+    const seq = sequenceOf(approval.seq);
+    raw.push({ seq, kind: 'approval', payload: approval, turnKey: turnForEntry('approval', approval, seq) });
+  }
+  raw.sort((a, b) => a.seq - b.seq);
+
+  const built = [];
+  let current = null;
+  function closeCurrent() {
+    if (current) {
+      current.closed = true;
+      current = null;
+    }
+  }
+  function lastGroupItemForTask(taskId) {
+    for (let i = built.length - 1; i >= 0; i -= 1) {
+      const item = built[i];
+      if (item.type === 'run' && item.group.taskId === taskId) return item.group;
+    }
+    return null;
+  }
+
+  for (const entry of raw) {
+    if (entry.kind === 'think' || entry.kind === 'step') {
+      const payload = entry.payload || {};
+      const tid = payload.taskId ? String(payload.taskId) : '';
+      // Late event for an older turn/task: keep it with its own task's last
+      // group instead of splitting the currently streaming group.
+      if (current && tid && current.taskId && current.taskId !== tid) {
+        const currentTurn = current.turnKey || '';
+        const entryTurn = entry.turnKey || '';
+        if (currentTurn && entryTurn && currentTurn !== entryTurn) {
+          const oldGroup = lastGroupItemForTask(tid);
+          if (oldGroup) {
+            oldGroup.entries.push(entry);
+            continue;
+          }
+        }
+      }
+      if (current) {
+        const currentTask = current.taskId || '';
+        const taskChanged = Boolean(currentTask && tid && currentTask !== tid);
+        const turnChanged = Boolean(
+          current.turnKey && entry.turnKey && current.turnKey !== entry.turnKey,
+        );
+        if (taskChanged || turnChanged) closeCurrent();
+      }
+      // Trailing orphan thought after a terminal task / final reply: fold it
+      // into that turn's last process group (or drop it) — never a new group.
+      if (!current && entry.kind === 'think' && tid) {
+        const run = runs[tid] || null;
+        const terminalOrUnknown = !run || run.terminal;
+        if (terminalOrUnknown) {
+          const target = lastGroupItemForTask(tid);
+          if (target) {
+            target.entries.push(entry);
+            target.orphanMerged = true;
+            continue;
+          }
+          if (run && run.terminal) continue;
+        }
+      }
+      if (!current) {
+        current = {
+          taskId: tid,
+          turnKey: entry.turnKey || '',
+          entries: [],
+          closed: false,
+          firstSeq: entry.seq,
+          seq: entry.seq,
+          key: '',
+        };
+        built.push({ type: 'run', group: current, seq: entry.seq });
+      }
+      if (!current.taskId && tid) current.taskId = tid;
+      if (!current.turnKey && entry.turnKey) current.turnKey = entry.turnKey;
+      current.entries.push(entry);
+    } else if (entry.kind === 'message') {
+      const payload = entry.payload || {};
+      if (payload.role === 'user') closeCurrent();
+      else if (payload.role === 'agent' && String(payload.text || '').trim()) closeCurrent();
+      built.push({ type: 'message', payload, seq: entry.seq, turnKey: entry.turnKey });
+    } else if (entry.kind === 'approval') {
+      closeCurrent();
+      built.push({ type: 'approval', payload: entry.payload, seq: entry.seq, turnKey: entry.turnKey });
+    }
+  }
+  closeCurrent();
+
+  // ---- stable keys + task metadata ---------------------------------------
+  const runGroups = [];
+  for (const item of built) {
+    if (item.type !== 'run') continue;
+    const group = item.group;
+    if (!group.entries.length) continue;
+    let taskId = group.taskId || '';
+    if (!taskId) {
+      for (const entry of group.entries) {
+        const tid = entry && entry.payload && entry.payload.taskId;
+        if (tid) {
+          taskId = String(tid);
+          break;
+        }
+      }
+    }
+    group.taskId = taskId;
+    // Key is derived from the first *surviving* member, so filtered empty
+    // entries can never shift a group's identity.
+    const firstSeq = sequenceOf(group.entries[0] && group.entries[0].seq);
+    group.firstSeq = firstSeq;
+    group.seq = firstSeq;
+    group.key = `run:${taskId}:${firstSeq}`;
+    runGroups.push(group);
+  }
+
+  const groupsByTask = new Map();
+  for (const group of runGroups) {
+    if (!group.taskId) continue;
+    if (!groupsByTask.has(group.taskId)) groupsByTask.set(group.taskId, []);
+    groupsByTask.get(group.taskId).push(group);
+  }
+
+  for (const group of runGroups) {
+    const siblings = group.taskId ? groupsByTask.get(group.taskId) || [] : [];
+    const isLastOfTask = siblings.length > 0 && siblings[siblings.length - 1] === group;
+    if (!isLastOfTask) group.closed = true;
+    group.containsActiveStep = group.entries.some(
+      (entry) =>
+        entry &&
+        entry.kind === 'step' &&
+        entry.payload &&
+        (entry.payload.status === 'active' || entry.payload.interrupted === true),
+    );
+    group.attempt = group.taskId ? attemptByTask.get(group.taskId) || null : null;
+  }
+
+  // trailing = last group of a task with no later same-task reply/approval.
+  for (const [taskId, groups] of groupsByTask) {
+    const lastGroup = groups[groups.length - 1];
+    let lastIndex = -1;
+    for (let i = 0; i < built.length; i += 1) {
+      if (built[i].type === 'run' && built[i].group === lastGroup) {
+        lastIndex = i;
+        break;
+      }
+    }
+    let trailing = true;
+    for (let i = lastIndex + 1; i < built.length && trailing; i += 1) {
+      const item = built[i];
+      if (item.type === 'run') {
+        if (item.group.taskId === taskId) trailing = false;
+        continue;
+      }
+      const payloadTask = item.payload && item.payload.taskId ? String(item.payload.taskId) : '';
+      if (payloadTask !== taskId) continue;
+      if (item.type === 'approval') trailing = false;
+      else if (
+        item.type === 'message' &&
+        item.payload &&
+        item.payload.role === 'agent' &&
+        String(item.payload.text || '').trim()
+      ) {
+        trailing = false;
+      }
+    }
+    lastGroup.isTrailingOfTask = trailing;
+  }
+
+  // ---- run state (single source: state.taskRuns) --------------------------
+  for (const group of runGroups) {
+    if (!group.taskId) {
+      group.run = null;
+      if (!group.legacyRunning) group.state = 'done';
+      continue;
+    }
+    const rawRun = runs[group.taskId] || null;
+    const attempt = group.attempt;
+    let run = rawRun;
+    if (run && attempt && attempt.count > 1 && attempt.index < attempt.count - 1) {
+      // An older retry attempt in the same turn never comes back to life.
+      run = { ...run, terminal: true, outcome: run.outcome || 'cancelled' };
+      group.isOldAttempt = true;
+    }
+    if (run && run.terminal) group.closed = true;
+    group.run = run;
+    group.state = deriveGroupState(group, run);
+  }
+
+  // Legacy fallback: only the single last, task-less run group may be active,
+  // only while agentPhase says running and no activeTaskId owns the stream.
+  const runningPhase = RUNNING_PHASES.includes(state && state.agentPhase);
+  const activeTaskId = runningPhase && state && state.activeTaskId ? String(state.activeTaskId) : '';
+  if (runningPhase && !activeTaskId) {
+    let lastRunIndex = -1;
+    for (let i = built.length - 1; i >= 0; i -= 1) {
+      if (built[i].type === 'run') {
+        lastRunIndex = i;
+        break;
+      }
+    }
+    if (lastRunIndex >= 0) {
+      const group = built[lastRunIndex].group;
+      let blocked = Boolean(group.taskId) || Boolean(group.closed);
+      for (let i = lastRunIndex + 1; i < built.length && !blocked; i += 1) {
+        const item = built[i];
+        if (item.type === 'run') {
+          blocked = true;
+        } else if (item.type === 'approval') {
+          blocked = true;
+        } else if (item.type === 'message' && item.payload) {
+          if (item.payload.role === 'agent' && String(item.payload.text || '').trim()) blocked = true;
+          else if (item.payload.role === 'user') blocked = true;
+        }
+      }
+      if (!blocked) {
+        group.legacyRunning = true;
+        group.state = 'running';
+        group.isTrailingOfTask = true;
+      }
+    }
+  }
+
+  return built;
+}
+
 function stepIcon(status) {
   if (status === 'done') return svgIcon('check', 12);
   if (status === 'failed') return svgIcon('x', 12);

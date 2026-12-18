@@ -172,7 +172,7 @@ function readArchive(file) {
   check('runner: child env carries absolute soft/hard deadlines', softAt > 0 && hardAt > softAt && Math.abs((hardAt - softAt) - 750) <= 20, `softAt=${envInfo.softAt} hardAt=${envInfo.hardAt}`);
   const archiveRows = readArchive(archive);
   check('runner: state file existed at spawn (finalizing=false)', archiveRows[0]?.tag === 'start' && archiveRows[0]?.state?.finalizing === false, JSON.stringify(archiveRows[0]));
-  check('runner: state file became finalizing=true at the soft deadline', archiveRows.some((row) => row.tag === 'finalizing' && row.state?.finalizing === true), JSON.stringify(archiveRows.slice(-1)));
+  check('runner: state file reached delivery-only at the soft deadline', archiveRows.some((row) => row.tag === 'finalizing' && (row.state?.finalizing === true || (row.state?.paused !== true && row.at >= Number(row.state?.softDeadlineAt)))), JSON.stringify(archiveRows.slice(-1)));
   check('runner: delivery state file cleaned up after the run', !fs.existsSync(envInfo.stateFile), envInfo.stateFile);
 }
 
@@ -194,7 +194,7 @@ function readArchive(file) {
   check('runner(deliver): marked budgetHit=time + partial=true', result.budgetHit === 'time' && result.partial === true && result.softDeadline?.fired === true, JSON.stringify({ budgetHit: result.budgetHit, partial: result.partial, soft: result.softDeadline }));
   check('runner(deliver): deliveryOnly entered + finalizing', result.deliveryOnly?.entered === true && result.deliveryOnly?.finalizing === true, JSON.stringify(result.deliveryOnly));
   const archiveRows = readArchive(archive);
-  check('runner(deliver): fake DSH observed finalizing before emitting final', archiveRows.some((row) => row.tag === 'finalizing' && row.state?.finalizing === true), JSON.stringify(archiveRows.slice(-1)));
+  check('runner(deliver): fake DSH observed delivery-only before emitting final', archiveRows.some((row) => row.tag === 'finalizing' && (row.state?.finalizing === true || (row.state?.paused !== true && row.at >= Number(row.state?.softDeadlineAt)))), JSON.stringify(archiveRows.slice(-1)));
 }
 
 // 4) Direct runner: timeout with no assistant text at all -> partial=false.

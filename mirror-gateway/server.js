@@ -1909,6 +1909,7 @@ function normalizeDeliveryOutcome(result, task) {
   return {
     result: {
       ...safe,
+      success: safe.ok === true,
       budgetHit,
       partial,
       deliveryOnly,
@@ -2211,6 +2212,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
 
   const finalRecord = tenantRegistry.finish(ctx, task.taskId, {
     ok: Boolean(result?.ok),
+    success: Boolean(result?.ok),
     sessionId: result?.sessionId,
     finalText: result?.finalText,
     error: result?.error,
@@ -4099,18 +4101,20 @@ async function handleTaskList(req, res, url) {
     try {
       const record = tenantRegistry.getOwned(ctx, task.taskId);
       const result = record && record.result && typeof record.result === 'object' ? record.result : null;
-      if (!result) return { ...task, budgetHit: null, partial: false };
+      if (!result) return { ...task, budgetHit: null, partial: false, success: task.status === 'done', result: null };
       return {
         ...task,
+        success: result.ok === true,
         budgetHit: result.budgetHit === 'time' ? 'time' : null,
         partial: result.partial === true,
         ...(result.timedOut === true ? { timedOut: true } : {}),
         ...(result.deliveryOnly && typeof result.deliveryOnly === 'object'
           ? { deliveryOnly: result.deliveryOnly }
           : {}),
+        result,
       };
     } catch {
-      return { ...task, budgetHit: null, partial: false };
+      return { ...task, budgetHit: null, partial: false, success: task.status === 'done', result: null };
     }
   });
   sendJson(res, 200, {

@@ -652,6 +652,7 @@ export async function runAgentTask(opts = {}) {
       };
       resolve({
         ok,
+        success: ok,
         sessionId,
         finalText,
         reason: reason ?? null,
