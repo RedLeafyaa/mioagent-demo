@@ -17,6 +17,14 @@ import { createPlanReview } from './plan-review.js';
 import { createArtifactStrip } from './artifact-strip.js';
 import { createReceiptCard } from './receipt-card.js';
 import { createGraderCard } from './grader-card.js';
+// v6.0 — pure timeline helpers (single source of truth for run state, activity
+// summary, duration wording and error copy). Safe fallbacks live below.
+import {
+  groupState as timelineGroupState,
+  summarizeActivity as timelineSummarizeActivity,
+  formatDuration as timelineFormatDuration,
+  describeRunError as timelineDescribeRunError,
+} from '../state/timeline.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -355,10 +363,6 @@ function toolLabel(tool) {
    same contracts, so the stream renders correctly before/without it).
    -------------------------------------------------------------------------- */
 
-let timelineModule = null;
-let timelineImportStarted = false;
-let timelineReadyCallback = null;
-
 function parseTimelineText(value) {
   if (value == null) return '';
   if (typeof value === 'string') return value.trim();
@@ -369,53 +373,18 @@ function parseTimelineText(value) {
   return '';
 }
 
-function timelineLoadedInPage() {
-  try {
-    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
-      const entries = performance.getEntriesByType('resource') || [];
-      if (entries.some((entry) => /\/state\/timeline\.js(\?|$)/.test(String((entry && entry.name) || '')))) {
-        return true;
-      }
-    }
-  } catch {
-    /* performance may be unavailable in isolated tests */
-  }
-  return false;
-}
-
-// Only import when the page already knows the module (app.js loaded it).
-// Probing a missing URL would produce a 404 network error during boot; the
-// local fallbacks are behaviour-compatible until timeline.js ships.
-function ensureTimeline() {
-  if (timelineImportStarted || timelineModule) return;
-  if (!timelineLoadedInPage()) return;
-  timelineImportStarted = true;
-  try {
-    import('../state/timeline.js')
-      .then((mod) => {
-        timelineModule = mod && typeof mod === 'object' ? mod : null;
-        const cb = timelineReadyCallback;
-        timelineReadyCallback = null;
-        if (typeof cb === 'function') {
-          try {
-            cb();
-          } catch {
-            /* ignore */
-          }
-        }
-      })
-      .catch(() => {
-        timelineModule = null;
-      });
-  } catch {
-    /* optional module */
-  }
-}
-
 function timelineFn(name) {
-  if (!timelineModule) return null;
-  const fn = timelineModule[name];
-  return typeof fn === 'function' ? fn : null;
+  if (name === 'groupState') return typeof timelineGroupState === 'function' ? timelineGroupState : null;
+  if (name === 'summarizeActivity') {
+    return typeof timelineSummarizeActivity === 'function' ? timelineSummarizeActivity : null;
+  }
+  if (name === 'formatDuration') {
+    return typeof timelineFormatDuration === 'function' ? timelineFormatDuration : null;
+  }
+  if (name === 'describeRunError') {
+    return typeof timelineDescribeRunError === 'function' ? timelineDescribeRunError : null;
+  }
+  return null;
 }
 
 function sequenceOf(value) {
@@ -734,17 +703,36 @@ function deriveChatItems(state) {
       }
       // Trailing orphan thought after a terminal task / final reply: fold it
       // into that turn's last process group (or drop it) — never a new group.
+      // A thought that starts the turn's process (before any reply) still
+      // forms the normal group ("已完成分析" once the task ends).
       if (!current && entry.kind === 'think' && tid) {
         const run = runs[tid] || null;
-        const terminalOrUnknown = !run || run.terminal;
-        if (terminalOrUnknown) {
-          const target = lastGroupItemForTask(tid);
-          if (target) {
-            target.entries.push(entry);
-            target.orphanMerged = true;
+        const terminalLike = run ? run.terminal : !RUNNING_PHASES.includes(state && state.agentPhase);
+        if (terminalLike) {
+          let replyBefore = false;
+          for (let i = built.length - 1; i >= 0; i -= 1) {
+            const item = built[i];
+            if (item.type === 'run') continue;
+            if (item.type === 'message' && item.payload) {
+              if (item.payload.role === 'user') break;
+              if (item.payload.role === 'agent' && String(item.payload.text || '').trim()) {
+                replyBefore = true;
+                break;
+              }
+            }
+            if (item.type === 'approval') {
+              replyBefore = true;
+              break;
+            }
+          }
+          if (replyBefore) {
+            const target = lastGroupItemForTask(tid);
+            if (target) {
+              target.entries.push(entry);
+              target.orphanMerged = true;
+            }
             continue;
           }
-          if (run && run.terminal) continue;
         }
       }
       if (!current) {
@@ -772,7 +760,8 @@ function deriveChatItems(state) {
       built.push({ type: 'approval', payload: entry.payload, seq: entry.seq, turnKey: entry.turnKey });
     }
   }
-  closeCurrent();
+  // The trailing group stays open until a boundary/terminal state closes it.
+  // (closing it here would make every last group look finished)
 
   // ---- stable keys + task metadata ---------------------------------------
   const runGroups = [];
@@ -810,7 +799,9 @@ function deriveChatItems(state) {
   for (const group of runGroups) {
     const siblings = group.taskId ? groupsByTask.get(group.taskId) || [] : [];
     const isLastOfTask = siblings.length > 0 && siblings[siblings.length - 1] === group;
-    if (!isLastOfTask) group.closed = true;
+    // Only groups owned by a task can be superseded by a later group of that
+    // task; task-less legacy groups stay open for the legacy fallback below.
+    if (group.taskId && !isLastOfTask) group.closed = true;
     group.containsActiveStep = group.entries.some(
       (entry) =>
         entry &&
@@ -922,15 +913,30 @@ function traceChevron(expanded) {
   return el('span', { class: 'trace__chev' }, svgIcon(expanded ? 'chevron-down' : 'chevron-right', 12));
 }
 
-function toolStepNode(step) {
+function toolStepNode(step, groupState) {
   const key = `tool:${step.stepId}`;
   const expanded = Boolean(ctxState && ctxState.ui && ctxState.ui.collapsedTools && ctxState.ui.collapsedTools[key]);
   const bodyId = `tool-body-${step.stepId}`;
   const label = toolLabel(step.tool || step.title);
-  const statusText = step.status === 'active' ? '进行中' : step.status === 'done' ? '完成' : step.status === 'failed' ? '失败' : '等待';
+  // A step that was still "active" when its group stopped running is
+  // interrupted (cancel/fail/legacy snapshot) — never keep a live spinner.
+  const status =
+    step.status === 'active' && groupState !== 'running' ? 'interrupted' : step.status;
+  const statusText =
+    status === 'active'
+      ? '进行中'
+      : status === 'done'
+        ? '完成'
+        : status === 'failed'
+          ? '失败'
+          : status === 'interrupted'
+            ? '已中断'
+            : status === 'skipped'
+              ? '已跳过'
+              : '等待';
   return el(
     'div',
-    { class: `trace trace--tool trace--${step.status}`, attrs: { 'aria-label': '工具调用' } },
+    { class: `trace trace--tool trace--${status}`, attrs: { 'aria-label': '工具调用' } },
     el(
       'button',
       {
@@ -944,7 +950,7 @@ function toolStepNode(step) {
       el('span', { class: 'trace__label', text: '工具调用' }),
       el('span', { class: 'trace__name', text: label }),
       el('span', { class: 'trace__status' },
-        step.status === 'active' ? el('span', { class: 'spinner spinner--xs' }) : null,
+        status === 'active' ? el('span', { class: 'spinner spinner--xs' }) : null,
         el('span', { text: statusText })),
     ),
     el('div', { class: 'trace__body', id: bodyId, hidden: !expanded },
@@ -1077,27 +1083,174 @@ function pauseGlyph(size = 12) {
   return svg;
 }
 
-function runGroupKey(firstSeq) {
-  return `run:${firstSeq}`;
+function stallTextForIdle(ms) {
+  const idle = Number(ms) || 0;
+  if (idle >= 90000) return ' · 长时间没有新进展，可能卡住了';
+  if (idle >= 30000) return ` · 已 ${Math.floor(idle / 1000)} 秒无新进展`;
+  return '';
+}
+
+function groupTimingInfo(group) {
+  const run = group.run || null;
+  let firstTs = 0;
+  let lastTs = 0;
+  for (const entry of group.entries || []) {
+    const payload = entry && entry.payload ? entry.payload : {};
+    const ts = Number(payload.startedAt || payload.ts) || 0;
+    if (ts > 0) {
+      if (!firstTs || ts < firstTs) firstTs = ts;
+      if (!lastTs || ts > lastTs) lastTs = ts;
+    }
+  }
+  const runStarted = Number(run && run.startedAt) || 0;
+  const runFinished = Number(run && run.finishedAt) || 0;
+  const startedAt = runStarted > 0 ? runStarted : firstTs;
+  let finishedAt = runFinished > 0 ? runFinished : 0;
+  if (!finishedAt && group.state !== 'running') {
+    finishedAt = lastTs || Number(run && run.lastEventAt) || 0;
+  }
+  const lastEventAt = Number(run && run.lastEventAt) || lastTs || startedAt;
+  return { startedAt, finishedAt, lastEventAt };
+}
+
+function runGroupTitle(group, run) {
+  const state = group.state;
+  const entries = group.entries || [];
+  const hasTools = entries.some((entry) => entry.kind === 'step');
+  const hasThink = entries.some((entry) => entry.kind === 'think');
+  let title;
+  if (state === 'running') {
+    if (run && run.status === 'cancelling') {
+      title = '正在取消';
+    } else {
+      let activeStep = null;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        if (entry && entry.kind === 'step' && entry.payload && entry.payload.status === 'active') {
+          activeStep = entry;
+          break;
+        }
+      }
+      if (activeStep) {
+        title = `正在${toolLabel(activeStep.payload.tool || activeStep.payload.title || '')}`;
+      } else {
+        const last = entries[entries.length - 1];
+        title = last && last.kind === 'think' ? '正在思考' : '正在执行';
+      }
+    }
+  } else if (state === 'failed') {
+    title = run && run.outcome === 'timeout' ? '已超时' : '执行失败';
+  } else if (state === 'cancelled') {
+    title = group.isOldAttempt ? '已中断' : '已取消';
+  } else {
+    title = !hasTools && hasThink ? '已完成分析' : '已完成';
+  }
+  const attempt = group.attempt;
+  if (attempt && attempt.count > 1) title = `第 ${attempt.index + 1} 次尝试 · ${title}`;
+  return title;
+}
+
+// toggleRun in app.js flips the stored boolean, while an unstored key has a
+// state-dependent default (running = expanded). Resolve that mismatch here so
+// a running group can be collapsed on first click without touching app.js.
+function toggleRunGroup(key, expanded) {
+  const toggle = ctxActions && ctxActions.toggleRun;
+  if (typeof toggle !== 'function') return;
+  const stored =
+    ctxState && ctxState.ui && ctxState.ui.expandedRuns
+      ? ctxState.ui.expandedRuns[key]
+      : undefined;
+  const desired = !expanded;
+  toggle(key);
+  if (typeof stored !== 'boolean' && !desired) toggle(key);
 }
 
 function runGroupNode(group, state) {
-  const key = runGroupKey(group.seq);
-  const expanded = Boolean(ctxState && ctxState.ui && ctxState.ui.expandedRuns && ctxState.ui.expandedRuns[key]);
-  const bodyId = `run-body-${group.seq}`;
-  const taskId = groupTaskId(group);
+  const key = group.key || `run:${group.taskId || ''}:${group.seq}`;
+  const groupState = group.state || 'done';
+  const run =
+    group.run ||
+    (group.taskId && state && state.taskRuns ? normalizeRunState(state.taskRuns[group.taskId]) : null);
+  const expandedRuns = (ctxState && ctxState.ui && ctxState.ui.expandedRuns) || {};
+  const hasOverride = Object.prototype.hasOwnProperty.call(expandedRuns, key);
+  // Running groups are expanded by default; finished ones collapse (unless the
+  // user manually overrode that key).
+  const expanded = hasOverride ? Boolean(expandedRuns[key]) : groupState === 'running';
+  const bodyId = `run-body-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+  const taskId = group.taskId || groupTaskId(group);
+  const entries = group.entries || [];
   let thinkCount = 0;
   let toolCount = 0;
-  for (const entry of group.entries) {
+  for (const entry of entries) {
     if (entry.kind === 'think') thinkCount += 1;
     else if (entry.kind === 'step') toolCount += 1;
   }
-  const metaParts = [];
-  if (thinkCount) metaParts.push(`思考 ${thinkCount}`);
-  if (toolCount) metaParts.push(`工具 ${toolCount}`);
-  const title = group.active ? '运行中' : '已完成';
-  const body = el('div', { class: 'run-group__body', id: bodyId, hidden: !expanded },
-    group.entries.map((entry) => (entry.kind === 'think' ? thinkingNode(entry.payload) : toolStepNode(entry.payload))));
+  const now = Date.now();
+  const timing = groupTimingInfo(group);
+  const titleText = runGroupTitle(group, run);
+  const summary = summarizeEntries(entries);
+  const detail = activityCountsDetail(entries);
+  const durationMs = timing.finishedAt > timing.startedAt && timing.startedAt > 0
+    ? timing.finishedAt - timing.startedAt
+    : 0;
+  const durationText = durationMs > 0 ? formatDurationMs(durationMs) : '';
+  const failedError =
+    groupState === 'failed' && run ? describeRunErrorText(run.errorCode, run) : '';
+
+  // ---- meta: running shows live elapsed + stall hint, terminal shows summary
+  let metaText = '';
+  const metaChildren = [];
+  if (groupState === 'running') {
+    const startedAt = timing.startedAt;
+    if (startedAt > 0) {
+      metaChildren.push(
+        el('span', {
+          class: 'run-group__elapsed',
+          dataset: {
+            runElapsed: '',
+            runKey: key,
+            taskId: taskId || '',
+            startedAt: String(startedAt),
+          },
+          attrs: { 'aria-hidden': 'true' },
+          text: formatElapsedClock(now - startedAt),
+        }),
+      );
+    }
+    const stallText = startedAt > 0 ? stallTextForIdle(now - timing.lastEventAt) : '';
+    metaChildren.push(
+      el('span', {
+        class: 'run-group__stall',
+        dataset: { runStall: '', runKey: key },
+        attrs: { 'aria-hidden': 'true' },
+        text: stallText,
+        hidden: !stallText,
+      }),
+    );
+    metaText = `${startedAt > 0 ? formatElapsedClock(now - startedAt) : ''}${stallText}`;
+  } else {
+    const parts = [];
+    if (groupState === 'done' && summary) parts.push(summary);
+    if (durationText) parts.push(`共 ${durationText}`);
+    metaText = parts.join(' · ');
+    metaChildren.push(el('span', { class: 'run-group__meta-text', text: metaText }));
+  }
+  const meta = el('span', { class: 'run-group__meta' }, metaChildren);
+  if (detail) meta.setAttribute('title', detail);
+
+  const ariaBits = [titleText];
+  if (groupState === 'done' && summary) ariaBits.push(summary);
+  if (durationText) ariaBits.push(`共 ${durationText}`);
+  if (failedError) ariaBits.push(failedError);
+  const ariaLabel = ariaBits.join('，');
+
+  const body = el(
+    'div',
+    { class: 'run-group__body', id: bodyId, hidden: !expanded },
+    entries.map((entry) =>
+      entry.kind === 'think' ? thinkingNode(entry.payload) : toolStepNode(entry.payload, groupState),
+    ),
+  );
   // v3.8 slots host the persistent ask-card / plan-review instances. They are
   // siblings of the collapsible body so the cards stay visible by default;
   // syncV38Cards moves them into the group whose taskId matches.
@@ -1110,20 +1263,40 @@ function runGroupNode(group, state) {
     {
       class: 'run-group__head',
       type: 'button',
-      dataset: { focusKey: 'run-toggle:' + group.seq },
-      attrs: { 'aria-expanded': String(expanded), 'aria-controls': bodyId },
-      on: { click: () => ctxActions.toggleRun(key) },
+      dataset: { focusKey: 'run-toggle:' + key },
+      attrs: {
+        'aria-expanded': String(expanded),
+        'aria-controls': bodyId,
+        'aria-label': ariaLabel,
+        title: detail || ariaLabel,
+      },
+      on: {
+        click: () => toggleRunGroup(key, expanded),
+      },
     },
     el('span', { class: 'run-group__chev' }, svgIcon(expanded ? 'chevron-down' : 'chevron-right', 13)),
-    el('span', { class: 'run-group__title', text: title }),
-    group.active ? el('span', { class: 'spinner spinner--xs' }) : null,
-    el('span', { class: 'run-group__meta', text: metaParts.join(' · ') }),
+    groupState === 'running'
+      ? el('span', { class: 'run-group__spinner spinner spinner--xs', attrs: { 'aria-hidden': 'true' } })
+      : el(
+          'span',
+          {
+            class: `run-group__status-icon run-group__status-icon--${groupState}`,
+            attrs: { 'aria-hidden': 'true' },
+          },
+          svgIcon(groupState === 'done' ? 'check' : groupState === 'failed' ? 'x' : 'minus', 12),
+        ),
+    el('span', {
+      class: 'run-group__title',
+      attrs: { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+      text: titleText,
+    }),
+    meta,
   );
-  // v3.9 — pause/resume sits at the right end of the header row as a quiet
-  // icon-only button, instead of a full-width row of its own below the fold.
-  // Optional chaining keeps an unwired backend safe.
+  // v3.9 — pause/resume sits at the right end of the header row. Only a live,
+  // non-terminal run may be paused; finished/failed/cancelled groups lose it.
   const paused = taskId ? pausedTasks.has(taskId) : false;
-  const pauseButton = taskId
+  const canPause = groupState === 'running' && Boolean(taskId) && Boolean(run) && !run.terminal;
+  const pauseButton = canPause
     ? el(
         'button',
         {
@@ -1163,13 +1336,28 @@ function runGroupNode(group, state) {
         paused ? svgIcon('play', 12, 'run-group__pause-icon') : pauseGlyph(12),
       )
     : null;
+  const errorLine = failedError
+    ? el(
+        'div',
+        { class: 'run-group__error', attrs: { role: 'alert' } },
+        el('span', { text: failedError }),
+      )
+    : null;
   return el(
     'section',
     {
-      class: `run-group${group.active ? ' is-active' : ''}`,
-      attrs: { 'aria-label': '执行过程' },
+      class: `run-group is-${groupState}${groupState === 'running' ? ' is-active' : ''}${group.isOldAttempt ? ' is-old-attempt' : ''}`,
+      dataset: {
+        runKey: key,
+        taskId: taskId || '',
+        runState: groupState,
+        startedAt: String(timing.startedAt || 0),
+        lastEventAt: String(timing.lastEventAt || 0),
+      },
+      attrs: { 'aria-label': `执行过程：${titleText}` },
     },
     el('div', { class: 'run-group__header' }, head, pauseButton),
+    errorLine,
     v38Slots,
     body,
   );
@@ -1450,98 +1638,82 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
   let lastState = null;
   let lastCounts = null;
   let expiryTimer = null;
+  let clockTimer = null;
   const expiredSeen = new Set();
 
+  function startClock() {
+    if (clockTimer || typeof setInterval !== 'function') return;
+    clockTimer = setInterval(() => syncRunClocks(), 1000);
+  }
+
+  function stopClock() {
+    if (clockTimer) clearInterval(clockTimer);
+    clockTimer = null;
+  }
+
+  // 1s UI-only tick: updates elapsed text + stall hint in place, never calls
+  // update() (which would rebuild DOM, drop focus and reset scroll/expansion).
+  function syncRunClocks() {
+    if (!lastState) return;
+    const now = Date.now();
+    const elapsedNodes = root.querySelectorAll('[data-run-elapsed]');
+    if (!elapsedNodes.length) {
+      stopClock();
+      return;
+    }
+    const runs =
+      lastState.taskRuns && typeof lastState.taskRuns === 'object' ? lastState.taskRuns : {};
+    for (const node of elapsedNodes) {
+      const taskId = node.getAttribute('data-task-id') || '';
+      const run = taskId ? normalizeRunState(runs[taskId]) : null;
+      if (run && run.terminal) continue; // terminal groups lose their live timer
+      const startedAt =
+        Number(run && run.startedAt) || Number(node.getAttribute('data-started-at')) || 0;
+      if (!startedAt) continue;
+      const elapsed = Math.max(0, now - startedAt);
+      node.textContent = formatElapsedClock(elapsed);
+      const groupEl = node.closest('.run-group');
+      if (!groupEl) continue;
+      const stallNode = groupEl.querySelector('[data-run-stall]');
+      if (stallNode) {
+        const lastEventAt =
+          Number(run && run.lastEventAt) ||
+          Number(groupEl.getAttribute('data-last-event-at')) ||
+          startedAt;
+        const stallText = stallTextForIdle(now - lastEventAt);
+        if (stallNode.textContent !== stallText) stallNode.textContent = stallText;
+        stallNode.hidden = !stallText;
+        groupEl.classList.toggle('is-stalled', Boolean(stallText) && now - lastEventAt < 90000);
+        groupEl.classList.toggle('is-stuck', now - lastEventAt >= 90000);
+      }
+    }
+  }
+
   function buildItems(state) {
-    const raw = [];
-    for (const message of state.messages) {
-      raw.push({ seq: Number.isFinite(message.seq) ? message.seq : 0, kind: 'message', payload: message });
-    }
-    for (const thought of state.thinking || []) {
-      raw.push({ seq: Number.isFinite(thought.seq) ? thought.seq : 0, kind: 'think', payload: thought });
-    }
-    for (const step of state.steps || []) {
-      raw.push({ seq: Number.isFinite(step.seq) ? step.seq : 0, kind: 'step', payload: step });
-    }
-    for (const approval of state.approvals) {
-      raw.push({ seq: Number.isFinite(approval.seq) ? approval.seq : 0, kind: 'approval', payload: approval });
-    }
-    raw.sort((a, b) => a.seq - b.seq);
-
-    // WorkBuddy-style grouping: consecutive thinking/tool entries between
-    // messages form one collapsible "执行中"/"已完成" run group.
-    const built = [];
-    let current = null;
-    for (const entry of raw) {
-      if (entry.kind === 'think' || entry.kind === 'step') {
-        if (!current) {
-          current = { seq: entry.seq, entries: [], active: false };
-          built.push({ type: 'run', group: current });
-        }
-        current.entries.push(entry);
-        if (entry.kind === 'step' && entry.payload && entry.payload.status === 'active') current.active = true;
-      } else {
-        current = null;
-        built.push({ type: entry.kind, payload: entry.payload, seq: entry.seq });
-      }
-    }
-    // v57: a run group is 「运行中」 ONLY when it actually belongs to the
-    // currently running task. Previously the global agentPhase marked the
-    // last run group active regardless of ownership, so an old finished task
-    // showed 运行中 above newer 已完成 groups.
-    const running = RUNNING_PHASES.includes(state.agentPhase);
-    const activeTaskId = running ? String(state.activeTaskId || '') : '';
-    for (const item of built) {
-      if (item.type !== 'run') continue;
-      const taskIds = new Set();
-      for (const entry of item.group.entries) {
-        const id = entry && entry.payload ? entry.payload.taskId : '';
-        if (id) taskIds.add(String(id));
-      }
-      item.group.taskIds = taskIds;
-      if (running && activeTaskId && taskIds.size) {
-        item.group.active = taskIds.has(activeTaskId);
-      } else if (!running) {
-        item.group.active = false;
-      } else if (!taskIds.size) {
-        item.group.active = false;
-      }
-    }
-    if (running) {
-      // Fallback for legacy groups with no taskId metadata: only the trailing
-      // group after the last user message (and not followed by an agent
-      // message) may be the running one.
-      let lastIndex = -1;
-      for (let i = built.length - 1; i >= 0; i -= 1) {
-        if (built[i].type === 'run') { lastIndex = i; break; }
-        if (built[i].type === 'message' && built[i].payload && built[i].payload.role === 'agent') break;
-      }
-      if (lastIndex >= 0) {
-        const g = built[lastIndex].group;
-        if (!g.taskIds || !g.taskIds.size) g.active = true;
-      }
-    }
-
+    const built = deriveChatItems(state);
     const plans = state.plans && typeof state.plans === 'object' ? state.plans : {};
     const renderedPlanTasks = new Set();
     const items = [];
     for (const item of built) {
       if (item.type === 'run') {
-        let plan = null;
-        for (const entry of item.group.entries) {
-          const taskId = entry && entry.payload ? entry.payload.taskId : '';
-          if (taskId && plans[taskId]) {
-            plan = plans[taskId];
-            break;
+        const group = item.group;
+        let plan = group.taskId && plans[group.taskId] ? plans[group.taskId] : null;
+        if (!plan) {
+          for (const entry of group.entries) {
+            const taskId = entry && entry.payload ? entry.payload.taskId : '';
+            if (taskId && plans[taskId]) {
+              plan = plans[taskId];
+              break;
+            }
           }
         }
         if (plan && plan.taskId && !renderedPlanTasks.has(plan.taskId)) {
           renderedPlanTasks.add(plan.taskId);
-          items.push({ seq: item.group.seq - 0.5, create: () => planCardNode(plan) });
+          items.push({ seq: group.seq - 0.5, create: () => planCardNode(plan) });
         }
-        items.push({ seq: item.group.seq, create: () => {
-          const node = runGroupNode(item.group, state);
-          node.__v38Group = item.group;
+        items.push({ seq: group.seq, create: () => {
+          const node = runGroupNode(group, state);
+          node.__v38Group = group;
           return node;
         } });
       } else if (item.type === 'message') {
@@ -1553,8 +1725,112 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       }
     }
 
-    const hasAgent = state.messages.some((m) => m.role === 'agent' && !m.pending);
-    if (hasAgent && !running) {
+    // ---- final-turn footer / completed-without-answer ---------------------
+    const messages = Array.isArray(state.messages) ? state.messages : [];
+    const taskTurns =
+      state.taskTurns && typeof state.taskTurns === 'object' ? state.taskTurns : {};
+    const runs = {};
+    if (state.taskRuns && typeof state.taskRuns === 'object') {
+      for (const [taskId, rawRun] of Object.entries(state.taskRuns)) {
+        const run = normalizeRunState(rawRun);
+        if (taskId && run) runs[String(taskId)] = run;
+      }
+    }
+    const phaseRunning = RUNNING_PHASES.includes(state.agentPhase);
+    const groupsRunning = built.some((item) => item.type === 'run' && item.group.state === 'running');
+    const runsLive = Object.values(runs).some((run) => run && !run.terminal);
+    const busy = phaseRunning || groupsRunning || runsLive;
+    const lastUser = [...messages].reverse().find((message) => message && message.role === 'user');
+    const lastUserSeq = lastUser ? sequenceOf(lastUser.seq) : 0;
+    const hasAgentAfterLastUser = lastUser
+      ? messages.some(
+          (message) =>
+            message &&
+            message.role === 'agent' &&
+            String(message.text || '').trim() &&
+            sequenceOf(message.seq) > lastUserSeq,
+        )
+      : false;
+    const hasAnyAgent = messages.some(
+      (message) => message && message.role === 'agent' && !message.pending && String(message.text || '').trim(),
+    );
+    let footerAdded = false;
+    if (lastUser && !busy) {
+      const turnId = lastUser.id ? String(lastUser.id) : '';
+      let latest = null;
+      if (turnId) {
+        for (const [taskId, run] of Object.entries(runs)) {
+          const turnKey = String(run.userMessageId || taskTurns[taskId] || '');
+          if (turnKey !== turnId) continue;
+          if (!latest || (Number(run.startedAt) || 0) >= (Number(latest.run.startedAt) || 0)) {
+            latest = { taskId, run };
+          }
+        }
+      }
+      if (latest && latest.run.terminal) {
+        const outcome = latest.run.outcome || 'done';
+        const label =
+          outcome === 'failed'
+            ? '执行失败'
+            : outcome === 'timeout'
+              ? '已超时'
+              : outcome === 'cancelled'
+                ? '已取消'
+                : '已完成';
+        const startedAt = Number(latest.run.startedAt) || 0;
+        const finishedAt = Number(latest.run.finishedAt) || 0;
+        const duration =
+          startedAt > 0 && finishedAt > startedAt ? formatDurationMs(finishedAt - startedAt) : '';
+        const parts = [label];
+        if (duration) parts.push(`用时 ${duration}`);
+        if (outcome === 'done' && !hasAgentAfterLastUser) parts.push('本轮未生成回答');
+        if (outcome === 'failed' || outcome === 'timeout') {
+          const reason = describeRunErrorText(latest.run.errorCode, latest.run);
+          if (reason) parts.push(reason);
+        }
+        const kind = outcome === 'failed' || outcome === 'timeout' ? 'failed' : outcome;
+        items.push({
+          seq: Number.MAX_SAFE_INTEGER - 1,
+          create: () =>
+            el(
+              'div',
+              {
+                class: `turn-footer is-${kind}`,
+                attrs: { role: 'status', 'aria-live': 'polite' },
+                dataset: { turnFooter: kind, taskId: latest.taskId },
+              },
+              el('span', { class: 'turn-footer__text', text: parts.join(' · ') }),
+            ),
+        });
+        footerAdded = true;
+      } else if (!turnId || !latest) {
+        // Legacy snapshot (no taskRuns): still avoid a blank "process finished"
+        // screen when the last turn produced activity but no answer.
+        const lastMessage = messages[messages.length - 1];
+        const lastIsAgent = lastMessage && lastMessage.role === 'agent' && String(lastMessage.text || '').trim();
+        const hasActivityAfterUser =
+          (state.steps || []).some((step) => step && sequenceOf(step.seq) > lastUserSeq) ||
+          (state.thinking || []).some((thought) => thought && sequenceOf(thought.seq) > lastUserSeq);
+        if (!hasAgentAfterLastUser && !lastIsAgent && !lastUser.pending && hasActivityAfterUser) {
+          items.push({
+            seq: Number.MAX_SAFE_INTEGER - 1,
+            create: () =>
+              el(
+                'div',
+                { class: 'turn-footer is-noreply', attrs: { role: 'status', 'aria-live': 'polite' } },
+                el('span', { class: 'turn-footer__text', text: '本轮未生成回答' }),
+              ),
+          });
+          footerAdded = true;
+        }
+      }
+    }
+
+    // Demoted global "结束": only a quiet conversation-end marker when there
+    // is no per-turn footer and the stream does not end on a user message.
+    const lastMessage = messages[messages.length - 1];
+    const lastIsUser = lastMessage && lastMessage.role === 'user';
+    if (hasAnyAgent && !busy && !footerAdded && !lastIsUser) {
       items.push({
         seq: Number.MAX_SAFE_INTEGER,
         create: () => el('div', { class: 'stream-end', attrs: { 'aria-label': '结束' } },
@@ -1782,8 +2058,10 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       state.messages.map((m) => `${m.id}:${m.taskId || ''}:${m.text}:${m.pending ? 'p' : ''}:${(m.suggestions || []).join(',')}`).join('|'),
       state.tasks,
       JSON.stringify(state.plans || {}),
-      state.steps.map((x) => `${x.stepId}:${x.status}:${x.inputDetail}:${x.resultDetail}:${x.seq}`).join('|'),
-      (state.thinking || []).map((x) => `${x.thoughtId}:${x.text}:${x.seq}`).join('|'),
+      state.steps.map((x) => `${x.stepId}:${x.taskId || ''}:${x.status}:${x.inputDetail}:${x.resultDetail}:${x.seq}`).join('|'),
+      (state.thinking || []).map((x) => `${x.thoughtId}:${x.taskId || ''}:${x.text}:${x.seq}`).join('|'),
+      JSON.stringify(state.taskRuns || {}),
+      JSON.stringify(state.taskTurns || {}),
       state.approvals,
       state.ui.collapsedTasks,
       state.ui.expandedThinking,
@@ -1810,11 +2088,19 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     const focusKey = captureFocusKey(root);
     clear(root);
     for (const item of buildItems(state)) root.append(item.create());
+    // Running bodies follow the newest step inside their own scroll box.
+    for (const body of root.querySelectorAll('.run-group.is-running .run-group__body')) {
+      if (!body.hidden) body.scrollTop = body.scrollHeight;
+    }
     syncV38Cards(state);
     syncArtifactStrip(state);
     syncReceiptCards(state);
     syncGraderCards(state);
     restoreFocusKey(root, focusKey);
+    lastState = state;
+    syncRunClocks();
+    if (root.querySelector('[data-run-elapsed]')) startClock();
+    else stopClock();
 
     let forceScroll = false;
     if (!lastCounts) {
@@ -1864,6 +2150,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
   function destroy() {
     if (expiryTimer) clearInterval(expiryTimer);
     expiryTimer = null;
+    stopClock();
     for (const retry of receiptRetries.values()) {
       if (retry && retry.timer) clearTimeout(retry.timer);
     }

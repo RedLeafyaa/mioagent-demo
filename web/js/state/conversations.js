@@ -284,6 +284,43 @@ function bump(counter, item) {
   if (item && Number.isInteger(item.seq) && item.seq > counter.max) counter.max = item.seq;
 }
 
+/** v60: timeline run state (per task) so it survives page reload. */
+function normalizeTaskRuns(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw).slice(0, 200)) {
+    if (!value || typeof value !== 'object') continue;
+    const taskId = sanitizeId(value.taskId || key);
+    if (!taskId) continue;
+    out[taskId] = {
+      taskId,
+      userMessageId: sanitizeId(value.userMessageId) || '',
+      status: sanitizeInline(value.status, 40) || 'queued',
+      outcome: value.outcome ? sanitizeInline(value.outcome, 40) : null,
+      label: sanitizeInline(value.label, 120) || '',
+      startedAt: normalizeTimestamp(value.startedAt, Date.now()),
+      finishedAt: value.finishedAt ? normalizeTimestamp(value.finishedAt, Date.now()) : null,
+      lastEventAt: normalizeTimestamp(value.lastEventAt, Date.now()),
+      terminal: value.terminal === true,
+      errorCode: sanitizeInline(value.errorCode, 80) || '',
+      errorText: sanitizeText(value.errorText, 500) || '',
+      currentStepId: sanitizeId(value.currentStepId) || '',
+    };
+  }
+  return out;
+}
+
+function normalizeTaskTurns(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw).slice(0, 200)) {
+    const id = sanitizeId(key);
+    if (!id || value === null || value === undefined) continue;
+    out[id] = sanitizeId(value) || sanitizeInline(value, 200) || '';
+  }
+  return out;
+}
+
 export function normalizeConversationState(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const counter = { next: 1, max: 0 };
@@ -340,6 +377,8 @@ export function normalizeConversationState(raw) {
     createdAt: normalizeTimestamp(source.createdAt, Date.now()),
     updatedAt: normalizeTimestamp(source.updatedAt, Date.now()),
     maxSeq: counter.max,
+    taskRuns: normalizeTaskRuns(source.taskRuns),
+    taskTurns: normalizeTaskTurns(source.taskTurns),
   };
 }
 
@@ -383,6 +422,8 @@ export function emptyConversationState({ title = '新会话', createdAt = Date.n
     createdAt,
     updatedAt: createdAt,
     maxSeq: 0,
+    taskRuns: {},
+    taskTurns: {},
   };
 }
 
