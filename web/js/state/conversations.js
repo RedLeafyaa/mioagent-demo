@@ -181,9 +181,13 @@ function normalizeMessage(raw, counter) {
   const suggestions = Array.isArray(raw.suggestions)
     ? raw.suggestions.map((item) => sanitizeInline(item, 160)).filter(Boolean).slice(0, 6)
     : [];
+  const taskId = sanitizeId(raw.taskId, 120);
+  const stream = raw.stream === 'snapshot' ? 'snapshot' : (raw.stream === 'stream' ? 'stream' : undefined);
   return {
     id: sanitizeId(raw.id) || localId('m'),
     ...(messageId ? { messageId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(stream ? { stream } : {}),
     role,
     text,
     ts: normalizeTimestamp(raw.ts, Date.now()),
