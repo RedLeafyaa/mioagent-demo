@@ -74,6 +74,123 @@ function sourcesNode(sources) {
   return row;
 }
 
+// v5.1 — personal-history references injected into the prompt. The gateway
+// broadcasts `knowledge.applied` before the answer; app.js stores hits by
+// taskId, and the agent bubble for that task renders them as 《title》 chips.
+const KNOWLEDGE_PREVIEW = 3;
+const expandedKnowledge = new Set();
+const openKnowledgeSnippets = new Set();
+
+function knowledgeRowKey(message) {
+  return message && message.taskId ? String(message.taskId) : String((message && message.id) || '');
+}
+
+function knowledgeNode(message, state) {
+  const applied =
+    message && message.taskId && state && state.knowledgeApplied
+      ? state.knowledgeApplied[message.taskId]
+      : null;
+  const hits =
+    applied && Array.isArray(applied.hits)
+      ? applied.hits.filter((hit) => hit && (hit.title || hit.snippet))
+      : [];
+  if (!hits.length) return null;
+  const rowKey = knowledgeRowKey(message);
+  const showAll = expandedKnowledge.has(rowKey);
+  const visible = hits.slice(0, showAll ? hits.length : KNOWLEDGE_PREVIEW);
+  const wrap = el('div', { class: 'msg__knowledge-wrap' });
+  const row = el(
+    'div',
+    { class: 'msg__sources msg__knowledge', attrs: { 'aria-label': '参考资料' } },
+    el(
+      'span',
+      { class: 'msg__sources-label' },
+      svgIcon('newspaper', 12),
+      el('span', { text: '参考资料' }),
+    ),
+  );
+  const openEntries = [];
+  visible.forEach((hit, index) => {
+    const key = `${rowKey}:${index}`;
+    const open = openKnowledgeSnippets.has(key);
+    if (open) openEntries.push(hit);
+    const title = String(hit.title || '未命名资料');
+    row.append(
+      el(
+        'button',
+        {
+          class: `msg__knowledge-chip${open ? ' is-open' : ''}`,
+          type: 'button',
+          dataset: { focusKey: `knowledge:${key}` },
+          attrs: {
+            title: hit.snippet || title,
+            'aria-expanded': String(open),
+          },
+          on: {
+            click: () => {
+              if (openKnowledgeSnippets.has(key)) openKnowledgeSnippets.delete(key);
+              else openKnowledgeSnippets.add(key);
+              if (typeof forceUpdateRef === 'function') forceUpdateRef();
+            },
+          },
+        },
+        el('span', { class: 'msg__knowledge-title', text: `《${title}》` }),
+      ),
+    );
+  });
+  if (hits.length > KNOWLEDGE_PREVIEW) {
+    row.append(
+      el(
+        'button',
+        {
+          class: 'msg__knowledge-more',
+          type: 'button',
+          dataset: { focusKey: `knowledge-more:${rowKey}` },
+          attrs: {
+            title: showAll ? '收起参考资料' : '显示全部参考资料',
+            'aria-expanded': String(showAll),
+          },
+          on: {
+            click: () => {
+              if (expandedKnowledge.has(rowKey)) expandedKnowledge.delete(rowKey);
+              else expandedKnowledge.add(rowKey);
+              if (typeof forceUpdateRef === 'function') forceUpdateRef();
+            },
+          },
+        },
+        el('span', { text: showAll ? '收起' : `更多 ${hits.length - KNOWLEDGE_PREVIEW}` }),
+      ),
+    );
+  }
+  wrap.append(row);
+  if (openEntries.length) {
+    const snippets = el('div', { class: 'msg__knowledge-snippets' });
+    for (const hit of openEntries) {
+      const title = String(hit.title || '未命名资料');
+      snippets.append(
+        el(
+          'div',
+          { class: 'msg__knowledge-snippet' },
+          el(
+            'div',
+            { class: 'msg__knowledge-snippet-head' },
+            el('span', { class: 'msg__knowledge-snippet-title', text: `《${title}》` }),
+            hit.sourceType
+              ? el('span', { class: 'msg__knowledge-snippet-meta', text: String(hit.sourceType) })
+              : null,
+          ),
+          el('p', {
+            class: 'msg__knowledge-snippet-text',
+            text: hit.snippet || '（没有可展示的摘要）',
+          }),
+        ),
+      );
+    }
+    wrap.append(snippets);
+  }
+  return wrap;
+}
+
 function actionButton(message, { action, icon, label, iconClass, run }) {
   const messageId = message && message.id ? String(message.id) : '';
   return el(
@@ -141,7 +258,7 @@ function userActions(message) {
   );
 }
 
-function messageNode(message) {
+function messageNode(message, state) {
   if (message.role === 'system') {
     const cls =
       message.kind === 'error'
@@ -166,6 +283,8 @@ function messageNode(message) {
   body.append(el('div', { class: 'msg__bubble' }, renderMarkdown(message.text)));
   const sources = extractSources(message.text);
   if (sources.length) body.append(sourcesNode(sources));
+  const knowledge = knowledgeNode(message, state);
+  if (knowledge) body.append(knowledge);
   body.append(agentActions(message));
   if (Array.isArray(message.suggestions) && message.suggestions.length) {
     const list = el('div', { class: 'msg__suggestions' });
@@ -805,7 +924,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
           return node;
         } });
       } else if (item.type === 'message') {
-        items.push({ seq: item.seq, create: () => messageNode(item.payload) });
+        items.push({ seq: item.seq, create: () => messageNode(item.payload, state) });
       } else if (item.type === 'approval') {
         items.push({ seq: item.seq, create: () => approvalNode(item.payload, state) });
       } else {
@@ -927,6 +1046,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       JSON.stringify(state.questions || {}),
       JSON.stringify(state.planReviews || {}),
       JSON.stringify(state.artifacts || []),
+      JSON.stringify(state.knowledgeApplied || {}),
     ];
     const unchanged = lastSlices && slices.every((value, index) => value === lastSlices[index]);
     if (unchanged && !force) {

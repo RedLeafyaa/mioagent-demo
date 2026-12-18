@@ -248,6 +248,10 @@ const initialState = {
   tasks: [],
   // v3.6 Plan Mode: taskId -> { taskId, todos, updatedAt }
   plans: {},
+  // v5.1 — taskId -> { taskId, hits: [{ sourceId, title, sourceType, snippet }], ts }
+  // populated by the gateway's `knowledge.applied` WS broadcast so the answer
+  // bubble can show which personal-history snippets were injected.
+  knowledgeApplied: {},
   // v3.8 — taskId -> clarification questions; planId -> draft plan review.
   questions: {},
   planReviews: {},
@@ -449,17 +453,21 @@ function makeConversationTitle(text, caseId, cases) {
 
 /** Append an agent message by messageId: same id replaces (snapshot semantics),
     new id appends. No id appends a fresh bubble. Defensively supports delta. */
-function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions }) {
+function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, taskId }) {
   const state = store.getState();
   const id = sanitizeId(messageId, 180);
   const incoming = sanitizeText(text, 12000);
   const addition = sanitizeText(delta, 12000);
   const isDelta = !incoming && Boolean(addition) && stream !== 'snapshot';
   const safeSuggestions = normalizeSuggestions(suggestions);
+  // v5.1: tag the bubble with its task so chat-stream can look up the
+  // knowledge.applied hits for this exact run.
+  const safeTaskId = sanitizeId(taskId) || state.activeTaskId || '';
   if (!id) {
     appendMessage({
       id: uid('m'),
       role: 'agent',
+      ...(safeTaskId ? { taskId: safeTaskId } : {}),
       text: incoming || addition,
       suggestions: safeSuggestions,
       ts: normalizeTimestamp(ts, Date.now()),
@@ -473,6 +481,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions }) 
       id: uid('m'),
       messageId: id,
       role: 'agent',
+      ...(safeTaskId ? { taskId: safeTaskId } : {}),
       text: incoming || addition,
       stream: stream === 'snapshot' ? 'snapshot' : 'stream',
       suggestions: safeSuggestions,
@@ -486,6 +495,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions }) 
       m.messageId === id
         ? {
             ...m,
+            ...(m.taskId ? {} : safeTaskId ? { taskId: safeTaskId } : {}),
             text: isDelta
               ? sanitizeText(`${m.text || ''}${addition}`, 12000)
               : incoming || m.text,
@@ -1094,6 +1104,7 @@ function conversationStateFor(conversation) {
     steps: snapshot.steps,
     thinking: snapshot.thinking,
     plans: {},
+    knowledgeApplied: {},
     // v44 — plan drafts / pending questions are re-fetched from the gateway
     // (listPlans / getTaskControl) because the local snapshot does not store
     // them. Reset here so a conversation switch never leaks the previous
@@ -2065,6 +2076,42 @@ function handleServerMessage(message) {
       }));
       break;
     }
+    case 'knowledge.applied': {
+      // v5.1: the gateway injects personal-history snippets into the prompt
+      // prefix and broadcasts this event right before the agent answer. Keep
+      // the hits per taskId so chat-stream can show 《title》 chips on the
+      // bubble that belongs to this run.
+      const taskId = sanitizeId(message.taskId) || state.activeTaskId || 'agent-task';
+      const rawHits = Array.isArray(message.hits) ? message.hits : [];
+      const hits = [];
+      for (const hit of rawHits.slice(0, 8)) {
+        if (!hit || typeof hit !== 'object') continue;
+        const title = sanitizeInline(hit.title, 200);
+        const snippet = sanitizeText(hit.snippet, 1200);
+        if (!title && !snippet) continue;
+        hits.push({
+          sourceId: sanitizeId(hit.sourceId, 180) || '',
+          title: title || '未命名资料',
+          sourceType: sanitizeInline(hit.sourceType, 40) || '',
+          snippet,
+        });
+      }
+      if (!hits.length) break;
+      store.setState((current) => {
+        const next = {
+          ...(current.knowledgeApplied || {}),
+          [taskId]: {
+            taskId,
+            hits,
+            ts: normalizeTimestamp(message.ts, Date.now()),
+          },
+        };
+        const keys = Object.keys(next);
+        for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete next[key];
+        return { knowledgeApplied: next };
+      });
+      break;
+    }
     case 'chat.message': {
       const role = sanitizeRole(message.role);
       const text = sanitizeText(message.text, 12000).trim();
@@ -2079,6 +2126,7 @@ function handleServerMessage(message) {
           stream: message.stream,
           ts: message.ts,
           suggestions: message.suggestions || message.options,
+          taskId: message.taskId,
         });
         break;
       }
