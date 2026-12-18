@@ -22,7 +22,7 @@
 | 5 | **搜索/反爬从“更强绕过”改为“更少碰撞 + 人工接管”**：优先站点自身搜索/官方入口，搜索失败换来源而不是反复换词；遇 CAPTCHA/登录/429 暂停并交给用户；不做 stealth/代理轮换/验证码绕过 | Browser Use 明确说浏览器内搜索引擎“steps 多且触发 anti-bot”，建议用独立 search API [S10]；Claude in Chrome 遇登录/CAPTCHA **暂停请人处理** [S7]；Cloudflare JSD 会识别 headless/自动化 [S18]；路线图已明确不做反检测 | **#5、#1** | S |
 | 6 | **2026 交互模式观察项**：client toolset + batch；`/goal`+Stop hook+`/verify`；可见浏览器+人工接管；按需开启的 console/network 诊断；WebMCP；Agent Skills 开放标准 | Anthropic browser/computer toolset、Claude Code best practices、Claude in Chrome、Playwright MCP caps、Stagehand WebMCP、Anthropic 新闻 [S1][S2][S5][S7][S8][S11][S19] | 候补项（见 §4） | — |
 
-**只做一件（如果只能做一件）：做 #1 的 delivery-only 收尾。** 它同时解决“10 分钟超时一无所获”“lastAgentText 冒充完成”“失败回执空白”三个诚实性问题；而速度瓶颈（#2）是第二个独立问题，不应再靠加长超时掩盖。
+**只做一件（如果只能做一件）：做上表第 1 项的 delivery-only 收尾（对应 ROADMAP #2）。** 它同时解决“10 分钟超时一无所获”“lastAgentText 冒充完成”“失败回执空白”三个诚实性问题；而速度瓶颈（上表第 2 项）是第二个独立问题，不应再靠加长超时掩盖。
 
 **关于当前仓库状态的提醒（23:35 快照）**：`git log` 已显示 `identity/goals` 注入、grader 模块、notes store、注入围栏、token 用量、context 预览、receipt/feedback 前端接线、prompt-level speedup 等提交（含并行 WIP）。所以本文不把这些当作“未做”重提；重点放在**运行时机制与验收方法**，以及 ROADMAP 中仍属“半成品/未验证”的 #1、#2、#12。
 
@@ -177,7 +177,7 @@ Anthropic 的 evals 文章把 agent 的评估对象拆成 [S3]：
 
 **C. 进度持久化（partial）**
 
-- Browser Use 的 `checkpoint(filename, value, partial=True)` 在每次有用进展后原子保存，值不必满足最终 schema，超时/worker 丢失仍存活；prompt 明确“更新 checkpoint 比只保存最终结果重要” [S10]。
+- Browser Use 的 `checkpoint(filename, value, partial=True)` 在每次有用进展后原子保存，值不必满足最终 schema，超时/worker 丢失仍存活；prompt 明确要求“保存小的成功批次，而不只是最终输出” [S10]。
 - 对 MioAgent：可在每次成功 `extract_page` 后由网关存“最新结构化摘要”（URL、查询时刻、关键字段），或提供 `task_checkpoint` 工具让 agent 显式保存。**不要**把完整页面正文落进回执/分享；存摘要 + 证据引用。失败回执（Top #11）应显示“已确认什么、缺什么、为什么停”，而不是一行 error。
 
 **D. 重试策略**
