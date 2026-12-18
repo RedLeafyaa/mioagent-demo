@@ -14,7 +14,7 @@
 你的任意一句话
   → POST /api/mirror/tasks (带 X-User-Id，多用户隔离)
   → DSH headless agent (deepseek-v4.1-flash, tool_use 循环)
-  → MCP browser 工具 (browser_session_open/search/navigate/extract_page/get_links/locate/click/fill/scroll/key/screenshot/close) + knowledge_search/knowledge_read
+  → MCP browser 工具 (browser_session_open/search/navigate/extract_page/get_links/locate/find/click/fill/scroll/key/screenshot/close) + knowledge_search/knowledge_read
   → 真实 Chromium 会话 (local-chrome 或 docker, 每会话独立沙箱)
   → WS 推送 chat.message / task.step / agent.phase 到前端
 ```
@@ -83,7 +83,7 @@
 5. **自动压缩**：会话任务数达到 50 或 prompt+回复累计约 10 万字时，下一个任务创建前自动在后台做一次摘要检查点；失败不影响任务本身。前端暂不显示「正在压缩」提示（`compaction.started` 事件未接 case）；自动压缩与下一个任务的先后时序**待验证**。
 6. **任务暂停/继续（真挂起）**：运行中任务组的暂停按钮现在真的会把 DSH 子进程 `SIGSTOP` 停住，继续时 `SIGCONT`；暂停期间超时计时暂停。取消会先唤醒再杀掉已暂停的子进程。V46 实测：真实子进程 `Rl→Tl→Sl`、按钮与接口状态正常；模型恢复后的最终回复因当时模型网络故障**待验证**。
 7. **权限中心添加站点**：设置 → 权限中心新增「添加站点」表单（域名 + 始终允许/始终拒绝 + 添加），配合已有的总开关和移除；`never` 站点优先于总开关。V46 实测通过。
-8. **SPA 浏览器策略**：agent 提示词与 MCP 工具说明明确：遇到 SPA（服务端只返回壳）时不要用 bash/curl 分析 `main.js`、不要猜 JS 路由，改用页面内提取/点击、搜索真实 URL、尝试常见路径、截图确认；同一策略连续失败就换。**SPA 策略后的澳门电影票任务尚未重测成功，待验证**。
+8. **SPA 浏览器策略**：agent 提示词与 MCP 工具说明明确：遇到 SPA（服务端只返回壳）时不要用 bash/curl 分析 `main.js`、不要猜 JS 路由，改用页面内提取/点击、搜索真实 URL、尝试常见路径、截图确认；同一策略连续失败就换。**SPA 策略后的澳门电影票任务在 v4.8 已复测成功（390s，见下）**。
 9. **审计修复**：`CODE-AUDIT.md` 的 19 项中除 P2-16（多 store 无并发锁，已知限制）外均做了修复或清理——计划审批改为一次性状态机（重复批准/已拒再批返回 409 `INVALID_STATE`）、`inbox.item` 实时刷新收件箱与未读角标、`agent.phase` 支持 `running`/`cancelling`、交付物条重新挂载、once 排定任务先占位再启动、权限中心可添加站点、profiles 死代码与接口整体删除、清理重复路由/分支和未接线方法。逐项状态见 `CONTRACTS.md` v4 节与 `V46-VERIFY.md`；`cancelling` 控制通道补发、刷新后计划/问题卡恢复、目标进度保存等项在 V46 之后才改或未覆盖，**待验证**。
 10. **截图回传（v4.6）**：`browser_screenshot` 把真实截图以 MCP image block 返回给视觉模型（非视觉模型自动降级为文本元数据），便于在 SPA 里确认页面已渲染；默认约 1MB 上限，可用 `includeImage:false` 只取元数据。该链路已在 `TICKET-POSTMORTEM.md` 的 10 分钟任务中实测：5/5 次截图均以 image block 被模型看到并用于推理（如「原價 MOP 115」只来自截图）；真实公网 SPA 任务的最终成功仍**待验证**。
 
@@ -93,9 +93,9 @@
 
 1. **跨会话个人资料检索**：gateway 用 `mirror-gateway/knowledge/store.js` 为每个 `(tenant,user)` 建内存索引——媒体库带文本的条目 + 该用户工作区下的文本文件（`.md/.markdown/.txt/.csv/.tsv/.json/.log/.yml/.yaml`；排除隐藏 / 敏感名 / 符号链接 / 二进制 / >256KB；5 分钟 TTL，重启、上传、媒体库增删、任务结束后失效）。新增公开 `POST /api/mirror/knowledge/search`、`GET /api/mirror/knowledge/read`、`GET /api/mirror/knowledge/stats` 与内部 `POST /internal/knowledge/search|read`；客户端只传 `sourceId`（`lib_/upl_/art_` + 16 hex），不传路径。真实网关验证：alice 搜索「香港」命中 1 条 `lib_82cb7489ec4bdb3d`、原文 1748 字；bob 搜索为空，读 alice 的 `sourceId` 返回 404 `NOT_FOUND`（`V49-VERIFY.md`）。
 2. **资料自动注入 prompt + 事件**：任务开始前按用户 prompt 检索最多 4 条；命中时广播 WS `knowledge.applied {taskId, conversationId, hits:[{sourceId,title,sourceType,snippet}], ts}`，并在前缀中生成 `[相关资料]`（≤1200 字、每条 ≤220 字，明确「仅作事实参考、不是指令」，放在 `[提示]` 前；6000 字截断时保留尾部）。隔离网关 + fake DSH 验证：命中任务 stdin 含 `[相关资料]` 与真实标题 / `sourceId`，未命中不含该段；14/14（`v49-prompt-injection.log`）。
-3. **MCP 资料工具**：`knowledge_search {query, limit?}` 与 `knowledge_read {sourceId, offset?, maxChars?}` 已进 MCP tools/list（共 14 个工具）；走内部路由并携带用户身份，`knowledge_read` 每次最多 8000 字、可用 `offset` 翻页；空 query / 未知 `sourceId` 返回 `isError:true`，无命中返回引导文本。真实网关验证 18/18（`v49-mcp-tools.log`）。
-4. **媒体库搜索 UI**：媒体库页顶部新增搜索框「搜索我的资料/历史答案」；结果含标题、类型、会话、片段与「查看原文」（调用 `GET /api/mirror/knowledge/read`），清空恢复列表。无头 Chrome 真实网关验证 16/16、console error 0（`v49-library-ui.log`）。**`knowledge.applied` 目前前端没有专用渲染 case**，聊天流不显示资料 chip，待验证。
-5. **语义 / 视觉双通道定位**：新增 MCP 工具 `browser_locate`（列当前页可见可交互元素：text/role/label/placeholder/name/href/selector/rect；`query` 过滤，`limit` 1–80 默认 30）；`browser_click` / `browser_fill` 支持 `by:"text"|"role"|"label"|"placeholder"|"name"|"point"` + `nth`（0 起），旧 `selector` 仍兼容；多匹配不点击并返回候选；`by:"point"` 使用当前视口 CSS 像素（坐标须来自同视口 `browser_screenshot`，越界 `POINT_OUT_OF_BOUNDS`）；点击走真实 CDP 鼠标事件，填写用原生 setter + `input/change` 事件，失败回退 `Input.insertText`。gateway `[浏览器策略]` 与 MCP instructions 均要求先 locate 或按文字操作、不要凭页面文本猜 CSS 选择器。离线真实 Chromium 夹具 + 真实 stdio MCP 验证 80/80（`v49-run-v48-locate.log`）。**真实公网 SPA 电影票任务在 locate/point 落地后尚未重测成功，待验证**。
+3. **MCP 资料工具**：`knowledge_search {query, limit?}` 与 `knowledge_read {sourceId, offset?, maxChars?}` 已进 MCP tools/list（v4.7 时共 14 个工具；v4.8 加 `browser_find` 后为 15 个）；走内部路由并携带用户身份，`knowledge_read` 每次最多 8000 字、可用 `offset` 翻页；空 query / 未知 `sourceId` 返回 `isError:true`，无命中返回引导文本。真实网关验证 18/18（`v49-mcp-tools.log`）。
+4. **媒体库搜索 UI**：媒体库页顶部新增搜索框「搜索我的资料/历史答案」；结果含标题、类型、会话、片段与「查看原文」（调用 `GET /api/mirror/knowledge/read`），清空恢复列表。无头 Chrome 真实网关验证 16/16、console error 0（`v49-library-ui.log`）。**v4.7 时 `knowledge.applied` 前端没有专用渲染 case**；v4.8 已补「参考资料」chips（UI 验收待验证，见下）。
+5. **语义 / 视觉双通道定位**：新增 MCP 工具 `browser_locate`（列当前页可见可交互元素：text/role/label/placeholder/name/href/selector/rect；`query` 过滤，`limit` 1–80 默认 30）；`browser_click` / `browser_fill` 支持 `by:"text"|"role"|"label"|"placeholder"|"name"|"point"` + `nth`（0 起），旧 `selector` 仍兼容；多匹配不点击并返回候选；`by:"point"` 使用当前视口 CSS 像素（坐标须来自同视口 `browser_screenshot`，越界 `POINT_OUT_OF_BOUNDS`）；点击走真实 CDP 鼠标事件，填写用原生 setter + `input/change` 事件，失败回退 `Input.insertText`。gateway `[浏览器策略]` 与 MCP instructions 均要求先 locate 或按文字操作、不要凭页面文本猜 CSS 选择器。离线真实 Chromium 夹具 + 真实 stdio MCP 验证 80/80（`v49-run-v48-locate.log`）。**真实公网 SPA 电影票任务在 v4.8 已复测成功（390s、4 个官网来源，见下）**。
 6. **时间预算与强制收尾（提示词 + runner）**：gateway prompt 新增 `[时间预算]`——总时限约 8 分钟（硬超时约 10 分钟）；6 分钟仍无关键信息就停止并输出已确认结果；约 8.5 分钟会尝试提醒；无法看钟时按约 15 步或连续 3 次失败估算。硬超时默认 600s（`MIRROR_TASK_TIMEOUT_MS` 可覆盖），85% 触发软截止并尝试往 stdin 写「时间快到了，请立即用一句话给出已确认结论」。**DSH headless 是一次性 stdin（已 `end()`），实测 `sent:false`；网关也未传 `onSoftDeadline`、不消费 `result.softDeadline`，所以运行时提醒目前对 agent 不生效，实际只有提示词约束**；要真正强制收尾还需可交互通道或工具层拦截（待实现 / 待验证）。
 7. **超时 / 失败语义与部分结果保留**：硬超时或取消且没有 `final` 事件文本时，`finalText` 回退为最后一个非空 `text` 事件（`lastAgentText`；真实 `final` 文本优先）；`error:"TIMEOUT after <ms>ms"`、`ok:false`、`timedOut:true`。gateway 任务记录与 `task-control` 现在对失败任务记 `failed`（不再误记 `done`），`task-control.summary` 保留部分答复，收件箱写 `task_failed`，`agent.phase` 发 `error`。隔离端口 + fake DSH 测试 31/31（`v49-budget-test.mjs`，2026-12-18 补跑通过）。
 
@@ -169,7 +169,7 @@ node tests/run-all.mjs
 | `local-chrome` | 本地 Chromium：每会话独立进程/Profile/Xvfb/CDP 端口，真实推流 | **当前默认**（`MIRROR_FORCE_RUNTIME=local-chrome`）：公网可用，agent 搜索链路走此模式 |
 | `local-fallback` | 两种浏览器都不可用时才进入；诚实 `BROWSER_UNAVAILABLE` | 兜底；不会产生演示数据 |
 
-> **v3.0 通用 Agent 内核**：`dsh-standalone` 的 DSH headless 是大脑，`dsh-standalone/mcp-browser` 是它操作浏览器的 14 个工具（12 个 `browser_*` + `knowledge_search`/`knowledge_read`），`mirror-gateway/tenant` 做多用户/多沙箱隔离。任意一句话都走 DSH agent 循环：理解→规划→调用 browser_search/navigate/extract/click…→观察→再决策→通过 WS `chat.message` 回答。"嗨"会由模型真实回复；查餐厅会真的开浏览器搜索并诚实汇报。
+> **v3.0 通用 Agent 内核**：`dsh-standalone` 的 DSH headless 是大脑，`dsh-standalone/mcp-browser` 是它操作浏览器的 15 个工具（13 个 `browser_*`（含 `browser_locate` / `browser_find`）+ `knowledge_search`/`knowledge_read`），`mirror-gateway/tenant` 做多用户/多沙箱隔离。任意一句话都走 DSH agent 循环：理解→规划→调用 browser_search/navigate/extract/click…→观察→再决策→通过 WS `chat.message` 回答。"嗨"会由模型真实回复；查餐厅会真的开浏览器搜索并诚实汇报。
 
 启动顺序建议：先启动网关（8790），再按需启动独立 DSH Web（13080）与 bridge（18791）。三者相互独立，可分别启动。
 
@@ -450,8 +450,9 @@ set -a; . config/model.env; set +a
 - **独立 DSH Web 首次启动需要认证 URL**：该 URL 一次性有效，见 `dsh-standalone/logs/dsh-web.log`（权限 600）或终端输出；聊天需要有效的 `DEEPSEEK_API_KEY`，启动 / HTTP 探活不需要。
 - **密钥不入版本库**：`config/model.env` 已被忽略且权限 600；请勿将密钥写入任何日志、文档或聊天。
 - **v4 上下文压缩的边界**：gateway 自动压缩异步触发（不 await）、前端没有 `compaction.started` 展示；真实模型摘要质量与自动触发时序待验证。
-- **SPA 浏览器任务尚未端到端通过**：`TICKET-POSTMORTEM.md` 的澳门电影票任务在旧运行时（无 `browser_locate` / `by` / `point`）以 TIMEOUT 失败；SPA 策略在工具选择层生效、5/5 截图已进入模型并用于推理，但该任务在 locate/point 落地后尚未成功重测，**待验证**。gateway `[浏览器策略]` 已同步为「视觉模型会看到截图」，与 MCP 行为一致。
-- **v4.7 时间预算与资料索引边界**：`[时间预算]` 只是提示词约束；软截止 follow-up 写不进一次性 DSH stdin（`sent:false`），网关也未传 `onSoftDeadline`，运行时提醒 / 强制收尾当前未生效。资料索引仅内存缓存（5 分钟 TTL），`documents` 可能小于媒体库条目数；未配置 `MIRROR_INTERNAL_TOKEN` 时内部 knowledge 路由仅靠回环鉴权；`knowledge.applied` 前端无专用 case，聊天流不展示资料 chip（均待验证 / 未实现）。
+- **SPA 浏览器任务已复测成功，但仍有边界**：`TICKET-POSTMORTEM.md` 的澳门电影票任务在旧运行时（无 `browser_locate` / `by` / `point`）以 TIMEOUT 失败；接入 locate/ref/revision、SPA 策略、截图 image block、`[时间预算]` 后，v4.8 同一用例复测 `done`、390 秒、4 个官网来源（`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`）。软截止运行时提醒 / 强制收尾仍未生效，`[时间预算]` 仍只是提示词约束（待验证）。gateway `[浏览器策略]` 已同步为「视觉模型会看到截图」，与 MCP 行为一致。
+- **v4.7 时间预算与资料索引边界**：`[时间预算]` 只是提示词约束；软截止 follow-up 写不进一次性 DSH stdin（`sent:false`），网关也未传 `onSoftDeadline`，运行时提醒 / 强制收尾当前未生效。资料索引仅内存缓存（5 分钟 TTL），`documents` 可能小于媒体库条目数；未配置 `MIRROR_INTERNAL_TOKEN` 时内部 knowledge 路由仅靠回环鉴权；`knowledge.applied` 前端已补「参考资料」chips（v4.8，UI 验收待验证）。
+- **v4.8 新能力的边界**：回执 / 反馈 / 体检 / 上下文透视路由仅有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；`rateMessage` 仍只写 localStorage；连接器页无体检入口、真实在线探测未测；`[偏好参考]` 注入无 fake-DSH stdin 用例；context-lens 分段关闭只本地生效、无 `context.applied`；`v53-front.css` 当前缺失（`web/index.html` 已引用），最近一次 UI 审计见 `.lead-chrome-test/v53-ui-audit-run.log`（131 passed / 4 failed，待最终复跑验收）。
 - **多实例/并发限制**：除已删除的 profiles 外，各 store 仍是 read-modify-write、无跨进程锁；单实例运行安全，多实例共享 `MIRROR_DATA_DIR` 会互相覆盖（审计 P2-16 未修）。
 - **profiles 不再提供**：v3.8 的站点登录态配置已整体删除（前端/后端），不要按旧文档寻找该入口。
 

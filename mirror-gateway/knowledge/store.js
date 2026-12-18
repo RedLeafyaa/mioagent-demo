@@ -4,9 +4,13 @@
  * Per-(tenant, user) personal knowledge index (v4.8 / INNOVATION-v47 §3.3):
  * cross-conversation text retrieval over
  *   1. libraryStore.list(ctx) items that carry text (library docs / answers), and
- *   2. text files inside the user's workspace root
- *      `.agent-workspaces/<safe user>/<safe conversation>/` (the parent of
- *      stableWorkspace(userId, conversationId)).
+ *   2. text files inside the user's TENANT-scoped workspace root
+ *      `.agent-workspaces/<safe tenant>/<safe user>/<safe conversation>/`.
+ *      For backward compatibility only the `default` tenant (configurable via
+ *      `legacyTenant`) also scans the pre-tenant legacy layout
+ *      `.agent-workspaces/<safe user>/<safe conversation>/`. Legacy files are
+ *      NEVER visible to any other tenant, so two tenants with the same userId
+ *      can no longer read each other's files.
  *
  * Design notes:
  *   - Zero third-party dependencies, Node 24 ESM, pure JS tokenisation/scoring
@@ -33,8 +37,9 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 
 // The workspace root is the PARENT of stableWorkspace(userId, conversationId),
-// i.e. `<project>/.agent-workspaces`. Kept derived from stableWorkspace so the
-// gateway's existing upload/artifact layout stays the single source of truth.
+// i.e. `<project>/.agent-workspaces`. Legacy (pre-tenant) workspaces live at
+// `.agent-workspaces/<user>/...`; tenant-scoped workspaces live at
+// `.agent-workspaces/<tenant>/<user>/...`.
 const DEFAULT_WORKSPACES_ROOT = path.dirname(stableWorkspace('default', 'default'));
 
 /** Tunable defaults (all overridable through the constructor for tests). */
@@ -49,6 +54,9 @@ export const DEFAULTS = Object.freeze({
   maxDepth: 8,
   maxScanEntries: 5000,
   fileTimeoutMs: 2000,
+  // Total wall-clock budget for one index build. Keeps a slow disk from
+  // delaying task startup indefinitely (partial/empty index on timeout).
+  buildTimeoutMs: 3000,
   maxQueryChars: 2000,
   maxQueryTokens: 48,
 });
@@ -88,10 +96,32 @@ function safeSegment(value, fallback) {
   return cleaned || fallback;
 }
 
+function tenantOf(ctx) {
+  return ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
+}
+
+function userOf(ctx) {
+  return ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+}
+
+function conversationOf(ctx) {
+  return ctx && typeof ctx.conversationId === 'string' ? ctx.conversationId : '';
+}
+
 function ownerKey(ctx) {
-  const tenantId = ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
-  const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
-  return `${tenantId}\u0000${userId}`;
+  return `${tenantOf(ctx)}\u0000${userOf(ctx)}`;
+}
+
+// Cache is keyed per conversation because _build orders the current
+// conversation's files/library items first before applying the chunk caps.
+// Sharing one index across conversations would leak that truncation order.
+function cacheKey(ctx) {
+  return `${ownerKey(ctx)}\u0000${conversationOf(ctx)}`;
+}
+
+function ownerOfCacheKey(key) {
+  const parts = String(key).split('\u0000');
+  return parts.length >= 2 ? `${parts[0]}\u0000${parts[1]}` : String(key);
 }
 
 function clampInt(value, fallback, min, max) {
@@ -313,6 +343,9 @@ export class KnowledgeStore {
    * @param {number} [options.chunkSize]
    * @param {number} [options.chunkOverlap]
    * @param {number} [options.fileTimeoutMs]
+   * @param {number} [options.buildTimeoutMs]
+   * @param {string} [options.legacyTenant] tenant allowed to read the legacy
+   *   `.agent-workspaces/<user>` layout (default `default`)
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -341,8 +374,12 @@ export class KnowledgeStore {
       ? Math.trunc(opts.maxScanEntries) : DEFAULTS.maxScanEntries;
     this.fileTimeoutMs = Number.isFinite(opts.fileTimeoutMs) && opts.fileTimeoutMs > 0
       ? Math.trunc(opts.fileTimeoutMs) : DEFAULTS.fileTimeoutMs;
+    this.buildTimeoutMs = Number.isFinite(opts.buildTimeoutMs) && opts.buildTimeoutMs > 0
+      ? Math.trunc(opts.buildTimeoutMs) : DEFAULTS.buildTimeoutMs;
+    this.legacyTenant = typeof opts.legacyTenant === 'string' && opts.legacyTenant
+      ? opts.legacyTenant : 'default';
 
-    /** @type {Map<string, object>} ownerKey -> index entry */
+    /** @type {Map<string, object>} cacheKey -> index entry */
     this.cache = new Map();
     /** @type {Map<string, Promise<object>>} single-flight builds */
     this.building = new Map();

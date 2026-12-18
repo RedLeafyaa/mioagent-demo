@@ -101,9 +101,9 @@
 | 38–53 | 英皇澳门官网 → 葡京人影院页 | 16 | 111.5 | 6.1 | 118.0 |
 | 54–55 | todo 收尾 + 最终回答 | 2 | 20.6 | 0.0 | 20.7 |
 
-- 阶段 2（银河官网逐级点击）18 步 / 83.9s：其中 get_links、locate、find、scroll、两次 extract 大量重复；`browser_click` 3 次失败（STALE_REF ×1）。
-- 阶段 3（银河场次页）12 步 / 104.1s：cookie 弹窗点了 3 步（find→click(by=text)），截图 2 次（都在 extract 已读到文本之后），还读了第二制式。
-- 阶段 4（英皇）16 步 / 111.5s：find 6 次 + locate 1 次；cookie 遮挡失败 1 次（step 45），"戲院"和"澳門葡京人"各 find 两次；**t≈200.6s 已拿到完整银河场次/票价后，仍在此花 171s**。
+- 阶段 2（银河官网逐级点击）18 步 / 83.9s：其中 get_links、locate、find、scroll、extract 大量重复；`browser_click` 失败 1 次（step 12 STALE_REF）。
+- 阶段 3（银河场次页）12 步 / 104.1s：cookie 弹窗花了 3 步（step 30 STALE_REF 点击 → step 31 find → step 32 click(by=text)），截图 2 次（都在 extract 已读到文本之后），还读了第二制式。
+- 阶段 4（英皇）16 步 / 111.5s：find 6 次 + locate 1 次；cookie 遮挡失败 1 次（step 45），"戲院"和"澳門葡京人"各 find 两次。**t≈200.6s（step 33）已拿到完整银河场次/票价后，step 34–55 又花了 185s**（阶段 3 尾巴 55s + 英皇阶段 118s + 收尾 12s）。
 - 关键时点：**t≈200.6s**（step 33）`browser_extract_page` 返回"復仇者聯盟5：末日降臨 / 明天 12-19 / MOP 90 / 银河大影院"及 URL——此时已可给出一家官网的完整结论；最终 `turn/end` 在 385.8s，多花 185s。
 
 ## 四、工具分布、错误与重复
@@ -201,14 +201,14 @@
 ## 七、未改路径与后续建议
 
 未改（范围/协作限制）：
-- `dsh-standalone/mcp-browser/server.js**：v53-trust 正在改；且真正的"extract_page 返回可点 ref"需要在 MCP 侧实现。
+- `dsh-standalone/mcp-browser/server.js`：v53-trust 正在改；且真正的"extract_page 返回可点 ref"需要在 MCP 侧实现。
 - `web/js/**`、`web/css/**`：未动。
 - `mirror-gateway/page-locator.js`：该文件只被 gateway 自己的 locate/find/click/fill 路由使用，本轮 MCP 工具链不经过它，改了无收益，故不动。
 - `mirror-gateway/agent-core/agent-runner.js` / `mirror-gateway/server.js` 的 runAgentTask 调用参数：未改（超出"prompt 层"授权）。
 
 建议（按价值排序）：
 1. **把收尾提醒提前**：`server.js` 调用 `core.runAgentTask` 时未传 `softDeadlineMs`，默认 85%×600s=510s 才通过 stdin 发"时间快到了"。建议对 600s 任务传 `softDeadlineMs: 330000`（5.5 分钟），或在 20 步/90s 级给一次硬提醒——这比 prompt 里"步数估算"更可靠。
-2. **修复内置 `web_search` 的 401**（搜索端点 key 配置）：本轮 4 次 `web/deepseek-search-llm-request` 同级调用只在 step 5 失败一次；修复后可用真实搜索结果直达场次页，替代 3 次 browser_search + 逐级点击。
+2. **修复内置 `web_search` 的 401**（搜索端点 key 配置）：本轮唯一一次 `web_search`（4 个查询，对应 4 条 `web/deepseek-search-llm-request`）在 step 5 因 401 全失败；修复后可用真实搜索结果直达场次页，替代 3 次 browser_search + 逐级点击。
 3. **把推理档位从 high 降到 medium**（或对信息查询任务降档）：每步 6.6s 里很大一部分是 reasoning（本轮 54/55 步有 reasoning，约 1.5 万字）；这是把 55 步×6.6s 压到 3 分钟的唯一非步数杠杆，但需评估答案质量回退。
 4. **MCP 侧（v53-trust 之后）**：`browser_extract_page` 结果附带页面上可交互元素的 text/ref 摘要，可再省掉 find/locate 两类调用（本轮 16 次，约 105s 的往返）。
 5. 修复沙盒内 Google 解析（或默认搜索引擎改为 bing），避免 `browser_search engine:"google"` 的 INVALID_URL。
