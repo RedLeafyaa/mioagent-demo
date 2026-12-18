@@ -787,7 +787,9 @@ export function createBrowserCard(ctx) {
       subText = '浏览器不可用';
     } else if (session && session.status === 'closed') subText = '会话已结束';
     else if (session) {
-      const host = hostFromUrl(state.lastUrl);
+      const activeTab =
+        tabs.find((tab) => tab.id === activeTargetId) || tabs.find((tab) => tab.active) || tabs[0];
+      const host = hostFromUrl(state.lastUrl) || (activeTab ? hostFromUrl(activeTab.url) : '');
       const running =
         state.ui.sending ||
         ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);

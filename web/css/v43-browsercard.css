@@ -15,10 +15,10 @@
 }
 
 .browser-card:not(.is-expanded) {
-  gap: 8px;
+  gap: 7px;
   max-width: 520px;
   margin: 6px 0;
-  padding: 10px 12px 11px;
+  padding: 9px 12px 10px;
   border: 1px solid var(--color-border, rgba(127, 127, 127, 0.22));
   border-radius: 12px;
   background: var(--color-surface-2, rgba(0, 0, 0, 0.02));
@@ -58,18 +58,16 @@
   line-height: 1.35;
 }
 
-.browser-card:not(.is-expanded) .browser-card__live {
-  padding: 1px 6px;
-  background: rgba(22, 163, 74, 0.1);
-  color: #16803e;
-  font-size: 9px;
+.browser-card:not(.is-expanded) .browser-card__live,
+.browser-card:not(.is-expanded) .browser-card__mode {
+  display: none;
 }
 
 /* v43: the thumbnail replaces the full stage in compact mode. */
 .browser-card__thumb {
   position: relative;
   width: 100%;
-  height: 104px;
+  height: 94px;
   overflow: hidden;
   border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.16));
   border-radius: 8px;
@@ -134,22 +132,14 @@
 }
 
 .browser-card:not(.is-expanded) .sandbox-idle {
-  padding: 6px 10px;
-  border-top: 0;
-  background: transparent;
-  font-size: 11px;
+  /* v43: keep the compact card under ~200px; idle info lives in the overlay. */
+  display: none;
 }
 
-.browser-card:not(.is-expanded) .sandbox-idle__reclaim {
-  min-height: 24px;
-  padding: 0 8px;
-  font-size: 11px;
-}
-
-/* Total compact height: head ~28 + thumb 104 + footer ~30 + paddings/gaps
-   ~40 = ~200px, and never larger than the message area. */
+/* Total compact height: head ~28 + thumb 94 + footer ~30 + paddings/gaps
+   ~35 = ~190px, and never larger than the message area. */
 .browser-card:not(.is-expanded) {
-  max-height: 210px;
+  max-height: 200px;
 }
 
 /* --------------------------------------------------------------------------
@@ -158,6 +148,12 @@
 
 .browser-overlay-host:has(.browser-card.is-expanded) {
   padding: 18px;
+}
+
+/* The expanded panel is the real "big" browser: allow it to grow past the
+   chat column width that sandbox.css imposes on the inline card. */
+.browser-card.is-expanded.sandbox-browser {
+  max-width: min(1040px, 96vw);
 }
 
 .browser-card.is-expanded .browser-card__thumb {
