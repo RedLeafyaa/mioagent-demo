@@ -156,6 +156,7 @@ const child = spawn(process.execPath, [path.join(REPO, 'mirror-gateway/server.js
     MIRROR_HOST: '127.0.0.1',
     MIRROR_DATA_DIR: gatewayTmp,
     MIRROR_DSH_BIN: fakeWrapper,
+    MIRROR_AUTO_GRADE: '0',
     MIRROR_TASK_TIMEOUT_MS: String(TIMEOUT_MS),
     FAKE_DSH_MODE: 'hang',
     FAKE_DSH_PROMPT_FILE: promptFile,

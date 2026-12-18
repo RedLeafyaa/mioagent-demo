@@ -99,6 +99,7 @@ const child = spawn(process.execPath, [path.join(REPO, 'mirror-gateway/server.js
     MIRROR_HOST: '127.0.0.1',
     MIRROR_DATA_DIR: tmpDir,
     MIRROR_DSH_BIN: fakeWrapper,
+    MIRROR_AUTO_GRADE: '0',
     WEB_ROOT: path.join(REPO, 'web'),
     V49_CAPTURE_DIR: captureDir,
   },

@@ -56,6 +56,9 @@ function procState(pid) {
     return m ? m[1].trim() : '';
   } catch { return ''; }
 }
+// Match both fake-DSH forms: the `/bin/sh fake-dsh.sh` wrapper and the exec'd
+// `node fake-dsh.mjs`. A pause can SIGSTOP the wrapper before it execs (so
+// cmdline only has the .sh path); matching the temp dir covers both.
 function findFakeProcs(marker) {
   const out = [];
   let pids = [];
@@ -126,6 +129,7 @@ const child = spawn(process.execPath, [path.join(REPO, 'mirror-gateway/server.js
     MIRROR_HOST: '127.0.0.1',
     MIRROR_DATA_DIR: tmpDir,
     MIRROR_DSH_BIN: fakeWrapper,
+    MIRROR_AUTO_GRADE: '0',
     WEB_ROOT: path.join(REPO, 'web'),
     V47_CAPTURE_DIR: captureDir,
   },
@@ -180,15 +184,15 @@ try {
         `status=${pause.status} body=${JSON.stringify(pause.json).slice(0, 200)}`);
 
       const stopped = await waitFor(
-        () => findFakeProcs(fakeJs).find((p) => /^T/.test(p.state)) || null,
+        () => findFakeProcs(tmpDir).find((p) => /^T/.test(p.state)) || null,
         8000, 100,
       );
-      const procs = findFakeProcs(fakeJs);
+      const procs = findFakeProcs(tmpDir);
       check('pause: fake DSH child SIGSTOPped (/proc state T)', Boolean(stopped),
         JSON.stringify(procs.map((p) => ({ pid: p.pid, state: p.state.slice(0, 20) }))));
 
       await sleep(1200); // > full fake run (~800ms), so unpaused would be done
-      const still = findFakeProcs(fakeJs);
+      const still = findFakeProcs(tmpDir);
       check('pause: child still stopped after 1.2s', still.some((p) => /^T/.test(p.state)),
         JSON.stringify(still.map((p) => ({ pid: p.pid, state: p.state.slice(0, 20) }))));
       const listDuring = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
@@ -204,7 +208,7 @@ try {
         resume.status === 200 && resume.json?.ok === true && resume.json?.item?.status === 'running',
         `status=${resume.status} body=${JSON.stringify(resume.json).slice(0, 200)}`);
       const resumedProc = await waitFor(() => {
-        const procs = findFakeProcs(fakeJs);
+        const procs = findFakeProcs(tmpDir);
         return procs.length === 0 || procs.some((p) => !/^T/.test(p.state));
       }, 3000, 50);
       check('resume: child left state T (SIGCONT)', Boolean(resumedProc));
@@ -525,13 +529,13 @@ try {
   if (!exited) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
   await sleep(300);
   // Clean up any fake DSH child left from a failed test (unique temp marker).
-  let leftovers = findFakeProcs(fakeJs);
+  let leftovers = findFakeProcs(tmpDir);
   for (const p of leftovers) {
     try { process.kill(p.pid, 'SIGCONT'); } catch { /* ignore */ }
     try { process.kill(p.pid, 'SIGKILL'); } catch { /* ignore */ }
   }
   await sleep(200);
-  leftovers = findFakeProcs(fakeJs);
+  leftovers = findFakeProcs(tmpDir);
   check('http: temp gateway exited', exited === true, `exitCode=${exitCode} port=${port}`);
   check('http: no orphan fake DSH child after shutdown', leftovers.length === 0,
     JSON.stringify(leftovers.map((p) => ({ pid: p.pid, state: p.state.slice(0, 20) }))));
