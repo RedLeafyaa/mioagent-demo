@@ -13,7 +13,9 @@ const DATA_DIR = path.resolve(process.env.MIRROR_DATA_DIR || path.join(__dirname
 const STORE_FILE = path.join(DATA_DIR, 'task-control.json');
 
 const SEP = '\u0000';
-const STATUSES = new Set(['running', 'paused', 'done', 'cancelled']);
+// v49-budget: 'failed' marks tasks whose agent run ended in TIMEOUT/error so
+// the control record stays consistent with the task registry/inbox.
+const STATUSES = new Set(['running', 'paused', 'done', 'cancelled', 'failed']);
 const MAX_TASKS = 200;
 const MAX_QUESTIONS = 50;
 const MAX_OPTIONS = 20;
@@ -145,8 +147,8 @@ export class TaskControlStore {
   }
 
   /**
-   * Generic patch used by the gateway when a task finishes (status:'done',
-   * summary:'…'). Only the whitelisted fields are accepted.
+   * Generic patch used by the gateway when a task finishes (status:'done' |
+   * 'failed', summary:'…'). Only the whitelisted fields are accepted.
    */
   update(ctx, taskId, patch = {}) {
     const id = cleanText(taskId, MAX_ID);
@@ -155,7 +157,7 @@ export class TaskControlStore {
     const existing = findTask(store, key, id);
     if (!existing) return { ok: false, error: 'NOT_FOUND' };
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'status') && !STATUSES.has(patch.status)) {
-      return { ok: false, error: 'INVALID_STATUS', message: 'status 必须是 running|paused|done|cancelled' };
+      return { ok: false, error: 'INVALID_STATUS', message: 'status 必须是 running|paused|done|cancelled|failed' };
     }
     const next = {
       ...existing,

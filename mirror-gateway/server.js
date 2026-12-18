@@ -327,9 +327,16 @@ function trackTaskFinish(ctx, task, result, finalRecord) {
     if (finalRecord && finalRecord.status === 'cancelled') {
       taskControlStore.cancel(ctx, task.taskId);
     } else {
+      // v49-budget: only a genuinely successful agent run is 'done'. TIMEOUT /
+      // aborted / error results must surface as 'failed' in task-control, just
+      // like tenantRegistry.finish() and the inbox notification already do.
+      const ok = Boolean(result && result.ok) && finalRecord?.status !== 'error';
+      const summaryText = typeof result?.finalText === 'string' && result.finalText.trim()
+        ? result.finalText
+        : (typeof result?.error === 'string' ? result.error : '');
       taskControlStore.update(ctx, task.taskId, {
-        status: 'done',
-        ...(typeof result?.finalText === 'string' ? { summary: result.finalText } : {}),
+        status: ok ? 'done' : 'failed',
+        ...(summaryText ? { summary: summaryText } : {}),
       });
     }
   } catch (error) {
@@ -1427,9 +1434,21 @@ async function buildPromptPrefix(ctx, task) {
     '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。点击/填写前，优先调用 browser_locate 查看可交互元素，或直接用 browser_click {by:"text", text:"可见文字"}；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」时，用 nth 选择或改用唯一 selector，不要盲点第一个。browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
   const imageHint =
     '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
+  // v49-budget: the gateway has a hard 600s timeout and kills the DSH child
+  // mid-reasoning. Tell the agent the budget up front and give it an explicit
+  // "stop and report what you confirmed" instruction (TICKET-POSTMORTEM v48:
+  // the agent already had the official site/ticket price at 22:32 but kept
+  // guessing selectors until the kill left only its step-1 opening line).
+  const timeBudgetHint =
+    '[时间预算]\n' +
+    '一个任务总时限约 8 分钟（网关硬超时约 10 分钟）。请在完成时尽快给出结论；如果 6 分钟内仍进不了目标页面/拿不到关键信息，停止继续尝试，直接输出已确认的结果（官网、已确认的场次/票价等），并诚实说明哪些未确认、为什么。' +
+    '约 8.5 分钟时网关会尝试提醒你收尾；收到收尾提示后必须立即停止调用工具，用一段话给出已确认结论。' +
+    '你无法直接看钟时以步数估算：约 15 步或连续 3 次失败仍未拿到关键信息，就视为已到截止时间，不要再为了「再试一次」而继续猜选择器或反复搜索。';
   const hint =
     '[提示]\n你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。\n' +
     browserHint +
+    '\n' +
+    timeBudgetHint +
     '\n' +
     imageHint;
   const knowledgeSection = buildKnowledgeSection(ctx, task);

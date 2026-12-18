@@ -45,7 +45,16 @@ const DSH_TMP_DIR = path.join(DSH_HOME, 'tmp');
 // Real browser tasks (multi-step search/navigate/read/click) routinely take
 // more than 3 minutes. A too-short hard timeout kills the DSH child mid-flush
 // and surfaces as "flush on a closed handle". 10 minutes is the new default.
-const DEFAULT_TIMEOUT_MS = 600_000;
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+// v49-budget: allow tests / operators to shorten the hard timeout without
+// editing the module; production keeps 600_000ms.
+const DEFAULT_TIMEOUT_MS = positiveInt(process.env.MIRROR_TASK_TIMEOUT_MS, 600_000);
+// v49-budget: at ~85% of the hard timeout try to nudge the agent to wrap up.
+const SOFT_DEADLINE_RATIO = 0.85;
+const SOFT_DEADLINE_FOLLOWUP_TEXT = '时间快到了，请立即用一句话给出已确认结论';
 const MAX_PROMPT_CHARS = 20_000;
 // v3.5: prefix (memory / instructions / skills / attachments / hint) is capped
 // by the gateway at 6000 chars; the prompt itself keeps its 20000-char limit.
@@ -214,6 +223,10 @@ function writeModelPatch(model) {
  * @param {string} [opts.extraPatchPath]       path to a --patch overlay (MCP browser config)
  * @param {AbortSignal} [opts.signal]          cancellation
  * @param {number} [opts.timeout=600000]       hard timeout in ms
+ * @param {number} [opts.softDeadlineMs]       soft deadline in ms (default 85% of timeout);
+ *                                             when reached the runner tries to send a
+ *                                             follow-up on stdin and records softDeadline
+ * @param {function(object):void} [opts.onSoftDeadline] called when the soft deadline fires
  * @param {object} [opts.control]              caller-owned handle; populated with
  *                                             pause()/resume()/terminate()/pid/child
  *                                             so the gateway can SIGSTOP the DSH child
@@ -259,6 +272,10 @@ export async function runAgentTask(opts = {}) {
   const fullPrompt = prefix + prompt;
 
   const timeout = Number.isFinite(opts.timeout) && opts.timeout > 0 ? opts.timeout : DEFAULT_TIMEOUT_MS;
+  const requestedSoftDeadline = Number(opts.softDeadlineMs);
+  const softDeadlineMs = Number.isFinite(requestedSoftDeadline) && requestedSoftDeadline > 0 && requestedSoftDeadline < timeout
+    ? Math.floor(requestedSoftDeadline)
+    : Math.floor(timeout * SOFT_DEADLINE_RATIO);
   const workspace = stableWorkspace(userId, conversationId);
 
   let mkdirError = null;
@@ -330,11 +347,15 @@ export async function runAgentTask(opts = {}) {
   const events = [];
   let stderr = '';
   let finalText = '';
+  // v49-budget: last non-empty assistant text; returned as finalText when the
+  // hard timeout kills DSH before it can emit a `final` event.
+  let lastAgentText = '';
   let sessionId = resumeId || namespaceId;
   let reason = null;
   let timedOut = false;
   let aborted = false;
   let settled = false;
+  let softDeadlineState = { fired: false, sent: false, atMs: null };
 
   const onAbort = () => { aborted = true; };
   if (signal) {
@@ -372,21 +393,62 @@ export async function runAgentTask(opts = {}) {
     let timer = null;
     let timerRemaining = timeout;
     let timerStartedAt = Date.now();
-    const armTimer = () => {
-      if (timer || settled || timerRemaining <= 0) return;
-      timerStartedAt = Date.now();
-      timer = setTimeout(() => { timer = null; timedOut = true; killChild(child); }, timerRemaining);
-      if (typeof timer.unref === 'function') timer.unref();
-    };
-    const disarmTimer = () => {
-      if (!timer) return;
-      clearTimeout(timer);
-      timer = null;
-      timerRemaining = Math.max(0, timerRemaining - (Date.now() - timerStartedAt));
+    let softTimer = null;
+    let softTimerRemaining = softDeadlineMs;
+    let softTimerStartedAt = Date.now();
+    // v49-budget: the prompt is written and stdin is closed immediately because
+    // DSH headless is one-shot (it reads stdin to EOF, runs a single turn, then
+    // exits). There is no interactive follow-up channel; this helper only writes
+    // if some future runner keeps stdin open, and reports false otherwise.
+    const sendFollowup = (text) => {
+      const message = typeof text === 'string' && text.trim() ? text.trim() : SOFT_DEADLINE_FOLLOWUP_TEXT;
+      try {
+        if (!child.stdin || !child.stdin.writable || child.stdin.writableEnded || child.stdin.destroyed) return false;
+        child.stdin.write(`${message}\n`, 'utf8');
+        return true;
+      } catch {
+        return false;
+      }
     };
     const signalChild = (sig) => {
       if (!child || !child.pid) return false;
       try { process.kill(child.pid, sig); return true; } catch { return false; }
+    };
+    const onSoftDeadline = () => {
+      softTimer = null;
+      if (settled) return;
+      softDeadlineState = { fired: true, sent: false, atMs: Date.now() - startedAt };
+      softDeadlineState.sent = sendFollowup(SOFT_DEADLINE_FOLLOWUP_TEXT);
+      if (typeof opts.onSoftDeadline === 'function') {
+        try { opts.onSoftDeadline({ ...softDeadlineState, message: SOFT_DEADLINE_FOLLOWUP_TEXT }); } catch { /* ignore */ }
+      }
+    };
+    const armTimer = () => {
+      if (settled) return;
+      const now = Date.now();
+      if (!timer && timerRemaining > 0) {
+        timerStartedAt = now;
+        timer = setTimeout(() => { timer = null; timedOut = true; killChild(child); }, timerRemaining);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+      if (!softTimer && !softDeadlineState.fired && softTimerRemaining > 0) {
+        softTimerStartedAt = now;
+        softTimer = setTimeout(onSoftDeadline, softTimerRemaining);
+        if (typeof softTimer.unref === 'function') softTimer.unref();
+      }
+    };
+    const disarmTimer = () => {
+      const now = Date.now();
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+        timerRemaining = Math.max(0, timerRemaining - (now - timerStartedAt));
+      }
+      if (softTimer) {
+        clearTimeout(softTimer);
+        softTimer = null;
+        softTimerRemaining = Math.max(0, softTimerRemaining - (now - softTimerStartedAt));
+      }
     };
     const pauseRun = () => {
       if (settled || paused) return false;
@@ -410,6 +472,7 @@ export async function runAgentTask(opts = {}) {
       control.isPaused = () => paused;
       control.alive = () => !settled;
       control.signal = signalChild;
+      control.sendFollowup = sendFollowup;
       control.pause = pauseRun;
       control.resume = resumeRun;
       control.terminate = () => { paused = false; killChild(child); };
@@ -431,6 +494,7 @@ export async function runAgentTask(opts = {}) {
       if (events.length < MAX_EVENTS) events.push(enriched);
       if (enriched.type === 'text' && typeof enriched.text === 'string') {
         finalText += enriched.text;
+        if (enriched.text.trim()) lastAgentText = enriched.text;
       }
       if (enriched.type === 'final') {
         reason = enriched.reason ?? null;
@@ -495,6 +559,16 @@ export async function runAgentTask(opts = {}) {
       else if (fatalErrorEvent) error = String(fatalErrorEvent.message || 'DSH_ERROR');
       else if (!ok) error = code === 0 ? 'NO_COMPLETED_FINAL' : `DSH_EXIT_${code}`;
 
+      // v49-budget: when the hard timeout (or a cancel) kills DSH mid-turn it
+      // never emits a `final` event. Preserve the last assistant text as the
+      // partial answer instead of an empty string or the concatenation of
+      // every earlier progress message (v48 postmortem: only step-1's opening
+      // line survived). A genuine `final` event's text always wins.
+      const finalEventText = finalEvent && typeof finalEvent.text === 'string' ? finalEvent.text : '';
+      if (!finalEventText && (timedOut || aborted) && lastAgentText) {
+        finalText = lastAgentText;
+      }
+
       resolve({
         ok,
         sessionId,
@@ -502,6 +576,8 @@ export async function runAgentTask(opts = {}) {
         reason: reason ?? null,
         events,
         ...(error ? { error } : {}),
+        ...(timedOut ? { timedOut: true } : {}),
+        softDeadline: softDeadlineState,
         ...(stderr && !ok ? { stderr } : {}),
         durationMs: Date.now() - startedAt,
         ...(mkdirError ? { workspaceError: mkdirError.message } : {}),
