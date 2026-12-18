@@ -27,7 +27,6 @@
    (24px padding each side leaves 720 of content). */
 .v35-page,
 .v37e-page,
-.v38-profiles.v35-page,
 .v39-connectors.v35-page {
   max-width: var(--page-max);
   margin-inline: auto;
