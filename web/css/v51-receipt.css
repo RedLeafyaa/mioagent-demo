@@ -1,0 +1,716 @@
+/* ==========================================================================
+   MioAgent v5.1 — 任务回执卡片（浏览轨迹 + 引用核验）
+   Styles for web/js/components/receipt-card.js. Uses the v35-skin semantic
+   tokens (warm white surface, #0064E0 accent, 12–16px radii) with safe
+   fallbacks so the card also renders before v35-skin.css loads.
+   ========================================================================== */
+
+.receipt-card-host {
+  display: block;
+  margin-top: 10px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.receipt-card {
+  font-family: var(
+    --font-ui,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    sans-serif
+  );
+  color: var(--color-text-1, #1a1a18);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e7e4de);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-1, 0 1px 2px rgba(26, 26, 24, 0.06));
+  overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.receipt-card *,
+.receipt-card *::before,
+.receipt-card *::after {
+  box-sizing: border-box;
+}
+
+/* ---------- collapsible shell ---------- */
+
+.receipt-card__details {
+  display: block;
+  min-width: 0;
+}
+
+.receipt-card__summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+  min-width: 0;
+  border-radius: var(--radius-lg, 16px);
+  transition: background var(--motion-fast, 120ms) ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.receipt-card__summary::-webkit-details-marker {
+  display: none;
+}
+
+.receipt-card__summary::marker {
+  content: "";
+}
+
+.receipt-card__summary:hover {
+  background: var(--color-surface-2, #f4f2ef);
+}
+
+.receipt-card__summary:focus-visible {
+  outline: none;
+  box-shadow: inset var(--ring, 0 0 0 3px rgba(0, 100, 224, 0.16));
+}
+
+.receipt-card__summary-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-accent-soft, #eaf3ff);
+  color: var(--color-accent, #0064e0);
+}
+
+.receipt-card__summary-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.receipt-card__summary-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.receipt-card__title {
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--color-text-1, #1a1a18);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.receipt-card__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-full, 999px);
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__status[data-status="success"] {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.receipt-card__status[data-status="failed"] {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.receipt-card__status[data-status="cancelled"] {
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__status[data-status="running"] {
+  background: var(--color-accent-soft, #eaf3ff);
+  color: var(--color-accent, #0064e0);
+}
+
+.receipt-card__summary-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-width: 0;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.receipt-card__meta-item svg {
+  flex: none;
+  opacity: 0.85;
+}
+
+.receipt-card__counts {
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--color-text-3, #6b675f);
+  transition: transform var(--motion-fast, 120ms) ease;
+}
+
+.receipt-card__details[open] .receipt-card__chevron {
+  transform: rotate(180deg);
+}
+
+.receipt-card__details[open] > .receipt-card__summary {
+  border-radius: 0;
+  border-bottom: 1px solid var(--color-border-subtle, #efede9);
+}
+
+/* ---------- expanded body ---------- */
+
+.receipt-card__body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.receipt-card__section {
+  background: var(--color-surface-2, #f4f2ef);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  border-radius: var(--radius-md, 12px);
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.receipt-card__section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+
+.receipt-card__section-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-3, #6b675f);
+  flex: none;
+}
+
+.receipt-card__section-title {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--color-text-2, #3d3a35);
+  line-height: 1.5;
+}
+
+.receipt-card__section-count {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-full, 999px);
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-3, #6b675f);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.receipt-card__steps,
+.receipt-card__citations,
+.receipt-card__visits,
+.receipt-card__seen-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* ---------- steps ---------- */
+
+.receipt-card__step {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.receipt-card__step-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.receipt-card__step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.receipt-card__step-name {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-text-1, #1a1a18);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__step-tool {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Menlo, Consolas, monospace);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  padding: 0 5px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__step-detail {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.receipt-card__step-meta {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-4, #6f6a62);
+}
+
+.receipt-card__step-status,
+.receipt-card__cite-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 7px;
+  border-radius: var(--radius-full, 999px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+  opacity: 0.9;
+}
+
+.receipt-card__step-status[data-status="success"],
+.receipt-card__cite-status[data-status="visited"] {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.receipt-card__step-status[data-status="failed"] {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.receipt-card__cite-status[data-status="seen"] {
+  background: var(--color-warning-soft, #fff4e5);
+  color: var(--color-warning, #a05a00);
+}
+
+.receipt-card__step-status[data-status="running"] {
+  background: var(--color-accent-soft, #eaf3ff);
+  color: var(--color-accent, #0064e0);
+}
+
+.receipt-card__step-status[data-status="pending"],
+.receipt-card__cite-status[data-status="unverified"] {
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__step-status[data-status="skipped"] {
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-4, #6f6a62);
+}
+
+/* ---------- links ---------- */
+
+.receipt-card__link,
+.receipt-card__cite-link,
+.receipt-card__visit-link,
+.receipt-card__seen-link {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--color-accent, #0064e0);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  border-radius: var(--radius-xs, 6px);
+}
+
+.receipt-card__link svg,
+.receipt-card__cite-link svg,
+.receipt-card__visit-link svg,
+.receipt-card__seen-link svg {
+  flex: none;
+  margin-top: 2px;
+  opacity: 0.85;
+}
+
+.receipt-card__link-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__link:hover .receipt-card__link-text,
+.receipt-card__cite-link:hover .receipt-card__link-text,
+.receipt-card__visit-link:hover .receipt-card__link-text,
+.receipt-card__seen-link:hover .receipt-card__link-text {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.receipt-card__link:focus-visible,
+.receipt-card__cite-link:focus-visible,
+.receipt-card__visit-link:focus-visible,
+.receipt-card__seen-link:focus-visible {
+  outline: none;
+  box-shadow: var(--ring, 0 0 0 3px rgba(0, 100, 224, 0.16));
+}
+
+.receipt-card__link--disabled {
+  color: var(--color-text-3, #6b675f);
+  cursor: default;
+}
+
+/* ---------- citations ---------- */
+
+.receipt-card__cite {
+  padding: 8px 9px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.receipt-card__cite-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+
+.receipt-card__cite-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.receipt-card__cite-link {
+  font-weight: 600;
+}
+
+.receipt-card__cite-url {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Menlo, Consolas, monospace);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.receipt-card__cite-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.receipt-card__cite-meta {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__cite-hint {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-4, #6f6a62);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__cite--unverified {
+  background: var(--color-surface, #ffffff);
+}
+
+.receipt-card__verify,
+.receipt-card__retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--color-accent-line, #cfe3fb);
+  background: var(--color-accent-soft, #eaf3ff);
+  color: var(--color-accent, #0064e0);
+  font-family: inherit;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast, 120ms) ease,
+    border-color var(--motion-fast, 120ms) ease;
+}
+
+.receipt-card__verify:hover,
+.receipt-card__retry:hover {
+  background: var(--color-accent, #0064e0);
+  border-color: var(--color-accent, #0064e0);
+  color: var(--color-surface, #ffffff);
+}
+
+.receipt-card__verify:focus-visible,
+.receipt-card__retry:focus-visible {
+  outline: none;
+  box-shadow: var(--ring, 0 0 0 3px rgba(0, 100, 224, 0.16));
+}
+
+/* ---------- visited / seen ---------- */
+
+.receipt-card__visit {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.receipt-card__visit-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.receipt-card__visit-title {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__visit-time {
+  flex: none;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--color-text-4, #6f6a62);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.receipt-card__seen {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.receipt-card__seen-meta {
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.receipt-card__seen-hint {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-4, #6f6a62);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- final summary + footnote ---------- */
+
+.receipt-card__summary-text {
+  margin: 0;
+  font-size: var(--text-sm, 13px);
+  line-height: 1.65;
+  color: var(--color-text-2, #3d3a35);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 12em;
+  overflow-y: auto;
+}
+
+.receipt-card__footnote {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--color-text-4, #6f6a62);
+  padding: 0 2px;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- empty / loading / error states ---------- */
+
+.receipt-card--state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+}
+
+.receipt-card__state-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.receipt-card__state-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.receipt-card__state-title {
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-text-2, #3d3a35);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__state-hint {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card--error {
+  border-color: var(--color-border-strong, #d6d2ca);
+}
+
+.receipt-card--error .receipt-card__state-icon {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.receipt-card--loading .receipt-card__state-icon {
+  color: var(--color-accent, #0064e0);
+  background: var(--color-accent-soft, #eaf3ff);
+}
+
+/* ---------- responsive + motion preferences ---------- */
+
+@media (max-width: 560px) {
+  .receipt-card__summary {
+    gap: 8px;
+    padding: 9px 10px;
+  }
+
+  .receipt-card__summary-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm, 8px);
+  }
+
+  .receipt-card__body {
+    padding: 8px 10px 10px;
+  }
+
+  .receipt-card__visit {
+    flex-wrap: wrap;
+  }
+
+  .receipt-card__visit-time {
+    width: 100%;
+    padding-left: 2px;
+  }
+
+  .receipt-card__step {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .receipt-card__summary,
+  .receipt-card__chevron,
+  .receipt-card__verify,
+  .receipt-card__retry {
+    transition: none;
+  }
+}

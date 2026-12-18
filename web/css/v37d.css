@@ -118,7 +118,7 @@
 .usage-bar__value {
   height: 14px;
   color: var(--color-text-3, #6b675f);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 14px;
   font-variant-numeric: tabular-nums;
@@ -148,7 +148,7 @@
 
 .usage-bar__label {
   color: var(--color-text-4, #6f6a62);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -186,7 +186,7 @@
 
 .usage-total__label {
   color: var(--color-text-3, #6b675f);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
 }
 
@@ -200,7 +200,7 @@
 
 .usage-totals__note {
   color: var(--color-text-4, #6f6a62);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.6;
 }
 

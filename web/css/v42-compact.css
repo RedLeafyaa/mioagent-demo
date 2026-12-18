@@ -44,13 +44,13 @@
 
 .composer__slash-desc {
   color: var(--text-muted, #777);
-  font-size: 0.85em;
+  font-size: 12px;
 }
 
 .composer__slash-empty {
   padding: 9px 10px;
   color: var(--text-muted, #777);
-  font-size: 0.9em;
+  font-size: 12px;
 }
 
 .compact-status {
@@ -62,7 +62,7 @@
   border-radius: 999px;
   background: rgba(88, 120, 220, 0.12);
   color: var(--text-muted, #555);
-  font-size: 0.8em;
+  font-size: 12px;
 }
 
 .compact-status[hidden] { display: none; }

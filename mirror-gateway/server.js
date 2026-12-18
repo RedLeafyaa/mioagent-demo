@@ -68,6 +68,9 @@ import { PlanStore } from './plan/store.js';
 // v4.2-compact: gateway-side conversation checkpoints (DSH headless cannot
 // dispatch its interactive /compact command from stdin).
 import { CompactionStore } from './compaction/store.js';
+// v52: task receipts (run evidence) and answer-feedback stores.
+import { ReceiptStore } from './receipt/store.js';
+import { FeedbackStore } from './feedback/store.js';
 // v3.7 approval scopes (permission center): site/always grants for sandboxes.
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
@@ -278,6 +281,9 @@ const artifactStore = new ArtifactStore();
 const taskControlStore = new TaskControlStore();
 const planStore = new PlanStore();
 const compactionStore = new CompactionStore();
+// v52: task receipts + answer feedback, isolated per tenant+user.
+const receiptStore = new ReceiptStore();
+const feedbackStore = new FeedbackStore();
 
 // v3.7: best-effort task-finished effects. Every store call is wrapped so a
 // notification/metering failure can never change the task outcome.
@@ -1452,8 +1458,29 @@ async function buildPromptPrefix(ctx, task) {
     '\n' +
     imageHint;
   const knowledgeSection = buildKnowledgeSection(ctx, task);
+  // v52: [偏好参考] from down-rated feedback. Non-binding, <=600 chars, placed
+  // before [提示]; clipped to whatever room the fixed tail still leaves so the
+  // PROMPT_PREFIX_MAX_CHARS budget is never exceeded.
+  let preferenceSection = '';
+  try {
+    const prefHeader = '[偏好参考]';
+    const reservedTail = [knowledgeSection, hint].filter(Boolean).join('\n');
+    const prefLimit = Math.min(600, PROMPT_PREFIX_MAX_CHARS - reservedTail.length - 2);
+    if (prefLimit > prefHeader.length + 12) {
+      const rawHints = feedbackStore.preferenceHints(ctx);
+      const hintsText = typeof rawHints === 'string' ? rawHints.trim() : '';
+      if (hintsText) {
+        const room = prefLimit - prefHeader.length - 1;
+        const clipped = hintsText.length > room ? `${hintsText.slice(0, Math.max(0, room - 1))}…` : hintsText;
+        if (clipped) preferenceSection = `${prefHeader}\n${clipped}`;
+      }
+    }
+  } catch (error) {
+    logger.warn('[feedback] prompt prefix failed', { error: errorText(error) });
+  }
   const tailParts = [];
   if (knowledgeSection) tailParts.push(knowledgeSection);
+  if (preferenceSection) tailParts.push(preferenceSection);
   tailParts.push(hint);
   const tail = tailParts.join('\n');
   const body = sections.join('\n');
@@ -1613,6 +1640,50 @@ async function runSchedulerTick() {
   }
 }
 
+// v52: raw-event evidence collectors for task receipts. The normalized WS
+// events drop the callId/input pairing and the navigate URL, so receipts read
+// the raw DSH events directly (best effort; never throws into the task).
+const RECEIPT_STEP_DETAIL_MAX = 400;
+const RECEIPT_PENDING_CALLS_MAX = 100;
+const RECEIPT_MAX_STEPS = 100;
+const RECEIPT_MAX_SOURCES = 30;
+
+function receiptClip(value, max) {
+  if (value === undefined || value === null) return '';
+  let text;
+  if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value); } catch { text = String(value); }
+  }
+  if (typeof text !== 'string') text = String(value);
+  return text.replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function receiptNavigateTitle(raw) {
+  const candidates = [];
+  if (raw && raw.result && typeof raw.result === 'object') {
+    if (typeof raw.result.title === 'string') candidates.push(raw.result.title);
+    if (raw.result.page && typeof raw.result.page.title === 'string') candidates.push(raw.result.page.title);
+  }
+  if (raw && typeof raw.result === 'string') {
+    const text = raw.result;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.title === 'string') candidates.push(parsed.title);
+        if (parsed.page && typeof parsed.page.title === 'string') candidates.push(parsed.page.title);
+      }
+    } catch { /* not JSON */ }
+    const titleMatch = /^\s*Title:\s*(.+)$/im.exec(text);
+    if (titleMatch) candidates.push(titleMatch[1]);
+  }
+  for (const candidate of candidates) {
+    const title = receiptClip(candidate, 200);
+    if (title) return title;
+  }
+  return '';
+}
+
 // Run the agent brain in the background. Never throws to the HTTP handler.
 // `browserSessionId` may be null in auto mode (no browser created up front);
 // in that case all agent events flow through the conversation control channel.
@@ -1654,7 +1725,50 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   let messageIndex = 0;
   let toolCalls = 0;
   let toolErrors = 0;
+  // v52: receipt evidence, collected from raw events at the top of onEvent.
+  const receiptSteps = [];
+  const receiptSources = [];
+  const receiptSourceUrls = new Set();
+  const receiptCalls = new Map();
+  const collectReceiptEvent = (raw) => {
+    if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return;
+    if (raw.type === 'tool_call') {
+      const callId = typeof raw.callId === 'string' ? raw.callId.trim() : '';
+      if (!callId) return;
+      if (receiptCalls.size >= RECEIPT_PENDING_CALLS_MAX) {
+        const oldest = receiptCalls.keys().next().value;
+        if (oldest !== undefined) receiptCalls.delete(oldest);
+      }
+      receiptCalls.set(callId, {
+        tool: receiptClip(raw.tool, 64) || 'tool',
+        input: raw.input,
+      });
+      return;
+    }
+    if (raw.type !== 'tool_result') return;
+    const callId = typeof raw.callId === 'string' ? raw.callId.trim() : '';
+    const pending = callId ? receiptCalls.get(callId) : null;
+    if (callId) receiptCalls.delete(callId);
+    const failed = Boolean(raw.error) || raw.status === 'failed' || raw.status === 'error';
+    const tool = pending?.tool || 'tool';
+    const body = raw.error !== undefined && raw.error !== null ? raw.error : raw.result;
+    const detail = receiptClip(body, RECEIPT_STEP_DETAIL_MAX);
+    if (receiptSteps.length < RECEIPT_MAX_STEPS) {
+      receiptSteps.push({ tool, status: failed ? 'error' : 'ok', ...(detail ? { detail } : {}) });
+    }
+    if (failed || !/navigate/i.test(tool)) return;
+    const input = pending && pending.input && typeof pending.input === 'object' ? pending.input : null;
+    const rawUrl = input ? (input.url ?? input.initialUrl ?? input.target ?? '') : '';
+    const url = receiptClip(rawUrl, 2048);
+    if (!url || receiptSourceUrls.has(url) || receiptSources.length >= RECEIPT_MAX_SOURCES) return;
+    receiptSourceUrls.add(url);
+    const title = receiptNavigateTitle(raw);
+    receiptSources.push({ url, ...(title ? { title } : {}) });
+  };
   const onEvent = (raw) => {
+    try {
+      collectReceiptEvent(raw);
+    } catch { /* receipts are best effort */ }
     let event = null;
     try {
       event = core.normalizeEvent
@@ -1818,6 +1932,23 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
 
   // v3.8 task-control finish and plan draft persistence (best effort).
   trackTaskFinish(ctx, task, result, finalRecord);
+  // v52: durable task receipt (best effort; never affects the task outcome).
+  try {
+    const saved = receiptStore.add(ctx, {
+      taskId: task.taskId,
+      conversationId: ctx.conversationId,
+      prompt: task.prompt,
+      status: result?.ok ? 'done' : 'error',
+      steps: receiptSteps,
+      sources: receiptSources,
+      finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+    });
+    if (saved && saved.ok === false) {
+      logger.warn('[receipt] save rejected', { error: saved.error, message: saved.message });
+    }
+  } catch (error) {
+    logger.warn('[receipt] save failed', { error: errorText(error) });
+  }
   if (task.planMode === 'draft' && typeof result?.finalText === 'string' && result.finalText.trim()) {
     try {
       const created = planStore.create(ctx, { taskId: task.taskId, planText: result.finalText });
@@ -4293,6 +4424,84 @@ function toWsEvent(type, data) {
   return { type: 'status', status: type, detail: data };
 }
 
+// ----- v52 task receipts + answer feedback -----
+
+async function handleReceiptsList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const conversationRaw = url.searchParams.get('conversationId');
+  const conversationId = typeof conversationRaw === 'string' ? conversationRaw.trim() : '';
+  const limitRaw = url.searchParams.get('limit');
+  const hasLimit = limitRaw !== null && limitRaw !== '' && Number.isFinite(Number(limitRaw));
+  const limit = hasLimit ? Math.max(0, Math.min(100, Math.trunc(Number(limitRaw)))) : null;
+  let items = receiptStore.list(ctx);
+  if (conversationId) {
+    items = items.filter((item) => item && item.conversationId === conversationId);
+  }
+  if (limit !== null) items = items.slice(0, limit);
+  sendJson(res, 200, { ok: true, items });
+}
+
+async function handleReceiptGet(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const item = receiptStore.get(ctx, id);
+  if (!item) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '回执不存在' });
+    return;
+  }
+  sendJson(res, 200, { ok: true, item });
+}
+
+async function handleReceiptRemove(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = receiptStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '回执不存在' });
+    return;
+  }
+  sendJson(res, 200, { ok: true, removed: id });
+}
+
+async function handleFeedbackSubmit(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const headerConv = req?.headers?.['x-conversation-id'];
+  const headerConvId = Array.isArray(headerConv) ? headerConv[0] : headerConv;
+  const conversationId = typeof body.conversationId === 'string' && body.conversationId.trim()
+    ? body.conversationId.trim()
+    : (typeof headerConvId === 'string' ? headerConvId.trim() : '');
+  const result = feedbackStore.add(ctx, {
+    messageId: body.messageId,
+    conversationId,
+    taskId: body.taskId,
+    rating: body.rating,
+    excerpt: body.excerpt,
+    comment: body.comment,
+  });
+  if (!result || result.ok === false) {
+    throw new HttpError(400, {
+      ok: false,
+      error: result?.error || 'INVALID_FEEDBACK',
+      message: result?.message || '反馈无效',
+    });
+  }
+  sendJson(res, 200, { ok: true, item: result.feedback });
+}
+
+async function handleFeedbackList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const limitRaw = url.searchParams.get('limit');
+  const limit = limitRaw !== null && limitRaw !== '' ? limitRaw : undefined;
+  const items = limit === undefined ? feedbackStore.list(ctx) : feedbackStore.list(ctx, { limit });
+  const stats = feedbackStore.stats(ctx);
+  sendJson(res, 200, { ok: true, items, stats });
+}
+
+async function handleFeedbackSummary(req, res) {
+  const ctx = userContextFrom(req, {});
+  const hints = feedbackStore.preferenceHints(ctx);
+  sendJson(res, 200, { ok: true, hints });
+}
+
 async function handleApi(req, res, pathname, method) {
   if (pathname === '/api/mirror/health') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
@@ -4325,6 +4534,27 @@ async function handleApi(req, res, pathname, method) {
   if (pathname === '/api/mirror/tasks') {
     if (method === 'POST') return handleTaskCreate(req, res);
     if (method === 'GET') return handleTaskList(req, res, new URL(req.url || '/', 'http://localhost'));
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  // v52: task receipts + answer feedback.
+  if (pathname === '/api/mirror/receipts') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleReceiptsList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  let receiptMatch = /^\/api\/mirror\/receipts\/([^/]+)$/.exec(pathname);
+  if (receiptMatch) {
+    const receiptId = decodeParam(receiptMatch[1]);
+    if (method === 'GET') return handleReceiptGet(req, res, receiptId);
+    if (method === 'DELETE') return handleReceiptRemove(req, res, receiptId);
+    return methodNotAllowed(res, ['GET', 'DELETE']);
+  }
+  if (pathname === '/api/mirror/feedback/summary') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleFeedbackSummary(req, res);
+  }
+  if (pathname === '/api/mirror/feedback') {
+    if (method === 'POST') return handleFeedbackSubmit(req, res);
+    if (method === 'GET') return handleFeedbackList(req, res, new URL(req.url || '/', 'http://localhost'));
     return methodNotAllowed(res, ['GET', 'POST']);
   }
   // v3.8 task control / plan mode

@@ -614,6 +614,45 @@ export function createApiClient({
         body: {},
       });
     },
+
+    // v52 — task receipts (run evidence) + answer feedback (tenant+user scoped).
+    listReceipts({ conversationId, limit } = {}) {
+      const params = new URLSearchParams();
+      if (conversationId !== undefined && conversationId !== null && String(conversationId) !== '') {
+        params.set('conversationId', String(conversationId));
+      }
+      if (limit !== undefined && limit !== null && String(limit) !== '') {
+        params.set('limit', String(limit));
+      }
+      const query = params.toString() ? `?${params.toString()}` : '';
+      return request(`/api/mirror/receipts${query}`);
+    },
+
+    getReceipt(id) {
+      return request(`/api/mirror/receipts/${encodeURIComponent(String(id ?? ''))}`);
+    },
+
+    removeReceipt(id) {
+      return request(`/api/mirror/receipts/${encodeURIComponent(String(id ?? ''))}`, {
+        method: 'DELETE',
+      });
+    },
+
+    submitFeedback(body) {
+      return request('/api/mirror/feedback', { method: 'POST', body });
+    },
+
+    listFeedback({ limit } = {}) {
+      const query =
+        limit !== undefined && limit !== null && String(limit) !== ''
+          ? `?limit=${encodeURIComponent(String(limit))}`
+          : '';
+      return request(`/api/mirror/feedback${query}`);
+    },
+
+    feedbackSummary() {
+      return request('/api/mirror/feedback/summary');
+    },
   };
   bootSandboxUi(apiMethods);
   return apiMethods;
