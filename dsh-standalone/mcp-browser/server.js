@@ -56,6 +56,8 @@ const INSTRUCTIONS = [
   '工具结果可能被截断；如需更多内容可用 selector 或 maxChars 调整。',
   '需要从页面进入详情页时先用 browser_get_links 或 browser_search 返回的真实链接导航，不要凭记忆猜 URL 反复 navigate；若某个 URL 解析失败或 404，立即换来源并改用真实链接，不要继续猜——同一站点连续失败 2 次就换站点或用其他来源回答，避免在任务时限内空转。',
   '时间有限：优先用最少的工具调用拿到关键信息；如果连续 2 次点击选择器返回 "selector not found"，不要再猜选择器，立即改用 browser_get_links 取真实链接或 browser_extract_page 读取整页正文。',
+  'SPA 页面策略：如果 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（如英皇戏院 emperorcinemas.com、银河澳门 galaxymacau.com / cinematicketing.galaxymacau.com 等 icirena 框架），这是服务端只返回壳、内容由 JS 渲染的正常现象。绝对不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前正文找导航文字，用 browser_click 点击导航元素（可按文本线索构造 CSS 选择器），必要时用 browser_screenshot 确认页面已渲染（该工具仅返回截图元数据，图片内容不返回给模型）；或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；也可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie。',
+  '硬规则：同一 URL 或同一策略连续失败 2 次（导航失败、404、点击无效、selector not found 等）就立即换策略/换来源；任何单一策略最多尝试 3 次，第 3 次失败必须换策略（换搜索引擎、换站点或换点击/截图方式），不要反复重试同一 URL，避免在任务时限内空转。',
 ].join('\n');
 
 // ---------------------------------------------------------------------------
@@ -100,7 +102,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_navigate',
     description:
-      '让浏览器导航到指定公网 URL。仅允许 http(s)；内网地址、回环地址、云元数据地址与解析到私网的域名均被拦截。',
+      '让浏览器导航到指定公网 URL。仅允许 http(s)；内网地址、回环地址、云元数据地址与解析到私网的域名均被拦截。若目标是 SPA（如 icirena 框架的影院票务站），不要用 bash/curl 分析 JS 或猜路由：先访问官网首页，再用 browser_extract_page / browser_click / browser_search 找到真实场次页（browser_screenshot 仅用于确认渲染）；同一 URL 或策略连续失败 2 次立即换策略。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -114,7 +116,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_search',
     description:
-      '用 Google 或 Bing 搜索关键词：真实导航到搜索结果页，等待约 2 秒后提取页面正文文本并返回。只返回真实抓取到的文本；若页面没有可提取内容则明确说明 no results，绝不伪造搜索结果。',
+      '用 Google 或 Bing 搜索关键词：真实导航到搜索结果页，等待约 2 秒后提取页面正文文本并返回。只返回真实抓取到的文本；若页面没有可提取内容则明确说明 no results，绝不伪造搜索结果。在 SPA 站点上尤其有效：搜索「站点名 + 场次/购票/showtimes/tickets」可直接拿到真实 URL，无需猜路由或分析 JS；拿到结果后优先用 browser_navigate 打开其中的真实链接。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -133,7 +135,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_extract_page',
     description:
-      '从当前页面提取可见文本：不传 selector 时取 document.body.innerText；传 selector 时取该元素的 innerText/textContent。通过网关的 CDP evaluate 接口真实执行，表达式由服务端用 JSON.stringify 安全构造，不接受模型注入的 JS 源码。',
+      '从当前页面提取可见文本：不传 selector 时取 document.body.innerText；传 selector 时取该元素的 innerText/textContent。通过网关的 CDP evaluate 接口真实执行，表达式由服务端用 JSON.stringify 安全构造，不接受模型注入的 JS 源码。SPA 页面内容由 JS 渲染后可用本工具读取当前正文；当 browser_get_links 返回空时，先用本工具读页面文本，不要用 bash/curl 分析 JS。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -154,7 +156,7 @@ const TOOLS = Object.freeze([
   },
   {
     name: 'browser_get_links',
-    description: '列出当前页面上的链接（锚文本 + 绝对 URL，可选 CSS 过滤）。当 extract_page 只给文本、不知道 href 时，用本工具取得真实链接再 navigate，不要凭记忆猜 URL。',
+    description: '列出当前页面上的链接（锚文本 + 绝对 URL，可选 CSS 过滤）。当 extract_page 只给文本、不知道 href 时，用本工具取得真实链接再 navigate，不要凭记忆猜 URL。注意：SPA 页面（如 icirena 框架站点）服务端只返回壳，返回空是正常结果；此时不要用 bash/curl 下载或分析 JS、猜路由，改用 browser_extract_page 读正文、browser_click 点击导航（browser_screenshot 仅用于确认页面已渲染，不返回图片给模型），或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -167,7 +169,7 @@ const TOOLS = Object.freeze([
   },
   {
     name: 'browser_click',
-    description: '点击页面上匹配 CSS 选择器的第一个元素（通过 CDP 真实鼠标事件）。',
+    description: '点击页面上匹配 CSS 选择器的第一个元素（通过 CDP 真实鼠标事件）。SPA 站点可先用 browser_extract_page 读正文定位导航元素，再用本工具点击；同一站点连续 2 次点击无效（含 selector not found）就换策略，不要反复猜选择器。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -222,7 +224,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_screenshot',
     description:
-      '对当前页面截图。返回截图格式与大小元数据；base64 数据不会返回给模型以免撑爆上下文。实时画面请通过 session 的 wsPath 的 screencast 查看。',
+      '对当前页面截图。返回截图格式与大小元数据；base64 数据不会返回给模型以免撑爆上下文（因此模型看不到截图内容，不能靠截图读按钮文字）。实时画面请通过 session 的 wsPath 的 screencast 查看。SPA 页面上定位按钮/链接请用 browser_extract_page 读文本、browser_get_links 取链接，再用 browser_click 点击；截图仅用于确认页面已渲染/截图成功。',
     inputSchema: {
       type: 'object',
       properties: { sessionId: SESSION_ID_PROP },
@@ -488,7 +490,18 @@ async function callTool(params) {
           return errorResult(safeMessage(error));
         }
         if (!links.length) {
-          return textResult('当前页面没有匹配的可访问链接。');
+          const selectorHint = selector === 'a[href]' ? '' : `（选择器：${selector}）`;
+          return textResult(
+            `当前页面没有匹配的可访问链接${selectorHint}。\n` +
+            '这通常是 SPA（服务端只返回 HTML 壳、内容由 JS 渲染）或元素尚未渲染完成，属于正常结果。\n' +
+            '不要用 bash/curl 下载或分析 main.js，也不要猜 JS 路由；请改用浏览器内方式：\n' +
+            '1) browser_extract_page 读取当前页面文本；\n' +
+            '2) browser_click 点击页面上的导航元素（可用页面文本线索构造 CSS 选择器）；\n' +
+            '3) browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL，再 browser_navigate；\n' +
+            '4) 直接尝试常见路径：/showtimes、/cinema、/tickets、/movie；\n' +
+            '5) 必要时 browser_screenshot 确认页面已渲染（它仅返回截图元数据，图片不返回给模型）。\n' +
+            '同一 URL/策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略。',
+          );
         }
         const lines = links.map((l, i) => `${i + 1}. ${l.text || '(无文本)'} -> ${l.url}`);
         return textResult(`当前页面的链接（共 ${links.length} 条）：

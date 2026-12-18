@@ -1381,10 +1381,15 @@ async function buildPromptPrefix(ctx, task) {
     }
     if (lines.length > 1) sections.push(lines.join('\n'));
   }
+  const browserHint =
+    '[浏览器策略]\n' +
+    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（仅返回元数据）。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
   const imageHint =
     '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
   const hint =
     '[提示]\n你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。\n' +
+    browserHint +
+    '\n' +
     imageHint;
   const body = sections.join('\n');
   const room = Math.max(0, PROMPT_PREFIX_MAX_CHARS - hint.length - 1);
