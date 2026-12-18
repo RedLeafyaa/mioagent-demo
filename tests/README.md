@@ -21,7 +21,7 @@ node tests/run-all.mjs
 `node tests/run-all.mjs`（2026-12-18，Node v24.23.0）：
 
 ```
-16/16 test files passed, 0 failed, 22634ms total
+17/17 test files passed, 0 failed, 23027ms total
 ```
 
 | 测试文件 | 覆盖内容 | 断言 | 结果 |
@@ -42,19 +42,21 @@ node tests/run-all.mjs
 | `v53-grader-test.mjs` | grader store 增删查/upsert/租户隔离/200 条上限/持久化与损坏容忍 + run-grader 评分提示词、JSON 解析、失败降级、同步/异步假模型（不调用真实 LLM） | 23/23 | PASS (exit 0) |
 | `v53-notes-test.mjs` | site gotchas store：增删查/校验/去重、单 host 20 与单用户 200 上限、租户隔离、搜索与 hintsFor 截断、recordFromTask 记录策略、损坏恢复（临时数据目录） | 21/21 | PASS (exit 0) |
 | `v53-usage-test.mjs` | usage store token/cache 计数：日桶与总计累加、字段别名与 total 回退、非法值归零、零增量不写盘、旧 usage.json 无损升级、owner 隔离（临时数据目录） | 29/29 | PASS (exit 0) |
+| `v57-failreceipt-test.mjs` | 失败回执：ReceiptStore 诊断推导（timeout / no_sources / tool_errors / stale_ref / blocked / explicit）、旧回执向后兼容、失败回执卡片渲染（部分结果 + hints + 重试文案、HTML 注入防护）与成功卡片不受影响 | 14/14 | PASS (exit 0) |
 
-合计 473 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
+合计 487 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
 
 ## 从 `.lead-chrome-test/` 已合并的测试
 
-`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`、`v51-doctor-test`、`v51-feedback-test`、`v51-receipt-test`、`v53-usage-test`、`v53-grader-test`、`v53-notes-test`。
+`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`、`v51-doctor-test`、`v51-feedback-test`、`v51-receipt-test`、`v53-usage-test`、`v53-grader-test`、`v53-notes-test`、`v57-failreceipt-test`。
 
 适配改动仅限：
 - 注释中的 Run 路径 `.lead-chrome-test/` → `tests/`；
 - `v48-knowledge-test.mjs` 的硬编码 `REPO = '/home/aoi/bishe/dockerdemo'` 改为基于 `import.meta.url` 的 `path.resolve(__dirname, '..')`；
 - `v42-mcp-links-test.mjs` 的硬编码 `SERVER` 路径改为基于 `__dirname` 拼 `dsh-standalone/mcp-browser/server.js`；
 - `v48-locate-test.mjs` / `v50-ref-test.mjs` 的 Chromium 候选路径保留原有回退（可用 `CHROME_PATH` 覆盖）；
-- `v51-*-test.mjs` 仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，其余源码原样保留（均用 `import.meta.url` 解析仓库路径，临时数据写入 `os.tmpdir()`）。
+- `v51-*-test.mjs` 仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，其余源码原样保留（均用 `import.meta.url` 解析仓库路径，临时数据写入 `os.tmpdir()`）；
+- `v57-failreceipt-test.mjs` 仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，逻辑未改（`import.meta.url` 推 `ROOT = path.resolve(__dirname, '..')`，临时数据写入 `os.tmpdir()`，完全离线）。
 
 ## 未合并（跳过）的测试及原因
 
@@ -76,3 +78,5 @@ v54 合并说明：`v53-usage-test.mjs`、`v53-grader-test.mjs`、`v53-notes-tes
 `.lead-chrome-test/` 中仍保留但本次未合并的 v53 脚本：
 - `v53-trust-test.mjs`：未在本次合并清单内（本任务仅要求合并 usage/grader/notes 三个），待后续任务确认后合并。
 - `v53-ui-audit.mjs` 及其截图/JSON/日志证据：依赖运行中的网关与真实浏览器页面审计，不满足离线条件。
+
+v59 合并说明：`v57-failreceipt-test.mjs` 已从 `.lead-chrome-test/` 合并进 `tests/`，仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，源码逐字节一致（用 `import.meta.url` 解析 `ROOT = path.resolve(__dirname, '..')`，临时数据写入 `os.tmpdir()`，完全离线）。`.lead-chrome-test/v58-delivery-test.mjs` 不存在，本次无可合并内容，未跳过任何新增脚本。
