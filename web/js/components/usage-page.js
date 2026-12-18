@@ -19,6 +19,8 @@ const COUNTER_LABELS = {
   toolCalls: '工具调用',
   errors: '错误',
 };
+/** v53 token counters (flat in day/totals, or nested under day.tokens). */
+const TOKEN_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'uncachedInputTokens', 'totalTokens'];
 
 function notify(ctx, message, kind) {
   try {
@@ -58,6 +60,44 @@ function formatCount(value) {
   return toCount(value).toLocaleString('zh-CN');
 }
 
+/** Read one token counter from either `source.tokens[key]` or `source[key]`. */
+function readToken(source, key) {
+  if (!source || typeof source !== 'object') return 0;
+  const nested = source.tokens && typeof source.tokens === 'object' && !Array.isArray(source.tokens)
+    ? source.tokens
+    : null;
+  if (nested && nested[key] !== undefined && nested[key] !== null) return toCount(nested[key]);
+  return toCount(source[key]);
+}
+
+/** Reported full-call total, or input + output + cache-read when absent. */
+function tokenTotal(source) {
+  const reported = readToken(source, 'totalTokens');
+  if (reported > 0) return reported;
+  return readToken(source, 'inputTokens')
+    + readToken(source, 'outputTokens')
+    + readToken(source, 'cacheReadTokens');
+}
+
+/** DSH reports uncached input as `inputTokens`; prefer the alias when present. */
+function tokenUncachedInput(source) {
+  const uncached = readToken(source, 'uncachedInputTokens');
+  return uncached > 0 ? uncached : readToken(source, 'inputTokens');
+}
+
+function hasTokenData(source) {
+  return TOKEN_KEYS.some((key) => readToken(source, key) > 0);
+}
+
+/** Cache hit rate (%) over prompt input: cacheRead / (cacheRead + uncached input). */
+function cacheHitRate(source) {
+  const cacheRead = readToken(source, 'cacheReadTokens');
+  const uncached = tokenUncachedInput(source);
+  const denominator = cacheRead + uncached;
+  if (denominator <= 0) return null;
+  return (cacheRead / denominator) * 100;
+}
+
 function normalizeQuota(raw) {
   const q = raw && typeof raw === 'object' ? raw : {};
   const unlimited = q.unlimited === true;
@@ -88,12 +128,14 @@ function normalizePayload(payload) {
     const d = item && typeof item === 'object' ? item : {};
     const day = { date: typeof d.date === 'string' ? d.date.slice(0, 10) : '' };
     for (const key of COUNTER_KEYS) day[key] = toCount(d[key]);
+    for (const key of TOKEN_KEYS) day[key] = readToken(d, key);
     days.push(day);
   }
 
   const totalsRaw = source.totals && typeof source.totals === 'object' ? source.totals : {};
   const totals = {};
   for (const key of COUNTER_KEYS) totals[key] = toCount(totalsRaw[key]);
+  for (const key of TOKEN_KEYS) totals[key] = readToken(totalsRaw, key);
 
   const today = typeof source.today === 'string' && source.today
     ? source.today.slice(0, 10)
@@ -160,6 +202,51 @@ export function createUsagePage(ctx) {
     chartSummary,
   );
 
+  // --- Token usage + cache hit rate (v53, hidden until data arrives) ------
+  const tokenTodayValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenTodayUnit = el('span', { class: 'usage-token__unit', text: 'tokens' });
+  const tokenInputValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenCacheReadValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenOutputValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenTotalValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenRateValue = el('span', { class: 'usage-token__value', text: '—' });
+  const tokenRateUnit = el('span', { class: 'usage-token__unit', text: '' });
+
+  function tokenCard(label, valueNode, unitNode) {
+    return el(
+      'div',
+      { class: 'usage-token' },
+      el('span', { class: 'usage-token__label', text: label }),
+      el('span', { class: 'usage-token__line' }, valueNode, ...(unitNode ? [unitNode] : [])),
+    );
+  }
+
+  const tokenPanel = el(
+    'section',
+    { class: 'v35-panel usage-tokens' },
+    el('div', { class: 'usage-panel__head' },
+      el('div', { class: 'v35-panel__title', text: 'Token 用量' }),
+      el('span', { class: 'usage-tokens__tag', text: '缓存命中' }),
+    ),
+    el('div', { class: 'usage-tokens__today' },
+      el('span', { class: 'usage-tokens__today-label', text: '今日 token' }),
+      el('span', { class: 'usage-tokens__today-line' }, tokenTodayValue, tokenTodayUnit),
+    ),
+    el('div', { class: 'usage-tokens__grid' },
+      tokenCard('输入（未缓存）', tokenInputValue),
+      tokenCard('缓存读取', tokenCacheReadValue),
+      tokenCard('输出', tokenOutputValue),
+      tokenCard('累计 token', tokenTotalValue),
+      tokenCard('缓存命中率', tokenRateValue, tokenRateUnit),
+    ),
+    el('div', {
+      class: 'usage-tokens__note',
+      text: '累计口径。缓存命中率 = 缓存读取 /（缓存读取 + 未缓存输入）；仅统计模型上报的 token。',
+    }),
+  );
+  // No token data yet: the whole block stays out of the layout.
+  tokenPanel.hidden = true;
+
   // --- All-time totals ----------------------------------------------------
   const totalValueNodes = new Map();
   const totalsGrid = el('div', { class: 'usage-totals' });
@@ -189,7 +276,7 @@ export function createUsagePage(ctx) {
     reset: el('li', { text: '配额按 Asia/Shanghai 每日 0 点重置。' }),
     limit: el('li', { text: '免费版每日 50 个任务；可用环境变量 MIRROR_DAILY_TASK_QUOTA 调整。' }),
     exceeded: el('li', { text: '超出配额后，新建任务会收到 429 QUOTA_EXCEEDED 并提示明日再试。' }),
-    privacy: el('li', { text: '这里只保存计数（任务 / 提示词 / 字符 / 工具调用 / 错误），不保存任何正文。' }),
+    privacy: el('li', { text: '这里只保存计数（任务 / 提示词 / 字符 / 工具调用 / 错误 / token），不保存任何正文。' }),
   };
   const notesPanel = el(
     'section',
@@ -211,7 +298,7 @@ export function createUsagePage(ctx) {
           el('h2', { class: 'v35-page__title', text: '用量' }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '查看每日任务消耗与配额。',
+            text: '查看每日任务消耗、配额与 Token 用量。',
           }),
         ),
       ),
@@ -220,6 +307,7 @@ export function createUsagePage(ctx) {
       statusNode,
       todayPanel,
       chartPanel,
+      tokenPanel,
       totalsPanel,
       notesPanel,
     ),
@@ -303,6 +391,30 @@ export function createUsagePage(ctx) {
     chartSummary.textContent = `近 ${days.length} 天合计：${formatCount(sumTasks)} 个任务 · ${formatCount(sumTools)} 次工具调用`;
   }
 
+  function renderTokens(data) {
+    const totals = data.totals;
+    const todayDay = data.days.find((day) => day.date === data.today)
+      || (data.days.length ? data.days[data.days.length - 1] : null);
+    const hasData = hasTokenData(totals) || data.days.some((day) => hasTokenData(day));
+    tokenPanel.hidden = !hasData;
+    if (!hasData) return;
+
+    tokenTodayValue.textContent = formatCount(todayDay ? tokenTotal(todayDay) : 0);
+    tokenInputValue.textContent = formatCount(tokenUncachedInput(totals));
+    tokenCacheReadValue.textContent = formatCount(readToken(totals, 'cacheReadTokens'));
+    tokenOutputValue.textContent = formatCount(readToken(totals, 'outputTokens'));
+    tokenTotalValue.textContent = formatCount(tokenTotal(totals));
+
+    const rate = cacheHitRate(totals);
+    if (rate === null) {
+      tokenRateValue.textContent = '—';
+      tokenRateUnit.textContent = '暂无输入';
+    } else {
+      tokenRateValue.textContent = `${rate.toFixed(1)}%`;
+      tokenRateUnit.textContent = '';
+    }
+  }
+
   function renderTotals(totals) {
     for (const key of COUNTER_KEYS) {
       const node = totalValueNodes.get(key);
@@ -313,6 +425,7 @@ export function createUsagePage(ctx) {
   function render(data) {
     renderToday(data);
     renderChart(data);
+    renderTokens(data);
     renderTotals(data.totals);
     noteItems.limit.textContent = data.quota.unlimited
       ? '当前配额无限制（MIRROR_DAILY_TASK_QUOTA=0）。'

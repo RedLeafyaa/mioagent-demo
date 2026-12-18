@@ -6,14 +6,23 @@
  *
  * Record shape (per owner key `${tenant}\0${user}`):
  *   {
- *     days:   { 'YYYY-MM-DD': { tasks, prompts, promptChars, toolCalls, errors } },
- *     totals: { tasks, prompts, promptChars, toolCalls, errors }
+ *     days:   { 'YYYY-MM-DD': { tasks, prompts, promptChars, toolCalls, errors,
+ *                              inputTokens, outputTokens, cacheReadTokens,
+ *                              uncachedInputTokens, totalTokens } },
+ *     totals: { ...same counters... }
  *   }
+ *
+ * Token counters follow DSH's TokenUsage semantics: counts are disjoint, so
+ * `inputTokens` is uncached input only and cached input is `cacheReadTokens`.
+ * `uncachedInputTokens` is kept as an explicit alias for `inputTokens` (DSH's
+ * session snapshot calls the same number that), so either spelling can be
+ * recorded. `totalTokens` is the reported full-call total, or the sum of
+ * input + output + cache-read when a caller does not report one.
  *
  * Only counters are stored — never prompt text or model output — so the file
  * cannot leak conversation content. Dates use Asia/Shanghai (fixed +08:00, no
  * DST), so "today" flips at 00:00 Shanghai time regardless of host timezone.
- * Writes are atomic (temp file + rename). Zero third-party dependencies.
+ * Writes are atomic (temp file + rename). Third-party dependencies: none.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,11 +43,32 @@ const DEFAULT_DAILY_TASKS = 50;
 const MAX_DAILY_TASKS = 100000;
 const MAX_COUNTER = 1_000_000_000_000;
 
-/** The five counters every day bucket / total carries. */
+/** The five activity counters every day bucket / total carries. */
 const COUNTER_KEYS = Object.freeze(['tasks', 'prompts', 'promptChars', 'toolCalls', 'errors']);
+/** Token counters added in v53 (ROADMAP #9). */
+const TOKEN_KEYS = Object.freeze([
+  'inputTokens',
+  'outputTokens',
+  'cacheReadTokens',
+  'uncachedInputTokens',
+  'totalTokens',
+]);
+/** Every counter a day bucket / total carries (legacy activity + tokens). */
+const ALL_KEYS = Object.freeze([...COUNTER_KEYS, ...TOKEN_KEYS]);
 
 function emptyCounters() {
-  return { tasks: 0, prompts: 0, promptChars: 0, toolCalls: 0, errors: 0 };
+  return {
+    tasks: 0,
+    prompts: 0,
+    promptChars: 0,
+    toolCalls: 0,
+    errors: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    uncachedInputTokens: 0,
+    totalTokens: 0,
+  };
 }
 
 /** Non-negative integer counter; anything else collapses to 0. */
@@ -49,9 +79,32 @@ function toCount(value) {
 }
 
 function normalizeCounters(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const tokens = source.tokens && typeof source.tokens === 'object' && !Array.isArray(source.tokens)
+    ? source.tokens
+    : {};
   const out = emptyCounters();
   for (const key of COUNTER_KEYS) out[key] = toCount(source[key]);
+  // Accept tokens nested under `tokens` (record() contract) or flat (the
+  // shape written to usage.json and returned by get()).
+  const hasTokenSource = (key) => tokens[key] !== undefined && tokens[key] !== null;
+  const hasFlatSource = (key) => source[key] !== undefined && source[key] !== null;
+  for (const key of TOKEN_KEYS) {
+    out[key] = toCount(hasTokenSource(key) ? tokens[key] : (hasFlatSource(key) ? source[key] : 0));
+  }
+  // Keep the inputTokens / uncachedInputTokens aliases in sync when a caller
+  // supplies just one spelling.
+  if (!hasTokenSource('uncachedInputTokens') && !hasFlatSource('uncachedInputTokens')) {
+    out.uncachedInputTokens = out.inputTokens;
+  } else if (!hasTokenSource('inputTokens') && !hasFlatSource('inputTokens')) {
+    out.inputTokens = out.uncachedInputTokens;
+  }
+  // Derive a total only when the caller did not report one; stored buckets
+  // always carry `totalTokens`, so reading them back never rewrites history.
+  if (!hasTokenSource('totalTokens') && !hasFlatSource('totalTokens')) {
+    const sum = out.inputTokens + out.outputTokens + out.cacheReadTokens;
+    out.totalTokens = Math.min(sum, MAX_COUNTER);
+  }
   return out;
 }
 
@@ -154,8 +207,15 @@ export class UsageStore {
    * Add usage to today's bucket (Asia/Shanghai) and to the all-time totals.
    * A call whose counters are all zero is a no-op (nothing is written).
    *
+   * Token deltas go under `tokens`:
+   *   record(ctx, { toolCalls: 2, tokens: { inputTokens, outputTokens,
+   *     cacheReadTokens, uncachedInputTokens, totalTokens } })
+   * Flat token keys on `delta` are accepted too; all counters are additive.
+   *
    * @param {{tenantId?:string,userId?:string}} ctx
-   * @param {{tasks?:number,prompts?:number,promptChars?:number,toolCalls?:number,errors?:number}} [delta]
+   * @param {{tasks?:number,prompts?:number,promptChars?:number,toolCalls?:number,errors?:number,
+   *   tokens?:{inputTokens?:number,outputTokens?:number,cacheReadTokens?:number,
+   *   uncachedInputTokens?:number,totalTokens?:number}}} [delta]
    * @returns {{ok:true,date:string,day:object,totals:object}}
    */
   record(ctx, delta = {}) {
@@ -164,14 +224,14 @@ export class UsageStore {
     const key = ownerKey(ctx);
     const store = readStore();
     const rec = ensureUser(store, key);
-    const changed = COUNTER_KEYS.some((name) => add[name] > 0);
+    const changed = ALL_KEYS.some((name) => add[name] > 0);
     if (!changed) {
       return { ok: true, date, day: readDay(rec, date), totals: { ...rec.totals } };
     }
     const day = ensureDay(rec, date);
-    for (const name of COUNTER_KEYS) {
-      day[name] += add[name];
-      rec.totals[name] += add[name];
+    for (const name of ALL_KEYS) {
+      day[name] = Math.min(day[name] + add[name], MAX_COUNTER);
+      rec.totals[name] = Math.min(rec.totals[name] + add[name], MAX_COUNTER);
     }
     pruneDays(rec);
     writeStore(store);
