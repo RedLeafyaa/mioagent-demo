@@ -1,6 +1,108 @@
 # dockerdemo 冻结契约（CONTRACTS.md）
 
-> 版本：v3.8（2026-12-18；**视觉图片 / 目标构想 / 用量身份 / 导出导入 / 收件箱 / 交付物 / 审批作用域 / 计划卡 / 任务控制 / 登录态配置**；与 v3.2/v3.0 冲突处以 v3.6–v3.8 节为准；v3.8 集成接线中/待验收。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` + 实际代码）
+> 版本：v4.6（2026-12-18；**v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传**；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` + 实际代码）
+
+## v4.2–v4.6 契约（新增；与旧节冲突处以本节为准）
+
+零 npm 依赖 / 零构建不变；存储仍在 gateway `.data/*.json`，按 tenant+user（compaction 另加 conversation）隔离、原子写。新增/变更：`mirror-gateway/compaction/store.js`、`web/js/utils/markdown.js`、`web/js/components/browser-viewport.js`、`web/js/app.js`、`web/js/net/api-client.js`、`mirror-gateway/server.js`、`mirror-gateway/agent-core/agent-runner.js`、`dsh-standalone/mcp-browser/server.js`；样式 `web/css/v42-compact.css`、`v42-images.css`、`v42-soft.css`、`v42-tabs.css`、`v43-browsercard.css`、`v44-fixes.css`、`v45-perms.css`。**删除**：`mirror-gateway/profiles/store.js` 与 `/api/mirror/profiles*` 路由、`web/js/components/profiles-page.js`、`web/css/v38-profiles.css`、`web/js/net/mock-backend.js`，以及 `api-client.js` 中未接线的 `requestSandbox` / `cancelPendingSandboxRequests` / `logoutAccount` / `getAuthMe`。
+
+### v4.2 图片 markdown 渲染
+
+- 语法：agent 回复中的 `![alt](url)` 渲染为真实 `<img>`（`markdown.js` 的 inline 解析在普通链接分支之前处理）；单独成行的裸图片 URL（以 `png/jpg/jpeg/webp/gif/avif` 结尾、可带查询参数）渲染为 `figure.md__image-card` 预览卡（含文件名 caption）；代码块/行内 code 中的 URL 不解析。全程无 `innerHTML`，走 `el()` DOM 工厂。
+- URL 校验 `isRenderableImageUrl`：长度 ≤4096；允许 http/https、同源相对图片路径（`./assets/...`）、`data:image/<png|jpeg|webp|gif|avif>;base64,...`、`blob:`；拒绝 `javascript:` 等其它 scheme。`isImageFileUrl` 额外要求栅格图片扩展名。
+- 加载失败/被拦截：`error` 事件把 `<img>` 换成可点击降级链接（`.v42-image__fallback`）；点击图片打开 lightbox（×/背景/`Esc` 关闭）。
+- CSP：`web/index.html` `img-src 'self' data: blob: https: http:`（v4.2 由 `'self' data: blob:` 扩宽）；样式 `web/css/v42-images.css`。
+- prompt：`buildPromptPrefix` 的 `[图片]` 段要求找图/海报/照片时用 `![描述](直链)` 输出（直链以图片扩展名结尾、可带查询参数；下载到静态目录用 `./assets/...`），可单张/多张/单独成行。
+- 来源去重：`chat-stream.js extractSources()` 跳过图片直链（`isImageFileUrl`），避免同时出现预览与「來源」chip。
+- 已验证（V46）：`renderMarkdown('![测试](https://v46.invalid/test.jpg)')` 生成 `<img class="md__img" src=... loading="lazy" decoding="async">`；`isRenderableImageUrl` 对 `https://…jpg` 为 true、`javascript:` 为 false；CSP meta 含 `https: http:`。**真实公网图片实际拉取/显示待验证**（V46 用不可解析域名、未下载图片）。
+
+### v4.2 上下文压缩（gateway 侧检查点）
+
+DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/compact`；因此由 gateway 做一次性模型摘要，并把检查点注入后续任务 prompt。存储 `mirror-gateway/.data/compaction.json`（`compaction/store.js`），按 `tenantId\0userId\0conversationId` 隔离；每会话最多 100 条（新在前），摘要 ≤8000 字，`prefix()` 段 ≤12000 字。
+
+| 方法 | 路径 | body | 响应 |
+|---|---|---|---|
+| POST | `/api/mirror/compaction` | `{messages?:[{role,text}]}`，role ∈ user/assistant/agent/system；缺省时用该会话任务历史（prompt + finalText）。服务端最多取 300 条、单条 12000 字、历史 ≤120000 字 | 200 `{ok:true,compacted:true,id,method:'manual',sourceChars,sourceMessages,summaryLength}`；无可压缩内容 200 `{ok:true,compacted:false,message}`；任务运行中 409 `{ok:false,error:'COMPACTION_BUSY',message}`；agent-core 不可用 503 `AGENT_CORE_UNAVAILABLE`；模型失败 502 `COMPACTION_FAILED` |
+
+- 压缩是一次真实的 `core.runAgentTask`：`permissionMode:'read-only'`、`approvalPolicy:'never'`、180s 超时、空 `extraPatchPath`、`env.MUSE_COMPACT_RUN='1'`，在丢弃式 `conversationId:compact-<hex>` 命名空间执行（不建任务记录、不占原会话 DSH session）；结果去代码围栏后 ≤8000 字入库。
+- 注入：`buildPromptPrefix` 第一段取 `compactionStore.prefix(ctx)` → `[上下文压缩记录]` + `<compacted-summary>…</compacted-summary>`，之后每个任务都会带上。
+- 自动触发：`handleTaskCreate` 在创建任务前检查 `shouldAutoCompact(ctx)`——该会话任务数（排除 `/compact` 任务）≥50 **或** 各任务 prompt+finalText 字符合计 ≥100000；若最新检查点为 auto 且自其之后不足 50 个任务且新增字符 <100000 则不重复触发。命中时 `void performCompaction(ctx,{method:'auto'})`（不 await、不影响用户任务），并广播 `{type:'compaction.started',method:'auto',ts}`。
+- WS：`compaction.started` 不在 `DIRECT_WS_TYPES` 内，会包成 `status` 事件；前端目前没有对应 case（提示性事件，实际静默）。自动压缩与当前任务的先后时序、真实模型摘要质量**待验证**（V46 因模型网络故障未跑）。
+- 前端：composer 输入 `/` 弹出 `composer__slash` 命令菜单（含 `/compact`，样式 `v42-compact.css`）；`app.js sendPrompt` 在创建任务前拦截 `/compact`，调 `POST /api/mirror/compaction {messages: 最近≤100 条}`；成功/失败写一条系统消息并 toast；任务运行中或 gateway 离线时不发请求。
+
+### v4.2 浏览器多标签（CDP target）
+
+| 方法 | 路径 | 鉴权 | body | 响应 |
+|---|---|---|---|---|
+| GET | `/api/mirror/sessions/:id/tabs` | 会话 Bearer token | — | `{ok:true,activeId,tabs:[{id,title,url,type,active}]}` |
+| POST | `/api/mirror/sessions/:id/tabs` | 同上 | `{url?}`（缺省 `about:blank`，校验 http/https） | `{ok:true,activeId,tabs}` |
+| POST | `/api/mirror/sessions/:id/tabs/activate` | 同上 | `{targetId}` | `{ok:true,activeId,tabs}` |
+| DELETE | `/api/mirror/sessions/:id/tabs/:targetId` | 同上 | — | `{ok:true,activeId,tabs}` |
+
+- 标签页即真实 CDP page target；`active` 由 host/port 维度的 preferred target 记录，新 screencast/WS 重连绑定同一标签；页面自行关闭时回退到第一个 target。
+- 错误：400 `INVALID_TARGET` / `INVALID_URL` / `LAST_TAB`（`DELETE` 只剩一个标签时拒绝）；404 `TARGET_NOT_FOUND` / `SESSION_NOT_FOUND`；401 token 无效；502 `CDP_UNAVAILABLE`。
+- 前端 `browser-viewport.js`：展开的全屏浏览器视图顶部有 tab strip（显示标题，切换/新建/关闭），约每 2.5s 刷新 target 列表；内联紧凑卡片不显示 tab strip。样式 `v42-tabs.css`。
+
+### v4.3 浏览器辅助卡片
+
+- 聊天流里的浏览器是**辅助卡片**：状态 + 缩略图 + 「打开浏览器」；完整实时画面在用户打开全屏预览后才显示（`browser-viewport.js` 头注 + `v43-browsercard.css`）。两块 canvas 都接收 screencast 帧，缩略图保持更新；`Esc` 收起全屏回到卡片。该样式加载在 `v42-tabs.css` 之后。
+
+### v4.4 任务暂停/继续（真实 SIGSTOP）
+
+| 方法 | 路径 | body | 响应 |
+|---|---|---|---|
+| POST | `/api/mirror/task-control/:taskId/pause` | `{}` | 200 `{ok:true,item}`；`item.status='paused'`、写 `pausedAt`；不存在 404 `NOT_FOUND` |
+| POST | `/api/mirror/task-control/:taskId/resume` | `{}` | 200 `{ok:true,item}`；`item.status='running'`、`pausedAt:null` |
+| POST | `/api/mirror/task-control/:taskId/cancel` | `{}` | 200 `{ok:true,item}`；`item.status='cancelled'` |
+
+- 实现：`startAgentTask` 为每个任务创建 `task.control`（`taskControlHandles`）；`agent-runner.js` 在 DSH 子进程 spawn 后把 `pause/resume/terminate` 挂到该句柄。`pause` = `process.kill(pid,'SIGSTOP')` 并暂停硬超时计时（记录剩余时间）；`resume` = `SIGCONT` 并以剩余时间重新计时；`cancel` = 先 `SIGCONT` 再杀子进程并 abort。子进程尚未 spawn 时发起的 pause 会在 spawn 后立即挂起。暂停只停 DSH 子进程，任务记录（`/api/mirror/tasks`）仍为 `running`；受控状态看 `task-control`。
+- 前端：run-group 头部按钮 `run-group__pause`（`data-focus-key:"run-pause:<taskId>"`）调用 `ctx.actions.pauseTask/resumeTask`（`app.js` → `api.pauseTask/resumeTask`）；按钮乐观切换，失败/未接线时回滚图标。样式 `v39-pause.css`。
+- 已验证（V46）：live API + 前端按钮 + 真实 DSH 子进程 `Rl→Tl`（暂停期间）/ `Sl`（恢复）；隔离 fake-DSH E2E 26/26 覆盖 pause→resume→done、cancel 杀已停子进程且无孤儿；**live 模型恢复后产出 `finalText` 因模型网络故障待验证**。
+
+### v4.4 Plan draft 审批 409 语义
+
+- `planStore.approve/reject` 仅接受 `status==='draft'`；对 `approved`/`rejected` 返回 `{ok:false,error:'INVALID_STATE',status}`。
+- `POST /api/mirror/plans/:id/approve`：draft 时 200 `{ok:true,taskId}`（按 `[已批准计划]\n<planText>` 启动一个新 agent 任务）；非 draft 时 **409** `{ok:false,error:'INVALID_STATE',message,status}`；不存在 404 `NOT_FOUND`。重复批准不会启动第二个任务。
+- `POST /api/mirror/plans/:id/reject`：draft 时 200 `{ok:true}`；非 draft 时 409（同形状）；不存在 404。
+- 前端 `plan-review.js` 对已决计划禁用编辑/批准/拒绝按钮（V46 实测第一次 approve 200、第二次 409、任务数不增加）。
+
+### v4.4 审计修复与清理（`CODE-AUDIT.md` 19 项处置）
+
+| 审计项 | 处置（当前代码） | 验证 |
+|---|---|---|
+| P1-1 暂停假按钮 | SIGSTOP/SIGCONT + 前端 `ctx.actions.pauseTask/resumeTask` + 失败回滚 | 通过（V46；live finalText 待验证） |
+| P1-2 `inbox.item` 无前端 case | `app.js` 增加 `case 'inbox.item'` → `inboxPage.refresh()`；`v44-fixes.css` 未读角标 | 通过（V46：WS 7ms、DOM 12→13） |
+| P1-3 `agent.phase` 过滤 running/cancelling | 白名单补 `running`/`cancelling` 与中文标签；`handleAgentCancel` 同时向 conversation 控制通道补发 `cancelling` | running 通过；cancelling 补发后**待验证** |
+| P2-1/P2-12 计划状态机 | store 仅 draft 可决；server 返回 409 | 通过（V46 + fake E2E） |
+| P2-2/P2-14 profiles 死组件 | 删除 `profiles-page.js`、`v38-profiles.css`、`profiles/store.js`、`/api/mirror/profiles*` 与 prompt `[登录态]` 段 | 代码已删除，无 UI/路由 |
+| P2-3 artifact strip 未挂载 | `chat-stream.js` 导入/挂载 `createArtifactStrip` 并读 `state.artifacts`；`app.js` 在 boot/切换会话/`agent.phase done` 调 `listArtifacts` | 通过（V46） |
+| P2-4 重复 `case 'status'` | 合并为一个分支 | 代码检查 |
+| P2-5 重复 `sandbox/acquire` 路由 | 保留一处 | 代码检查 |
+| P2-6 plan/questions 刷新丢失 | 会话加载时并行 `api.listPlans(conversationId)` / `api.getTaskControl({conversationId})` 重建 `planReviews`/`questions` | 实现；刷新恢复**待验证** |
+| P2-7 权限中心无法添加站点 | 设置页权限中心新增 host+mode 表单（`v45-perms.css`）→ `api.setApprovalSite` | 通过（V46） |
+| P2-8 goals 进度假保存 | 保存时按 `current = target * percent / 100` 同步 current | 实现；交互**待验证** |
+| P2-9 inbox 初始筛选状态反 | 初始 `aria-pressed="false"`、无 `is-active` | 代码检查 |
+| P2-10 activity 硬编码计数 | 改为真实分组计数 | 代码检查 |
+| P2-11 activity browser 死分支 | 删除 | 代码检查 |
+| P2-13 once 排定非恰好一次 | tick 先 `markRun` claim 再 `startAgentTask`；once 同时禁用 | 实现；崩溃窗口语义**待验证** |
+| P2-15 定义但未接线的方法/store | 删除 `requestSandbox`/`cancelPendingSandboxRequests`/`logoutAccount`/`getAuthMe` 与 `mock-backend.js`；`setApprovalSite`/`listPlans`/`getTaskControl` 已接线 | 代码检查 |
+| P2-16 多 store 无并发锁 | **未修复**：仍为单实例假设；多实例共享 `MIRROR_DATA_DIR` 会互相覆盖 | 已知限制 |
+
+### v4.5 权限中心与审批作用域（补充）
+
+- `GET /api/mirror/approval-scopes` → `{ok,scopes:{autoApproveAll,sites:[{host,mode}],actions}}`；`POST /api/mirror/approval-scopes/site {host,mode:'always'|'never'}` → `{ok:true,host,mode,scopes}`（host 归一化为小写 host、可带端口、支持 `*`；≤200 站点；非法 400 `INVALID_HOST`/`INVALID_MODE`）；`POST /api/mirror/approval-scopes/auto {on}` → `{ok,autoApproveAll,scopes}`；`DELETE /api/mirror/approval-scopes/site/:host` → `{ok,removed,host,scopes}`。
+- 自动批准判定（`approvalScopes.matches`）：显式 `never`（精确 host 或 `*`）最高优先 → 不自动批准；否则 `autoApproveAll`、`sites[host]==='always'`、`sites['*']==='always'` 任一命中即自动批准（`autoApproved:true,autoApproveReason:'scope'`）。沙盒审批卡 4 档 scope 仍为 `once|task|site|always`（`site` 写 `always`，`always` 打开总开关；deny 强制 `once`）。
+- 前端设置页「权限中心」新增「添加站点」：域名输入（自动去 `https://` 与路径，`*` 允许）+ 模式（始终允许/始终拒绝）+ 添加；列表行可移除；开关控制 `autoApproveAll`；样式 `v45-perms.css`。
+
+### v4.6 浏览器 SPA 策略与截图回传
+
+- `buildPromptPrefix` 在 `[提示]` 中新增 `[浏览器策略]`（与 `[图片]` 并列）：`browser_get_links` 返回空/目标站点为 SPA（服务端只返回 HTML 壳）属正常；不要用 bash/curl 下载或分析 `main.js`、不要猜 JS 路由；改用 `browser_extract_page` 读正文、`browser_click` 点导航、`browser_search` 搜「站点名 + 场次/购票/showtimes」拿真实 URL、尝试常见路径 `/showtimes`、`/cinema`、`/tickets`、`/movie`、必要时 `browser_screenshot` 确认渲染；同一 URL/策略连续失败 2 次即换来源/策略，任一单策略最多试 3 次。
+- `dsh-standalone/mcp-browser/server.js` 的工具说明与 MCP instructions 同步该策略；`browser_search` 返回搜索结果页真实页面文本与真实链接（`collectPageLinks`）；`browser_get_links` 为空时返回 SPA 提示而非报错。
+- `browser_screenshot`：MCP 调 gateway internal action `screenshot` → `Page.captureScreenshot` JPEG q70（超过 `SCREENSHOT_MAX_BYTES=2MB` 时重试 q40 1024×768）；gateway 返回 `{ok,data,mimeType:'image/jpeg',bytes}`。MCP 校验规范 base64、按文件签名识别 PNG/JPEG/WebP/GIF、默认上限 `MCP_SCREENSHOT_MAX_BYTES=1,000,000` 字节；默认返回 `[text 元数据, image block]`，`includeImage:false` 只回元数据；超限或非视觉模型由 DSH 降级为文本说明。截图不作为前端聊天图片，实时画面仍走 `wsPath` screencast。
+- 已知文案不一致：gateway `[浏览器策略]` 仍写 `browser_screenshot`「仅返回元数据」，与 MCP 当前 image block 行为不一致（**待同步**）。
+- SPA 策略端到端**待验证**：`MUSE-TICKET-COMPARISON.md` 的澳门电影票任务在策略/工具修复后仍以 TIMEOUT 失败，SPA 策略落地后尚无成功重测记录。
+
+---
 
 ## v3.5 契约（新增，最高优先级；以下旧章节保留）
 
@@ -181,6 +283,8 @@ v3.5 不引入 npm 依赖；存储仍在 gateway 侧 `mirror-gateway/.data/*.jso
 > 版本：v3.8（2026-12-18；**任务中控制 / Plan Mode 草稿 / 站点登录态配置**；新增 `task-control/store.js`、`plan/store.js`、`profiles/store.js` 与 `ask-user-card.js`、`plan-review.js`、`profiles-page.js`。**集成接线中/待验收**：核心 store、前端组件与 `api-client` 方法已落地，server 路由注册与端到端实跑尚未完成；未接通处标「接线中/待验收」）
 
 ## v3.8 契约（新增，接线中/待验收）
+
+> **v4.4 状态更新**：v3.8 的 task-control / plans 路由已接入并通过 V46 验收（见 v4 节）；profiles（`/api/mirror/profiles*`、`ProfileStore`、`profiles-page.js`、`v38-profiles.css` 及 prompt `[登录态]` 段）已整体删除。以下保留 v3.8 原始记录，与 v4 冲突处以 v4 节为准。
 
 ### v3.8 新增 HTTP API（前端 `api-client.js` 已定义；server 注册接线中/待验收）
 
