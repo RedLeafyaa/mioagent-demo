@@ -321,6 +321,14 @@ export function createApiClient({
       return request(`/api/mirror/sandbox/${encodeURIComponent(requestId)}`);
     },
 
+    // v61: pull fallback for the approval card. The pending request is normally
+    // pushed over WS; this lists still-pending requests for the active
+    // conversation so the UI can recover a card whose broadcast was missed.
+    listPendingSandboxRequests(conversationId) {
+      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/sandbox/pending${query}`);
+    },
+
     approveSandbox(requestId, body = {}) {
       return request(`/api/mirror/sandbox/${encodeURIComponent(requestId)}/approve`, {
         method: 'POST',

@@ -189,35 +189,128 @@ export function createSandboxCard(request, api) {
     if (card.parentNode) card.parentNode.removeChild(card);
   }
 
-  return { el: card, requestId, taskId, destroy, settle };
+  return { el: card, requestId, taskId, destroy, settle, isSettled: () => settled };
 }
 
 const activeCards = new Map();
+let defaultSandboxApi = null;
+let listenersBound = false;
 
-/** Register the card with the api-client bridge. Safe to call more than once. */
-export function autoMountSandboxUi(api) {
-  if (!api || !host()) return;
-  // The card is appended to the chat stream; no browser viewport is created
-  // until sandbox.ready arrives (handled by browser-viewport.js).
-  function mountRequest(request) {
-    const requestId = String(request.requestId || request.sandboxRequestId || '');
-    if (!requestId || activeCards.has(requestId)) return;
-    const card = createSandboxCard(request, api);
-    activeCards.set(requestId, card);
-    const parent = host();
+/** Append a card; if its node was dropped from the DOM, re-attach it in place. */
+function attachCard(card, parent) {
+  if (card.el.parentNode !== parent) {
+    if (card.el.parentNode) {
+      try {
+        card.el.parentNode.removeChild(card.el);
+      } catch {
+        /* ignore */
+      }
+    }
     parent.append(card.el);
     try {
       parent.scrollTop = parent.scrollHeight;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
+  return card;
+}
+
+/**
+ * v61: idempotently mount a single approval card for requestId. A known card is
+ * never duplicated; if its DOM node disappeared (stream reset / page state),
+ * the same card is re-attached so pending approvals can always be recovered.
+ */
+export function mountPendingRequest(request, api = null) {
+  if (!request || typeof request !== 'object') return null;
+  const requestId = String(request.requestId || request.sandboxRequestId || '').slice(0, 128);
+  if (!requestId) return null;
+  const parent = host();
+  if (!parent) return null;
+  const existing = activeCards.get(requestId);
+  if (existing) {
+    if (existing.el && !existing.el.parentNode) return attachCard(existing, parent);
+    return existing;
+  }
+  const cardApi = api || defaultSandboxApi;
+  if (!cardApi) return null;
+  const card = createSandboxCard(request, cardApi);
+  activeCards.set(requestId, card);
+  return attachCard(card, parent);
+}
+
+/** True only when the card is known AND its node is currently in the DOM. */
+export function hasMountedSandboxRequest(requestId) {
+  const id = String(requestId || '').slice(0, 128);
+  if (!id) return false;
+  const card = activeCards.get(id);
+  return Boolean(card && card.el && card.el.parentNode);
+}
+
+/**
+ * v61: reconcile a pending list from GET /api/mirror/sandbox/pending. Mounts
+ * only what is missing (or was dropped from the DOM), so it is safe to call on
+ * boot, on every WS (re)connect and on the running-task poll.
+ */
+export function mountPendingSandboxRequests(items, api = null) {
+  const list = Array.isArray(items) ? items : [];
+  let mounted = 0;
+  let skipped = 0;
+  let error = null;
+  for (const request of list) {
+    if (!request || typeof request !== 'object') continue;
+    if (request.status && request.status !== 'pending') continue;
+    const requestId = String(request.requestId || request.sandboxRequestId || '');
+    if (!requestId) continue;
+    if (hasMountedSandboxRequest(requestId)) {
+      skipped += 1;
+      continue;
+    }
+    try {
+      const card = mountPendingRequest(request, api);
+      if (card) mounted += 1;
+      else {
+        skipped += 1;
+        if (!error) error = new Error('审批卡容器或 API 尚未就绪');
+      }
+    } catch (err) {
+      if (!error) error = err;
+    }
+  }
+  return { mounted, skipped, error };
+}
+
+/**
+ * Destroy only cards still waiting for a decision (task ended while its
+ * approval was pending). Settled/approved cards stay mounted, matching the
+ * existing sandbox.idle retention behavior.
+ */
+export function releasePendingSandboxCards() {
+  let removed = 0;
+  for (const [requestId, card] of [...activeCards]) {
+    if (card.isSettled && card.isSettled()) continue;
+    card.destroy();
+    activeCards.delete(requestId);
+    removed += 1;
+  }
+  return removed;
+}
+
+/** Register the card with the api-client bridge. Safe to call more than once. */
+export function autoMountSandboxUi(api) {
+  if (!api) return;
+  defaultSandboxApi = api;
+  if (listenersBound) return;
+  if (!host()) return;
+  listenersBound = true;
   // Legacy task-level `ask` flow (kept for compatibility only).
-  onSandboxRequest((request) => mountRequest(request));
+  onSandboxRequest((request) => mountPendingRequest(request, defaultSandboxApi));
   // v3.2 tool-level flow: the backend broadcasts `sandbox.request` over WS
   // (control channel and/or session socket) when the agent calls a browser
   // tool. This is the default path in `sandboxMode:'auto'`.
   onSandboxEvent((event) => {
     if (!event || event.type !== 'sandbox.request') return;
-    mountRequest(event);
+    mountPendingRequest(event, defaultSandboxApi);
   });
   // The app emits sandbox.release when a task finishes or the user switches
   // conversation: the transient approval card must not leak into the next view.

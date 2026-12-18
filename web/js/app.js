@@ -20,6 +20,8 @@ import { createChatStream } from './components/chat-stream.js';
 import { createComposer } from './components/composer.js';
 import { createContextLens } from './components/context-lens.js';
 import { createBrowserCard } from './components/browser-viewport.js';
+// v61: approval-card recovery helpers (pull fallback when a WS broadcast is missed).
+import { mountPendingSandboxRequests, releasePendingSandboxCards } from './components/sandbox-card.js';
 import { createActivityPage } from './components/activity-page.js';
 import { createDrawer } from './components/drawer.js';
 import { createSkillsPage } from './components/skills-page.js';
@@ -1268,6 +1270,8 @@ async function syncConversationTasks() {
       // The gateway says nothing is running and the seeded run is terminal:
       // a late/missed terminal event must not leave the global phase stuck.
       store.setState({ agentPhase: 'idle', phaseLabel: '' });
+      // v61: same cleanup as a normal task end.
+      cleanupPendingSandboxCards();
     }
   } catch {
     /* sync is best-effort */
@@ -1756,6 +1760,7 @@ let controlWs = null;
 let controlWsGeneration = 0;
 let controlReconnectTimer = null;
 let controlWsAttempts = 0;
+let lastControlWsDropWarnAt = 0;
 
 function closeControlWs() {
   controlWsGeneration += 1;
@@ -1803,7 +1808,13 @@ async function connectControlWs() {
     // spec requires the server to select exactly one).
     const socket = new WebSocket(url, [`bearer.${token}`]);
     controlWs = socket;
-    socket.addEventListener('open', () => { controlWsAttempts = 0; });
+    socket.addEventListener('open', () => {
+      if (generation !== controlWsGeneration) return;
+      controlWsAttempts = 0;
+      // v61: a sandbox.request broadcast may have been missed while the
+      // control channel was connecting/reconnecting — reconcile immediately.
+      void syncPendingSandboxRequests('control-open');
+    });
     socket.addEventListener('message', (event) => {
       if (generation !== controlWsGeneration || typeof event.data !== 'string') return;
       let message;
@@ -1821,6 +1832,13 @@ async function connectControlWs() {
     socket.addEventListener('close', () => {
       if (generation !== controlWsGeneration) return;
       controlWs = null;
+      // v61: low-key observability; throttled so a reconnect loop cannot flood
+      // the activity log. The next successful open pulls the pending list.
+      const now = Date.now();
+      if (now - lastControlWsDropWarnAt > 30000) {
+        lastControlWsDropWarnAt = now;
+        addActivity('warn', '审批事件通道断开，正在自动重连并补拉待审批申请。', { source: 'client' });
+      }
       scheduleControlReconnect();
     });
     socket.addEventListener('error', () => { /* close handler drives reconnect */ });
@@ -1835,6 +1853,88 @@ function restartControlWs() {
   closeControlWs();
   controlWsAttempts = 0;
   connectControlWs();
+}
+
+// ---------------------------------------------------------------------------
+// v61 — approval-card recovery
+// The approval card is pushed over the control WS. That push can be missed
+// (channel still connecting, a dropped socket, transient page state) and an
+// approval pending on the gateway has no retry of its own. Pulling the
+// owner-scoped pending list on boot, on every control (re)connect and while a
+// task runs makes a missed card recoverable instead of silently timing out.
+// ---------------------------------------------------------------------------
+const PENDING_SANDBOX_POLL_MS = 5000;
+let pendingSandboxPollTimer = null;
+let pendingSandboxPollInFlight = false;
+let pendingSandboxLastPollError = '';
+
+function activeSandboxConversationId() {
+  const state = store.getState();
+  const id =
+    (identity && typeof identity.getConversationId === 'function' ? identity.getConversationId() : '') ||
+    state.activeConversationId ||
+    state.conversationId ||
+    '';
+  return typeof id === 'string' ? id : '';
+}
+
+function syncPendingSandboxRequests(reason = 'poll') {
+  if (pendingSandboxPollInFlight) return Promise.resolve({ mounted: 0, skipped: 0, error: null });
+  const conversationId = activeSandboxConversationId();
+  if (!conversationId) return Promise.resolve({ mounted: 0, skipped: 0, error: null });
+  const epoch = conversationEpoch;
+  pendingSandboxPollInFlight = true;
+  return api
+    .listPendingSandboxRequests(conversationId)
+    .then((payload) => {
+      if (epoch !== conversationEpoch || activeSandboxConversationId() !== conversationId) {
+        return { mounted: 0, skipped: 0, error: null };
+      }
+      const items = payload && Array.isArray(payload.items) ? payload.items : [];
+      const result = mountPendingSandboxRequests(items, api);
+      if (result.error) {
+        addActivity('warn', `审批卡挂载失败（${reason}）：${describeApiError(result.error)}`, {
+          source: 'client',
+        });
+      }
+      pendingSandboxLastPollError = '';
+      return result;
+    })
+    .catch((error) => {
+      // De-duplicated: a 5s poll must not flood the activity log while the
+      // gateway is briefly unreachable.
+      const message = describeApiError(error);
+      if (reason !== 'poll' || pendingSandboxLastPollError !== message) {
+        addActivity('warn', `待审批申请补拉失败（${reason}）：${message}`, { source: 'client' });
+      }
+      pendingSandboxLastPollError = message;
+      return { mounted: 0, skipped: 0, error: null };
+    })
+    .finally(() => {
+      pendingSandboxPollInFlight = false;
+    });
+}
+
+function startPendingSandboxWatch() {
+  if (pendingSandboxPollTimer) return;
+  pendingSandboxPollTimer = setInterval(() => {
+    const state = store.getState();
+    if (state.connection !== 'online') return;
+    if (!isAgentRunningState(state)) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    void syncPendingSandboxRequests('poll');
+  }, PENDING_SANDBOX_POLL_MS);
+}
+
+function cleanupPendingSandboxCards() {
+  try {
+    const removed = releasePendingSandboxCards();
+    if (removed > 0) {
+      addActivity('info', `已清理 ${removed} 张残留的待审批沙盒卡。`, { source: 'client' });
+    }
+  } catch {
+    /* cleanup must never break task handling */
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,6 +2136,9 @@ function handleServerMessage(message) {
         // v3.2 tool-level sandbox: keep the browser card mounted on task end.
         // The backend emits `sandbox.idle` with a 10-minute TTL; only
         // `sandbox.release` (user reclaim) actually unmounts the card.
+        // v61: a card still waiting for a decision when the task is over is
+        // stale — clean it up; settled/approved cards are retained.
+        cleanupPendingSandboxCards();
       }
       break;
     }
@@ -2426,6 +2529,7 @@ function handleServerMessage(message) {
       if (ownsGlobal && !lateTerminal) {
         clearPendingUser();
         store.setState({ agentPhase: 'error', phaseLabel: text });
+        cleanupPendingSandboxCards();
       }
       addSystemMessage('任务失败：' + (code ? code + ' · ' : '') + text, 'error');
       if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
@@ -2594,6 +2698,8 @@ async function interjectPrompt(text, caseId, ideaId, opts = {}) {
       agentPhase: 'idle',
       phaseLabel: '',
     }));
+    // v61: the interrupted task can no longer consume its approval card.
+    cleanupPendingSandboxCards();
     try {
       await api.cancelAgent(taskId);
     } catch {
@@ -2810,6 +2916,9 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
       source: 'client',
       meta: { sessionId: serverSessionId ? shortId(serverSessionId, 8) : null },
     });
+    // v61: a sandbox.approval may already be parked by the time the task POST
+    // returns; reconcile now instead of waiting for the first 5s poll.
+    void syncPendingSandboxRequests('task-start');
     if (ideaId) {
       const caseItem = state.cases.find((item) => item.id === effectiveCaseId);
       if (caseItem) {
@@ -4113,6 +4222,8 @@ async function cancelTask() {
     phaseLabel: '已停止',
   }));
   addActivity('info', '用户按下停止，已中断当前任务。', { source: 'client' });
+  // v61: the task is over; a still-undecided approval card is stale.
+  cleanupPendingSandboxCards();
   if (taskId) {
     try {
       await api.cancelAgent(taskId);
@@ -4643,6 +4754,9 @@ async function boot() {
   await refreshAll();
   // v3.2: listen for tool-level sandbox events from the moment the app boots.
   connectControlWs();
+  // v61: recover an approval card whose WS broadcast was missed before/at boot.
+  void syncPendingSandboxRequests('boot');
+  startPendingSandboxWatch();
   void syncConversationTasks();
   syncConversationExtras();
   // v44: show the unread badge immediately, even before the inbox page is opened.

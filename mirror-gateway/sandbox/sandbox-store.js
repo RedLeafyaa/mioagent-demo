@@ -159,6 +159,30 @@ export class SandboxStore {
     return this.publicView(record);
   }
 
+  /**
+   * v61: list every still-pending request owned by this tenant+user+conversation.
+   * The approval card is normally pushed over WS; this is the pull side used by
+   * the UI to recover a card whose broadcast was missed (WS reconnect, race at
+   * task start, transient page state). Expired records are lazily expired and
+   * omitted, and only the public view is ever returned.
+   */
+  listPending(ctx) {
+    const key = this._owner(ctx || {});
+    const ids = this.byOwner.get(key);
+    if (!ids || !ids.length) return [];
+    const pending = [];
+    for (const requestId of [...ids]) {
+      const record = this.byId.get(requestId);
+      if (!record) continue;
+      if (record.status !== 'pending') continue;
+      this._expireIfNeeded(record);
+      if (record.status !== 'pending') continue;
+      pending.push(record);
+    }
+    pending.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    return pending.map((record) => this.publicView(record));
+  }
+
   /** Find the most recent approved request for a task (for release events). */
   findByTask(taskId) {
     if (typeof taskId !== 'string' || !taskId) return null;

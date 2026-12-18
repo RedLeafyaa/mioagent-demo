@@ -4004,6 +4004,19 @@ async function handleSandboxGet(req, res, requestId) {
   sendJson(res, 200, { ok: true, ...request });
 }
 
+/**
+ * v61: pull fallback for approval cards. Returns the owner-scoped pending
+ * requests for a conversation so the UI can mount a card whose WS broadcast
+ * was missed. Identity comes from X-User-Id / X-Tenant-Id; conversationId is
+ * read from the query string, falling back to the X-Conversation-Id header.
+ */
+async function handleSandboxPendingList(req, res, url) {
+  const queryConv = url && url.searchParams ? url.searchParams.get('conversationId') : null;
+  const ctx = userContextFrom(req, queryConv ? { conversationId: queryConv } : {});
+  const items = sandboxStore.listPending(ctx);
+  sendJson(res, 200, { ok: true, items });
+}
+
 const SANDBOX_DECISION_SCOPES = new Set(['once', 'task', 'site', 'always']);
 
 async function handleSandboxDecide(req, res, requestId, decision) {
@@ -5396,6 +5409,12 @@ async function handleApi(req, res, pathname, method) {
   if (pathname === '/api/mirror/sandbox/request') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleSandboxRequest(req, res);
+  }
+  // v61: pending list must be matched before the generic /sandbox/:requestId
+  // GET route, otherwise "pending" would be treated as a requestId.
+  if (pathname === '/api/mirror/sandbox/pending') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleSandboxPendingList(req, res, new URL(req.url || '/', 'http://localhost'));
   }
   let sandboxMatch = /^\/api\/mirror\/sandbox\/([^/]+)\/(approve|deny)$/.exec(pathname);
   if (sandboxMatch) {
