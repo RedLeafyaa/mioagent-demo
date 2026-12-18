@@ -89,3 +89,15 @@
 - Muse 答案截图：20:40 完成，含英皇/CGV 场次票价、浏览器卡片、打开预览
 - MioAgent 任务：`GET /api/mirror/tasks?conversationId=conv-ticket-v2` → status=failed, error=TIMEOUT after 600000ms
 - 根因取证：`session-2dd296a5…session.v4.jsonl.zstd`（v42-control 解压分析）
+
+---
+
+## 五、v4.8 复测：成功（2026-12-18 23:15–23:21）
+
+在修复 DNS、接入 `browser_locate` + revision/ref、SPA 策略、截图 image block、`[时间预算]` 之后，用同一个用例（用户 `spa-tester`，自动批准沙盒）重测：
+- **结果**：`done`，用时 **390 秒（6.5 分钟）**（此前多次 600s TIMEOUT）。
+- **答案**：给出结论「澳门两家影院官网目前均没有列出今晚仍可购票的《复仇者联盟5：末日降临》场次，官网日期栏最早均为 12月19日」+ 明天场次票价参考（银河 MOP 90 / 贵宾 280 / Infinity Vision 90；英皇 MOP 115、会员 55、Coronet 290、ATMOS 115、MX4D 160）+ **4 个官网来源链接**（银河官网/银河场次页×2/英皇官网）+ 官方繁中片名。
+- **诚实性**：明确说明"这不代表今天从未放映，只是官网已不再显示已开场或已结束的场次"。
+- **关键变化**：SPA 策略生效（0 次 bash/curl 分析 JS）、截图 image block 被模型看到、`browser_locate` 的 by/point/ref 定位被用上、`[时间预算]` 生效。
+
+**结论**：这一用例从「10 分钟超时失败」变成「6.5 分钟给出带官网来源的完整答案」，质量达到 Muse 同级（Muse 当时 3 分钟完成、同样给出英皇/CGV 场次票价）。**
