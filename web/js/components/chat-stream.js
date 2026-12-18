@@ -15,6 +15,7 @@ import { renderMarkdown, isImageFileUrl } from '../utils/markdown.js';
 import { createAskUserCard } from './ask-user-card.js';
 import { createPlanReview } from './plan-review.js';
 import { createArtifactStrip } from './artifact-strip.js';
+import { createReceiptCard } from './receipt-card.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -302,6 +303,17 @@ function messageNode(message, state) {
       );
     }
     body.append(list);
+  }
+  // v5.3 — task receipt slot (ROADMAP #10). A persistent card instance is
+  // moved into this slot by syncReceiptCards() when the message carries a
+  // taskId; messages without a taskId render no receipt.
+  if (message.taskId) {
+    body.append(
+      el('div', {
+        class: 'receipt-card-slot',
+        dataset: { taskId: String(message.taskId) },
+      }),
+    );
   }
   return el('div', { class: 'msg msg--agent' }, body);
 }
@@ -832,6 +844,12 @@ let forceUpdateRef = null;
 let askCard = null;
 let planReview = null;
 let artifactStrip = null;
+// v5.3 — taskId -> receipt card instance (one persistent card per task) and
+// the small retry bookkeeping used when the receipt is persisted just after
+// the final agent event arrives.
+const receiptCards = new Map();
+const receiptRetries = new Map();
+const RUNNING_PHASES = ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'];
 const pausedTasks = new Set();
 
 function groupTaskId(group) {
@@ -1028,11 +1046,99 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     if (strip.el.parentNode !== host) host.append(strip.el);
   }
 
+  function receiptConversationId(state) {
+    try {
+      if (ctx.identity && typeof ctx.identity.getConversationId === 'function') {
+        const id = ctx.identity.getConversationId();
+        if (id) return String(id);
+      }
+    } catch {
+      /* identity may be unavailable in isolated tests */
+    }
+    return state && typeof state.activeConversationId === 'string' ? state.activeConversationId : '';
+  }
+
+  function receiptReady(card) {
+    return Boolean(card && card.el && card.el.querySelector('.receipt-card:not(.receipt-card--state)'));
+  }
+
+  function receiptUnavailable(card) {
+    return Boolean(card && card.el && card.el.querySelector('.receipt-card--empty, .receipt-card--error'));
+  }
+
+  // The receipt is persisted right after the task's final agent event; if the
+  // first fetch lands in that gap (empty) or on a transient error, retry a
+  // couple of times with card.setReceipt(null) resetting its attemptedKey.
+  function scheduleReceiptRetry(taskId, conversationId, card) {
+    if (!taskId || !card || receiptRetries.has(taskId)) return;
+    const entry = { attempts: 0, ticks: 0, timer: null };
+    receiptRetries.set(taskId, entry);
+    const stop = () => {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      if (receiptRetries.get(taskId) === entry) receiptRetries.delete(taskId);
+    };
+    const tick = () => {
+      entry.timer = null;
+      if (receiptCards.get(taskId) !== card) { stop(); return; }
+      if (receiptReady(card)) { stop(); return; }
+      entry.ticks += 1;
+      if (receiptUnavailable(card) && entry.attempts < 2) {
+        entry.attempts += 1;
+        card.setReceipt(null);
+        card.update({ taskId, conversationId, message: { taskId } });
+      }
+      if (entry.ticks >= 6 || (entry.attempts >= 2 && receiptUnavailable(card))) {
+        stop();
+        return;
+      }
+      entry.timer = setTimeout(tick, entry.attempts ? 1800 : 900);
+    };
+    entry.timer = setTimeout(tick, 900);
+  }
+
+  function syncReceiptCards(state) {
+    if (!ctxRef) return;
+    const slots = Array.from(root.querySelectorAll('.receipt-card-slot'));
+    const conversationId = receiptConversationId(state);
+    const runningTaskId =
+      state && RUNNING_PHASES.includes(state.agentPhase) ? String(state.activeTaskId || '') : '';
+    const keep = new Set();
+    for (const slot of slots) {
+      const taskId = String(slot.getAttribute('data-task-id') || '');
+      if (!taskId) continue;
+      keep.add(taskId);
+      if (runningTaskId && taskId === runningTaskId) {
+        const busyCard = receiptCards.get(taskId);
+        if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
+        continue;
+      }
+      let card = receiptCards.get(taskId);
+      if (!card) {
+        card = createReceiptCard(ctxRef);
+        receiptCards.set(taskId, card);
+      }
+      card.update({ taskId, conversationId, message: { taskId } });
+      if (card.el.parentNode !== slot) slot.append(card.el);
+      if (!receiptReady(card)) scheduleReceiptRetry(taskId, conversationId, card);
+    }
+    for (const [taskId, card] of [...receiptCards.entries()]) {
+      if (keep.has(taskId)) continue;
+      if (card.el && card.el.parentNode) card.el.remove();
+      receiptCards.delete(taskId);
+      const retry = receiptRetries.get(taskId);
+      if (retry) {
+        if (retry.timer) clearTimeout(retry.timer);
+        receiptRetries.delete(taskId);
+      }
+    }
+  }
+
   function update(state, prev, force = false) {
     ctxActions = ctx.actions;
     ctxState = state;
     const slices = [
-      state.messages.map((m) => `${m.id}:${m.text}:${m.pending ? 'p' : ''}:${(m.suggestions || []).join(',')}`).join('|'),
+      state.messages.map((m) => `${m.id}:${m.taskId || ''}:${m.text}:${m.pending ? 'p' : ''}:${(m.suggestions || []).join(',')}`).join('|'),
       state.tasks,
       JSON.stringify(state.plans || {}),
       state.steps.map((x) => `${x.stepId}:${x.status}:${x.inputDetail}:${x.resultDetail}:${x.seq}`).join('|'),
@@ -1047,6 +1153,8 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       JSON.stringify(state.planReviews || {}),
       JSON.stringify(state.artifacts || []),
       JSON.stringify(state.knowledgeApplied || {}),
+      state.agentPhase,
+      state.activeTaskId,
     ];
     const unchanged = lastSlices && slices.every((value, index) => value === lastSlices[index]);
     if (unchanged && !force) {
@@ -1062,6 +1170,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     for (const item of buildItems(state)) root.append(item.create());
     syncV38Cards(state);
     syncArtifactStrip(state);
+    syncReceiptCards(state);
     restoreFocusKey(root, focusKey);
 
     let forceScroll = false;
@@ -1112,6 +1221,10 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
   function destroy() {
     if (expiryTimer) clearInterval(expiryTimer);
     expiryTimer = null;
+    for (const retry of receiptRetries.values()) {
+      if (retry && retry.timer) clearTimeout(retry.timer);
+    }
+    receiptRetries.clear();
   }
 
   return { el: root, update, destroy, scrollToLatest };

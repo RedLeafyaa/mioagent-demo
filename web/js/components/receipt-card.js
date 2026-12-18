@@ -112,6 +112,14 @@ function cleanId(value, max = 128) {
   return raw.replace(/[\u0000-\u001F\u007F\s]/g, '');
 }
 
+function firstId(...values) {
+  for (const value of values) {
+    const id = cleanId(value);
+    if (id) return id;
+  }
+  return '';
+}
+
 function cleanText(value, max) {
   if (value === null || value === undefined) return '';
   if (typeof value !== 'string' && typeof value !== 'number') return '';
@@ -1245,9 +1253,12 @@ export function createReceiptCard(ctx) {
         !input.message;
       if (looksLikeReceipt) inline = input;
     }
-    const taskId = cleanId(input.taskId ?? message.taskId ?? (inline && inline.taskId) ?? apiCtx.taskId ?? '');
-    const conversationId = cleanId(
-      input.conversationId ?? message.conversationId ?? (inline && inline.conversationId) ?? apiCtx.conversationId ?? '',
+    const taskId = firstId(input.taskId, message.taskId, inline && inline.taskId, apiCtx.taskId);
+    const conversationId = firstId(
+      input.conversationId,
+      message.conversationId,
+      inline && inline.conversationId,
+      apiCtx.conversationId,
     );
 
     if (inline) {

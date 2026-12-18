@@ -18,6 +18,7 @@ import { createMuseHeader } from './components/muse-header.js';
 import { createWelcomeView } from './components/welcome-view.js';
 import { createChatStream } from './components/chat-stream.js';
 import { createComposer } from './components/composer.js';
+import { createContextLens } from './components/context-lens.js';
 import { createBrowserCard } from './components/browser-viewport.js';
 import { createActivityPage } from './components/activity-page.js';
 import { createDrawer } from './components/drawer.js';
@@ -848,6 +849,8 @@ dom.stream.append(chatStream.el);
 
 const composer = createComposer(ctx);
 dom.composer.append(composer.el);
+// v5.3 — 「本次上下文」sheet 的透视面板（按需创建，复用同一实例）。
+let contextLens = null;
 
 const browserCard = createBrowserCard(ctx);
 const overlayHost = el('div', { class: 'browser-overlay-host' });
@@ -2538,18 +2541,31 @@ async function compactContext() {
 async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
   const state = store.getState();
   if (state.ui.sending) return false;
-  const text = sanitizeText(rawText, 2000).trim();
+  let text = sanitizeText(rawText, 2000).trim();
   if (!text) return false;
   if (/^\/compact(?:\s|$)/iu.test(text)) return compactContext();
+  // v5.3 — Plan Mode draft entry (ROADMAP #4). `/plan <prompt>` and the
+  // composer's「先计划」button both ask the gateway for a plan draft only;
+  // approving the plan card is what starts the real run. Plain prompts keep
+  // their default behavior (no planMode field in the createTask body).
+  let sendOpts = opts && typeof opts === 'object' ? opts : {};
+  const planPrefix = /^\/plan(?:\s+|$)/i.exec(text);
+  if (planPrefix) {
+    text = text.slice(planPrefix[0].length).trim();
+    if (!text) {
+      toast('请在 /plan 后输入内容，例如：/plan 调研…', 'warn');
+      return false;
+    }
+    sendOpts = { ...sendOpts, planMode: 'draft' };
+  }
   if (state.connection !== 'online') {
     toast(state.connection === 'offline' ? 'gateway 不可达，暂时无法发送。' : '正在连接 gateway，请稍候。', 'warn');
     return false;
   }
   if (isAgentRunningState(state)) {
-    return handleRunningPrompt(text, caseId, ideaId, opts);
+    return handleRunningPrompt(text, caseId, ideaId, sendOpts);
   }
 
-  const sendOpts = opts && typeof opts === 'object' ? opts : {};
   const selectedModel = typeof sendOpts.model === 'string' && sendOpts.model ? sendOpts.model : '';
   const attachments = Array.isArray(sendOpts.attachments)
     ? sendOpts.attachments
@@ -2603,6 +2619,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     const previousSession = getLocalSession(state.activeSessionId);
     if (previousSession && previousSession.status !== 'closed') body.sessionId = previousSession.sessionId;
     if (state.quality.preset === 'custom') body.customQuality = state.quality.custom;
+    if (sendOpts.planMode === 'draft') body.planMode = 'draft';
 
     const payload = await api.createTask(body);
     if (!payload || typeof payload !== 'object' || payload.ok === false) {
@@ -3068,6 +3085,38 @@ function openMoreMenu() {
   });
 }
 
+// v5.3 — 「本次上下文」sheet (ROADMAP #6). The context-lens component owns the
+// preview request (ctx.api.previewContext?.(...) with graceful fallbacks), so
+// hosts without the route still render identity/memory/skills honestly.
+function openContextLens() {
+  try {
+    if (!contextLens) contextLens = createContextLens(ctx);
+    const state = store.getState();
+    const conversationId = identity.getConversationId() || state.activeConversationId || '';
+    const draftText =
+      composer && typeof composer.getText === 'function' ? String(composer.getText() || '') : '';
+    const planPrefix = /^\/plan(?:\s+|$)/i.test(draftText.trim());
+    const planDraft =
+      planPrefix ||
+      Boolean(composer && typeof composer.getPlanMode === 'function' && composer.getPlanMode());
+    contextLens.update({
+      conversationId,
+      prompt: draftText.replace(/^\/plan(?:\s+|$)/i, '').trim(),
+      planMode: planDraft ? 'draft' : '',
+      title: '本次上下文',
+      note: '看看下一条消息将注入的身份、记忆、技能与相关资料；可按段关闭本次发送。',
+      contextVersion: Date.now(),
+    });
+    sheet.show({
+      title: '本次上下文',
+      ariaLabel: '本次上下文透视',
+      content: [contextLens.el],
+    });
+  } catch (error) {
+    toast(`无法打开本次上下文：${describeApiError(error)}`, 'error');
+  }
+}
+
 function openComposerMenu() {
   sheet.show({
     title: '新增',
@@ -3077,6 +3126,26 @@ function openComposerMenu() {
         icon: 'plus',
         onClick: () => {
           newConversation();
+          return false;
+        },
+      },
+      {
+        label: '先计划（Plan Mode）',
+        icon: 'list',
+        sub: '先出计划草稿，批准后再执行',
+        onClick: () => {
+          if (composer && typeof composer.setText === 'function') {
+            composer.setText('/plan ');
+            if (typeof composer.focus === 'function') composer.focus();
+          }
+        },
+      },
+      {
+        label: '本次上下文',
+        icon: 'layers',
+        sub: '查看下一条消息会注入什么',
+        onClick: () => {
+          openContextLens();
           return false;
         },
       },
@@ -4019,6 +4088,7 @@ ctx.actions = {
   closeActivity,
   openMoreMenu,
   openComposerMenu,
+  openContextLens,
   openConnectors,
   openSettings,
   renameMioAgent,
@@ -4139,11 +4209,36 @@ ctx.actions = {
       }
       const messageId = (message && (message.messageId || message.id)) || '';
       const ratingId = messageId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      ratings[ratingId] = { kind: kind === 'down' ? 'down' : 'up', at: Date.now() };
+      const rating = kind === 'down' ? 'down' : 'up';
+      ratings[ratingId] = { kind: rating, at: Date.now() };
       try {
         localStorage.setItem(key, JSON.stringify(ratings));
       } catch {
         /* storage may be full or blocked; the toast still reports the action */
+      }
+      // v5.3 — answer-feedback loop (ROADMAP #15): persist to the gateway so
+      // future prompts can reference it. Fire-and-forget: a failed request
+      // must not block the rating UI or the local fallback above.
+      if (messageId) {
+        const state = store.getState();
+        const conversationId = identity.getConversationId() || state.activeConversationId || '';
+        const taskId = sanitizeId(message && message.taskId) || state.activeTaskId || '';
+        const excerpt = sanitizeText(
+          typeof (message && message.text) === 'string' ? message.text : '',
+          500,
+        );
+        try {
+          const pending = ctx.api?.submitFeedback?.({
+            messageId,
+            conversationId,
+            taskId,
+            rating,
+            excerpt,
+          });
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch {
+          /* feedback is best effort; never block the UI */
+        }
       }
       toast('已反馈', 'success');
       return true;

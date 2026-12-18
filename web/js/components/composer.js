@@ -44,6 +44,35 @@ export function createComposer(ctx) {
     svgIcon('arrow-up', 19),
   );
 
+  // v5.3 — Plan Mode draft entry (ROADMAP #4). One-shot toggle: the next
+  // message asks the gateway for a plan draft only; after it is accepted the
+  // composer returns to its default direct-run behavior.
+  let planMode = false;
+
+  function togglePlanMode() {
+    planMode = !planMode;
+    if (planMode && typeof ctx.toast === 'function') {
+      ctx.toast('已开启「先计划」：发送后只生成计划草稿，批准后才执行。', 'info');
+    }
+    refresh();
+    input.focus();
+  }
+
+  const planBtn = el(
+    'button',
+    {
+      class: 'composer__tool-btn composer__plan-btn',
+      type: 'button',
+      attrs: {
+        'aria-label': '先计划：只生成计划草稿，批准后再执行',
+        title: '先计划（Plan Mode 草案，批准后执行）',
+        'aria-pressed': 'false',
+      },
+      on: { click: () => togglePlanMode() },
+    },
+    svgIcon('list', 18),
+  );
+
   const modeLabel = el('span', { text: '插话' });
   const modeBtn = el(
     'button',
@@ -367,6 +396,7 @@ export function createComposer(ctx) {
 
   // --- v4.2-compact: slash command menu ------------------------------------
   const SLASH_COMMANDS = [
+    { name: '/plan', description: '先给出计划草稿，批准后再执行' },
     { name: '/compact', description: '压缩当前会话上下文' },
   ];
   const slashHost = el('div', {
@@ -440,7 +470,7 @@ export function createComposer(ctx) {
     return true;
   }
 
-  const pill = el('div', { class: 'composer' }, attachBtn, voiceBtn, plusBtn, modeBtn, input, modelSelect, sendBtn);
+  const pill = el('div', { class: 'composer' }, attachBtn, voiceBtn, plusBtn, planBtn, modeBtn, input, modelSelect, sendBtn);
   const root = el('div', { class: 'composer-wrap' }, attachmentHost, slashHost, pill, mentionHost, note, fileInput);
 
   let lastState = null;
@@ -497,6 +527,11 @@ export function createComposer(ctx) {
     plusBtn.disabled = busy;
     attachBtn.disabled = busy;
     voiceBtn.disabled = busy;
+    planBtn.disabled = busy;
+    const planPrefixActive = /^\/plan(?:\s|$)/i.test(value.trim());
+    const planActive = planMode || planPrefixActive;
+    planBtn.classList.toggle('is-active', planActive);
+    planBtn.setAttribute('aria-pressed', planActive ? 'true' : 'false');
     const running = isAgentRunning();
     modeBtn.hidden = !running;
     const queueMode = Boolean(lastState && lastState.ui && lastState.ui.sendMode === 'queue');
@@ -531,8 +566,18 @@ export function createComposer(ctx) {
   async function submit() {
     if (localSending) return;
     const value = input.value;
-    const text = sanitizeText(value, MAX_LENGTH).trim();
+    let text = sanitizeText(value, MAX_LENGTH).trim();
     if (!text) return;
+    // v5.3 — `/plan <prompt>` prefix: strip the command and request a draft.
+    const planPrefix = /^\/plan(?:\s+|$)/i.exec(text);
+    if (planPrefix) {
+      text = text.slice(planPrefix[0].length).trim();
+      if (!text) {
+        ctx.toast('请在 /plan 后输入内容，例如：/plan 调研…', 'warn');
+        return;
+      }
+    }
+    const wantsPlan = planMode || Boolean(planPrefix);
     if (!lastState || lastState.connection !== 'online' || lastState.ui.sending) return;
     localSending = true;
     refresh();
@@ -540,7 +585,11 @@ export function createComposer(ctx) {
     try {
       const model = modelSelect.value || undefined;
       const sendAttachments = attachments.map((item) => ({ name: item.name, path: item.path }));
-      accepted = await ctx.actions.sendPrompt(text, null, null, { model, attachments: sendAttachments });
+      accepted = await ctx.actions.sendPrompt(text, null, null, {
+        model,
+        attachments: sendAttachments,
+        ...(wantsPlan ? { planMode: 'draft' } : {}),
+      });
     } catch {
       accepted = false;
     } finally {
@@ -548,6 +597,8 @@ export function createComposer(ctx) {
     }
     if (accepted) {
       input.value = '';
+      // One-shot: after a plan draft is accepted, default behavior returns.
+      planMode = false;
       for (const item of attachments) {
         if (item.previewUrl) { try { URL.revokeObjectURL(item.previewUrl); } catch { /* ignore */ } }
       }
@@ -649,5 +700,14 @@ export function createComposer(ctx) {
     return input.value;
   }
 
-  return { el: root, update, setText, clear, focus, getText, submit };
+  return {
+    el: root,
+    update,
+    setText,
+    clear,
+    focus,
+    getText,
+    submit,
+    getPlanMode: () => planMode,
+  };
 }

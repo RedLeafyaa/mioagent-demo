@@ -284,6 +284,14 @@ export function createApiClient({
       return request('/api/mirror/compaction', { method: 'POST', body });
     },
 
+    // v5.3 — context lens preview: what the next task will inject.
+    previewContext(body = {}) {
+      return request('/api/mirror/context/preview', {
+        method: 'POST',
+        body: body && typeof body === 'object' ? body : {},
+      });
+    },
+
     createTask(body) {
       // v3.2 architecture correction: the AGENT decides whether a browser sandbox
       // is needed. The UI must NOT unconditionally request one. Default to
@@ -291,9 +299,13 @@ export function createApiClient({
       // and no approval card. A tool-level gate is raised only if the agent
       // actually calls browser_session_open (backend emits `sandbox.request`).
       // Direct HTTP callers can still override by passing their own sandboxMode.
+      const payload = { sandboxMode: 'auto', ...(body && typeof body === 'object' ? body : {}) };
+      // v5.3 — Plan Mode draft is the only supported plan mode; default tasks
+      // keep their existing behavior (no planMode field is sent at all).
+      if (payload.planMode !== 'draft') delete payload.planMode;
       return request('/api/mirror/tasks', {
         method: 'POST',
-        body: { sandboxMode: 'auto', ...body },
+        body: payload,
       });
     },
 
