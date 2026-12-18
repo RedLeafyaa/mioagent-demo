@@ -922,13 +922,41 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         built.push({ type: entry.kind, payload: entry.payload, seq: entry.seq });
       }
     }
-    const running = ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(state.agentPhase);
-    for (let i = built.length - 1; i >= 0; i -= 1) {
-      if (built[i].type === 'run') {
-        if (running) built[i].group.active = true;
-        break;
+    // v57: a run group is 「运行中」 ONLY when it actually belongs to the
+    // currently running task. Previously the global agentPhase marked the
+    // last run group active regardless of ownership, so an old finished task
+    // showed 运行中 above newer 已完成 groups.
+    const running = RUNNING_PHASES.includes(state.agentPhase);
+    const activeTaskId = running ? String(state.activeTaskId || '') : '';
+    for (const item of built) {
+      if (item.type !== 'run') continue;
+      const taskIds = new Set();
+      for (const entry of item.group.entries) {
+        const id = entry && entry.payload ? entry.payload.taskId : '';
+        if (id) taskIds.add(String(id));
       }
-      if (built[i].type === 'message' && built[i].payload && built[i].payload.role === 'agent') break;
+      item.group.taskIds = taskIds;
+      if (running && activeTaskId && taskIds.size) {
+        item.group.active = taskIds.has(activeTaskId);
+      } else if (!running) {
+        item.group.active = false;
+      } else if (!taskIds.size) {
+        item.group.active = false;
+      }
+    }
+    if (running) {
+      // Fallback for legacy groups with no taskId metadata: only the trailing
+      // group after the last user message (and not followed by an agent
+      // message) may be the running one.
+      let lastIndex = -1;
+      for (let i = built.length - 1; i >= 0; i -= 1) {
+        if (built[i].type === 'run') { lastIndex = i; break; }
+        if (built[i].type === 'message' && built[i].payload && built[i].payload.role === 'agent') break;
+      }
+      if (lastIndex >= 0) {
+        const g = built[lastIndex].group;
+        if (!g.taskIds || !g.taskIds.size) g.active = true;
+      }
     }
 
     const plans = state.plans && typeof state.plans === 'object' ? state.plans : {};
