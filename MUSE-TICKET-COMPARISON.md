@@ -52,8 +52,13 @@
 - 结果：agent 拿到不真链接，只能瞎猜 URL（17 次 navigate）和选择器（10 次 click、6 次 selector not found），空转到 600s 超时。
 - 已修复：v42-control 改成 `JSON.stringify`、browser_search 附带真实 URL、新增 collectPageLinks、加"连续2次失败就换来源"指令；ws-server 限流改成透明 FIFO。但本轮重启时序没赶上，测试用的还是旧代码，所以仍超时。
 
-### 需要重测
-用修复后的代码（已重启 8790，需前端 UI 发任务以便正常批准沙盒）重跑一次，确认不再超时。这一点必须诚实说明：**当前对比里 MioAgent 是失败的，不是质量差，是根本没产出结果**。
+### 重测结果（21:20 用修复后代码 + 真实审批流程重跑）
+**仍然 `TIMEOUT after 600000ms`**，但失败方式已经不同：
+- 之前：`browser_get_links` 抛 `__import__ is not defined`，agent 拿不到链接只能瞎猜 URL/选择器空转到超时。
+- 修复后：`browser_search` / `browser_get_links` 正常工作（`browser_get_links` 返回「当前页面没有匹配的可访问链接」——这是 SPA 的正常结果）；agent 也真的找到了 de facto 影院官网（emperorcinemas / galaxymacau），确认《復仇者聯盟5：末日降臨》正在上映、澳门 2D 票 MOP 60 的推广。
+- 但英皇、银河的影院/场次页都是 icirena 框架的 **SPA**（React 渲染，服务端 HTML 只有壳），`browser_get_links` 拿不到链接，agent 于是花大量时间用 bash/curl 分析 `main.js` 找路由、试 URL，10 分钟仍没走到场次页。
+
+**结论**：MioAgent 目前对澳门影院这类 SPA 票务网站仍然打不过——不是工具链坏了，而是「浏览器 agent 在 JS 渲染的 SPA 上找链接/找路由」这个环节缺策略（应让 agent 直接按已知路径试、或先看页面可访问性树/截图，而不是 curl 分析 JS）。
 
 ---
 

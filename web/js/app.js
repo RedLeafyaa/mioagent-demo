@@ -3574,6 +3574,27 @@ function buildApprovalScopesBlock() {
   const host = el('div', { class: 'v37-perms' });
   const status = el('p', { class: 'v37-perms__status sheet-note', text: '正在载入权限…' });
 
+  // Keep only the bare host (plus optional port) so pasting a full URL works;
+  // '*' stays as the wildcard for every site.
+  function normalizeSiteHost(raw) {
+    let text = String(raw || '').trim().toLowerCase();
+    if (!text) return '';
+    if (text === '*') return '*';
+    if (text.includes('://')) {
+      try {
+        text = new URL(text).host.toLowerCase();
+      } catch {
+        return '';
+      }
+    }
+    if (text.startsWith('//')) text = text.slice(2);
+    const at = text.lastIndexOf('@');
+    if (at >= 0) text = text.slice(at + 1);
+    const cut = text.search(/[/?#]/);
+    if (cut >= 0) text = text.slice(0, cut);
+    return text.trim().slice(0, 255);
+  }
+
   const autoInput = el('input', {
     type: 'checkbox',
     attrs: { 'aria-label': '始终自动批准沙盒申请' },
@@ -3584,9 +3605,39 @@ function buildApprovalScopesBlock() {
     autoInput,
     el('span', { text: '始终自动批准所有沙盒申请' }),
   );
+  const siteHostInput = el('input', {
+    type: 'text',
+    maxlength: 255,
+    placeholder: 'github.com 或 *',
+    attrs: { 'aria-label': '要记住的站点域名', autocomplete: 'off', spellcheck: 'false' },
+  });
+  const siteModeSelect = el(
+    'select',
+    { attrs: { 'aria-label': '站点授权模式' } },
+    el('option', { value: 'always', text: '始终允许' }),
+    el('option', { value: 'never', text: '始终拒绝' }),
+  );
+  const addSiteBtn = el('button', {
+    class: 'v37-perms__add-btn',
+    type: 'button',
+    text: '添加',
+  });
+  const addSiteSection = el(
+    'div',
+    { class: 'v37-perms__add-section' },
+    el('label', { class: 'memory-panel__label', text: '添加站点' }),
+    el('div', { class: 'v37-perms__add' }, siteHostInput, siteModeSelect, addSiteBtn),
+    el('p', {
+      class: 'v37-perms__hint',
+      text: '输入域名即可（https:// 与路径会自动去掉）；* 表示所有站点。',
+    }),
+  );
   const list = el('div', { class: 'v37-perms__list', attrs: { role: 'list' } });
   let available = Boolean(
-    api && typeof api.getApprovalScopes === 'function' && typeof api.setApprovalAuto === 'function',
+    api &&
+      typeof api.getApprovalScopes === 'function' &&
+      typeof api.setApprovalAuto === 'function' &&
+      typeof api.setApprovalSite === 'function',
   );
 
   function renderSites(sites) {
@@ -3653,10 +3704,48 @@ function buildApprovalScopesBlock() {
     })();
   });
 
+  async function addSite() {
+    if (!available || typeof api.setApprovalSite !== 'function') {
+      toast('权限中心接口尚未就绪。', 'warn');
+      return;
+    }
+    if (addSiteBtn.disabled) return;
+    const siteHost = normalizeSiteHost(siteHostInput.value);
+    if (!siteHost) {
+      toast('请输入要记住的站点域名。', 'warn');
+      siteHostInput.focus();
+      return;
+    }
+    const mode = siteModeSelect.value === 'never' ? 'never' : 'always';
+    addSiteBtn.disabled = true;
+    try {
+      const payload = await api.setApprovalSite(siteHost, mode);
+      if (payload && payload.scopes) applyScopes(payload.scopes);
+      siteHostInput.value = '';
+      toast('已添加站点授权。', 'success');
+    } catch (error) {
+      toast(`添加失败：${describeApiError(error)}`, 'error');
+    } finally {
+      addSiteBtn.disabled = !available;
+    }
+  }
+
+  addSiteBtn.addEventListener('click', () => { void addSite(); });
+  siteHostInput.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void addSite();
+    }
+  });
+
   async function load() {
     if (!available || typeof api.getApprovalScopes !== 'function') {
       status.textContent = '权限中心接口尚未就绪（api-client 需提供 getApprovalScopes 等方法）。';
       autoInput.disabled = true;
+      siteHostInput.disabled = true;
+      siteModeSelect.disabled = true;
+      addSiteBtn.disabled = true;
       return;
     }
     try {
@@ -3672,6 +3761,7 @@ function buildApprovalScopesBlock() {
   host.append(
     el('h3', { class: 'v37-perms__title', text: '权限中心' }),
     autoRow,
+    addSiteSection,
     el('label', { class: 'memory-panel__label', text: '已记住的站点' }),
     list,
     status,
