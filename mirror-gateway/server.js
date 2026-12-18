@@ -48,6 +48,7 @@ import { TenantRegistry } from './tenant/registry.js';
 // human approves (sandboxMode:'ask'); the default mode stays fully compatible.
 import { SandboxStore } from './sandbox/index.js';
 import { ConnectorStore, builtinConnectors } from './connectors/store.js';
+import { diagnoseConnectors } from './connectors/doctor.js';
 // v3.5 personalization / data stores (each isolated by tenant+user).
 import { MemoryStore } from './memory/store.js';
 import { SkillStore } from './skills/store.js';
@@ -100,6 +101,18 @@ const INTERNAL_LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const UPLOAD_BODY_LIMIT = 12 * 1024 * 1024;
 const SHARE_BODY_LIMIT = 2 * 1024 * 1024;
 const PROMPT_PREFIX_MAX_CHARS = 6000;
+const IDENTITY_TONE_LABELS = Object.freeze({
+  default: '默认',
+  concise: '简洁',
+  friendly: '友好',
+  professional: '专业',
+});
+const IDENTITY_LANGUAGE_LABELS = Object.freeze({
+  auto: '跟随用户',
+  'zh-CN': '简体中文',
+  en: 'English',
+});
+const CONTEXT_PREVIEW_LIMIT = 4;
 const SCHEDULER_TICK_MS = 30_000;
 
 // v3.5 fixed model catalog. Every model is served by the deepseek-official
@@ -1362,6 +1375,51 @@ function buildKnowledgeSection(ctx, task) {
   return section === header ? '' : section;
 }
 
+// v53: [身份] prompt section. Injected when identity is explicitly enabled or
+// any of name/soul/tone/language is set to a non-default value.
+function buildIdentitySectionText(ctx) {
+  const identity = identityStore.get(ctx) || {};
+  const name = typeof identity.name === 'string' ? identity.name.trim() : '';
+  const soul = typeof identity.soul === 'string' ? identity.soul.trim() : '';
+  const tone = typeof identity.tone === 'string' ? identity.tone : 'default';
+  const language = typeof identity.language === 'string' ? identity.language : 'auto';
+  const anyIdentity = Boolean(name || soul || (tone && tone !== 'default') || (language && language !== 'auto'));
+  if (identity.enabled !== true && !anyIdentity) return '';
+  const lines = ['[身份]'];
+  if (name) lines.push(`名字：${name}`);
+  if (soul) lines.push(`人设：${soul}`);
+  lines.push(`语气：${IDENTITY_TONE_LABELS[tone] || tone}`);
+  lines.push(`语言：${IDENTITY_LANGUAGE_LABELS[language] || language}`);
+  return lines.join('\n');
+}
+
+// v53: [目标] prompt section. Only status=active goals, brief, <= 600 chars.
+async function buildGoalsSectionText(ctx) {
+  const allGoals = await goalStore.list(ctx);
+  const activeGoals = (Array.isArray(allGoals) ? allGoals : [])
+    .filter((goal) => goal && goal.status === 'active' && typeof goal.title === 'string' && goal.title.trim());
+  if (!activeGoals.length) return '';
+  const header = '[目标]\n用户正在追踪的长期目标（仅作背景参考）：';
+  let section = header;
+  for (const goal of activeGoals) {
+    const title = clipText(goal.title.trim(), 80);
+    const desc = typeof goal.description === 'string' ? goal.description.trim() : '';
+    let line = `\n- ${title}`;
+    if (desc) line += `：${clipText(desc, 100)}`;
+    const extras = [];
+    if (Number.isFinite(Number(goal.progress))) extras.push(`进度 ${Math.round(Number(goal.progress))}%`);
+    if (typeof goal.targetDate === 'string' && goal.targetDate) extras.push(`截止 ${goal.targetDate}`);
+    if (extras.length) line += `（${extras.join('，')}）`;
+    if (section.length + line.length > 600) {
+      const room = 600 - section.length;
+      if (room > 8) section += clipText(line, room);
+      break;
+    }
+    section += line;
+  }
+  return section === header ? '' : section;
+}
+
 async function buildPromptPrefix(ctx, task) {
   const sections = [];
   // v4.2-compact: the gateway checkpoint precedes every subsequent task.
@@ -1382,6 +1440,20 @@ async function buildPromptPrefix(ctx, task) {
     sections.push(
       '[计划模式：草稿]\n本次只输出一份 3–8 步的执行计划（每步一行，用中文），不要调用浏览器、文件或任何写入类工具，也不要真正执行计划；把计划作为最终回答输出即可。',
     );
+  }
+  // v53: identity / soul document injected before memories and skills.
+  try {
+    const identitySection = buildIdentitySectionText(ctx);
+    if (identitySection) sections.push(identitySection);
+  } catch (error) {
+    logger.warn('[identity] prompt prefix failed', { error: errorText(error) });
+  }
+  // v53: active long-term goals, brief list, section total <= 600 chars.
+  try {
+    const goalsSection = await buildGoalsSectionText(ctx);
+    if (goalsSection) sections.push(goalsSection);
+  } catch (error) {
+    logger.warn('[goals] prompt prefix failed', { error: errorText(error) });
   }
   try {
     const memory = memoryStore.get(ctx) || {};
@@ -2821,6 +2893,179 @@ async function handleConnectorsDelete(req, res, id) {
     throw new HttpError(404, { ok: false, error: 'CONNECTOR_NOT_FOUND', message: '連接器不存在或屬於其他使用者' });
   }
   sendJson(res, 200, { ok: true, id });
+}
+
+// v53: connector doctor route (registered before /connectors/:id).
+async function handleConnectorsDoctor(req, res) {
+  const ctx = userContextFrom(req, {});
+  const report = await diagnoseConnectors(connectorStore, ctx, { online: true });
+  sendJson(res, 200, report);
+}
+
+// v53: context lens preview. Returns the sections the gateway would inject for
+// the next task, with per-section char counts and summaries.
+async function handleContextPreview(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const q = typeof body.q === 'string' && body.q.trim()
+    ? body.q.trim()
+    : (typeof body.prompt === 'string' ? body.prompt.trim() : '');
+  const sections = [];
+
+  // identity / soul
+  try {
+    const identityText = buildIdentitySectionText(ctx);
+    sections.push({
+      key: 'identity',
+      title: '身份/人设',
+      count: identityText ? 1 : 0,
+      text: identityText,
+    });
+  } catch (error) {
+    logger.warn('[context-preview] identity failed', { error: errorText(error) });
+    sections.push({ key: 'identity', title: '身份/人设', count: 0, text: '' });
+  }
+
+  // memory + custom instructions
+  try {
+    const memory = memoryStore.get(ctx) || {};
+    const memories = Array.isArray(memory.memories) ? memory.memories : [];
+    const lines = memory.enabled
+      ? memories.map((item) => (item && typeof item.text === 'string' ? item.text.trim() : '')).filter(Boolean)
+      : [];
+    sections.push({
+      key: 'memory',
+      title: '使用者记忆',
+      count: lines.length,
+      text: lines.length ? ['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n') : '',
+      ...(lines.length ? { items: lines.map((text) => ({ text })) } : {}),
+    });
+    const custom = memory.enabled && typeof memory.customInstructions === 'string'
+      ? memory.customInstructions.trim()
+      : '';
+    sections.push({
+      key: 'instructions',
+      title: '自定义指令',
+      count: custom ? 1 : 0,
+      text: custom ? `[自訂指令]\n${custom}` : '',
+    });
+  } catch (error) {
+    logger.warn('[context-preview] memory failed', { error: errorText(error) });
+    sections.push({ key: 'memory', title: '使用者记忆', count: 0, text: '' });
+    sections.push({ key: 'instructions', title: '自定义指令', count: 0, text: '' });
+  }
+
+  // skills
+  try {
+    const skills = skillStore.list(ctx) || [];
+    const list = Array.isArray(skills)
+      ? skills.filter((skill) => skill && typeof skill.name === 'string' && skill.name.trim())
+      : [];
+    const lines = ['[技能]'];
+    for (const skill of list) {
+      const name = skill.name.trim();
+      const description = typeof skill.description === 'string' ? skill.description : '';
+      const instructions = typeof skill.instructions === 'string' ? skill.instructions : '';
+      lines.push(`- ${name}：${description}`);
+      if (instructions) lines.push(`  指令：${instructions}`);
+    }
+    sections.push({
+      key: 'skills',
+      title: '技能',
+      count: list.length,
+      text: lines.length > 1 ? lines.join('\n') : '',
+      ...(list.length ? {
+        items: list.map((skill) => ({
+          name: skill.name,
+          description: typeof skill.description === 'string' ? skill.description : '',
+        })),
+      } : {}),
+    });
+  } catch (error) {
+    logger.warn('[context-preview] skills failed', { error: errorText(error) });
+    sections.push({ key: 'skills', title: '技能', count: 0, text: '' });
+  }
+
+  // knowledge hits (same retrieval as a real task when q is provided)
+  let hits = [];
+  try {
+    if (q) {
+      const knowledge = await knowledgeStore.retrieve(ctx, q, { limit: CONTEXT_PREVIEW_LIMIT });
+      hits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
+    }
+  } catch (error) {
+    hits = [];
+    logger.warn('[context-preview] knowledge failed', { error: errorText(error) });
+  }
+  sections.push({
+    key: 'knowledge',
+    title: '相关资料',
+    count: hits.length,
+    text: buildKnowledgeSection(ctx, { knowledgeHits: hits }),
+    ...(hits.length ? {
+      items: hits.map((hit) => ({
+        sourceId: hit.sourceId,
+        title: hit.title,
+        sourceType: hit.sourceType,
+        snippet: hit.snippet,
+      })),
+    } : {}),
+  });
+
+  // active goals
+  try {
+    const allGoals = await goalStore.list(ctx);
+    const active = (Array.isArray(allGoals) ? allGoals : [])
+      .filter((goal) => goal && goal.status === 'active' && typeof goal.title === 'string' && goal.title.trim());
+    sections.push({
+      key: 'goals',
+      title: '目标',
+      count: active.length,
+      text: await buildGoalsSectionText(ctx),
+      ...(active.length ? {
+        items: active.map((goal) => ({
+          title: goal.title,
+          status: goal.status,
+          progress: goal.progress,
+          targetDate: goal.targetDate,
+        })),
+      } : {}),
+    });
+  } catch (error) {
+    logger.warn('[context-preview] goals failed', { error: errorText(error) });
+    sections.push({ key: 'goals', title: '目标', count: 0, text: '' });
+  }
+
+  // attachments: preview requests carry none
+  sections.push({ key: 'attachments', title: '附件', count: 0, text: '' });
+
+  // static strategy explanations
+  sections.push({
+    key: 'budget',
+    title: '时间预算',
+    count: 1,
+    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟时网关会提醒收尾，收到后必须停止调用工具并给出已确认结论；约 15 步或连续 3 次失败仍未拿到关键信息即视为截止，不要继续猜选择器或反复搜索。',
+  });
+  sections.push({
+    key: 'hint',
+    title: '浏览器策略',
+    count: 1,
+    text: '[浏览器策略]\n优先在浏览器里操作：browser_navigate / browser_extract_page / browser_click / browser_fill / browser_locate / browser_search / browser_screenshot；不凭页面文本凭空构造 CSS 选择器；同一 URL 或同一策略连续失败 2 次立即换策略，单一策略最多尝试 3 次；SPA 页面先读当前页文本找导航，必要时用 browser_screenshot 确认已渲染。',
+  });
+
+  const chars = sections.reduce((sum, section) => sum + String(section.text || '').length, 0);
+  sendJson(res, 200, {
+    ok: true,
+    sections,
+    chars,
+    maxChars: PROMPT_PREFIX_MAX_CHARS,
+    totals: {
+      maxChars: PROMPT_PREFIX_MAX_CHARS,
+      usedChars: chars,
+      overBudget: chars > PROMPT_PREFIX_MAX_CHARS,
+      omitted: [],
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4614,6 +4859,15 @@ async function handleApi(req, res, pathname, method) {
     if (method === 'GET') return handleConnectorsList(req, res);
     if (method === 'POST') return handleConnectorsCreate(req, res);
     return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  // v53: register /connectors/doctor before the /connectors/:id regex.
+  if (pathname === '/api/mirror/connectors/doctor') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleConnectorsDoctor(req, res);
+  }
+  if (pathname === '/api/mirror/context/preview') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleContextPreview(req, res);
   }
   let connectorMatch = /^\/api\/mirror\/connectors\/([^/]+)$/.exec(pathname);
   if (connectorMatch) {
