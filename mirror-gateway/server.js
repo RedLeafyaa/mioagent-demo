@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { CASE_IDS, casesResponse } from './cases.js';
-import { runLocateAction, runClickAction, runFillAction } from './page-locator.js';
+import { runLocateAction, runFindAction, runClickAction, runFillAction } from './page-locator.js';
 import { startDockerProbe, stopDockerProbe } from './docker-probe.js';
 import {
   SessionCreateError,
@@ -1431,7 +1431,7 @@ async function buildPromptPrefix(ctx, task) {
   }
   const browserHint =
     '[浏览器策略]\n' +
-    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。点击/填写前，优先调用 browser_locate 查看可交互元素，或直接用 browser_click {by:"text", text:"可见文字"}；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」时，用 nth 选择或改用唯一 selector，不要盲点第一个。browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
+    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。点击/填写前，优先调用 browser_locate 查看可交互元素，或直接用 browser_click {by:"text", text:"可见文字"}；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」时，用 nth 选择或改用唯一 selector，不要盲点第一个。browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。browser_locate 会返回 revision 和每个候选的 ref（如 e12）；页面没变时可直接 browser_click/browser_fill 带 {ref:"e12", revision:N} 复用 ref；若返回 STALE_REF（页面已变化或 ref 失效）必须重新 browser_locate，不要用旧 ref/selector 盲点。再次 locate 可带 since:<上次 revision> 或 incremental:true 只取新增/变化元素；browser_find 可按 text/role/label 只查候选与 ref（不执行动作）。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
   const imageHint =
     '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
   // v49-budget: the gateway has a hard 600s timeout and kills the DSH child
@@ -3893,12 +3893,12 @@ function validateLocatorFields(body, type) {
 }
 
 function validateAction(body) {
-  const allowed = new Set(['locate', 'click', 'fill', 'scroll', 'key', 'screenshot', 'snapshot']);
+  const allowed = new Set(['locate', 'find', 'click', 'fill', 'scroll', 'key', 'screenshot', 'snapshot']);
   if (!body || typeof body.type !== 'string' || !allowed.has(body.type)) {
     throw new HttpError(400, {
       ok: false,
       error: 'INVALID_ACTION',
-      message: 'type 必须是 locate/click/fill/scroll/key/screenshot/snapshot 之一',
+      message: 'type 必须是 locate/find/click/fill/scroll/key/screenshot/snapshot 之一',
     });
   }
   const type = body.type;
@@ -3914,11 +3914,64 @@ function validateAction(body) {
         throw new HttpError(400, { ok: false, error: 'INVALID_LIMIT', message: 'limit 必须是 1-200 的整数' });
       }
     }
+    if (body.incremental !== undefined && typeof body.incremental !== 'boolean') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_INCREMENTAL', message: 'incremental 必须是布尔值' });
+    }
+    if (body.since !== undefined && body.since !== null) {
+      if (!Number.isInteger(body.since) || body.since < 0) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_SINCE', message: 'since 必须是非负整数 revision' });
+      }
+    }
+    return type;
+  }
+  if (type === 'find') {
+    let hasFilter = false;
+    for (const field of ['text', 'role', 'label']) {
+      if (body[field] === undefined) continue;
+      if (typeof body[field] !== 'string' || body[field].trim() === '') {
+        throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: `find 的 ${field} 必须是非空字符串` });
+      }
+      if (body[field].length > 2000) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: `find 的 ${field} 过长` });
+      }
+      hasFilter = true;
+    }
+    if (!hasFilter) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_LOCATOR',
+        message: 'find 需要 text/role/label 至少一个非空字符串（只查询，不执行动作）',
+      });
+    }
+    if (body.limit !== undefined) {
+      if (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 200) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_LIMIT', message: 'limit 必须是 1-200 的整数' });
+      }
+    }
     return type;
   }
   if (type === 'click' || type === 'fill') {
     const hasSelector = typeof body.selector === 'string' && body.selector.trim() !== '';
-    if (body.by !== undefined && body.by !== null) {
+    let hasRef = false;
+    if (body.ref !== undefined && body.ref !== null) {
+      if (typeof body.ref !== 'string' || !/^e[0-9]+$/.test(body.ref.trim()) || body.ref.length > 40) {
+        throw new HttpError(400, {
+          ok: false,
+          error: 'INVALID_REF',
+          message: 'ref 必须是 browser_locate 返回的引用（如 e12）',
+        });
+      }
+      hasRef = true;
+    }
+    if (body.revision !== undefined && body.revision !== null) {
+      if (!Number.isInteger(body.revision) || body.revision < 0) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_REVISION', message: 'revision 必须是非负整数' });
+      }
+    }
+    if (hasRef) {
+      // ref always wins over selector/by; the page side never falls back to
+      // another locator when a ref is present (stale ref -> STALE_REF).
+    } else if (body.by !== undefined && body.by !== null) {
       if (typeof body.by !== 'string' || !ACTION_LOCATOR_BY.has(body.by)) {
         throw new HttpError(400, {
           ok: false,
@@ -3931,7 +3984,7 @@ function validateAction(body) {
       throw new HttpError(400, {
         ok: false,
         error: 'INVALID_LOCATOR',
-        message: 'click/fill 需要 selector，或 by + 对应字段',
+        message: 'click/fill 需要 ref、selector，或 by + 对应字段',
       });
     }
     if (body.nth !== undefined && body.nth !== null) {
@@ -4025,7 +4078,24 @@ async function internalBrowserAction(req, res, sessionId, body) {
       return;
     }
     if (type === 'locate') {
-      const result = await runLocateAction(cdp, { query: body.query, limit: body.limit });
+      const result = await runLocateAction(cdp, {
+        query: body.query,
+        limit: body.limit,
+        incremental: body.incremental,
+        since: body.since,
+        session,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+    if (type === 'find') {
+      const result = await runFindAction(cdp, {
+        text: body.text,
+        role: body.role,
+        label: body.label,
+        limit: body.limit,
+        session,
+      });
       sendJson(res, 200, result);
       return;
     }

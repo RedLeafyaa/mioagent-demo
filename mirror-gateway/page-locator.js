@@ -65,6 +65,82 @@ function pageRuntime(opts) {
     '[contenteditable=""]',
   ].join(',');
 
+  // v50: stable element references (`e12`) and a page snapshot signature live
+  // in the page's own JS context. Refs map to real DOM nodes (WeakMap) so a
+  // re-rendered/replaced element can never be mistaken for the old one.
+  var REF_STORE_KEY = '__mirrorLocatorRefs_v1';
+
+  function refStore() {
+    var store = null;
+    try { store = globalThis[REF_STORE_KEY]; } catch (e) { store = null; }
+    if (!store || typeof store !== 'object' || !store.byRef || !store.byEl) {
+      store = {
+        next: 1,
+        instanceId: Math.random().toString(36).slice(2) + Date.now().toString(36),
+        byRef: new Map(),
+        byEl: new WeakMap(),
+      };
+      try { globalThis[REF_STORE_KEY] = store; } catch (e) { /* ignore */ }
+    }
+    return store;
+  }
+
+  function refOf(el) {
+    if (!el || el.nodeType !== 1) return '';
+    var store = refStore();
+    var existing = store.byEl.get(el);
+    if (existing) return existing;
+    var ref = 'e' + (store.next++);
+    store.byEl.set(el, ref);
+    store.byRef.set(ref, el);
+    if (store.byRef.size > 4000) {
+      var dead = [];
+      store.byRef.forEach(function (node, key) {
+        if (!node || node.isConnected === false) dead.push(key);
+      });
+      for (var i = 0; i < dead.length; i += 1) store.byRef.delete(dead[i]);
+    }
+    return ref;
+  }
+
+  function refEl(ref) {
+    if (!ref) return null;
+    var store = refStore();
+    var el = store.byRef.get(String(ref));
+    if (!el || el.isConnected === false) return null;
+    return el;
+  }
+
+  function signatureOf(pairs) {
+    var store = refStore();
+    // Scroll-invariant: sort by document order and keep inViewport out of the
+    // fingerprint, so scrolling an element into view (for a click) does not
+    // look like a page change.
+    var ordered = pairs.slice().sort(function (a, b) {
+      try { return docCompare(a.el, b.el); } catch (e) { return 0; }
+    });
+    var parts = [store.instanceId, String(location.href || ''), String(document.title || '')];
+    for (var i = 0; i < ordered.length; i += 1) {
+      var r = ordered[i].rec;
+      parts.push([
+        r.ref, r.tag, r.role, r.type, r.text, r.label, r.ariaLabel,
+        r.name, r.placeholder, r.href, r.selector,
+        r.disabled ? '1' : '0',
+      ].join('\u0001'));
+    }
+    var str = parts.join('\u0002');
+    var hash = 2166136261;
+    for (var j = 0; j < str.length; j += 1) {
+      hash ^= str.charCodeAt(j);
+      hash = Math.imul(hash, 16777619);
+    }
+    return 's' + (hash >>> 0).toString(16) + '-' + pairs.length;
+  }
+
+  function pageSignature() {
+    return signatureOf(collectAll().pairs);
+  }
+
   function norm(value) {
     return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
   }
@@ -329,6 +405,7 @@ function pageRuntime(opts) {
     var href = '';
     if (tag === 'a' && el.href) href = String(el.href).slice(0, 1000);
     return {
+      ref: refOf(el),
       tag: tag,
       role: roleOf(el),
       type: typeOf(el),
@@ -490,6 +567,7 @@ function pageRuntime(opts) {
 
   function locateOp() {
     var collected = collectAll();
+    var signature = signatureOf(collected.pairs);
     var elements = [];
     for (var i = 0; i < collected.pairs.length; i += 1) {
       var pair = collected.pairs[i];
@@ -504,6 +582,7 @@ function pageRuntime(opts) {
       elements: elements,
       total: elements.length,
       truncated: Boolean(collected.truncated),
+      signature: signature,
     };
   }
 
@@ -513,6 +592,19 @@ function pageRuntime(opts) {
     var by = opts.by ? String(opts.by).toLowerCase() : '';
     var hasNth = typeof opts.nth === 'number' && isFinite(opts.nth);
     var nth = hasNth ? Math.floor(opts.nth) : null;
+
+    if (by === 'ref') {
+      var refKey = opts.ref == null ? '' : String(opts.ref);
+      if (!refKey) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: '' });
+      var refNode = refEl(refKey);
+      if (!refNode) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: refKey });
+      if (isHidden(refNode)) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: refKey });
+      var refRect = refNode.getBoundingClientRect();
+      if (!refRect || refRect.width < 2 || refRect.height < 2) {
+        return pageEnvelope({ ok: false, error: 'STALE_REF', ref: refKey });
+      }
+      return selectResult(refNode, 'ref');
+    }
 
     if (by === 'point') {
       var p = opts.point || {};
@@ -694,17 +786,24 @@ function pageRuntime(opts) {
   }
 
   function hitTestOp() {
+    var peRef = opts.ref != null ? String(opts.ref) : '';
     var selector = String(opts.selector == null ? '' : opts.selector);
     var page = pageInfo();
     var viewport = viewportInfo();
     var el = null;
-    try {
-      el = document.querySelector(selector);
-    } catch (e) {
-      return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+    if (peRef) {
+      el = refEl(peRef);
+      if (!el) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: peRef });
+    } else {
+      try {
+        el = document.querySelector(selector);
+      } catch (e) {
+        return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+      }
+      if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     }
-    if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     if (isDisabled(el)) {
+      if (peRef) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: peRef });
       return pageEnvelope({
         ok: false,
         error: 'ELEMENT_DISABLED',
@@ -712,6 +811,7 @@ function pageRuntime(opts) {
       });
     }
     if (isHidden(el)) {
+      if (peRef) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: peRef });
       return pageEnvelope({
         ok: false,
         error: 'OBSCURED',
@@ -722,6 +822,7 @@ function pageRuntime(opts) {
     }
     var r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) {
+      if (peRef) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: peRef });
       return pageEnvelope({
         ok: false,
         error: 'OBSCURED',
@@ -782,14 +883,20 @@ function pageRuntime(opts) {
   }
 
   function focusOp() {
+    var foRef = opts.ref != null ? String(opts.ref) : '';
     var selector = String(opts.selector == null ? '' : opts.selector);
     var el = null;
-    try {
-      el = document.querySelector(selector);
-    } catch (e) {
-      return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+    if (foRef) {
+      el = refEl(foRef);
+      if (!el) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: foRef });
+    } else {
+      try {
+        el = document.querySelector(selector);
+      } catch (e) {
+        return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+      }
+      if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     }
-    if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     if (opts.scroll) {
       try {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -831,15 +938,22 @@ function pageRuntime(opts) {
   }
 
   function fillOp() {
+    var fiRef = opts.ref != null ? String(opts.ref) : '';
     var selector = String(opts.selector == null ? '' : opts.selector);
     var value = String(opts.value == null ? '' : opts.value);
     var el = null;
-    try {
-      el = document.querySelector(selector);
-    } catch (e) {
-      return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+    if (fiRef) {
+      el = refEl(fiRef);
+      if (!el) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: fiRef });
+      if (isHidden(el)) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: fiRef });
+    } else {
+      try {
+        el = document.querySelector(selector);
+      } catch (e) {
+        return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+      }
+      if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     }
-    if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     if (isDisabled(el)) {
       return pageEnvelope({
         ok: false,
@@ -971,15 +1085,21 @@ function pageRuntime(opts) {
   }
 
   function verifyOp() {
+    var veRef = opts.ref != null ? String(opts.ref) : '';
     var selector = String(opts.selector == null ? '' : opts.selector);
     var value = String(opts.value == null ? '' : opts.value);
     var el = null;
-    try {
-      el = document.querySelector(selector);
-    } catch (e) {
-      return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+    if (veRef) {
+      el = refEl(veRef);
+      if (!el) return pageEnvelope({ ok: false, error: 'STALE_REF', ref: veRef });
+    } else {
+      try {
+        el = document.querySelector(selector);
+      } catch (e) {
+        return pageEnvelope({ ok: false, error: 'INVALID_LOCATOR' });
+      }
+      if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     }
-    if (!el) return pageEnvelope({ ok: false, error: 'NO_MATCH', candidates: [] });
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
     var actual;
     if (tag === 'input' || tag === 'textarea' || tag === 'select') {
@@ -1001,10 +1121,26 @@ function pageRuntime(opts) {
       var resolved = resolveOp();
       if (resolved && resolved.ok === false && resolved.found === undefined) resolved.found = false;
       if (resolved && resolved.error === 'AMBIGUOUS') resolved.ambiguous = true;
+      if (resolved && typeof resolved === 'object') {
+        try {
+          if (!resolved.signature) resolved.signature = pageSignature();
+        } catch (e) {
+          // ignore
+        }
+      }
       return resolved;
     }
-    case 'hit':
-      return hitTestOp();
+    case 'hit': {
+      var hitRes = hitTestOp();
+      if (hitRes && typeof hitRes === 'object' && (opts.ref != null || opts.signatureCheck)) {
+        try {
+          if (!hitRes.signature) hitRes.signature = pageSignature();
+        } catch (e) {
+          // ignore
+        }
+      }
+      return hitRes;
+    }
     case 'focus':
       return focusOp();
     case 'fill':
@@ -1029,33 +1165,47 @@ export function buildResolveExpression(options = {}) {
   return runtimeExpression({ op: 'resolve', ...options });
 }
 
-export function buildHitTestExpression(selector) {
-  return runtimeExpression({ op: 'hit', selector: String(selector == null ? '' : selector) });
+export function buildHitTestExpression(selector, refOrOptions) {
+  const options = { op: 'hit', selector: String(selector == null ? '' : selector) };
+  if (typeof refOrOptions === 'string' && refOrOptions) {
+    options.ref = refOrOptions;
+    options.signatureCheck = true;
+  } else if (refOrOptions && typeof refOrOptions === 'object') {
+    if (typeof refOrOptions.ref === 'string' && refOrOptions.ref) options.ref = refOrOptions.ref;
+    if (refOrOptions.signatureCheck) options.signatureCheck = true;
+  }
+  return runtimeExpression(options);
 }
 
-export function buildFocusExpression(selector, { select = false, scroll = false } = {}) {
-  return runtimeExpression({
+export function buildFocusExpression(selector, { select = false, scroll = false, ref = '' } = {}) {
+  const options = {
     op: 'focus',
     selector: String(selector == null ? '' : selector),
     select: Boolean(select),
     scroll: Boolean(scroll),
-  });
+  };
+  if (typeof ref === 'string' && ref) options.ref = ref;
+  return runtimeExpression(options);
 }
 
-export function buildFillExpression(selector, value) {
-  return runtimeExpression({
+export function buildFillExpression(selector, value, ref = '') {
+  const options = {
     op: 'fill',
     selector: String(selector == null ? '' : selector),
     value: String(value == null ? '' : value),
-  });
+  };
+  if (typeof ref === 'string' && ref) options.ref = ref;
+  return runtimeExpression(options);
 }
 
-export function buildVerifyExpression(selector, value) {
-  return runtimeExpression({
+export function buildVerifyExpression(selector, value, ref = '') {
+  const options = {
     op: 'verify',
     selector: String(selector == null ? '' : selector),
     value: String(value == null ? '' : value),
-  });
+  };
+  if (typeof ref === 'string' && ref) options.ref = ref;
+  return runtimeExpression(options);
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,6 +1232,7 @@ function sanitizeElement(raw, fallbackIndex = 0) {
   const rect = raw.rect && typeof raw.rect === 'object' ? raw.rect : {};
   const index = Number.isInteger(raw.index) ? raw.index : fallbackIndex;
   return {
+    ref: safeText(raw.ref, 32),
     index,
     tag: safeText(raw.tag, 20),
     role: safeText(raw.role, 40),
@@ -1157,6 +1308,15 @@ function decorateError(raw) {
   const error = String(raw.error || 'ACTION_FAILED');
   const out = { ok: false, error };
   if (raw.message) out.message = String(raw.message).slice(0, 1000);
+  if (raw.ref !== undefined) out.ref = safeText(String(raw.ref), 40);
+  if (raw.revision !== undefined && Number.isFinite(Number(raw.revision))) {
+    out.revision = Number(raw.revision);
+    out.currentRevision = Number(raw.revision);
+  }
+  if (raw.currentRevision !== undefined && Number.isFinite(Number(raw.currentRevision))) {
+    out.currentRevision = Number(raw.currentRevision);
+  }
+  if (typeof raw.signature === 'string') out.signature = raw.signature.slice(0, 200);
   if (raw.matchCount !== undefined && Number.isFinite(Number(raw.matchCount))) {
     out.matchCount = Number(raw.matchCount);
   }
@@ -1212,7 +1372,15 @@ function decorateError(raw) {
       out.message = '点击坐标超出当前视口范围，未执行操作。';
     } else if (error === 'INVALID_LOCATOR') {
       out.message = '无效的定位参数或 CSS 选择器。';
+    } else if (error === 'STALE_REF') {
+      out.message = 'STALE_REF：元素引用已失效（页面已变化或已重新定位），本次未执行任何动作；请重新 browser_locate 获取最新候选与 ref。';
     }
+  }
+  if (error === 'STALE_REF' && !out.message) {
+    out.message = 'STALE_REF：元素引用已失效（页面已变化或已重新定位），本次未执行任何动作；请重新 browser_locate 获取最新候选与 ref。';
+  }
+  if (error === 'STALE_REF' && out.message && !out.message.includes('请重新 browser_locate')) {
+    out.message += ' 请重新 browser_locate 获取最新候选与 ref。';
   }
   return out;
 }
@@ -1252,6 +1420,14 @@ function resolveOptionsFromBody(body, kind) {
     scroll: true,
     forFill: kind === 'fill',
   };
+  const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : '';
+  if (ref) {
+    // A ref always wins over selector/by: never fall back to another locator
+    // when the referenced element is gone (that could click the wrong node).
+    options.by = 'ref';
+    options.ref = ref;
+    return options;
+  }
   if (by) {
     options.by = by;
     if (by === 'text') {
@@ -1337,7 +1513,151 @@ async function dispatchClick(cdp, x, y) {
 // Public actions (used by mirror-gateway/server.js internalBrowserAction)
 // ---------------------------------------------------------------------------
 
-export async function runLocateAction(cdp, { query, limit } = {}) {
+// v50: session-scoped snapshots + refs. State is keyed by the gateway session
+// object (via WeakMap), so concurrent browser sessions never share snapshots.
+const locatorStates = new WeakMap();
+
+function getLocatorState(session, cdp) {
+  const key = session && typeof session === 'object' ? session : (cdp && typeof cdp === 'object' ? cdp : null);
+  if (!key) return { revision: 0, snapshot: null };
+  let state = locatorStates.get(key);
+  if (!state) {
+    state = { revision: 0, snapshot: null };
+    locatorStates.set(key, state);
+  }
+  return state;
+}
+
+function normalizeText(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function roleMatchesText(want, role) {
+  const w = normalizeText(want);
+  const r = normalizeText(role);
+  if (!w) return false;
+  if (w === r) return true;
+  if (w === 'textbox' || w === 'text' || w === 'input') return r === 'textbox' || r === 'searchbox';
+  if (w === 'combobox' || w === 'select') return r === 'combobox';
+  return false;
+}
+
+function elementFingerprint(el) {
+  return [
+    el.tag, el.role, el.type, el.text, el.label, el.ariaLabel,
+    el.name, el.placeholder, el.href, el.selector,
+    el.disabled ? '1' : '0', el.inViewport ? '1' : '0',
+  ].join('\u0001');
+}
+
+function publicElement(el) {
+  if (!el || typeof el !== 'object') return null;
+  const { fingerprint, ...rest } = el;
+  return rest;
+}
+
+function diffElements(elements, prevSnapshot) {
+  const prevByRef = new Map();
+  if (prevSnapshot && Array.isArray(prevSnapshot.elements)) {
+    for (const prev of prevSnapshot.elements) {
+      if (prev && prev.ref) prevByRef.set(prev.ref, prev);
+    }
+  }
+  let added = 0;
+  let changed = 0;
+  let unchanged = 0;
+  const diffed = elements.map((el) => {
+    const prev = el.ref ? prevByRef.get(el.ref) : null;
+    const fp = elementFingerprint(el);
+    if (!prev) {
+      added += 1;
+      return { ...el, changed: true, added: true, fingerprint: fp };
+    }
+    if (prev.fingerprint === fp) {
+      unchanged += 1;
+      return { ...el, changed: false, fingerprint: fp };
+    }
+    changed += 1;
+    return { ...el, changed: true, fingerprint: fp };
+  });
+  const currentRefs = new Set(elements.map((el) => el.ref).filter(Boolean));
+  const removedRefs = [];
+  if (prevSnapshot && Array.isArray(prevSnapshot.elements)) {
+    for (const prev of prevSnapshot.elements) {
+      if (prev && prev.ref && !currentRefs.has(prev.ref)) removedRefs.push(prev.ref);
+    }
+  }
+  return {
+    elements: diffed,
+    stats: {
+      added,
+      changed,
+      unchanged,
+      removed: removedRefs.length,
+      removedRefs: removedRefs.slice(0, 20),
+    },
+  };
+}
+
+function revisionFromBody(body) {
+  if (!body || body.revision === undefined || body.revision === null) return null;
+  const n = Number(body.revision);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+function staleRefResult({
+  ref = '',
+  revision = null,
+  currentRevision = null,
+  reason = '',
+  action = 'click',
+  revisionMismatch = false,
+} = {}) {
+  const what = action === 'fill' ? '填写' : '点击';
+  let detail = reason;
+  if (!detail) {
+    detail = revisionMismatch
+      ? `页面修订号已变化（传入 revision=${revision}，当前 revision=${currentRevision}）`
+      : (ref
+        ? `元素引用 ref=${ref} 已失效（元素不存在或页面已变化）`
+        : '页面快照已失效（页面已变化或尚未 browser_locate）');
+  }
+  return {
+    ok: false,
+    error: 'STALE_REF',
+    stale: true,
+    ...(ref ? { ref } : {}),
+    ...(revision !== null ? { revision } : {}),
+    currentRevision,
+    message: `STALE_REF：${detail}，本次未执行任何${what}；请重新 browser_locate 获取最新候选与 ref。`,
+  };
+}
+
+function snapshotRevisionError(state, expectedRevision, ref, action) {
+  if (expectedRevision !== null) {
+    if (!state.snapshot || expectedRevision !== state.revision) {
+      return staleRefResult({
+        ref,
+        revision: expectedRevision,
+        currentRevision: state.revision,
+        revisionMismatch: true,
+        action,
+      });
+    }
+  }
+  if (ref && !state.snapshot) {
+    return staleRefResult({ ref, currentRevision: state.revision, action });
+  }
+  return null;
+}
+
+function signatureChanged(state, resolved) {
+  return Boolean(state.snapshot && resolved && typeof resolved.signature === 'string'
+    && resolved.signature !== state.snapshot.signature);
+}
+
+export async function runLocateAction(cdp, options = {}) {
+  const { query, limit, session, incremental, since } = options;
   const evaluated = await evaluatePage(cdp, LOCATE_EXPRESSION, EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const raw = evaluated.value;
@@ -1353,10 +1673,27 @@ export async function runLocateAction(cdp, { query, limit } = {}) {
   }
   const page = sanitizePage(raw.page);
   const viewport = sanitizeViewport(raw.viewport);
-  let elements = Array.isArray(raw.elements)
+  const signature = typeof raw.signature === 'string' ? raw.signature.slice(0, 200) : '';
+  const allElements = Array.isArray(raw.elements)
     ? raw.elements.map((el, i) => sanitizeElement(el, i)).filter(Boolean)
     : [];
-  const q = String(query == null ? '' : query).replace(/\s+/g, ' ').trim().toLowerCase();
+  const state = getLocatorState(session, cdp);
+  const prev = state.snapshot;
+  const previousRevision = Number.isInteger(state.revision) ? state.revision : 0;
+  const diff = diffElements(allElements, prev);
+  state.revision = previousRevision + 1;
+  state.snapshot = {
+    revision: state.revision,
+    signature,
+    url: page.url,
+    title: page.title,
+    elements: diff.elements,
+    at: Date.now(),
+  };
+  const wantIncremental = incremental === true
+    || (since !== undefined && since !== null && Number(since) === previousRevision);
+  let elements = diff.elements;
+  const q = normalizeText(query);
   if (q) {
     elements = elements.filter((el) => {
       const haystack = [el.text, el.label, el.ariaLabel, el.name, el.placeholder, el.role, el.tag, el.href];
@@ -1364,14 +1701,106 @@ export async function runLocateAction(cdp, { query, limit } = {}) {
     });
   }
   const lim = clampLimit(limit);
-  const truncated = Boolean(raw.truncated) || elements.length > lim;
-  elements = elements.slice(0, lim).map((el, i) => ({ ...el, index: i }));
-  return { ok: true, page, viewport, elements, truncated };
+  const filtered = wantIncremental ? elements.filter((el) => el.changed === true) : elements;
+  const truncated = Boolean(raw.truncated) || filtered.length > lim;
+  const outElements = filtered.slice(0, lim).map((el, i) => ({ ...publicElement(el), index: i }));
+  return {
+    ok: true,
+    page,
+    viewport,
+    elements: outElements,
+    total: allElements.length,
+    truncated,
+    revision: state.revision,
+    changed: diff.stats.added + diff.stats.changed,
+    added: diff.stats.added,
+    unchanged: diff.stats.unchanged,
+    removed: diff.stats.removed,
+    ...(prev ? { baseRevision: previousRevision } : {}),
+    ...(wantIncremental ? {
+      incremental: true,
+      baseRevision: since !== undefined && since !== null ? Number(since) : previousRevision,
+      removedRefs: diff.stats.removedRefs,
+    } : {}),
+  };
+}
+
+export async function runFindAction(cdp, options = {}) {
+  const { text, role, label, limit, session } = options;
+  const evaluated = await evaluatePage(cdp, LOCATE_EXPRESSION, EVALUATE_TIMEOUT_MS);
+  if (!evaluated.ok) return evaluated;
+  const raw = evaluated.value;
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'EVALUATION_FAILED', message: '页面返回了无法解析的查找结果' };
+  }
+  if (raw.ok === false) {
+    return {
+      ok: false,
+      error: String(raw.error || 'EVALUATION_FAILED'),
+      message: String(raw.message || '查找失败').slice(0, 500),
+    };
+  }
+  const page = sanitizePage(raw.page);
+  const viewport = sanitizeViewport(raw.viewport);
+  const signature = typeof raw.signature === 'string' ? raw.signature.slice(0, 200) : '';
+  const allElements = Array.isArray(raw.elements)
+    ? raw.elements.map((el, i) => sanitizeElement(el, i)).filter(Boolean)
+    : [];
+  const state = getLocatorState(session, cdp);
+  if (!state.snapshot || state.snapshot.signature !== signature) {
+    state.revision = (Number.isInteger(state.revision) ? state.revision : 0) + 1;
+    state.snapshot = {
+      revision: state.revision,
+      signature,
+      url: page.url,
+      title: page.title,
+      elements: allElements.map((el) => ({ ...el, fingerprint: elementFingerprint(el) })),
+      at: Date.now(),
+    };
+  }
+  const revision = state.revision;
+  const qText = normalizeText(text);
+  const qLabel = normalizeText(label);
+  let matches = allElements.slice();
+  if (qText) {
+    const scored = [];
+    for (let i = 0; i < matches.length; i += 1) {
+      const el = matches[i];
+      const hay = [el.text, el.label, el.ariaLabel, el.name, el.placeholder]
+        .map((value) => normalizeText(value));
+      if (!hay.some((value) => value && value.includes(qText))) continue;
+      const exact = normalizeText(el.text) === qText || normalizeText(el.label) === qText;
+      scored.push({ el, score: exact ? 0 : 1, order: i });
+    }
+    scored.sort((a, b) => (a.score - b.score) || (a.order - b.order));
+    matches = scored.map((item) => item.el);
+  }
+  if (role) {
+    const want = normalizeText(role);
+    matches = matches.filter((el) => roleMatchesText(want, el.role));
+  }
+  if (qLabel) {
+    matches = matches.filter((el) => {
+      const hay = [el.label, el.ariaLabel].map((value) => normalizeText(value));
+      return hay.some((value) => value && value.includes(qLabel));
+    });
+  }
+  const lim = clampLimit(limit === undefined ? 20 : limit);
+  const total = matches.length;
+  const truncated = Boolean(raw.truncated) || total > lim;
+  const elements = matches.slice(0, lim).map((el, i) => ({ ...el, index: i }));
+  return { ok: true, page, viewport, elements, total, truncated, revision };
 }
 
 export async function runClickAction(cdp, session, body = {}) {
   const by = typeof body.by === 'string' && body.by ? body.by.toLowerCase() : '';
-  if (by === 'point') {
+  const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : '';
+  const expectedRevision = revisionFromBody(body);
+  const state = getLocatorState(session, cdp);
+  const precheck = snapshotRevisionError(state, expectedRevision, ref, 'click');
+  if (precheck) return precheck;
+
+  if (by === 'point' && !ref) {
     const x = Number(body.point?.x);
     const y = Number(body.point?.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
@@ -1397,6 +1826,18 @@ export async function runClickAction(cdp, session, body = {}) {
     );
     if (!evaluated.ok) return evaluated;
     const resolved = decorateError(evaluated.value);
+    if (expectedRevision !== null && state.snapshot) {
+      if (resolved.error === 'STALE_REF') {
+        return staleRefResult({
+          revision: expectedRevision, currentRevision: state.revision, action: 'click',
+        });
+      }
+      if (signatureChanged(state, resolved)) {
+        return staleRefResult({
+          revision: expectedRevision, currentRevision: state.revision, revisionMismatch: true, action: 'click',
+        });
+      }
+    }
     if (resolved.ok !== true) return resolved;
     await dispatchClick(cdp, x, y);
     return {
@@ -1404,6 +1845,7 @@ export async function runClickAction(cdp, session, body = {}) {
       clicked: true,
       by: 'point',
       point: { x, y },
+      revision: state.revision,
       element: resolved.element || null,
       page: resolved.page || { url: '', title: '' },
     };
@@ -1413,21 +1855,52 @@ export async function runClickAction(cdp, session, body = {}) {
   const evaluated = await evaluatePage(cdp, buildResolveExpression(options), EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const resolved = decorateError(evaluated.value);
+  if ((ref || expectedRevision !== null) && state.snapshot) {
+    if (resolved.error === 'STALE_REF') {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
+      });
+    }
+    if (signatureChanged(state, resolved)) {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
+      });
+    }
+  }
   if (resolved.ok !== true) return resolved;
   const element = resolved.element;
-  if (!element || !element.selector) {
+  if (!element || (!ref && !element.selector)) {
     return { ok: false, error: 'NO_MATCH', message: '定位结果缺少唯一 selector，无法执行点击' };
   }
   await sleep(SCROLL_SETTLE_MS);
-  const hitEval = await evaluatePage(cdp, buildHitTestExpression(element.selector), EVALUATE_TIMEOUT_MS);
+  const hitExpr = (ref || expectedRevision !== null)
+    ? buildHitTestExpression(element.selector, ref
+      ? { ref, signatureCheck: true }
+      : { signatureCheck: true })
+    : buildHitTestExpression(element.selector);
+  const hitEval = await evaluatePage(cdp, hitExpr, EVALUATE_TIMEOUT_MS);
   if (!hitEval.ok) return hitEval;
   const hit = decorateError(hitEval.value);
+  if ((ref || expectedRevision !== null) && state.snapshot) {
+    if (hit.error === 'STALE_REF') {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
+      });
+    }
+    if (signatureChanged(state, hit)) {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
+      });
+    }
+  }
   if (hit.ok !== true) return hit;
   await dispatchClick(cdp, hit.point.x, hit.point.y);
   return {
     ok: true,
     clicked: true,
     by: resolved.by || by || 'selector',
+    ...(ref ? { ref } : {}),
+    revision: state.revision,
     element: hit.element || element,
     page: resolved.page || hit.page || { url: '', title: '' },
   };
@@ -1435,13 +1908,31 @@ export async function runClickAction(cdp, session, body = {}) {
 
 export async function runFillAction(cdp, session, body = {}) {
   const value = typeof body.text === 'string' ? body.text : '';
+  const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : '';
+  const expectedRevision = revisionFromBody(body);
+  const state = getLocatorState(session, cdp);
+  const precheck = snapshotRevisionError(state, expectedRevision, ref, 'fill');
+  if (precheck) return precheck;
+
   const options = resolveOptionsFromBody(body, 'fill');
   const evaluated = await evaluatePage(cdp, buildResolveExpression(options), EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const resolved = decorateError(evaluated.value);
+  if ((ref || expectedRevision !== null) && state.snapshot) {
+    if (resolved.error === 'STALE_REF') {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
+      });
+    }
+    if (signatureChanged(state, resolved)) {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
+      });
+    }
+  }
   if (resolved.ok !== true) return resolved;
   let element = resolved.element;
-  if (!element || !element.selector) {
+  if (!element || (!ref && !element.selector)) {
     return { ok: false, error: 'NO_MATCH', message: '定位结果缺少唯一 selector，无法填写' };
   }
   const by = resolved.by || (typeof body.by === 'string' && body.by ? body.by.toLowerCase() : 'selector');
@@ -1457,9 +1948,26 @@ export async function runFillAction(cdp, session, body = {}) {
   let point = null;
   if (by !== 'point') {
     await sleep(SCROLL_SETTLE_MS);
-    const hitEval = await evaluatePage(cdp, buildHitTestExpression(element.selector), EVALUATE_TIMEOUT_MS);
+    const hitExpr = (ref || expectedRevision !== null)
+      ? buildHitTestExpression(element.selector, ref
+        ? { ref, signatureCheck: true }
+        : { signatureCheck: true })
+      : buildHitTestExpression(element.selector);
+    const hitEval = await evaluatePage(cdp, hitExpr, EVALUATE_TIMEOUT_MS);
     if (!hitEval.ok) return hitEval;
     const hit = decorateError(hitEval.value);
+    if ((ref || expectedRevision !== null) && state.snapshot) {
+      if (hit.error === 'STALE_REF') {
+        return staleRefResult({
+          ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
+        });
+      }
+      if (signatureChanged(state, hit)) {
+        return staleRefResult({
+          ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
+        });
+      }
+    }
     if (hit.ok !== true) return hit;
     point = hit.point;
     if (hit.element) element = hit.element;
@@ -1472,13 +1980,18 @@ export async function runFillAction(cdp, session, body = {}) {
 
   const fillEval = await evaluatePage(
     cdp,
-    buildFillExpression(element.selector, value),
+    buildFillExpression(element.selector, value, ref),
     EVALUATE_TIMEOUT_MS,
   );
   if (!fillEval.ok) return fillEval;
   let fill = fillEval.value;
   if (!fill || typeof fill !== 'object') fill = {};
   if (fill.ok === false) {
+    if (fill.error === 'STALE_REF') {
+      return staleRefResult({
+        ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
+      });
+    }
     const decorated = decorateError({ ...fill, page: resolved.page, viewport: resolved.viewport });
     return decorated;
   }
@@ -1487,6 +2000,8 @@ export async function runFillAction(cdp, session, body = {}) {
       ok: true,
       filled: true,
       by,
+      ...(ref ? { ref } : {}),
+      revision: state.revision,
       element,
       length: Array.from(value).length,
       page: resolved.page || { url: '', title: '' },
@@ -1497,7 +2012,7 @@ export async function runFillAction(cdp, session, body = {}) {
   // edge case). Focus + select-all, then dispatch a real text insertion.
   const focusEval = await evaluatePage(
     cdp,
-    buildFocusExpression(element.selector, { select: true }),
+    buildFocusExpression(element.selector, { select: true, ref }),
     EVALUATE_TIMEOUT_MS,
   );
   if (!focusEval.ok) return focusEval;
@@ -1514,7 +2029,7 @@ export async function runFillAction(cdp, session, body = {}) {
   await sleep(40);
   const verifyEval = await evaluatePage(
     cdp,
-    buildVerifyExpression(element.selector, value),
+    buildVerifyExpression(element.selector, value, ref),
     EVALUATE_TIMEOUT_MS,
   );
   if (!verifyEval.ok) return verifyEval;
@@ -1524,6 +2039,8 @@ export async function runFillAction(cdp, session, body = {}) {
       ok: true,
       filled: true,
       by,
+      ...(ref ? { ref } : {}),
+      revision: state.revision,
       element,
       length: Array.from(value).length,
       page: resolved.page || { url: '', title: '' },
