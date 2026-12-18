@@ -63,8 +63,9 @@ const INSTRUCTIONS = [
   '仅允许访问公网 http(s) 地址，内网/本机/云元数据地址会被拦截。',
   '工具结果可能被截断；如需更多内容可用 selector 或 maxChars 调整。',
   '需要从页面进入详情页时先用 browser_get_links 或 browser_search 返回的真实链接导航，不要凭记忆猜 URL 反复 navigate；若某个 URL 解析失败或 404，立即换来源并改用真实链接，不要继续猜——同一站点连续失败 2 次就换站点或用其他来源回答，避免在任务时限内空转。',
-  '时间有限：优先用最少的工具调用拿到关键信息；如果连续 2 次点击选择器返回 "selector not found"，不要再猜选择器，立即改用 browser_get_links 取真实链接或 browser_extract_page 读取整页正文。',
-  'SPA 页面策略：如果 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（如英皇戏院 emperorcinemas.com、银河澳门 galaxymacau.com / cinematicketing.galaxymacau.com 等 icirena 框架），这是服务端只返回壳、内容由 JS 渲染的正常现象。绝对不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前正文找导航文字，用 browser_click 点击导航元素（可按文本线索构造 CSS 选择器），必要时用 browser_screenshot 确认页面已渲染（该工具会把真实截图作为图片返回，视觉模型可直接看到；非视觉模型会自动降级为文本元数据）；或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；也可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie。',
+  '时间有限：优先用最少的工具调用拿到关键信息；如果连续 2 次点击选择器返回 "selector not found"，不要再猜选择器，立即改用 browser_get_links 取真实链接、browser_extract_page 读取整页正文，或先调用 browser_locate 查看可交互元素再按可见文字点击（browser_click {by:"text", text:"..."}）。',
+  'SPA 页面策略：如果 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（如英皇戏院 emperorcinemas.com、银河澳门 galaxymacau.com / cinematicketing.galaxymacau.com 等 icirena 框架），这是服务端只返回壳、内容由 JS 渲染的正常现象。绝对不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前正文找导航文字，用 browser_click 点击导航元素（可按文本线索构造 CSS 选择器，或先 browser_locate 再 by="text"），必要时用 browser_screenshot 确认页面已渲染（该工具会把真实截图作为图片返回，视觉模型可直接看到；非视觉模型会自动降级为文本元数据）；或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；也可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie。',
+  '点击/填写前先调用 browser_locate 查看可交互元素，或直接按可见文字操作（browser_click {by:"text", text:"可见文字"}；browser_fill {by:"label"|"placeholder"|"text", ...}）；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」或候选列表时，用 nth 选择或改用唯一 selector，不要盲点第一个。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot；browser_fill 的 text 字段始终是填入值，by:"text" 用 locatorText 定位输入框。',
   '硬规则：同一 URL 或同一策略连续失败 2 次（导航失败、404、点击无效、selector not found 等）就立即换策略/换来源；任何单一策略最多尝试 3 次，第 3 次失败必须换策略（换搜索引擎、换站点或换点击/截图方式），不要反复重试同一 URL，避免在任务时限内空转。',
 ].join('\n');
 
@@ -176,30 +177,79 @@ const TOOLS = Object.freeze([
     },
   },
   {
-    name: 'browser_click',
-    description: '点击页面上匹配 CSS 选择器的第一个元素（通过 CDP 真实鼠标事件）。SPA 站点可先用 browser_extract_page 读正文定位导航元素，再用本工具点击；同一站点连续 2 次点击无效（含 selector not found）就换策略，不要反复猜选择器。',
+    name: 'browser_locate',
+    description:
+      '列出当前页面可见的可交互元素（按钮/链接/输入框等），返回文本、角色、标签、占位符、CSS 选择器与位置（视口 CSS 像素）。点击/填写前先调用它，不要凭空猜 CSS 选择器；SPA 页面渲染后也用它确认可操作元素。可用 query 按可见文字/名称/占位符过滤（不区分大小写）。',
     inputSchema: {
       type: 'object',
       properties: {
-        selector: { type: 'string', description: '要点击元素的 CSS 选择器。' },
+        query: { type: 'string', description: '可选，按可见文字/名称/占位符过滤（不区分大小写）。' },
+        limit: { type: 'integer', minimum: 1, maximum: 80, description: '返回上限，默认 30，最大 80。' },
         sessionId: SESSION_ID_PROP,
       },
-      required: ['selector'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_click',
+    description: '点击页面元素（通过 CDP 真实鼠标事件）。优先用 by="text" 按可见文字定位（如 text:"立即购票"），旧 selector 用法仍兼容；也可用 by="role"/"label"/"placeholder"/"name"，或 by="point" 按当前视口 CSS 像素坐标点击（坐标来自同视口 browser_screenshot，用于 canvas 或无法文本定位的元素）。多匹配时不会点击并返回候选，可用 nth（0 起）指定；或先调用 browser_locate 查看可交互元素。同一站点连续 2 次点击无效就换策略，不要反复猜选择器。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: '要点击元素的 CSS 选择器（旧用法，仍兼容）。' },
+        by: {
+          type: 'string',
+          enum: ['text', 'role', 'label', 'placeholder', 'name', 'point'],
+          description: '定位方式；与 selector 同时给时以 by 为准。',
+        },
+        text: { type: 'string', description: 'by=text 时的可见文字（也用于 role 的可选过滤）。' },
+        role: { type: 'string', description: 'button / link / textbox / checkbox / radio / tab / menuitem 等。' },
+        label: { type: 'string', description: 'by=label 时的标签文字。' },
+        placeholder: { type: 'string', description: 'by=placeholder 时的占位符文字。' },
+        name: { type: 'string', description: 'by=name 时的表单 name。' },
+        nth: { type: 'integer', minimum: 0, description: '多匹配时选择第几个（0 起）。' },
+        point: {
+          type: 'object',
+          properties: { x: { type: 'number' }, y: { type: 'number' } },
+          required: ['x', 'y'],
+          additionalProperties: false,
+          description: 'by=point 时的当前视口 CSS 像素坐标。',
+        },
+        sessionId: SESSION_ID_PROP,
+      },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_fill',
     description:
-      '向匹配 CSS 选择器的输入框填入文本（通过 CDP 输入事件）。出于隐私考虑，只返回填入长度，不回显文本内容。',
+      '向输入框/文本域填入文本（原生 value setter + input/change 事件，必要时 CDP 输入事件；不回显文本内容）。定位用 selector（旧用法，仍兼容）或 by:"label"/"placeholder"/"name"/"role"；by:"text" 用 locatorText 指定输入框的可见文字（如"邮箱"），nth（0 起）选第几个；text 始终是要填入的值。',
     inputSchema: {
       type: 'object',
       properties: {
-        selector: { type: 'string', description: '目标输入框的 CSS 选择器。' },
-        text: { type: 'string', description: '要填入的文本。' },
+        selector: { type: 'string', description: '目标输入框的 CSS 选择器（旧用法，仍兼容）。' },
+        by: {
+          type: 'string',
+          enum: ['text', 'role', 'label', 'placeholder', 'name', 'point'],
+          description: '定位方式；与 selector 同时给时以 by 为准。',
+        },
+        text: { type: 'string', description: '要填入的文本（始终是填入值）。' },
+        locatorText: { type: 'string', description: 'by=text 时用于定位输入框的可见文字（如标签文字"邮箱"）。' },
+        role: { type: 'string', description: 'by=role 时的角色（如 textbox）。' },
+        label: { type: 'string', description: 'by=label 时的标签文字。' },
+        placeholder: { type: 'string', description: 'by=placeholder 时的占位符文字。' },
+        name: { type: 'string', description: 'by=name 时的表单 name。' },
+        nth: { type: 'integer', minimum: 0, description: '多匹配时选择第几个（0 起）。' },
+        point: {
+          type: 'object',
+          properties: { x: { type: 'number' }, y: { type: 'number' } },
+          required: ['x', 'y'],
+          additionalProperties: false,
+          description: 'by=point 时的当前视口 CSS 像素坐标。',
+        },
         sessionId: SESSION_ID_PROP,
       },
-      required: ['selector', 'text'],
+      required: ['text'],
       additionalProperties: false,
     },
   },
@@ -232,7 +282,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_screenshot',
     description:
-      '对当前页面截图，并把真实截图图片（image block，JPEG）返回给模型：视觉模型可以直接看到页面内容，用来确认 SPA 是否已渲染、找按钮/文字、核对点击结果或判断下一步操作。结果同时附带格式/字节数文本元数据，base64 不会出现在文本里。当前模型不支持图片输入时，DSH 会自动降级为文本说明，不影响其他工具。图片超过上限（默认约 1 MB）时只返回元数据文本（可换更小视口重开会话后再试）；不需要图片时传 includeImage=false。实时画面仍可通过 session 的 wsPath 的 screencast 查看；若想确定按钮/链接的精确选择器，配合 browser_extract_page 读文本、browser_get_links 取链接，再用 browser_click 点击。',
+      '对当前页面截图，并把真实截图图片（image block，JPEG）返回给模型：视觉模型可以直接看到页面内容，用来确认 SPA 是否已渲染、找按钮/文字、核对点击结果或判断下一步操作。结果同时附带格式/字节数文本元数据，base64 不会出现在文本里。当前模型不支持图片输入时，DSH 会自动降级为文本说明，不影响其他工具。图片超过上限（默认约 1 MB）时只返回元数据文本（可换更小视口重开会话后再试）；不需要图片时传 includeImage=false。实时画面仍可通过 session 的 wsPath 的 screencast 查看；若要按文字/角色点击或查看可交互元素，先用 browser_locate；by="point" 的坐标必须来自同视口截图（1:1 CSS 像素）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -390,6 +440,151 @@ async function collectPageLinks(sessionId, { limit = 12, selector = '' } = {}) {
   return links.filter((link) => link && typeof link.url === 'string' && link.url);
 }
 
+const LOCATOR_BY_VALUES = new Set(['text', 'role', 'label', 'placeholder', 'name', 'point']);
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function formatLocateResult(data) {
+  const page = data?.page && typeof data.page === 'object' ? data.page : {};
+  const viewport = data?.viewport && typeof data.viewport === 'object' ? data.viewport : {};
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
+  const lines = [
+    `当前页面：${page.title || '(无标题)'}`,
+    `URL：${page.url || ''}`,
+  ];
+  if (viewport.width && viewport.height) {
+    lines.push(`视口：${viewport.width}x${viewport.height}（by="point" 使用此 CSS 像素坐标）`);
+  }
+  if (!elements.length) {
+    lines.push('当前页面没有找到可见的可交互元素。页面可能仍在渲染：可稍后重试，或用 browser_extract_page 读取正文 / browser_screenshot 确认画面。');
+    return lines.join('\n');
+  }
+  lines.push(`可交互元素（共 ${elements.length} 个${data?.truncated ? '，结果已截断' : ''}；index/nth 从 0 开始）：`);
+  for (const el of elements) {
+    const index = Number.isInteger(el?.index) ? el.index : 0;
+    const rect = el?.rect && typeof el.rect === 'object' ? el.rect : {};
+    const parts = [
+      `#${index}`,
+      `[${el?.role || el?.tag || '?'}]`,
+      `text=${JSON.stringify(el?.text || '')}`,
+    ];
+    if (el?.label && el.label !== el.text) parts.push(`label=${JSON.stringify(el.label)}`);
+    if (el?.placeholder) parts.push(`placeholder=${JSON.stringify(el.placeholder)}`);
+    if (el?.name) parts.push(`name=${JSON.stringify(el.name)}`);
+    if (el?.href) parts.push(`href=${el.href}`);
+    if (el?.selector) parts.push(`selector=${el.selector}`);
+    parts.push(`rect=${Math.round(Number(rect.x) || 0)},${Math.round(Number(rect.y) || 0)} `
+      + `${Math.round(Number(rect.width) || 0)}x${Math.round(Number(rect.height) || 0)}`);
+    if (el?.disabled) parts.push('disabled');
+    if (el?.inViewport === false) parts.push('inViewport=false');
+    lines.push(parts.join(' | '));
+  }
+  lines.push('下一步：点击用 browser_click {by:"text", text:"可见文字"}（多匹配时加 nth 或改用唯一 selector）；'
+    + '填写用 browser_fill {by:"label"|"placeholder"|"text", text:"填入值"}（by="text" 时用 locatorText 指定定位文字）。');
+  return lines.join('\n');
+}
+
+function buildClickPayload(args) {
+  const by = typeof args.by === 'string' && args.by ? args.by : '';
+  const hasSelector = typeof args.selector === 'string' && args.selector.trim() !== '';
+  if (!by && !hasSelector) {
+    return { error: '需要 selector，或 by + 对应字段（text/role/label/placeholder/name/point）' };
+  }
+  if (!by) {
+    return { body: { type: 'click', selector: args.selector } };
+  }
+  if (!LOCATOR_BY_VALUES.has(by)) {
+    return { error: 'by 必须是 text/role/label/placeholder/name/point 之一' };
+  }
+  const body = { type: 'click', by };
+  if (args.nth !== undefined) {
+    if (!Number.isInteger(args.nth) || args.nth < 0) return { error: 'nth 必须是非负整数' };
+    body.nth = args.nth;
+  }
+  if (by === 'point') {
+    if (!isPlainObject(args.point) || typeof args.point.x !== 'number' || typeof args.point.y !== 'number'
+      || !Number.isFinite(args.point.x) || !Number.isFinite(args.point.y)) {
+      return { error: 'by=point 需要 point:{x,y} 有限数字（当前视口 CSS 像素）' };
+    }
+    body.point = { x: args.point.x, y: args.point.y };
+    return { body };
+  }
+  if (by === 'text') {
+    if (!isNonEmptyString(args.text)) return { error: 'by=text 需要非空 text（可见文字）' };
+    body.text = args.text;
+  } else if (by === 'role') {
+    if (!isNonEmptyString(args.role)) return { error: 'by=role 需要非空 role' };
+    body.role = args.role;
+    if (args.text !== undefined) {
+      if (typeof args.text !== 'string') return { error: 'text 必须是字符串' };
+      if (args.text.trim()) body.text = args.text;
+    }
+  } else if (by === 'label') {
+    if (!isNonEmptyString(args.label)) return { error: 'by=label 需要非空 label' };
+    body.label = args.label;
+  } else if (by === 'placeholder') {
+    if (!isNonEmptyString(args.placeholder)) return { error: 'by=placeholder 需要非空 placeholder' };
+    body.placeholder = args.placeholder;
+  } else if (by === 'name') {
+    if (!isNonEmptyString(args.name)) return { error: 'by=name 需要非空 name' };
+    body.name = args.name;
+  }
+  return { body };
+}
+
+function buildFillPayload(args) {
+  if (typeof args.text !== 'string') return { error: 'text 必须是字符串（要填入的值）' };
+  const by = typeof args.by === 'string' && args.by ? args.by : '';
+  const hasSelector = typeof args.selector === 'string' && args.selector.trim() !== '';
+  if (!by && !hasSelector) {
+    return { error: '需要 selector，或 by + 对应字段（text/role/label/placeholder/name/point）' };
+  }
+  if (!by) {
+    return { body: { type: 'fill', selector: args.selector, text: args.text } };
+  }
+  if (!LOCATOR_BY_VALUES.has(by)) {
+    return { error: 'by 必须是 text/role/label/placeholder/name/point 之一' };
+  }
+  const body = { type: 'fill', by, text: args.text };
+  if (args.nth !== undefined) {
+    if (!Number.isInteger(args.nth) || args.nth < 0) return { error: 'nth 必须是非负整数' };
+    body.nth = args.nth;
+  }
+  if (by === 'point') {
+    if (!isPlainObject(args.point) || typeof args.point.x !== 'number' || typeof args.point.y !== 'number'
+      || !Number.isFinite(args.point.x) || !Number.isFinite(args.point.y)) {
+      return { error: 'by=point 需要 point:{x,y} 有限数字（当前视口 CSS 像素）' };
+    }
+    body.point = { x: args.point.x, y: args.point.y };
+    return { body };
+  }
+  if (by === 'text') {
+    if (!isNonEmptyString(args.locatorText)) {
+      return { error: 'by=text 需要用 locatorText 指定输入框的可见文字（text 始终是填入值）' };
+    }
+    body.locatorText = args.locatorText;
+  } else if (by === 'role') {
+    if (!isNonEmptyString(args.role)) return { error: 'by=role 需要非空 role' };
+    body.role = args.role;
+    if (args.locatorText !== undefined) {
+      if (typeof args.locatorText !== 'string') return { error: 'locatorText 必须是字符串' };
+      if (args.locatorText.trim()) body.locatorText = args.locatorText;
+    }
+  } else if (by === 'label') {
+    if (!isNonEmptyString(args.label)) return { error: 'by=label 需要非空 label' };
+    body.label = args.label;
+  } else if (by === 'placeholder') {
+    if (!isNonEmptyString(args.placeholder)) return { error: 'by=placeholder 需要非空 placeholder' };
+    body.placeholder = args.placeholder;
+  } else if (by === 'name') {
+    if (!isNonEmptyString(args.name)) return { error: 'by=name 需要非空 name' };
+    body.name = args.name;
+  }
+  return { body };
+}
+
 // ---------------------------------------------------------------------------
 // Tool dispatch — all failures become isError:true tool results
 // ---------------------------------------------------------------------------
@@ -530,7 +725,7 @@ async function callTool(params) {
             '这通常是 SPA（服务端只返回 HTML 壳、内容由 JS 渲染）或元素尚未渲染完成，属于正常结果。\n' +
             '不要用 bash/curl 下载或分析 main.js，也不要猜 JS 路由；请改用浏览器内方式：\n' +
             '1) browser_extract_page 读取当前页面文本；\n' +
-            '2) browser_click 点击页面上的导航元素（可用页面文本线索构造 CSS 选择器）；\n' +
+            '2) browser_locate 列出可交互元素，再 browser_click {by:"text", text:"可见文字"} 点击导航元素（旧 selector 用法仍可用）；\n' +
             '3) browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL，再 browser_navigate；\n' +
             '4) 直接尝试常见路径：/showtimes、/cinema、/tickets、/movie；\n' +
             '5) 必要时 browser_screenshot 确认页面已渲染（视觉模型可直接看到返回的截图图片；非视觉模型会自动降级为文本元数据）。\n' +
@@ -542,26 +737,63 @@ async function callTool(params) {
 ${lines.join('\n')}`);
       }
 
-      case 'browser_click': {
-        if (typeof args.selector !== 'string' || !args.selector.trim()) {
-          return errorResult('selector 必须是非空字符串');
+      case 'browser_locate': {
+        if (args.query !== undefined && typeof args.query !== 'string') {
+          return errorResult('query 必须是字符串');
+        }
+        let limit = 30;
+        if (args.limit !== undefined) {
+          if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 80) {
+            return errorResult('limit 必须是 1-80 的整数');
+          }
+          limit = args.limit;
         }
         const sessionId = resolveSessionId(args.sessionId);
-        await action(sessionId, { type: 'click', selector: args.selector });
-        return textResult(`已点击元素：${args.selector}`);
+        const payload = { type: 'locate', limit };
+        if (args.query !== undefined) payload.query = args.query;
+        const data = await action(sessionId, payload);
+        if (!data || data.ok !== true) {
+          return errorResult(data?.message || data?.error || '定位失败');
+        }
+        return textResult(formatLocateResult(data));
+      }
+
+      case 'browser_click': {
+        const built = buildClickPayload(args);
+        if (built.error) return errorResult(built.error);
+        const sessionId = resolveSessionId(args.sessionId);
+        const data = await action(sessionId, built.body);
+        const element = data?.element || {};
+        const page = data?.page || {};
+        let target;
+        if (built.body.by === 'point') {
+          target = `坐标 (${built.body.point.x}, ${built.body.point.y})`
+            + (element.tag ? `，命中 <${element.tag}> ${element.text || element.label || ''}` : '');
+        } else if (built.body.by) {
+          target = `<${element.tag || '?'}> ${element.text || element.label || element.placeholder || element.name || ''}`
+            + (element.selector ? `（selector=${element.selector}）` : '');
+        } else {
+          target = built.body.selector;
+        }
+        return textResult(`已点击元素：${target}${page.url ? `\nURL：${page.url}` : ''}`);
       }
 
       case 'browser_fill': {
-        if (typeof args.selector !== 'string' || !args.selector.trim()) {
-          return errorResult('selector 必须是非空字符串');
-        }
-        if (typeof args.text !== 'string') {
-          return errorResult('text 必须是字符串');
-        }
+        const built = buildFillPayload(args);
+        if (built.error) return errorResult(built.error);
         const sessionId = resolveSessionId(args.sessionId);
-        await action(sessionId, { type: 'fill', selector: args.selector, text: args.text });
+        const data = await action(sessionId, built.body);
+        const element = data?.element || {};
+        const length = Number.isFinite(Number(data?.length))
+          ? Number(data.length)
+          : Array.from(args.text).length;
         // Never echo the filled text — it may be a password or other secret.
-        return textResult(`已向 ${args.selector} 填入文本（长度 ${Array.from(args.text).length} 字符）。`);
+        if (!built.body.by) {
+          return textResult(`已向 ${built.body.selector} 填入文本（长度 ${length} 字符）。`);
+        }
+        const target = `<${element.tag || '?'}> ${element.text || element.label || element.placeholder || element.name || ''}`
+          + (element.selector ? `（selector=${element.selector}）` : '');
+        return textResult(`已向 ${target} 填入文本（长度 ${length} 字符）。`);
       }
 
       case 'browser_scroll': {
@@ -616,6 +848,8 @@ ${lines.join('\n')}`);
           bytes: bytes.length,
           approxBase64Chars: canonicalBase64.length,
           maxBytes: DEFAULT_SCREENSHOT_MAX_BYTES,
+          ...(data?.viewport && typeof data.viewport === 'object' ? { viewport: data.viewport } : {}),
+          ...(data?.clipped ? { clipped: true } : {}),
         };
         if (args.includeImage === false) {
           return textResult(JSON.stringify({

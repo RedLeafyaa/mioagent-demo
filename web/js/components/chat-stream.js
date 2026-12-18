@@ -191,6 +191,7 @@ const TOOL_LABELS = [
   [/browser_search/i, '搜索网页'],
   [/browser_navigate|navigate/i, '打开网页'],
   [/browser_extract|extract/i, '读取页面'],
+  [/browser_locate|locate/i, '扫描页面元素'],
   [/browser_click|click/i, '点击'],
   [/browser_fill|fill/i, '填写表单'],
   [/browser_snapshot|snapshot/i, '查看页面'],

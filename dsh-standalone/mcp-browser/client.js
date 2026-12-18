@@ -301,8 +301,25 @@ export async function action(sessionId, payload) {
     internal: true,
   });
   if (data && data.ok === false) {
-    throw new GatewayError(data.message || data.error || '浏览器动作执行失败', {
-      code: 'ACTION_FAILED',
+    let message = String(data.message || data.error || '浏览器动作执行失败');
+    // v48: surface candidate elements to the model even if a gateway returns
+    // the structured list without pre-formatting it in `message`.
+    if (Array.isArray(data.candidates) && data.candidates.length && !message.includes('候选')) {
+      const lines = data.candidates.slice(0, 10).map((candidate, i) => {
+        const parts = [
+          `#${Number.isInteger(candidate?.index) ? candidate.index : i}`,
+          `<${candidate?.tag || '?'}>`,
+        ];
+        if (candidate?.role) parts.push(`role=${candidate.role}`);
+        parts.push(`text=${JSON.stringify(candidate?.text || '')}`);
+        if (candidate?.selector) parts.push(`selector=${candidate.selector}`);
+        return parts.join(' ');
+      });
+      message += `\n候选：\n${lines.join('\n')}`;
+    }
+    throw new GatewayError(message, {
+      code: String(data.error || 'ACTION_FAILED'),
+      details: data,
     });
   }
   return data;

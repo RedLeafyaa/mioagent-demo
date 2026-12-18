@@ -1,0 +1,931 @@
+/**
+ * mirror-gateway/knowledge/store.js
+ *
+ * Per-(tenant, user) personal knowledge index (v4.8 / INNOVATION-v47 §3.3):
+ * cross-conversation text retrieval over
+ *   1. libraryStore.list(ctx) items that carry text (library docs / answers), and
+ *   2. text files inside the user's workspace root
+ *      `.agent-workspaces/<safe user>/<safe conversation>/` (the parent of
+ *      stableWorkspace(userId, conversationId)).
+ *
+ * Design notes:
+ *   - Zero third-party dependencies, Node 24 ESM, pure JS tokenisation/scoring
+ *     (Latin words + Han bigrams/unigrams, BM25-like TF-IDF, title boost).
+ *   - Index is a MEMORY-ONLY cache with a 5 minute TTL plus explicit
+ *     invalidate(). No JSON cache file: avoids stale on-disk indexes and
+ *     avoids writing user text outside the existing stores. Trade-off: the
+ *     gateway rebuilds on restart and after invalidation (bounded scans).
+ *   - Clients never pass paths. `sourceId` is `(lib|upl|art)_<sha1 prefix>`
+ *     and internal `sourceRef` values are never returned by public methods.
+ *   - Every file read is checked against the user's real workspace root
+ *     (realpath containment) and symlinks / hidden / sensitive / oversized /
+ *     binary files are skipped.
+ */
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { LibraryStore } from '../library/store.js';
+import { stableWorkspace } from '../agent-core/agent-runner.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
+
+// The workspace root is the PARENT of stableWorkspace(userId, conversationId),
+// i.e. `<project>/.agent-workspaces`. Kept derived from stableWorkspace so the
+// gateway's existing upload/artifact layout stays the single source of truth.
+const DEFAULT_WORKSPACES_ROOT = path.dirname(stableWorkspace('default', 'default'));
+
+/** Tunable defaults (all overridable through the constructor for tests). */
+export const DEFAULTS = Object.freeze({
+  ttlMs: 5 * 60 * 1000,
+  maxFileBytes: 256 * 1024,
+  maxFiles: 500,
+  maxTextChars: 2 * 1024 * 1024,
+  maxChunks: 400,
+  chunkSize: 750,
+  chunkOverlap: 80,
+  maxDepth: 8,
+  maxScanEntries: 5000,
+  fileTimeoutMs: 2000,
+  maxQueryChars: 2000,
+  maxQueryTokens: 48,
+});
+
+const ALLOWED_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.tsv', '.json', '.log', '.yml', '.yaml']);
+const SKIP_DIRS = new Set(['node_modules', 'evidence', '.git']);
+// Names that must never enter the index: dotenv/config/secret/credential-like.
+const SENSITIVE_NAME_RE = /(^|[._-])env([._-]|$)|secret|credential|token|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|^id_(rsa|ed25519|ecdsa|dsa)|\.pem$|\.key$|\.p12$|\.pfx$/i;
+
+const HAN_RE = /[\p{Script=Han}]/u;
+const HAN_RUN_RE = /[\p{Script=Han}]+/gu;
+const WORD_RE = /[a-z0-9]+/g;
+const MAX_TOKENIZE_CHARS = 24000;
+
+const EN_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were',
+  'you', 'your', 'have', 'has', 'had', 'not', 'but', 'can', 'will', 'would',
+  'could', 'should', 'about', 'into', 'over', 'than', 'then', 'them', 'they',
+  'their', 'there', 'here', 'what', 'when', 'where', 'which', 'who', 'how',
+  'why', 'all', 'any', 'may', 'also', 'its', 'it', 'is', 'be', 'to', 'of',
+  'in', 'on', 'at', 'by', 'as', 'or', 'if', 'do', 'does', 'did', 'we', 'our',
+  'my', 'me', 'an', 'so', 'up', 'out', 'no', 'yes', 'please',
+]);
+
+const MIN_SCORE = 0.3;
+const TITLE_WEIGHT = 0.75;
+const SNIPPET_LEN = Object.freeze({ retrieve: 240, search: 140 });
+const SOURCE_PREFIX = Object.freeze({ library: 'lib', upload: 'upl', artifact: 'art' });
+const SOURCE_ID_RE = /^(lib|upl|art)_[0-9a-f]{16}$/;
+
+// --- small helpers ---------------------------------------------------------
+
+/** Restrict a path segment the same way agent-runner does (safeSegment). */
+function safeSegment(value, fallback) {
+  const s = typeof value === 'string' ? value : '';
+  const cleaned = s.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+  return cleaned || fallback;
+}
+
+function ownerKey(ctx) {
+  const tenantId = ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
+  const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+  return `${tenantId}\u0000${userId}`;
+}
+
+function clampInt(value, fallback, min, max) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function isInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function withTimeout(promise, ms) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('TIMEOUT')), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function normalizeForHash(text) {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+function hashContent(text) {
+  return crypto.createHash('sha1').update(normalizeForHash(text), 'utf8').digest('hex');
+}
+
+function makeSourceId(sourceType, sourceRef) {
+  const prefix = SOURCE_PREFIX[sourceType] || 'art';
+  const digest = crypto.createHash('sha1').update(`${sourceType}\u0000${sourceRef}`, 'utf8').digest('hex');
+  return `${prefix}_${digest.slice(0, 16)}`;
+}
+
+function truncateTitle(value, max = 200) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * Decode bytes as UTF-8 text, rejecting binary content (NUL bytes) and files
+ * with too many replacement characters. Returns `{ok:true,text}` or
+ * `{ok:false,reason}` where reason is 'binary' | 'decode' | 'empty'.
+ */
+function decodeTextBuffer(buffer) {
+  if (!buffer || !buffer.length) return { ok: false, reason: 'empty' };
+  if (buffer.includes(0)) return { ok: false, reason: 'binary' };
+  let text = buffer.toString('utf8');
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (!text.trim()) return { ok: false, reason: 'empty' };
+  const replacements = (text.match(/\uFFFD/g) || []).length;
+  if (replacements > 0 && (replacements > 8 || replacements / text.length > 0.02)) {
+    return { ok: false, reason: 'decode' };
+  }
+  return { ok: true, text };
+}
+
+// --- pure tokenizer / chunker (exported for unit tests) --------------------
+
+/**
+ * Tokenise mixed Chinese/English text:
+ *  - Latin/digit words are lowercased, require length >= 2, English stopwords dropped;
+ *  - continuous Han runs become bigrams; a single-char run is kept as a unigram.
+ */
+export function tokenize(text) {
+  const tokens = [];
+  if (typeof text !== 'string' || !text) return tokens;
+  const source = text.length > MAX_TOKENIZE_CHARS ? text.slice(0, MAX_TOKENIZE_CHARS) : text;
+
+  for (const match of source.matchAll(HAN_RUN_RE)) {
+    const chars = Array.from(match[0]);
+    if (chars.length === 1) {
+      tokens.push(chars[0]);
+    } else {
+      for (let i = 0; i < chars.length - 1; i += 1) tokens.push(chars[i] + chars[i + 1]);
+    }
+  }
+
+  const latin = source.replace(HAN_RUN_RE, ' ').toLowerCase();
+  for (const match of latin.matchAll(WORD_RE)) {
+    const word = match[0];
+    if (word.length < 2) continue;
+    if (EN_STOPWORDS.has(word)) continue;
+    tokens.push(word);
+  }
+  return tokens;
+}
+
+/**
+ * Split text into ~`size`-character chunks with `overlap` characters shared
+ * between neighbours. Never splits a surrogate pair.
+ */
+export function chunkText(text, { size = DEFAULTS.chunkSize, overlap = DEFAULTS.chunkOverlap } = {}) {
+  const chunks = [];
+  if (typeof text !== 'string') return chunks;
+  const clean = text.replace(/\r\n?/g, '\n');
+  if (!clean.length) return chunks;
+
+  const chunkSize = Math.max(1, Math.trunc(Number(size) || DEFAULTS.chunkSize));
+  const chunkOverlap = Math.max(0, Math.min(chunkSize - 1, Math.trunc(Number(overlap) || 0)));
+  if (clean.length <= chunkSize) {
+    if (clean.trim()) chunks.push(clean);
+    return chunks;
+  }
+
+  let start = 0;
+  while (start < clean.length) {
+    let end = Math.min(clean.length, start + chunkSize);
+    if (end < clean.length) {
+      const code = clean.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    const piece = clean.slice(start, end);
+    if (piece.trim()) chunks.push(piece);
+    if (end >= clean.length) break;
+    start = Math.max(start + 1, end - chunkOverlap);
+  }
+  return chunks;
+}
+
+/**
+ * Query tokens: same tokenizer, but single-character Han unigrams are dropped
+ * so a one-character query never produces hits (v47 §3.3.7).
+ */
+function queryTokensFor(query) {
+  const text = typeof query === 'string' ? query.slice(0, DEFAULTS.maxQueryChars) : '';
+  if (!text.trim()) return [];
+  const seen = new Set();
+  const out = [];
+  for (const token of tokenize(text)) {
+    if (token.length < 2) continue;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= DEFAULTS.maxQueryTokens) break;
+  }
+  return out;
+}
+
+/** Pick a snippet around the most informative matched token (or the start). */
+function makeSnippet(text, matchedTokens, maxLen) {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  const limit = Math.max(24, Math.trunc(maxLen) || SNIPPET_LEN.retrieve);
+  if (normalized.length <= limit) return normalized;
+
+  const lower = normalized.toLowerCase();
+  let bestPos = -1;
+  let bestIdf = -Infinity;
+  for (const item of matchedTokens) {
+    if (!item || typeof item.token !== 'string') continue;
+    const pos = lower.indexOf(item.token.toLowerCase());
+    if (pos < 0) continue;
+    if (item.idf > bestIdf || (item.idf === bestIdf && (bestPos < 0 || pos < bestPos))) {
+      bestIdf = item.idf;
+      bestPos = pos;
+    }
+  }
+
+  let start = bestPos < 0 ? 0 : Math.max(0, bestPos - Math.floor(limit * 0.35));
+  let end = Math.min(normalized.length, start + limit);
+  if (end - start < limit) start = Math.max(0, end - limit);
+  if (start > 0) {
+    const code = normalized.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  }
+  if (end < normalized.length) {
+    const code = normalized.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < normalized.length ? '…' : '';
+  return `${prefix}${normalized.slice(start, end)}${suffix}`;
+}
+
+function emptyIndex() {
+  return {
+    builtAt: Date.now(),
+    indexedAt: new Date().toISOString(),
+    chunks: [],
+    df: new Map(),
+    N: 0,
+    sources: new Map(),
+    documentCount: 0,
+    fileCount: 0,
+    textChars: 0,
+    skipped: {
+      sensitive: 0, binary: 0, tooLarge: 0, unreadable: 0, symlink: 0,
+      duplicates: 0, truncated: 0, excluded: 0,
+    },
+  };
+}
+
+function publicStats(entry) {
+  return {
+    documents: entry.documentCount,
+    chunks: entry.N,
+    indexedAt: entry.indexedAt,
+  };
+}
+
+// --- store -----------------------------------------------------------------
+
+export class KnowledgeStore {
+  /**
+   * @param {object} [options]
+   * @param {import('../library/store.js').LibraryStore} [options.libraryStore]
+   * @param {string} [options.workspacesRoot] default `<project>/.agent-workspaces`
+   * @param {number} [options.ttlMs]
+   * @param {number} [options.maxFileBytes]
+   * @param {number} [options.maxFiles]
+   * @param {number} [options.maxTextChars]
+   * @param {number} [options.maxChunks]
+   * @param {number} [options.chunkSize]
+   * @param {number} [options.chunkOverlap]
+   * @param {number} [options.fileTimeoutMs]
+   */
+  constructor(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this.libraryStore = opts.libraryStore || new LibraryStore();
+    this.workspacesRoot = path.resolve(
+      typeof opts.workspacesRoot === 'string' && opts.workspacesRoot
+        ? opts.workspacesRoot
+        : DEFAULT_WORKSPACES_ROOT,
+    );
+    this.ttlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0 ? opts.ttlMs : DEFAULTS.ttlMs;
+    this.maxFileBytes = Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? opts.maxFileBytes : DEFAULTS.maxFileBytes;
+    this.maxFiles = Number.isFinite(opts.maxFiles) && opts.maxFiles > 0
+      ? Math.trunc(opts.maxFiles) : DEFAULTS.maxFiles;
+    this.maxTextChars = Number.isFinite(opts.maxTextChars) && opts.maxTextChars > 0
+      ? Math.trunc(opts.maxTextChars) : DEFAULTS.maxTextChars;
+    this.maxChunks = Number.isFinite(opts.maxChunks) && opts.maxChunks > 0
+      ? Math.trunc(opts.maxChunks) : DEFAULTS.maxChunks;
+    this.chunkSize = Number.isFinite(opts.chunkSize) && opts.chunkSize > 0
+      ? Math.trunc(opts.chunkSize) : DEFAULTS.chunkSize;
+    this.chunkOverlap = Number.isFinite(opts.chunkOverlap) && opts.chunkOverlap >= 0
+      ? Math.trunc(opts.chunkOverlap) : DEFAULTS.chunkOverlap;
+    this.maxDepth = Number.isFinite(opts.maxDepth) && opts.maxDepth >= 0
+      ? Math.trunc(opts.maxDepth) : DEFAULTS.maxDepth;
+    this.maxScanEntries = Number.isFinite(opts.maxScanEntries) && opts.maxScanEntries > 0
+      ? Math.trunc(opts.maxScanEntries) : DEFAULTS.maxScanEntries;
+    this.fileTimeoutMs = Number.isFinite(opts.fileTimeoutMs) && opts.fileTimeoutMs > 0
+      ? Math.trunc(opts.fileTimeoutMs) : DEFAULTS.fileTimeoutMs;
+
+    /** @type {Map<string, object>} ownerKey -> index entry */
+    this.cache = new Map();
+    /** @type {Map<string, Promise<object>>} single-flight builds */
+    this.building = new Map();
+    /** @type {Map<string, number>} generation guard against stale builds */
+    this.generations = new Map();
+  }
+
+  /** Absolute `.agent-workspaces/<safe user>` directory for this context. */
+  _userRoot(ctx) {
+    const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+    return path.join(this.workspacesRoot, safeSegment(userId, 'default'));
+  }
+
+  /**
+   * Build (or reuse) the index for the current user and return the internal
+   * entry. Single-flight: concurrent callers share one build promise.
+   */
+  async _ensureIndex(ctx) {
+    const owner = ownerKey(ctx);
+    const cached = this.cache.get(owner);
+    if (cached && Date.now() - cached.builtAt < this.ttlMs) return cached;
+
+    const pending = this.building.get(owner);
+    if (pending) return pending;
+
+    const generation = this.generations.get(owner) || 0;
+    let promise;
+    promise = this._build(ctx)
+      .catch(() => emptyIndex())
+      .then((entry) => {
+        if ((this.generations.get(owner) || 0) === generation) {
+          this.cache.set(owner, entry);
+        }
+        return entry;
+      })
+      .finally(() => {
+        if (this.building.get(owner) === promise) this.building.delete(owner);
+      });
+    this.building.set(owner, promise);
+    return promise;
+  }
+
+  /** Scan `.agent-workspaces/<safe user>/<conv>/` for text-file candidates. */
+  async _scanWorkspace(ctx) {
+    const result = {
+      rootReal: null,
+      files: [],
+      counters: { sensitive: 0, symlink: 0, excluded: 0 },
+    };
+
+    const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+    const conversationId = ctx && typeof ctx.conversationId === 'string' ? ctx.conversationId : '';
+    const currentDirName = conversationId ? safeSegment(conversationId, 'default') : '';
+
+    let workspacesReal;
+    try {
+      workspacesReal = await fsp.realpath(this.workspacesRoot);
+    } catch {
+      workspacesReal = path.resolve(this.workspacesRoot);
+    }
+
+    const userRoot = path.join(this.workspacesRoot, safeSegment(userId, 'default'));
+    let rootReal;
+    try {
+      rootReal = await fsp.realpath(userRoot);
+    } catch {
+      return result;
+    }
+    if (!isInside(workspacesReal, rootReal)) return result;
+    let rootStat;
+    try {
+      rootStat = await fsp.stat(rootReal);
+    } catch {
+      return result;
+    }
+    if (!rootStat.isDirectory()) return result;
+    result.rootReal = rootReal;
+
+    let entries;
+    try {
+      entries = await fsp.readdir(rootReal, { withFileTypes: true });
+    } catch {
+      return result;
+    }
+
+    // Conversation directory names are conversation ids (not user filenames),
+    // so the sensitive-name filter is only applied to entries INSIDE them.
+    const dirs = entries
+      .filter((entry) => entry.isDirectory()
+        && !entry.name.startsWith('.')
+        && !SKIP_DIRS.has(entry.name))
+      .sort((a, b) => {
+        if (currentDirName) {
+          const ac = a.name === currentDirName ? 0 : 1;
+          const bc = b.name === currentDirName ? 0 : 1;
+          if (ac !== bc) return ac - bc;
+        }
+        return a.name.localeCompare(b.name);
+      });
+
+    const files = result.files;
+    let visited = 0;
+    let stopped = false;
+
+    const walk = async (absDir, relDir, depth) => {
+      if (stopped) return;
+      let list;
+      try {
+        list = await fsp.readdir(absDir, { withFileTypes: true });
+      } catch {
+        result.counters.excluded += 1;
+        return;
+      }
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of list) {
+        if (stopped) return;
+        visited += 1;
+        if (visited > this.maxScanEntries) {
+          result.counters.excluded += 1;
+          stopped = true;
+          return;
+        }
+        const name = entry.name;
+        if (name.startsWith('.')) continue;
+        const absPath = path.join(absDir, name);
+        if (entry.isSymbolicLink()) {
+          result.counters.symlink += 1;
+          continue;
+        }
+        if (entry.isDirectory()) {
+          if (SKIP_DIRS.has(name)) continue;
+          if (SENSITIVE_NAME_RE.test(name)) {
+            result.counters.sensitive += 1;
+            continue;
+          }
+          if (depth >= this.maxDepth) continue;
+          await walk(absPath, relDir ? `${relDir}/${name}` : name, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        if (SENSITIVE_NAME_RE.test(name)) {
+          result.counters.sensitive += 1;
+          continue;
+        }
+        if (!ALLOWED_EXTS.has(path.extname(name).toLowerCase())) continue;
+        const relPath = relDir ? `${relDir}/${name}` : name;
+        const sourceType = relPath === 'uploads' || relPath.startsWith('uploads/') ? 'upload' : 'artifact';
+        files.push({
+          absPath,
+          relPath,
+          sourceType,
+          conversationId: dirNameFromRel(absPath, rootReal) || '',
+        });
+        if (files.length >= this.maxFiles) {
+          stopped = true;
+          return;
+        }
+      }
+    };
+
+    // Track the current conversation directory alongside each file by wrapping
+    // walk per conversation dir.
+    for (const dir of dirs) {
+      if (stopped) break;
+      const before = files.length;
+      await walk(path.join(rootReal, dir.name), '', 0);
+      for (let i = before; i < files.length; i += 1) {
+        if (!files[i].conversationId) files[i].conversationId = dir.name;
+      }
+    }
+    return result;
+  }
+
+  /** Read and validate one candidate file; returns `{text}` or null. */
+  async _readFileText(absPath, rootReal, skipped) {
+    let stat;
+    try {
+      stat = await fsp.lstat(absPath);
+    } catch {
+      skipped.unreadable += 1;
+      return null;
+    }
+    if (stat.isSymbolicLink()) {
+      skipped.symlink += 1;
+      return null;
+    }
+    if (!stat.isFile()) {
+      skipped.excluded += 1;
+      return null;
+    }
+    if (stat.size > this.maxFileBytes) {
+      skipped.tooLarge += 1;
+      return null;
+    }
+    let realPath;
+    try {
+      realPath = await fsp.realpath(absPath);
+    } catch {
+      skipped.unreadable += 1;
+      return null;
+    }
+    if (!rootReal || !isInside(rootReal, realPath)) {
+      skipped.excluded += 1;
+      return null;
+    }
+    let buffer;
+    try {
+      buffer = await withTimeout(fsp.readFile(realPath), this.fileTimeoutMs);
+    } catch {
+      skipped.unreadable += 1;
+      return null;
+    }
+    if (buffer.length > this.maxFileBytes) {
+      skipped.tooLarge += 1;
+      return null;
+    }
+    const decoded = decodeTextBuffer(buffer);
+    if (!decoded.ok) {
+      if (decoded.reason === 'binary' || decoded.reason === 'decode') skipped.binary += 1;
+      else skipped.excluded += 1;
+      return null;
+    }
+    return { text: decoded.text };
+  }
+
+  /** Build the full index for one user. Never throws to callers. */
+  async _build(ctx) {
+    const skipped = {
+      sensitive: 0, binary: 0, tooLarge: 0, unreadable: 0, symlink: 0,
+      duplicates: 0, truncated: 0, excluded: 0,
+    };
+    const chunks = [];
+    const sources = new Map();
+    const seenHashes = new Set();
+    let fileCount = 0;
+    let textChars = 0;
+
+    // Source 1: library items that carry text.
+    let libraryItems = [];
+    try {
+      const list = this.libraryStore && typeof this.libraryStore.list === 'function'
+        ? this.libraryStore.list(ctx)
+        : [];
+      if (Array.isArray(list)) {
+        libraryItems = list.filter((item) => item && typeof item === 'object'
+          && typeof item.text === 'string' && item.text.trim().length > 0);
+      }
+    } catch {
+      skipped.unreadable += 1;
+    }
+
+    // Source 2: workspace text files.
+    const scan = await this._scanWorkspace(ctx);
+    skipped.sensitive += scan.counters.sensitive;
+    skipped.symlink += scan.counters.symlink;
+    skipped.excluded += scan.counters.excluded;
+
+    const currentConv = ctx && typeof ctx.conversationId === 'string' ? ctx.conversationId : '';
+    const currentDir = currentConv ? safeSegment(currentConv, 'default') : '';
+    for (const file of scan.files) file.isCurrent = currentDir !== '' && file.conversationId === currentDir;
+
+    const filesSorted = scan.files.slice().sort((a, b) => {
+      const ac = a.isCurrent ? 0 : 1;
+      const bc = b.isCurrent ? 0 : 1;
+      if (ac !== bc) return ac - bc;
+      return a.absPath.localeCompare(b.absPath);
+    });
+
+    const isCurrentLib = (item) => currentConv !== '' && item.conversationId === currentConv;
+    const currentLib = libraryItems.filter(isCurrentLib);
+    const otherLib = libraryItems.filter((item) => !isCurrentLib(item));
+
+    const ordered = [
+      ...filesSorted.filter((file) => file.isCurrent).map((file) => ({ kind: 'file', file })),
+      ...currentLib.map((item) => ({ kind: 'library', item })),
+      ...filesSorted.filter((file) => !file.isCurrent).map((file) => ({ kind: 'file', file })),
+      ...otherLib.map((item) => ({ kind: 'library', item })),
+    ];
+
+    for (const candidate of ordered) {
+      if (chunks.length >= this.maxChunks) break;
+      if (textChars >= this.maxTextChars) break;
+
+      let text = '';
+      let sourceType = '';
+      let sourceRef = '';
+      let title = '';
+      let conversationId = '';
+
+      if (candidate.kind === 'file') {
+        if (fileCount >= this.maxFiles) continue;
+        const file = candidate.file;
+        const read = await this._readFileText(file.absPath, scan.rootReal, skipped);
+        if (!read) continue;
+        text = read.text;
+        sourceType = file.sourceType;
+        sourceRef = file.absPath;
+        title = truncateTitle(file.relPath);
+        conversationId = file.conversationId;
+      } else {
+        const item = candidate.item;
+        if (typeof item.text !== 'string' || item.text.includes('\u0000')) {
+          skipped.binary += 1;
+          continue;
+        }
+        text = item.text;
+        sourceType = 'library';
+        sourceRef = typeof item.id === 'string' && item.id ? item.id : '';
+        if (!sourceRef) {
+          skipped.excluded += 1;
+          continue;
+        }
+        title = truncateTitle(item.title || item.name || '未命名文档');
+        conversationId = typeof item.conversationId === 'string' ? item.conversationId : '';
+      }
+
+      if (typeof text !== 'string' || !text.trim()) continue;
+      if (textChars + text.length > this.maxTextChars) {
+        skipped.truncated += 1;
+        continue;
+      }
+      const contentHash = hashContent(text);
+      if (seenHashes.has(contentHash)) {
+        skipped.duplicates += 1;
+        continue;
+      }
+      const sourceId = makeSourceId(sourceType, sourceRef);
+      if (sources.has(sourceId)) continue;
+
+      const pieces = chunkText(text, { size: this.chunkSize, overlap: this.chunkOverlap });
+      const titleTokens = new Set(tokenize(title));
+      const sourceEntry = {
+        sourceId,
+        sourceType,
+        sourceRef,
+        title,
+        conversationId,
+        titleTokens,
+        textLength: text.length,
+        chunkCount: 0,
+      };
+
+      let added = 0;
+      for (const piece of pieces) {
+        if (chunks.length >= this.maxChunks) break;
+        const tokens = new Map();
+        for (const token of tokenize(piece)) tokens.set(token, (tokens.get(token) || 0) + 1);
+        if (!tokens.size) continue;
+        chunks.push({ sourceId, text: piece, tokens });
+        added += 1;
+      }
+      if (!added) continue;
+
+      seenHashes.add(contentHash);
+      sourceEntry.chunkCount = added;
+      sources.set(sourceId, sourceEntry);
+      textChars += text.length;
+      if (candidate.kind === 'file') fileCount += 1;
+    }
+
+    const df = new Map();
+    for (const chunk of chunks) {
+      for (const token of chunk.tokens.keys()) df.set(token, (df.get(token) || 0) + 1);
+    }
+
+    return {
+      builtAt: Date.now(),
+      indexedAt: new Date().toISOString(),
+      chunks,
+      df,
+      N: chunks.length,
+      sources,
+      documentCount: sources.size,
+      fileCount,
+      textChars,
+      skipped,
+    };
+  }
+
+  /** Score and rank one user's chunks against `query`. Returns hit array. */
+  _query(entry, query, { limit, snippetLen }) {
+    const tokens = queryTokensFor(query);
+    if (!tokens.length || !entry.N) return [];
+    const { chunks, df, N, sources } = entry;
+    const bestBySource = new Map();
+    const required = Math.min(2, tokens.length);
+
+    for (const chunk of chunks) {
+      const source = sources.get(chunk.sourceId);
+      if (!source) continue;
+      let score = 0;
+      let matched = 0;
+      const matchedTokens = [];
+
+      for (const token of tokens) {
+        const tf = chunk.tokens.get(token) || 0;
+        const titleHit = !!(source.titleTokens && source.titleTokens.has(token));
+        if (tf <= 0 && !titleHit) continue;
+        matched += 1;
+        const d = df.get(token) || 0;
+        const idf = Math.log(1 + N / (1 + d));
+        let part = 0;
+        if (tf > 0) part += (1 + Math.log(tf)) * idf;
+        if (titleHit) part += idf * TITLE_WEIGHT;
+        score += part;
+        matchedTokens.push({ token, idf });
+      }
+
+      if (matched < required) continue;
+      if (score < MIN_SCORE) continue;
+
+      const previous = bestBySource.get(chunk.sourceId);
+      if (previous && previous.score >= score) continue;
+      bestBySource.set(chunk.sourceId, { chunk, source, score, matchedTokens });
+    }
+
+    return [...bestBySource.values()]
+      .sort((a, b) => b.score - a.score
+        || a.source.sourceId.localeCompare(b.source.sourceId))
+      .slice(0, limit)
+      .map((entryItem) => ({
+        sourceId: entryItem.source.sourceId,
+        sourceType: entryItem.source.sourceType,
+        title: entryItem.source.title,
+        conversationId: entryItem.source.conversationId,
+        snippet: makeSnippet(entryItem.chunk.text, entryItem.matchedTokens, snippetLen),
+        score: Math.round(entryItem.score * 1000) / 1000,
+      }));
+  }
+
+  /**
+   * Retrieve top fragments for a task prompt.
+   * @returns {Promise<{hits:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
+   */
+  async retrieve(ctx, query, { limit = 4 } = {}) {
+    const max = clampInt(limit, 4, 1, 20);
+    const entry = await this._ensureIndex(ctx);
+    const hits = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.retrieve });
+    return { hits, stats: publicStats(entry) };
+  }
+
+  /**
+   * Media-library search (shorter snippets, never full text).
+   * @returns {Promise<{items:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
+   */
+  async search(ctx, query, { limit = 10 } = {}) {
+    const max = clampInt(limit, 10, 1, 50);
+    const entry = await this._ensureIndex(ctx);
+    const items = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.search });
+    return { items, stats: publicStats(entry) };
+  }
+
+  /**
+   * Read a source's original text by indexed sourceId. Never accepts paths:
+   * the sourceId must already be present in the current user's index.
+   * @returns {Promise<{ok:true,source:{sourceId,sourceType,title,conversationId,text},truncated:boolean,totalChars:number}|{ok:false,error:string,message:string}>}
+   */
+  async read(ctx, sourceId, { maxChars = 4000, offset = 0 } = {}) {
+    const sid = typeof sourceId === 'string' ? sourceId.trim() : '';
+    if (!SOURCE_ID_RE.test(sid)) {
+      return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+    }
+    const entry = await this._ensureIndex(ctx);
+    const source = entry.sources.get(sid);
+    if (!source) {
+      return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+    }
+
+    let text = '';
+    if (source.sourceType === 'library') {
+      let items = [];
+      try {
+        items = this.libraryStore && typeof this.libraryStore.list === 'function'
+          ? this.libraryStore.list(ctx)
+          : [];
+      } catch {
+        items = [];
+      }
+      const item = Array.isArray(items) ? items.find((it) => it && it.id === source.sourceRef) : null;
+      if (!item || typeof item.text !== 'string') {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      text = item.text;
+    } else {
+      // File source: re-validate containment inside this user's real root.
+      const userRoot = this._userRoot(ctx);
+      let userRootReal;
+      let fileReal;
+      try {
+        userRootReal = await fsp.realpath(userRoot);
+        fileReal = await fsp.realpath(source.sourceRef);
+      } catch {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      if (!isInside(userRootReal, fileReal)) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      const baseName = path.basename(source.sourceRef);
+      if (!ALLOWED_EXTS.has(path.extname(baseName).toLowerCase()) || SENSITIVE_NAME_RE.test(baseName)) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      let stat;
+      try {
+        stat = await fsp.lstat(source.sourceRef);
+      } catch {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      let buffer;
+      try {
+        buffer = await withTimeout(fsp.readFile(fileReal), this.fileTimeoutMs);
+      } catch {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      if (buffer.length > this.maxFileBytes) buffer = buffer.subarray(0, this.maxFileBytes);
+      const decoded = decodeTextBuffer(buffer);
+      if (!decoded.ok) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
+      text = decoded.text;
+    }
+
+    const max = clampInt(maxChars, 4000, 1, 8000);
+    const start = clampInt(offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const slice = text.slice(start, start + max);
+    return {
+      ok: true,
+      source: {
+        sourceId: sid,
+        sourceType: source.sourceType,
+        title: source.title,
+        conversationId: source.conversationId,
+        text: slice,
+      },
+      truncated: start + slice.length < text.length,
+      totalChars: text.length,
+    };
+  }
+
+  /**
+   * Drop the cached index for one user (or everyone when ctx is omitted).
+   * Call after uploads, library adds/removes, task end, account deletion.
+   */
+  invalidate(ctx) {
+    if (!ctx || (typeof ctx !== 'object')) {
+      for (const owner of this.cache.keys()) {
+        this.generations.set(owner, (this.generations.get(owner) || 0) + 1);
+      }
+      this.cache.clear();
+      this.building.clear();
+      return { ok: true };
+    }
+    const owner = ownerKey(ctx);
+    this.generations.set(owner, (this.generations.get(owner) || 0) + 1);
+    this.cache.delete(owner);
+    this.building.delete(owner);
+    return { ok: true };
+  }
+
+  /** Index statistics (builds the index on demand). */
+  async stats(ctx) {
+    const entry = await this._ensureIndex(ctx);
+    return {
+      ...publicStats(entry),
+      files: entry.fileCount,
+      textChars: entry.textChars,
+      skipped: { ...entry.skipped },
+    };
+  }
+}
+
+// Helper used while tagging scanned files with their conversation directory.
+// The conversation directory is the first path segment below the user root.
+function dirNameFromRel(absPath, rootReal) {
+  try {
+    const rel = path.relative(rootReal, absPath);
+    const parts = rel.split(path.sep);
+    return parts.length > 1 ? parts[0] : '';
+  } catch {
+    return '';
+  }
+}
+
+export default KnowledgeStore;

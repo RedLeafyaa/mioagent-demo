@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { CASE_IDS, casesResponse } from './cases.js';
+import { runLocateAction, runClickAction, runFillAction } from './page-locator.js';
 import { startDockerProbe, stopDockerProbe } from './docker-probe.js';
 import {
   SessionCreateError,
@@ -1364,7 +1365,7 @@ async function buildPromptPrefix(ctx, task) {
   }
   const browserHint =
     '[浏览器策略]\n' +
-    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
+    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。点击/填写前，优先调用 browser_locate 查看可交互元素，或直接用 browser_click {by:"text", text:"可见文字"}；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」时，用 nth 选择或改用唯一 selector，不要盲点第一个。browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
   const imageHint =
     '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
   const hint =
@@ -3655,22 +3656,104 @@ async function handleInternalEvaluate(req, res, sessionId) {
   sendJson(res, 200, { ok: true, value: result });
 }
 
+const ACTION_LOCATOR_BY = new Set(['text', 'role', 'label', 'placeholder', 'name', 'point']);
+
+function validateLocatorFields(body, type) {
+  const by = body.by;
+  if (by === 'point') {
+    if (!body.point || typeof body.point !== 'object' || Array.isArray(body.point)) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: 'by=point 需要 point:{x,y}' });
+    }
+    if (typeof body.point.x !== 'number' || !Number.isFinite(body.point.x)
+      || typeof body.point.y !== 'number' || !Number.isFinite(body.point.y)) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_LOCATOR',
+        message: 'point.x / point.y 必须是有限数字',
+      });
+    }
+    return;
+  }
+  if (by === 'role') {
+    if (typeof body.role !== 'string' || body.role.trim() === '' || body.role.length > 2000) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_LOCATOR',
+        message: 'by=role 需要非空 role 字符串',
+      });
+    }
+    const filterField = type === 'fill' ? 'locatorText' : 'text';
+    if (body[filterField] !== undefined && typeof body[filterField] !== 'string') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: `${filterField} 必须是字符串` });
+    }
+    if (typeof body[filterField] === 'string' && body[filterField].length > 20000) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: `${filterField} 过长` });
+    }
+    return;
+  }
+  const field = by === 'text' ? (type === 'fill' ? 'locatorText' : 'text') : by;
+  if (typeof body[field] !== 'string' || body[field].trim() === '') {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_LOCATOR',
+      message: `by=${by} 需要非空 ${field} 字符串`,
+    });
+  }
+  if (body[field].length > 20000) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_LOCATOR', message: `${field} 过长` });
+  }
+}
+
 function validateAction(body) {
-  const allowed = new Set(['click', 'fill', 'scroll', 'key', 'screenshot', 'snapshot']);
+  const allowed = new Set(['locate', 'click', 'fill', 'scroll', 'key', 'screenshot', 'snapshot']);
   if (!body || typeof body.type !== 'string' || !allowed.has(body.type)) {
     throw new HttpError(400, {
       ok: false,
       error: 'INVALID_ACTION',
-      message: 'type 必须是 click/fill/scroll/key/screenshot/snapshot 之一',
+      message: 'type 必须是 locate/click/fill/scroll/key/screenshot/snapshot 之一',
     });
   }
   const type = body.type;
-  if ((type === 'click' || type === 'fill') && (typeof body.selector !== 'string' || body.selector.trim() === '')) {
-    throw new HttpError(400, {
-      ok: false,
-      error: 'INVALID_SELECTOR',
-      message: 'click/fill 需要非空 selector',
-    });
+  if (type === 'locate') {
+    if (body.query !== undefined && typeof body.query !== 'string') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_QUERY', message: 'query 必须是字符串' });
+    }
+    if (typeof body.query === 'string' && body.query.length > 2000) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_QUERY', message: 'query 过长' });
+    }
+    if (body.limit !== undefined) {
+      if (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 200) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_LIMIT', message: 'limit 必须是 1-200 的整数' });
+      }
+    }
+    return type;
+  }
+  if (type === 'click' || type === 'fill') {
+    const hasSelector = typeof body.selector === 'string' && body.selector.trim() !== '';
+    if (body.by !== undefined && body.by !== null) {
+      if (typeof body.by !== 'string' || !ACTION_LOCATOR_BY.has(body.by)) {
+        throw new HttpError(400, {
+          ok: false,
+          error: 'INVALID_LOCATOR',
+          message: 'by 必须是 text/role/label/placeholder/name/point 之一',
+        });
+      }
+      validateLocatorFields(body, type);
+    } else if (!hasSelector) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_LOCATOR',
+        message: 'click/fill 需要 selector，或 by + 对应字段',
+      });
+    }
+    if (body.nth !== undefined && body.nth !== null) {
+      if (!Number.isInteger(body.nth) || body.nth < 0) {
+        throw new HttpError(400, { ok: false, error: 'INVALID_NTH', message: 'nth 必须是非负整数' });
+      }
+    }
+    if (body.text !== undefined && typeof body.text !== 'string') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_TEXT', message: 'text 必须是字符串' });
+    }
   }
   if (typeof body.selector === 'string' && body.selector.length > 2000) {
     throw new HttpError(400, { ok: false, error: 'INVALID_SELECTOR', message: 'selector 过长' });
@@ -3722,13 +3805,14 @@ function keyEvents(key) {
 
 async function internalBrowserAction(req, res, sessionId, body) {
   const type = validateAction(body);
-  return withSessionCdp(sessionId, async (cdp) => {
+  return withSessionCdp(sessionId, async (cdp, session) => {
     if (type === 'screenshot') {
       const shot = await cdp.send('Page.captureScreenshot', {
         format: 'jpeg',
         quality: 70,
       }, { timeoutMs: 15000 });
       let data = typeof shot?.data === 'string' ? shot.data : '';
+      let clipped = false;
       const raw = Buffer.from(data, 'base64');
       if (raw.length > SCREENSHOT_MAX_BYTES) {
         const resized = await cdp.send('Page.captureScreenshot', {
@@ -3737,27 +3821,39 @@ async function internalBrowserAction(req, res, sessionId, body) {
           clip: { x: 0, y: 0, width: 1024, height: 768, scale: 1 },
         }, { timeoutMs: 15000 });
         data = typeof resized?.data === 'string' ? resized.data : data;
+        clipped = true;
       }
+      const viewport = session?.viewport
+        ? { width: Number(session.viewport.width) || 0, height: Number(session.viewport.height) || 0 }
+        : null;
       sendJson(res, 200, {
         ok: true,
         data,
         mimeType: 'image/jpeg',
         bytes: Buffer.from(data, 'base64').length,
+        ...(viewport ? { viewport } : {}),
+        ...(clipped ? { clipped: true } : {}),
       });
       return;
     }
-    if (type === 'snapshot' || type === 'click' || type === 'fill') {
-      const selector = type === 'snapshot'
-        ? (typeof body.selector === 'string' && body.selector.trim() ? body.selector : 'body')
-        : body.selector.trim();
-      let expression;
-      if (type === 'click') {
-        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};e.click();return {ok:true,tag:e.tagName}})()`;
-      } else if (type === 'fill') {
-        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};if(!('value' in e))return {ok:false,error:'element has no value'};e.focus();e.value=${JSON.stringify(body.text)};e.dispatchEvent(new Event('input',{bubbles:true}));return {ok:true,tag:e.tagName}})()`;
-      } else {
-        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};return {ok:true,tag:e.tagName,text:(e.innerText||e.textContent||'').slice(0,20000)}})()`;
-      }
+    if (type === 'locate') {
+      const result = await runLocateAction(cdp, { query: body.query, limit: body.limit });
+      sendJson(res, 200, result);
+      return;
+    }
+    if (type === 'click') {
+      const result = await runClickAction(cdp, session, body);
+      sendJson(res, 200, result);
+      return;
+    }
+    if (type === 'fill') {
+      const result = await runFillAction(cdp, session, body);
+      sendJson(res, 200, result);
+      return;
+    }
+    if (type === 'snapshot') {
+      const selector = typeof body.selector === 'string' && body.selector.trim() ? body.selector : 'body';
+      const expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};return {ok:true,tag:e.tagName,text:(e.innerText||e.textContent||'').slice(0,20000)}})()`;
       const response = await cdp.send('Runtime.evaluate', {
         expression,
         returnByValue: true,

@@ -20,6 +20,11 @@ const KIND_LABELS = {
   capture: '截图',
   style: '风格',
 };
+const SEARCH_SOURCE_LABELS = {
+  library: '媒体库',
+  upload: '上传文件',
+  artifact: '工作区文件',
+};
 
 function kindLabel(kind) {
   return KIND_LABELS[String(kind || '')] || String(kind || '其他');
@@ -58,6 +63,23 @@ function asList(payload) {
     }
   }
   return [];
+}
+
+function asSearchList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === 'object') {
+    if (Array.isArray(payload.items)) return payload.items;
+    if (Array.isArray(payload.hits)) return payload.hits;
+    if (payload.data && typeof payload.data === 'object') {
+      if (Array.isArray(payload.data.items)) return payload.data.items;
+      if (Array.isArray(payload.data.hits)) return payload.data.hits;
+    }
+  }
+  return [];
+}
+
+function sourceLabel(sourceType) {
+  return SEARCH_SOURCE_LABELS[String(sourceType || '')] || '资料';
 }
 
 export function createLibraryPage(ctx) {
@@ -107,6 +129,61 @@ export function createLibraryPage(ctx) {
   const statusNode = el('div', { class: 'v35-status', attrs: { 'aria-live': 'polite' } });
   const listHost = el('div', { class: 'v35-list' });
 
+  // --- v4.8 knowledge search ----------------------------------------------
+  // Calls ctx.api.searchKnowledge?.(q) / readKnowledge?.(sourceId, options).
+  // Both are optional until the lead wires api-client; the UI degrades to a
+  // clear "not wired" state instead of throwing.
+  const searchInput = el('input', {
+    class: 'kn-search__input',
+    type: 'search',
+    placeholder: '搜索我的资料/历史答案',
+    attrs: {
+      'aria-label': '搜索我的资料与历史答案',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      enterkeyhint: 'search',
+    },
+    on: {
+      input: () => {
+        if (!searchInput.value.trim() && searchQuery) void runSearch('');
+      },
+    },
+  });
+  const clearBtn = el('button', {
+    class: 'kn-search__clear btn btn--ghost btn--sm kn-hidden',
+    type: 'button',
+    text: '清空',
+    attrs: { 'aria-label': '清空搜索并返回媒体库列表' },
+    on: {
+      click: () => {
+        searchInput.value = '';
+        void runSearch('');
+        try { searchInput.focus(); } catch { /* ignore */ }
+      },
+    },
+  });
+  const searchForm = el('form', {
+    class: 'kn-search',
+    attrs: { role: 'search' },
+    on: {
+      submit: (event) => {
+        event.preventDefault();
+        void runSearch(searchInput.value);
+      },
+    },
+  },
+  searchInput,
+  el('button', {
+    class: 'kn-search__submit btn btn--ghost btn--sm',
+    type: 'submit',
+    attrs: { 'aria-label': '搜索资料' },
+  }, svgIcon('search', 16), el('span', { text: '搜索' })),
+  clearBtn);
+  const searchResultsHost = el('div', {
+    class: 'kn-results kn-hidden',
+    attrs: { 'aria-live': 'polite' },
+  });
+
   const root = el(
     'section',
     { class: 'v35-page v35-page--library', attrs: { role: 'region', 'aria-label': '媒体库' } },
@@ -124,8 +201,10 @@ export function createLibraryPage(ctx) {
     ),
     el('div', { class: 'v35-page__scroll' },
       el('section', { class: 'v35-panel' },
+        searchForm,
         filterBar,
         statusNode,
+        searchResultsHost,
         listHost,
       ),
     ),
@@ -133,6 +212,8 @@ export function createLibraryPage(ctx) {
 
   let lastLoadedAt = 0;
   let loading = false;
+  let searchQuery = '';
+  let searchSeq = 0;
 
   async function remove(id, title) {
     try {
@@ -233,6 +314,149 @@ export function createLibraryPage(ctx) {
     }
   }
 
+  // --- search rendering / state -------------------------------------------
+  function emptySearchBlock(title, text) {
+    return el('div', { class: 'empty-state v35-empty kn-empty' },
+      el('div', { class: 'empty-state__icon' }, svgIcon('search', 22)),
+      el('div', { class: 'empty-state__title', text: title }),
+      el('p', { class: 'empty-state__text', text }),
+    );
+  }
+
+  function searchResultRow(item) {
+    const data = item && typeof item === 'object' ? item : {};
+    const sourceId = String(data.sourceId || '');
+    const title = String(data.title || data.name || '未命名资料');
+    const snippet = String(data.snippet || '');
+    const sourceType = String(data.sourceType || '');
+    const conversationId = String(data.conversationId || '');
+    const metaParts = [sourceLabel(sourceType)];
+    if (conversationId) metaParts.push(`会话 ${preview(conversationId, 22)}`);
+
+    const reader = el('div', { class: 'kn-result__reader kn-hidden' });
+    const readBtn = el('button', {
+      class: 'btn btn--ghost btn--sm kn-result__read',
+      type: 'button',
+      text: '查看原文',
+      attrs: { 'aria-expanded': 'false' },
+    });
+    let expanded = false;
+    let loaded = false;
+
+    async function toggleRead() {
+      expanded = !expanded;
+      reader.classList.toggle('kn-hidden', !expanded);
+      readBtn.textContent = expanded ? '收起原文' : '查看原文';
+      readBtn.setAttribute('aria-expanded', String(expanded));
+      if (!expanded || loaded) return;
+      loaded = true;
+      reader.textContent = '载入原文中…';
+      const api = ctx && ctx.api;
+      if (!api || typeof api.readKnowledge !== 'function') {
+        loaded = false;
+        reader.textContent = '原文读取接口尚未接线（需要网关 API）。';
+        return;
+      }
+      try {
+        const payload = await api.readKnowledge(sourceId, { maxChars: 4000, offset: 0 });
+        const source = payload && typeof payload === 'object' && payload.source
+          ? payload.source
+          : payload;
+        const text = source && typeof source.text === 'string' ? source.text : '';
+        reader.textContent = text || '（没有可显示的原文）';
+        if (payload && payload.truncated) {
+          reader.append(el('div', {
+            class: 'kn-result__note',
+            text: '已截断，仅显示前 4000 字。',
+          }));
+        }
+      } catch (error) {
+        loaded = false;
+        reader.textContent = `读取失败：${errorText(error)}`;
+      }
+    }
+
+    readBtn.addEventListener('click', () => { void toggleRead(); });
+    if (!sourceId) readBtn.disabled = true;
+
+    return el('article', { class: 'kn-result' },
+      el('div', { class: 'kn-result__head' },
+        el('div', { class: 'kn-result__title', text: title }),
+        el('div', { class: 'kn-result__meta', text: metaParts.filter(Boolean).join(' · ') }),
+      ),
+      el('p', { class: 'kn-result__snippet', text: snippet || '（没有可显示的片段）' }),
+      el('div', { class: 'kn-result__actions' }, readBtn),
+      reader,
+    );
+  }
+
+  function renderSearchResults(items, query) {
+    clear(searchResultsHost);
+    if (!items.length) {
+      searchResultsHost.append(emptySearchBlock(
+        '没有找到相关资料',
+        `没有与「${preview(query, 30)}」匹配的资料。换个关键词，或清空搜索返回媒体库列表。`,
+      ));
+      return;
+    }
+    for (const item of items) searchResultsHost.append(searchResultRow(item));
+  }
+
+  async function runSearch(raw) {
+    const query = String(raw || '').trim();
+    searchQuery = query;
+    clearBtn.classList.toggle('kn-hidden', !query);
+    const seq = ++searchSeq;
+
+    if (!query) {
+      clear(searchResultsHost);
+      searchResultsHost.classList.add('kn-hidden');
+      filterBar.classList.remove('kn-hidden');
+      listHost.classList.remove('kn-hidden');
+      statusNode.textContent = '';
+      await load(true);
+      return;
+    }
+
+    filterBar.classList.add('kn-hidden');
+    listHost.classList.add('kn-hidden');
+    searchResultsHost.classList.remove('kn-hidden');
+    clear(searchResultsHost);
+
+    const api = ctx && ctx.api;
+    if (!api || typeof api.searchKnowledge !== 'function') {
+      searchResultsHost.append(emptySearchBlock(
+        '搜索功能尚未接线',
+        '搜索接口尚未接入，仍可清空搜索后按分类浏览媒体库。',
+      ));
+      statusNode.textContent = '搜索接口尚未接线。';
+      return;
+    }
+
+    statusNode.textContent = '搜索中…';
+    try {
+      const payload = await api.searchKnowledge(query);
+      if (seq !== searchSeq) return;
+      const items = asSearchList(payload);
+      renderSearchResults(items, query);
+      if (!items.length) {
+        statusNode.textContent = '没有找到相关资料。';
+        return;
+      }
+      const stats = payload && typeof payload === 'object' ? payload.stats : null;
+      const indexText = stats && Number.isFinite(stats.documents)
+        ? ` · 已索引 ${stats.documents} 篇 / ${Number.isFinite(stats.chunks) ? stats.chunks : 0} 段`
+        : '';
+      statusNode.textContent = `找到 ${items.length} 条相关资料${indexText}`;
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      clear(searchResultsHost);
+      searchResultsHost.append(emptySearchBlock('搜索失败', errorText(error)));
+      statusNode.textContent = '';
+      notify(`搜索失败：${errorText(error)}`, 'error');
+    }
+  }
+
   async function load(force) {
     if (loading) return;
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL_MS) return;
@@ -253,6 +477,7 @@ export function createLibraryPage(ctx) {
 
   function update(state) {
     if (state && state.view && state.view !== VIEW_ID) return;
+    if (searchQuery) return; // keep active search results on periodic updates
     void load(false);
   }
 
