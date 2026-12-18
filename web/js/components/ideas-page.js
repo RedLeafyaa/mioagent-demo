@@ -164,12 +164,12 @@ export function createIdeasPage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v35-page--ideas', attrs: { role: 'region', 'aria-label': '想法' } },
+    { class: 'v35-page v35-page--ideas', attrs: { role: 'region', 'aria-label': '灵感' } },
     el('header', { class: 'v35-page__head' },
       el('div', { class: 'v35-page__heading' },
         el('div', { class: 'v35-page__icon' }, svgIcon('lightbulb', 20)),
         el('div', {},
-          el('h2', { class: 'v35-page__title', text: '想法' }),
+          el('h2', { class: 'v35-page__title', text: '灵感' }),
           el('p', {
             class: 'v35-page__subtitle',
             text: '不知道从哪开始？点一条建议，MioAgent 就会直接动手。每条都是可以马上执行的任务。',
