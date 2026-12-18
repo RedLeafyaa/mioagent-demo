@@ -44,6 +44,14 @@ function clampEnvInt(raw, fallback, min, max) {
 
 const DEFAULT_MAX_CHARS = clampEnvInt(process.env.MCP_MAX_RESULT_CHARS, 8000, 200, 100000);
 const SEARCH_WAIT_MS = clampEnvInt(process.env.MCP_SEARCH_WAIT_MS, 2000, 0, 10_000);
+// Screenshots are returned as MCP image blocks so vision-capable models really
+// see the page. Cap the decoded bytes so a heavy capture can never bloat the
+// stdio JSON-RPC frame or the durable attachment store; over the cap the tool
+// degrades to metadata text. (The gateway already retries a smaller JPEG when
+// its own 2 MB cap is crossed.)
+const DEFAULT_SCREENSHOT_MAX_BYTES = clampEnvInt(process.env.MCP_SCREENSHOT_MAX_BYTES, 1_000_000, 64_000, 4_000_000);
+// Canonical RFC 4648 base64: dsh-mcp-client rejects whitespace/URL-safe forms.
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 const INSTRUCTIONS = [
   '你正在通过 MCP 控制一个真实的隔离浏览器（非模拟）。',
@@ -56,7 +64,7 @@ const INSTRUCTIONS = [
   '工具结果可能被截断；如需更多内容可用 selector 或 maxChars 调整。',
   '需要从页面进入详情页时先用 browser_get_links 或 browser_search 返回的真实链接导航，不要凭记忆猜 URL 反复 navigate；若某个 URL 解析失败或 404，立即换来源并改用真实链接，不要继续猜——同一站点连续失败 2 次就换站点或用其他来源回答，避免在任务时限内空转。',
   '时间有限：优先用最少的工具调用拿到关键信息；如果连续 2 次点击选择器返回 "selector not found"，不要再猜选择器，立即改用 browser_get_links 取真实链接或 browser_extract_page 读取整页正文。',
-  'SPA 页面策略：如果 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（如英皇戏院 emperorcinemas.com、银河澳门 galaxymacau.com / cinematicketing.galaxymacau.com 等 icirena 框架），这是服务端只返回壳、内容由 JS 渲染的正常现象。绝对不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前正文找导航文字，用 browser_click 点击导航元素（可按文本线索构造 CSS 选择器），必要时用 browser_screenshot 确认页面已渲染（该工具仅返回截图元数据，图片内容不返回给模型）；或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；也可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie。',
+  'SPA 页面策略：如果 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（如英皇戏院 emperorcinemas.com、银河澳门 galaxymacau.com / cinematicketing.galaxymacau.com 等 icirena 框架），这是服务端只返回壳、内容由 JS 渲染的正常现象。绝对不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前正文找导航文字，用 browser_click 点击导航元素（可按文本线索构造 CSS 选择器），必要时用 browser_screenshot 确认页面已渲染（该工具会把真实截图作为图片返回，视觉模型可直接看到；非视觉模型会自动降级为文本元数据）；或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；也可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie。',
   '硬规则：同一 URL 或同一策略连续失败 2 次（导航失败、404、点击无效、selector not found 等）就立即换策略/换来源；任何单一策略最多尝试 3 次，第 3 次失败必须换策略（换搜索引擎、换站点或换点击/截图方式），不要反复重试同一 URL，避免在任务时限内空转。',
 ].join('\n');
 
@@ -102,7 +110,7 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_navigate',
     description:
-      '让浏览器导航到指定公网 URL。仅允许 http(s)；内网地址、回环地址、云元数据地址与解析到私网的域名均被拦截。若目标是 SPA（如 icirena 框架的影院票务站），不要用 bash/curl 分析 JS 或猜路由：先访问官网首页，再用 browser_extract_page / browser_click / browser_search 找到真实场次页（browser_screenshot 仅用于确认渲染）；同一 URL 或策略连续失败 2 次立即换策略。',
+      '让浏览器导航到指定公网 URL。仅允许 http(s)；内网地址、回环地址、云元数据地址与解析到私网的域名均被拦截。若目标是 SPA（如 icirena 框架的影院票务站），不要用 bash/curl 分析 JS 或猜路由：先访问官网首页，再用 browser_extract_page / browser_click / browser_search 找到真实场次页（browser_screenshot 返回真实截图，视觉模型可看到并用于确认渲染）；同一 URL 或策略连续失败 2 次立即换策略。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -156,7 +164,7 @@ const TOOLS = Object.freeze([
   },
   {
     name: 'browser_get_links',
-    description: '列出当前页面上的链接（锚文本 + 绝对 URL，可选 CSS 过滤）。当 extract_page 只给文本、不知道 href 时，用本工具取得真实链接再 navigate，不要凭记忆猜 URL。注意：SPA 页面（如 icirena 框架站点）服务端只返回壳，返回空是正常结果；此时不要用 bash/curl 下载或分析 JS、猜路由，改用 browser_extract_page 读正文、browser_click 点击导航（browser_screenshot 仅用于确认页面已渲染，不返回图片给模型），或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL。',
+    description: '列出当前页面上的链接（锚文本 + 绝对 URL，可选 CSS 过滤）。当 extract_page 只给文本、不知道 href 时，用本工具取得真实链接再 navigate，不要凭记忆猜 URL。注意：SPA 页面（如 icirena 框架站点）服务端只返回壳，返回空是正常结果；此时不要用 bash/curl 下载或分析 JS、猜路由，改用 browser_extract_page 读正文、browser_click 点击导航（browser_screenshot 返回真实截图，视觉模型可看到），或用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -224,10 +232,16 @@ const TOOLS = Object.freeze([
   {
     name: 'browser_screenshot',
     description:
-      '对当前页面截图。返回截图格式与大小元数据；base64 数据不会返回给模型以免撑爆上下文（因此模型看不到截图内容，不能靠截图读按钮文字）。实时画面请通过 session 的 wsPath 的 screencast 查看。SPA 页面上定位按钮/链接请用 browser_extract_page 读文本、browser_get_links 取链接，再用 browser_click 点击；截图仅用于确认页面已渲染/截图成功。',
+      '对当前页面截图，并把真实截图图片（image block，JPEG）返回给模型：视觉模型可以直接看到页面内容，用来确认 SPA 是否已渲染、找按钮/文字、核对点击结果或判断下一步操作。结果同时附带格式/字节数文本元数据，base64 不会出现在文本里。当前模型不支持图片输入时，DSH 会自动降级为文本说明，不影响其他工具。图片超过上限（默认约 1 MB）时只返回元数据文本（可换更小视口重开会话后再试）；不需要图片时传 includeImage=false。实时画面仍可通过 session 的 wsPath 的 screencast 查看；若想确定按钮/链接的精确选择器，配合 browser_extract_page 读文本、browser_get_links 取链接，再用 browser_click 点击。',
     inputSchema: {
       type: 'object',
-      properties: { sessionId: SESSION_ID_PROP },
+      properties: {
+        sessionId: SESSION_ID_PROP,
+        includeImage: {
+          type: 'boolean',
+          description: '是否把截图作为图片返回，默认 true。仅为确认截图成功、不需要看图片时设为 false。',
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -292,6 +306,26 @@ function safeMessage(error) {
   let message = error?.message || String(error);
   message = message.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]');
   return message.slice(0, 2000);
+}
+
+// Identify a supported raster image from its magic bytes. The gateway normally
+// returns JPEG, but accepting PNG/WebP/GIF matches the durable image vocabulary
+// and lets a mismatched mimeType field be corrected instead of trusted blindly.
+function sniffImageMediaType(data) {
+  if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (data.length >= 6) {
+    const head = data.subarray(0, 6).toString('latin1');
+    if (head === 'GIF87a' || head === 'GIF89a') return 'image/gif';
+  }
+  if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF'
+    && data.subarray(8, 12).toString('latin1') === 'WEBP') {
+    return 'image/webp';
+  }
+  return '';
 }
 
 function textResult(text, maxChars = DEFAULT_MAX_CHARS) {
@@ -499,7 +533,7 @@ async function callTool(params) {
             '2) browser_click 点击页面上的导航元素（可用页面文本线索构造 CSS 选择器）；\n' +
             '3) browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL，再 browser_navigate；\n' +
             '4) 直接尝试常见路径：/showtimes、/cinema、/tickets、/movie；\n' +
-            '5) 必要时 browser_screenshot 确认页面已渲染（它仅返回截图元数据，图片不返回给模型）。\n' +
+            '5) 必要时 browser_screenshot 确认页面已渲染（视觉模型可直接看到返回的截图图片；非视觉模型会自动降级为文本元数据）。\n' +
             '同一 URL/策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略。',
           );
         }
@@ -549,24 +583,71 @@ ${lines.join('\n')}`);
       }
 
       case 'browser_screenshot': {
+        if (args.includeImage !== undefined && typeof args.includeImage !== 'boolean') {
+          return errorResult('includeImage 必须是布尔值');
+        }
         const sessionId = resolveSessionId(args.sessionId);
         const data = await action(sessionId, { type: 'screenshot' });
-        const base64 = data?.data ?? data?.base64 ?? data?.screenshot;
-        if (typeof base64 !== 'string' || !base64) {
+        const rawBase64 = data?.data ?? data?.base64 ?? data?.screenshot;
+        if (typeof rawBase64 !== 'string' || !rawBase64) {
           return errorResult('网关未返回截图数据（data 字段为空），无法确认截图成功。');
         }
-        return textResult(
-          JSON.stringify(
+        // Normalize to canonical base64 (no whitespace/URL-safe aliases): the
+        // DSH MCP client rejects any other encoding for image blocks.
+        const compact = rawBase64.replace(/\s+/g, '');
+        if (!compact || !CANONICAL_BASE64.test(compact)) {
+          return errorResult('网关返回的截图 base64 非法，无法生成图片结果。');
+        }
+        const bytes = Buffer.from(compact, 'base64');
+        if (bytes.length === 0) {
+          return errorResult('网关返回的截图数据为空，无法生成图片结果。');
+        }
+        // Trust the bytes, not the gateway's mimeType field: DSH's attachment
+        // layer sniffs signatures too, and a declared type that disagrees with
+        // the bytes would surface as a confusing image-admission refusal.
+        const mimeType = sniffImageMediaType(bytes);
+        if (!mimeType) {
+          return errorResult('网关返回的截图不是受支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）。');
+        }
+        const canonicalBase64 = bytes.toString('base64');
+        const metadata = {
+          ok: true,
+          mimeType,
+          bytes: bytes.length,
+          approxBase64Chars: canonicalBase64.length,
+          maxBytes: DEFAULT_SCREENSHOT_MAX_BYTES,
+        };
+        if (args.includeImage === false) {
+          return textResult(JSON.stringify({
+            ...metadata,
+            imageIncluded: false,
+            note: '调用方指定 includeImage=false，仅返回截图元数据；截图已由真实浏览器捕获。',
+          }, null, 2));
+        }
+        if (bytes.length > DEFAULT_SCREENSHOT_MAX_BYTES) {
+          return textResult(JSON.stringify({
+            ...metadata,
+            imageIncluded: false,
+            note: `截图超过 ${DEFAULT_SCREENSHOT_MAX_BYTES} 字节上限，未附带图片以免撑爆上下文。可换用更小的视口（如 1024x768）重新打开会话后再截图，或改用 browser_extract_page 读取文本；实时画面可通过 wsPath 的 screencast 查看。`,
+          }, null, 2));
+        }
+        // Return the image as a standard MCP image block. DSH's MCP client
+        // persists it as a durable attachment only when the active model
+        // declares image input; otherwise it projects the block to explanatory
+        // text automatically, so non-vision models degrade gracefully.
+        return {
+          content: [
             {
-              ok: true,
-              mimeType: data?.mimeType || 'image/jpeg',
-              approxBytes: Math.floor(base64.length * 3 / 4),
-              note: '截图已由真实浏览器捕获。base64 不返回给模型以免撑爆上下文；实时画面请通过 wsPath 的 screencast 查看。',
+              type: 'text',
+              text: truncateText(JSON.stringify({
+                ...metadata,
+                imageIncluded: true,
+                note: '截图已由真实浏览器捕获，并作为 image block 附在本结果中：视觉模型可直接查看页面内容。非视觉模型或无法读取图片时 DSH 会自动降级为文本说明，可忽略图片；实时画面仍可通过 wsPath 的 screencast 查看。',
+              }, null, 2)),
             },
-            null,
-            2,
-          ),
-        );
+            { type: 'image', data: canonicalBase64, mimeType },
+          ],
+        };
       }
 
       case 'browser_close': {

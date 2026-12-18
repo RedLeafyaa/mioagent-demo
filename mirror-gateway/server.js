@@ -60,10 +60,9 @@ import { UsageStore } from './usage/store.js';
 import { IdentityStore } from './identity/store.js';
 import { InboxStore } from './inbox/store.js';
 import { ArtifactStore } from './artifacts/store.js';
-// v3.8 task control / plan mode / login profiles (all isolated by tenant+user).
+// v3.8 task control / plan mode (all isolated by tenant+user).
 import { TaskControlStore } from './task-control/store.js';
 import { PlanStore } from './plan/store.js';
-import { ProfileStore } from './profiles/store.js';
 // v4.2-compact: gateway-side conversation checkpoints (DSH headless cannot
 // dispatch its interactive /compact command from stdin).
 import { CompactionStore } from './compaction/store.js';
@@ -271,10 +270,9 @@ const usageStore = new UsageStore();
 const identityStore = new IdentityStore({ memoryStore, skillStore });
 const inboxStore = new InboxStore();
 const artifactStore = new ArtifactStore();
-// v3.8: task control, plan drafts and site login profiles.
+// v3.8: task control and plan drafts.
 const taskControlStore = new TaskControlStore();
 const planStore = new PlanStore();
-const profileStore = new ProfileStore();
 const compactionStore = new CompactionStore();
 
 // v3.7: best-effort task-finished effects. Every store call is wrapped so a
@@ -1311,23 +1309,6 @@ async function buildPromptPrefix(ctx, task) {
     sections.push(
       '[计划模式：草稿]\n本次只输出一份 3–8 步的执行计划（每步一行，用中文），不要调用浏览器、文件或任何写入类工具，也不要真正执行计划；把计划作为最终回答输出即可。',
     );
-  }
-  // v3.8: surface the user's saved site login profiles by name + sites so the
-  // agent knows which logins are available. Metadata only — never credentials.
-  try {
-    const profiles = await profileStore.list(ctx);
-    if (Array.isArray(profiles) && profiles.length) {
-      const lines = ['[登录态]'];
-      for (const profile of profiles) {
-        const name = typeof profile?.name === 'string' ? profile.name.trim() : '';
-        if (!name) continue;
-        const sites = Array.isArray(profile.sites) ? profile.sites.filter((s) => typeof s === 'string') : [];
-        lines.push(`- ${name}${sites.length ? `：${sites.join(', ')}` : ''}`);
-      }
-      if (lines.length > 1) sections.push(lines.join('\n'));
-    }
-  } catch (error) {
-    logger.warn('[profiles] prompt prefix failed', { error: errorText(error) });
   }
   try {
     const memory = memoryStore.get(ctx) || {};
@@ -3357,14 +3338,25 @@ async function handleAgentCancel(req, res) {
   terminateTaskControl(taskId);
   const record = tenantRegistry.getOwned(ctx, taskId);
   if (record) {
-    wsGateway.broadcast(record.browserSessionId, {
+    const conversationId = record.conversationId || ctx.conversationId;
+    const phaseEvent = {
       type: 'agent.phase',
       phase: 'cancelling',
       taskId,
-      conversationId: ctx.conversationId,
-      sessionId: record.browserSessionId,
+      conversationId,
+      sessionId: record.browserSessionId || null,
       ts: new Date().toISOString(),
-    });
+    };
+    wsGateway.broadcast(record.browserSessionId, phaseEvent);
+    // v46-verify: in sandboxMode auto the task has no browserSessionId, so a
+    // session-scoped broadcast alone never reaches the control WS. Mirror it to
+    // the conversation control channel (same path the agent.phase running frame
+    // uses via broadcastTaskEvent) so the UI can show "正在取消".
+    try {
+      wsGateway.broadcastControl(conversationId, phaseEvent);
+    } catch (error) {
+      logger.warn('[task] cancelling broadcast failed', { error: errorText(error) });
+    }
   }
   sendJson(res, 200, { ok: true, taskId, status: result.status });
 }
@@ -3508,91 +3500,6 @@ async function handlePlanReject(req, res, id) {
     });
   }
   return sendJson(res, 200, { ok: true });
-}
-
-async function handleProfilesList(req, res) {
-  const ctx = userContextFrom(req, {});
-  const profiles = await profileStore.list(ctx);
-  return sendJson(res, 200, { ok: true, profiles });
-}
-
-async function handleProfilesCreate(req, res) {
-  const body = await readJsonBody(req, JSON_BODY_LIMIT);
-  const ctx = userContextFrom(req, body);
-  const result = await profileStore.create(ctx, body);
-  if (!result || !result.ok) {
-    return sendJson(res, 400, {
-      ok: false,
-      error: result ? result.error : 'CREATE_FAILED',
-      message: result ? result.message : '创建登录配置失败',
-    });
-  }
-  return sendJson(res, 200, { ok: true, profile: result.profile });
-}
-
-async function handleProfilesUpdate(req, res, id, allowPut) {
-  if (req.method !== 'PATCH' && !(allowPut && req.method === 'PUT')) {
-    return methodNotAllowed(res, allowPut ? ['PATCH', 'PUT'] : ['PATCH']);
-  }
-  const body = await readJsonBody(req, JSON_BODY_LIMIT);
-  const ctx = userContextFrom(req, body);
-  const result = await profileStore.update(ctx, id, body);
-  if (!result || !result.ok) {
-    return sendJson(res, result && result.status === 404 ? 404 : 400, {
-      ok: false,
-      error: result ? result.error : 'UPDATE_FAILED',
-      message: result ? result.message : '更新登录配置失败',
-    });
-  }
-  return sendJson(res, 200, { ok: true, profile: result.profile });
-}
-
-async function handleProfilesRemove(req, res, id) {
-  const body = await readJsonBody(req, JSON_BODY_LIMIT);
-  const ctx = userContextFrom(req, body);
-  const result = await profileStore.remove(ctx, id);
-  if (!result || !result.ok) {
-    return sendJson(res, result && result.status === 404 ? 404 : 400, {
-      ok: false,
-      error: result ? result.error : 'REMOVE_FAILED',
-      message: result ? result.message : '删除登录配置失败',
-    });
-  }
-  return sendJson(res, 200, { ok: true, id: result.id || id });
-}
-
-async function handleProfilesUse(req, res, id) {
-  const body = await readJsonBody(req, JSON_BODY_LIMIT);
-  const ctx = userContextFrom(req, body);
-  try {
-    const touched = await profileStore.touch(ctx, id);
-    if (!touched || !touched.ok) {
-      return sendJson(res, 404, { ok: false, error: 'PROFILE_NOT_FOUND', message: '登录配置不存在' });
-    }
-    const profileDir = await profileStore.profileDir(ctx, id);
-    return sendJson(res, 200, { ok: true, profileDir });
-  } catch (error) {
-    const status = error && error.status === 404 ? 404 : 400;
-    return sendJson(res, status, {
-      ok: false,
-      error: error && error.code ? error.code : 'PROFILE_UNAVAILABLE',
-      message: error && error.message ? error.message : '无法使用该登录配置',
-    });
-  }
-}
-
-async function handleProfilesTouch(req, res, id) {
-  const body = await readJsonBody(req, JSON_BODY_LIMIT);
-  const ctx = userContextFrom(req, body);
-  const result = await profileStore.touch(ctx, id);
-  if (!result || !result.ok) {
-    return sendJson(res, result && result.status === 404 ? 404 : 400, {
-      ok: false,
-      error: result ? result.error : 'TOUCH_FAILED',
-      message: result ? result.message : '标记使用失败',
-    });
-  }
-  return sendJson(res, 200, { ok: true, profile: result.profile });
 }
 
 function clientIp(req) {
@@ -4065,7 +3972,7 @@ async function handleApi(req, res, pathname, method) {
     if (method === 'GET') return handleTaskList(req, res, new URL(req.url || '/', 'http://localhost'));
     return methodNotAllowed(res, ['GET', 'POST']);
   }
-  // v3.8 task control / plan mode / login profiles
+  // v3.8 task control / plan mode
   if (pathname === '/api/mirror/task-control') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     return handleTaskControlGet(req, res, new URL(req.url || '/', 'http://localhost'));
@@ -4091,27 +3998,6 @@ async function handleApi(req, res, pathname, method) {
       ? handlePlanApprove(req, res, planId)
       : handlePlanReject(req, res, planId);
   }
-  if (pathname === '/api/mirror/profiles') {
-    if (method === 'GET') return handleProfilesList(req, res);
-    if (method === 'POST') return handleProfilesCreate(req, res);
-    return methodNotAllowed(res, ['GET', 'POST']);
-  }
-  v38Match = /^\/api\/mirror\/profiles\/([^/]+)\/(use|useProfile|touch)$/.exec(pathname);
-  if (v38Match) {
-    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
-    const profileId = decodeParam(v38Match[1]);
-    return v38Match[2] === 'touch'
-      ? handleProfilesTouch(req, res, profileId)
-      : handleProfilesUse(req, res, profileId);
-  }
-  v38Match = /^\/api\/mirror\/profiles\/([^/]+)$/.exec(pathname);
-  if (v38Match) {
-    const profileId = decodeParam(v38Match[1]);
-    if (method === 'PATCH' || method === 'PUT') return handleProfilesUpdate(req, res, profileId, true);
-    if (method === 'DELETE') return handleProfilesRemove(req, res, profileId);
-    return methodNotAllowed(res, ['PATCH', 'PUT', 'DELETE']);
-  }
-
   // v3.2 sandbox endpoints: tool-level on-demand acquire + control channel
   if (pathname === '/api/mirror/sandbox/acquire') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);

@@ -35,9 +35,9 @@ function fallbackMessage(status, code) {
  * approval card registers here and renders on that event. WS `sandbox.*`
  * events are forwarded into the generic sandbox event bus below.
  *
- * The legacy `onSandboxRequest`/`pendingSandboxRequests` helpers are kept only
- * for backwards compatibility with the retired task-level `ask` flow; the
- * default UI path never triggers them.
+ * The legacy `onSandboxRequest` helper is kept only for backwards
+ * compatibility with the retired task-level `ask` flow; the default UI path
+ * never triggers it.
  */
 let sandboxRequestHandler = null;
 export function onSandboxRequest(handler) {
@@ -192,10 +192,6 @@ export function createApiClient({
   const sessionPath = (sessionId, suffix = '') =>
     `/api/mirror/sessions/${encodeURIComponent(sessionId)}${suffix}`;
 
-  // Sandbox requests this client is currently polling. A conversation switch
-  // denies them so the gateway does not keep an orphaned task parked forever.
-  const pendingSandboxRequests = new Set();
-
   const apiMethods = {
     request,
 
@@ -208,14 +204,6 @@ export function createApiClient({
 
     loginAccount(userId, password) {
       return request('/api/auth/login', { method: 'POST', body: { userId, password } });
-    },
-
-    logoutAccount() {
-      return request('/api/auth/logout', { method: 'POST', body: {} });
-    },
-
-    getAuthMe() {
-      return request('/api/auth/me');
     },
 
     getHealth() {
@@ -309,31 +297,12 @@ export function createApiClient({
       });
     },
 
-    /** Deny every sandbox request this client is still polling (used when the
-        user leaves the conversation before deciding). */
-    async cancelPendingSandboxRequests() {
-      const ids = [...pendingSandboxRequests];
-      for (const requestId of ids) {
-        pendingSandboxRequests.delete(requestId);
-        try {
-          await apiMethods.denySandbox(requestId, {});
-        } catch {
-          /* already decided or expired */
-        }
-      }
-      return ids.length;
-    },
-
     // v3.2 tool-level sandbox: a dedicated control channel is required because
     // sandbox.request fires mid-task, before any browser session (and therefore
     // before any /ws/mirror/:sessionId socket) exists. Token is short-lived and
     // carried in the WS path; the browser client must never persist it.
     createSandboxControl() {
       return request('/api/mirror/sandbox/control', { method: 'POST', body: {} });
-    },
-
-    requestSandbox(body) {
-      return request('/api/mirror/sandbox/request', { method: 'POST', body });
     },
 
     getSandboxRequest(requestId) {
