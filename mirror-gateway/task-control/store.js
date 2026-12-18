@@ -16,6 +16,8 @@ const SEP = '\u0000';
 // v49-budget: 'failed' marks tasks whose agent run ended in TIMEOUT/error so
 // the control record stays consistent with the task registry/inbox.
 const STATUSES = new Set(['running', 'paused', 'done', 'cancelled', 'failed']);
+// Terminal states: pause/resume/cancel must never resurrect or relabel them.
+const TERMINAL_STATUSES = new Set(['done', 'cancelled', 'failed']);
 const MAX_TASKS = 200;
 const MAX_QUESTIONS = 50;
 const MAX_OPTIONS = 20;
@@ -178,9 +180,25 @@ export class TaskControlStore {
     const key = ownerKey(ctx);
     const existing = findTask(store, key, id);
     if (!existing) return { ok: false, error: 'NOT_FOUND' };
+    const item = cloneItem(existing);
+    // v54 P2-1: only running/paused tasks may be paused/resumed/cancelled.
+    // Terminal records (done/failed/cancelled) keep their real outcome.
+    if (TERMINAL_STATUSES.has(existing.status)) {
+      return {
+        ok: false,
+        error: 'INVALID_STATE',
+        message: `任务已结束（${existing.status}），无法变更状态`,
+        item,
+      };
+    }
+    if (!STATUSES.has(existing.status)) {
+      return { ok: false, error: 'INVALID_STATE', message: '任务状态无效', item };
+    }
+    // pause on paused / resume on running are idempotent no-ops.
+    if (existing.status === status) return { ok: true, item };
     const ts = nowIso();
     const next = { ...existing, ...extra, status, updatedAt: ts };
-    store.conversations[key] = (store.conversations[key] || []).map((item) => (item === existing ? next : item));
+    store.conversations[key] = (store.conversations[key] || []).map((entry) => (entry === existing ? next : entry));
     writeStore(store);
     return { ok: true, item: cloneItem(next) };
   }

@@ -665,6 +665,28 @@ export function createApiClient({
     feedbackSummary() {
       return request('/api/mirror/feedback/summary');
     },
+
+    // v55 — independent rubric grader results (outside-sandbox verdicts).
+    listGrades({ limit } = {}) {
+      const query =
+        limit !== undefined && limit !== null && String(limit) !== ''
+          ? `?limit=${encodeURIComponent(String(limit))}`
+          : '';
+      return request(`/api/mirror/grader/tasks${query}`);
+    },
+
+    getGrade(taskId) {
+      return request(`/api/mirror/grader/tasks/${encodeURIComponent(String(taskId ?? ''))}`);
+    },
+
+    runGrader(body) {
+      return request('/api/mirror/grader/run', {
+        method: 'POST',
+        body: body && typeof body === 'object' ? body : {},
+        // Grader runs an independent model session (default timeout 90s).
+        timeoutMs: 100000,
+      });
+    },
   };
   bootSandboxUi(apiMethods);
   return apiMethods;

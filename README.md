@@ -27,7 +27,7 @@
 
 1. **Markdown 渲染**：agent 回复用纯 DOM 方式渲染段落、`**粗体**`/`*斜体*`、`` `行内代码` ``、代码块、列表、表格、`>` 引用与 http(s) 链接（`web/js/utils/markdown.js`）。所有文本走 `textContent`，原始 HTML 当文本显示，不存在 `innerHTML`。
 2. **引用来源**：从回复文本提取去重后的 http(s) 链接（最多 6 个），气泡下方显示「來源」chip，点击新窗口打开。
-3. **消息操作**：agent 气泡 hover 显示复制 / 重试 / 编辑 / 赞 / 踩 / 分享；user 气泡可编辑。复制与分享写剪贴板；赞踩目前记录在本地 `localStorage`（未接后端 `POST /api/mirror/feedback`，标记为**待验证**）。
+3. **消息操作**：agent 气泡 hover 显示复制 / 重试 / 编辑 / 赞 / 踩 / 分享；user 气泡可编辑。复制与分享写剪贴板；赞踩记录在本地 `localStorage`，v4.8 起同时 fire-and-forget 上报 `POST /api/mirror/feedback`（见下；持久化端到端**待验证**）。
 4. **上传 / 语音**：📎 上传文件（FileReader→base64→`POST /api/mirror/uploads`，≤8MB，作为附件 chip 随任务发送）；🎤 语音输入用 `webkitSpeechRecognition`（zh-CN，不支持时提示）。
 5. **模型选择**：输入区下拉从 `GET /api/mirror/models` 加载，发送时 body 带 `model` id。清单 6 项（见 `CONTRACTS.md`）；**非默认模型实际任务成功待验证**。
 6. **个人化记忆**（设置里）：开关、自定义指令、记忆条目增删；启用后经 prompt prefix 注入每次任务。
@@ -115,21 +115,21 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 - `V47-UI-SMOKE.md` 记录 **64/64**（10 个页面、设置面板、浏览器卡片，0 console error），运行于 v4.7 新搜索框落地前；新搜索 UI 由 `v49-library-ui` 覆盖。
 - 上述脚本不重启 8790、不改产品代码；只读脚本要求网关已运行（见 3.1）。`V49-VERIFY.md` 的 312/312 不含 `v49-budget`，该项另行补跑。
 
-**v4.7 待验证 / 边界**：真实公网 SPA 电影票任务在 locate/point 后未重测成功；真实模型按时间预算收尾的行为未验证；软截止运行时提醒不生效（需可交互通道或工具层拦截）；`knowledge.applied` 前端展示未实现（v4.8 已补，见下）；索引为内存缓存（重启 / 5 分钟 TTL 重建），无可索引 token 的资料不计入 `documents`；未配置内部 token 时 `/internal/knowledge/*` 依赖回环鉴权。
+**v4.7 待验证 / 边界**：真实公网 SPA 电影票任务在 locate/point 后未重测成功（**v4.8 已复测成功，见下**）；真实模型按时间预算收尾的行为未验证；软截止运行时提醒不生效（需可交互通道或工具层拦截）；`knowledge.applied` 前端展示未实现（v4.8 已补，见下）；索引为内存缓存（重启 / 5 分钟 TTL 重建），无可索引 token 的资料不计入 `documents`；未配置内部 token 时 `/internal/knowledge/*` 依赖回环鉴权。
 
 ### v4.8 新功能（2026-12-18）
 
 补齐「任务可回执、回答可反馈、连接器可体检、注入可透视、元素可复用」；接口形状见 `CONTRACTS.md` 的 v4.8 节（实现注释 / 提交中本批亦标为 v52 / v53 / v5.1，文档统一记为 v4.8）。
 
 1. **任务回执**：每个任务结束（成功记 `done`，失败 / 取消记 `error`）时，gateway 从原始事件采集工具步骤（≤100）与成功 `browser_navigate` 打开的来源（≤30，去重），连同提示、最终答复写入 `.data/receipts.json`（按用户隔离，每用户最多 100 条，最新在前）；新增 `GET /api/mirror/receipts?conversationId=&limit=`、`GET /api/mirror/receipts/:id`、`DELETE /api/mirror/receipts/:id`。聊天流 agent 气泡下的回执卡（`web/js/components/receipt-card.js`，带 `taskId` 才渲染；运行中当前任务隐藏，完成后拉取回执，失败可重试）已接入 `chat-stream.js`；**路由 / 卡片端到端与视觉验收待验证**。
-2. **回答反馈与 `[偏好参考]`**：新增 `POST /api/mirror/feedback`、`GET /api/mirror/feedback`、`GET /api/mirror/feedback/summary`；同一 `messageId` 一条、重复评分覆盖，每用户最多 500 条，写 `.data/feedback.json`（权限 600）。点踩文本按 7 条关键词规则（来源/未按要求/过时/太长/太慢/错误/没用）聚合为「偏好参考」（≤5 条规则、≤600 字），以 `[偏好参考]` 段注入 prompt 尾部（`[相关资料]` 之后、`[提示]` 之前），段头声明「不是硬性指令」；总前缀仍 ≤6000 字。**前端赞踩仍只写 localStorage**（`api-client.js` 的 `submitFeedback` 已存在但 `app.js` 的 `rateMessage` 未调用）；**偏好注入的真实任务 stdin 待验证**。
+2. **回答反馈与 `[偏好参考]`**：新增 `POST /api/mirror/feedback`、`GET /api/mirror/feedback`、`GET /api/mirror/feedback/summary`；同一 `messageId` 一条、重复评分覆盖，每用户最多 500 条，写 `.data/feedback.json`（权限 600）。点踩文本按 7 条关键词规则（来源/未按要求/过时/太长/太慢/错误/没用）聚合为「偏好参考」（≤5 条规则、≤600 字），以 `[偏好参考]` 段注入 prompt 尾部（`[相关资料]` / `[站点经验]` 之后、`[提示]` 之前），段头声明「不是硬性指令」；总前缀仍 ≤6000 字。**前端 `rateMessage` 已接 `api.submitFeedback`**（写入 localStorage 后 fire-and-forget 上报；失败静默，仍无 comment 原因输入）；**偏好注入的真实任务 stdin 待验证**。
 3. **连接器体检**：`mirror-gateway/connectors/doctor.js` 对当前用户已启用的 HTTPS 连接器做静态检查（https / 拒绝私网回环 / bearer 与 oauth 凭据完整性 / headers / 重复 id·URL·名称等）与可选在线 GET 探测（默认 8s 超时、并发 6、单次最多 12 个、不跟随重定向、timeout/tls/dns/refused 等分类、报告脱敏）。`GET /api/mirror/connectors/doctor` 返回 `{ok,healthy,checkedAt,timeoutMs,results,summary}`。离线模块测试 **23/23**（mock fetch）；**连接器页尚无体检入口、`api-client.js` 无对应方法，真实外网 / OAuth 探测待验证**。
-4. **上下文透视（Context Lens）**：新增 `POST /api/mirror/context/preview`（body `q` / `prompt` + 用户上下文），返回即将注入的分段：身份、记忆、自定义指令、技能、相关资料（传 q 时检索最多 4 条）、目标、附件（固定空）、时间预算、浏览器策略，以及各段文本 / 条数 / 总字符（上限 6000）。前端 `context-lens.js` 已由输入区「新增 → 本次上下文」打开（`api.previewContext`）；分段开关只写本地 localStorage，服务端 preview 不接受 overrides，也尚无 `context.applied` 事件——**按段关闭不影响真实发送（待实现 / 待验证）**。preview 不含压缩检查点 / 计划 / `[偏好参考]`，预算与浏览器策略为静态说明，与真实 prompt 不完全一致。
-5. **定位协议补全（RESEARCH-v48 Top 1）**：MCP 工具现为 **15 个**（13 个 `browser_*` + 2 个 knowledge），新增 `browser_find`；`browser_locate` 返回 `revision` 与每个候选的 `ref`（如 `e12`），支持 `since` / `incremental` 增量；`browser_click` / `browser_fill` 支持 `{ref:"e12", revision:N}`，页面变化返回 `STALE_REF` 且不执行动作。离线验证 `tests/v50-ref-test.mjs` **45/45**；真实澳门电影票 SPA 任务已复测成功：`done`、**390 秒**、4 个官网来源、0 次 bash/curl（`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`）。
+4. **上下文透视（Context Lens）**：新增 `POST /api/mirror/context/preview`（body `q` / `prompt` + 用户上下文），返回即将注入的分段：身份、记忆、自定义指令、技能、相关资料（传 q 时检索最多 4 条）、目标、附件（固定空）、时间预算、浏览器策略，以及各段文本 / 条数 / 总字符（上限 6000）。前端 `context-lens.js` 已由输入区「新增 → 本次上下文」打开（`api.previewContext`）；分段开关只写本地 localStorage，服务端 preview 不接受 overrides，也尚无 `context.applied` 事件——**按段关闭不影响真实发送（待实现 / 待验证）**。preview 不含压缩检查点 / 计划 / `[站点经验]` / `[偏好参考]`，预算与浏览器策略为静态说明，与真实 prompt 不完全一致。
+5. **定位协议补全（RESEARCH-v48 Top 1）**：MCP 工具现为 **15 个**（13 个 `browser_*` + 2 个 knowledge），新增 `browser_find`；`browser_locate` 返回 `revision` 与每个候选的 `ref`（如 `e12`），支持 `since` / `incremental` 增量；`browser_click` / `browser_fill` 支持 `{ref:"e12", revision:N}`，页面变化返回 `STALE_REF` 且不执行动作。离线验证 `tests/v50-ref-test.mjs` **45/45**；真实澳门电影票 SPA 任务已复测成功：`done`、**390 秒**、4 个官网来源、0 次 bash/curl 分析 JS（`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`）。
 6. **知识 chips**：`knowledge.applied` 已在前端消费：`app.js` 按 `taskId` 保存最多 8 条命中（最多保留最近 40 个 taskId），`chat-stream.js` 在 agent 气泡下显示「参考资料」chip（默认 3 条 +「更多 N」，点击展开 / 收起摘要与来源类型）。**UI 验收待验证**（无专用自动化用例）。
-7. **视觉打磨**：`v51-polish.css`（纯 CSS：暖色画布、软卡片 / 胶囊 / 阴影、12px 字号下限、输入区与模型标签、空态、表单 36px 对齐与连接器添加行 grid、1440 右活动栏空态）与 `v51-knowledge-chip.css`、`v51-receipt.css`、`v51-context.css` 已挂载。`.lead-chrome-test/v53-ui-audit-run.log` 最近一次只读审计为 **131 passed / 4 failed**（`v53-front.css` 缺失导致样式加载失败、样式顺序、1440 灵感页未落位、网关 pid 变化），**视觉验收待最终复跑**。
+7. **视觉打磨**：`v51-polish.css`（纯 CSS：暖色画布、软卡片 / 胶囊 / 阴影、12px 字号下限、输入区与模型标签、空态、表单 36px 对齐与连接器添加行 grid、1440 右活动栏空态）与 `v51-knowledge-chip.css`、`v51-receipt.css`、`v51-context.css` 已挂载；`v53-front.css`（Plan Mode 按钮 / 回执槽 / context lens 样式）、`v53-usage.css`、`v53-polish.css`（最后一张样式表）亦已挂载。`.lead-chrome-test/v53-ui-audit-run.log`（23:26 运行）为 **131 passed / 4 failed**（当时 `v53-front.css` 缺失、样式顺序、1440 灵感页未落位、网关 pid 变化）；该日志早于上述修复且脚本的「v51-polish 最后」断言已不适用，**视觉验收待更新脚本后最终复跑**。
 
-**v4.8 待验证 / 边界**：上述新路由（receipt / feedback / doctor / context-preview）目前只有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；赞踩前端未接后端；连接器页无体检 UI、真实在线探测未测；`[偏好参考]` 注入无 fake-DSH stdin 用例；context-lens 按段关闭未在服务端生效、无 `context.applied`；`v53-front.css` 当前缺失（`web/index.html` 已引用）；多实例共享 `.data` 的写入并发仍受 P2-16 限制。
+**v4.8 待验证 / 边界**：上述新路由（receipt / feedback / doctor / context-preview）目前只有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；赞踩 → 后端持久化与 `[偏好参考]` 注入真实任务 stdin 无自动化用例；连接器页无体检 UI、真实在线探测未测；context-lens 按段关闭未在服务端生效、无 `context.applied`；preview 不含 `[站点经验]` / `[偏好参考]`；视觉审计脚本断言（v51-polish 为最后一张）已不适用，需更新后复跑；多实例共享 `.data` 的写入并发仍受 P2-16 限制。
 
 #### 测试运行（v4.8）
 
@@ -139,10 +139,10 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 node tests/run-all.mjs
 ```
 
-- 2026-12-18 结果：**13/13 文件通过、400 断言全 PASS**（`tests/test-results.json`；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
+- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（`tests/test-results.json`；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
 - 全部离线自包含：使用临时端口 / 临时 `MIRROR_DATA_DIR` / 假 DSH，不依赖运行中的 `:8790`、外网或真实 LLM；`v48-locate` / `v50-ref` 会起本机 headless Chromium 访问静态 `data:` 页面（找不到时该部分 SKIP）。
 - 单项示例：`node tests/v50-ref-test.mjs`（45/45）、`node tests/v51-receipt-test.mjs`（11/11）、`node tests/v51-feedback-test.mjs`（13/13）、`node tests/v51-doctor-test.mjs`（23/23）、`node tests/v47-http-regression-test.mjs`（54/54）。
-- 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
+- 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；套件另含 `v53-grader-test.mjs`（23/23）、`v53-notes-test.mjs`（21/21）、`v53-usage-test.mjs`（29/29）。`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
 
 ---
 
@@ -452,7 +452,7 @@ set -a; . config/model.env; set +a
 - **v4 上下文压缩的边界**：gateway 自动压缩异步触发（不 await）、前端没有 `compaction.started` 展示；真实模型摘要质量与自动触发时序待验证。
 - **SPA 浏览器任务已复测成功，但仍有边界**：`TICKET-POSTMORTEM.md` 的澳门电影票任务在旧运行时（无 `browser_locate` / `by` / `point`）以 TIMEOUT 失败；接入 locate/ref/revision、SPA 策略、截图 image block、`[时间预算]` 后，v4.8 同一用例复测 `done`、390 秒、4 个官网来源（`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`）。软截止运行时提醒 / 强制收尾仍未生效，`[时间预算]` 仍只是提示词约束（待验证）。gateway `[浏览器策略]` 已同步为「视觉模型会看到截图」，与 MCP 行为一致。
 - **v4.7 时间预算与资料索引边界**：`[时间预算]` 只是提示词约束；软截止 follow-up 写不进一次性 DSH stdin（`sent:false`），网关也未传 `onSoftDeadline`，运行时提醒 / 强制收尾当前未生效。资料索引仅内存缓存（5 分钟 TTL），`documents` 可能小于媒体库条目数；未配置 `MIRROR_INTERNAL_TOKEN` 时内部 knowledge 路由仅靠回环鉴权；`knowledge.applied` 前端已补「参考资料」chips（v4.8，UI 验收待验证）。
-- **v4.8 新能力的边界**：回执 / 反馈 / 体检 / 上下文透视路由仅有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；`rateMessage` 仍只写 localStorage；连接器页无体检入口、真实在线探测未测；`[偏好参考]` 注入无 fake-DSH stdin 用例；context-lens 分段关闭只本地生效、无 `context.applied`；`v53-front.css` 当前缺失（`web/index.html` 已引用），最近一次 UI 审计见 `.lead-chrome-test/v53-ui-audit-run.log`（131 passed / 4 failed，待最终复跑验收）。
+- **v4.8 新能力的边界**：回执 / 反馈 / 体检 / 上下文透视路由仅有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；`rateMessage` 已接 `submitFeedback` 但赞踩持久化与 `[偏好参考]` 注入 stdin 无自动化用例；连接器页无体检入口、真实在线探测未测；context-lens 分段关闭只本地生效、无 `context.applied`；preview 不含 `[站点经验]` / `[偏好参考]`；最近一次 UI 审计见 `.lead-chrome-test/v53-ui-audit-run.log`（131 passed / 4 failed，早于 v53 CSS 修复，待脚本更新后复跑验收）。
 - **多实例/并发限制**：除已删除的 profiles 外，各 store 仍是 read-modify-write、无跨进程锁；单实例运行安全，多实例共享 `MIRROR_DATA_DIR` 会互相覆盖（审计 P2-16 未修）。
 - **profiles 不再提供**：v3.8 的站点登录态配置已整体删除（前端/后端），不要按旧文档寻找该入口。
 

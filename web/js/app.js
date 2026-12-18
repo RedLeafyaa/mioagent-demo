@@ -253,6 +253,9 @@ const initialState = {
   // populated by the gateway's `knowledge.applied` WS broadcast so the answer
   // bubble can show which personal-history snippets were injected.
   knowledgeApplied: {},
+  // v5.5 — taskId -> independent grader verdict (from `agent.grade` WS events
+  // or GET getGrade). Shown in a standalone card; never edits the answer.
+  grades: {},
   // v3.8 — taskId -> clarification questions; planId -> draft plan review.
   questions: {},
   planReviews: {},
@@ -1108,6 +1111,9 @@ function conversationStateFor(conversation) {
     thinking: snapshot.thinking,
     plans: {},
     knowledgeApplied: {},
+    // v55 — grade results are per task and re-fetched/arrive via WS; never
+    // leak the previous conversation's verdict cards across a switch.
+    grades: {},
     // v44 — plan drafts / pending questions are re-fetched from the gateway
     // (listPlans / getTaskControl) because the local snapshot does not store
     // them. Reset here so a conversation switch never leaks the previous
@@ -1981,6 +1987,61 @@ function handleServerMessage(message) {
         // The backend emits `sandbox.idle` with a 10-minute TTL; only
         // `sandbox.release` (user reclaim) actually unmounts the card.
       }
+      break;
+    }
+    case 'agent.grade': {
+      // v5.5 — independent rubric-grader verdict. Stored per taskId outside
+      // the answer; the chat stream shows it in a standalone card that never
+      // modifies the original reply. Unknown/missing fields stay absent so
+      // the UI honestly renders 未验收 instead of a pass.
+      const gradeTaskId =
+        sanitizeId(message.taskId) || sanitizeId(state.activeTaskId) || '';
+      if (!gradeTaskId) break;
+      const rawGrade =
+        message.grade && typeof message.grade === 'object' && !Array.isArray(message.grade)
+          ? message.grade
+          : null;
+      const source = rawGrade && typeof rawGrade === 'object' ? rawGrade : message;
+      const pick = (key) => (source[key] !== undefined ? source[key] : message[key]);
+      const rawVerdict = pick('verdict');
+      const criteria = Array.isArray(source.criteria)
+        ? source.criteria
+        : Array.isArray(message.criteria)
+          ? message.criteria
+          : [];
+      const gotchas = Array.isArray(source.gotchas)
+        ? source.gotchas
+        : Array.isArray(message.gotchas)
+          ? message.gotchas
+          : [];
+      const grade = {
+        taskId: gradeTaskId,
+        conversationId:
+          sanitizeId(pick('conversationId')) ||
+          sanitizeId(message.conversationId) ||
+          state.activeConversationId ||
+          '',
+        success: pick('success'),
+        verdict:
+          typeof rawVerdict === 'string' ||
+          (rawVerdict && typeof rawVerdict === 'object' && !Array.isArray(rawVerdict))
+            ? rawVerdict
+            : '',
+        score: pick('score'),
+        failureReason:
+          typeof pick('failureReason') === 'string' ? pick('failureReason') : '',
+        criteria: criteria.slice(0, 20),
+        gotchas: gotchas.slice(0, 10),
+        injectionDetected: pick('injectionDetected') === true,
+        createdAt: typeof pick('createdAt') === 'string' ? pick('createdAt') : '',
+        updatedAt: typeof pick('updatedAt') === 'string' ? pick('updatedAt') : '',
+      };
+      store.setState((current) => {
+        const next = { ...(current.grades || {}), [gradeTaskId]: grade };
+        const keys = Object.keys(next);
+        for (const key of keys.slice(0, Math.max(0, keys.length - 60))) delete next[key];
+        return { grades: next };
+      });
       break;
     }
     case 'agent.plan': {

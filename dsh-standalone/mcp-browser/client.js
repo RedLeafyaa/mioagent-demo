@@ -25,6 +25,13 @@ const INTERNAL_TOKEN = typeof process.env.MIRROR_TOKEN === 'string' && process.e
 const REQUEST_TIMEOUT_MS = clampEnvInt(process.env.MCP_GATEWAY_TIMEOUT_MS, 30_000, 1_000, 120_000);
 const MAX_URL_LENGTH = 4096;
 const DNS_TIMEOUT_MS = 3000;
+// v55: browser_session_open no longer returns `status:"starting"` and lets the
+// model hit the same failing URL again. After acquire it waits for the initial
+// navigation (or polls readiness when no initialUrl was given) for at most
+// this long, then reports ready / navigation_failed / navigation_timeout.
+const SESSION_OPEN_WAIT_MS = clampEnvInt(process.env.MCP_SESSION_OPEN_WAIT_MS, 8000, 500, 30_000);
+const READY_POLL_INTERVAL_MS = 150;
+const READY_MIN_SETTLE_MS = 150;
 
 function clampEnvInt(raw, fallback, min, max) {
   const n = Number(raw);
@@ -224,9 +231,13 @@ function expectOk(data, fallbackMessage) {
 // propagated faithfully to the model (it can answer with non-browser means).
 const SANDBOX_ACQUIRE_TIMEOUT_MS = clampEnvInt(process.env.MCP_SANDBOX_ACQUIRE_TIMEOUT_MS, 320_000, 30_000, 600_000);
 
-export async function openSession({ initialUrl, viewport, quality } = {}) {
+export async function openSession({ viewport, quality } = {}) {
   const body = {};
-  if (initialUrl !== undefined) body.initialUrl = initialUrl;
+  // v55: mirror-gateway's /sandbox/acquire ignores initialUrl (it creates the
+  // session without navigating). The MCP server owns the initial navigation
+  // via navigateAndWait() after acquire so it can await load/error and report
+  // ready or failed immediately. Never send initialUrl here: a future gateway
+  // that honors it would navigate twice.
   if (viewport !== undefined) body.viewport = viewport;
   if (quality !== undefined) body.quality = quality;
 
@@ -245,7 +256,7 @@ export async function openSession({ initialUrl, viewport, quality } = {}) {
     ok: true,
     sessionId: data.sessionId,
     wsPath: data.wsPath || `/ws/mirror/${data.sessionId}`,
-    status: data.status || 'starting',
+    status: data.status === 'reused' ? 'reused' : 'acquired',
     runtime: data.runtime || data.mode || null,
     mode: data.mode || data.runtime || null,
     viewport: data.viewport || null,
@@ -264,6 +275,199 @@ export async function navigate(sessionId, url) {
   return { ok: true, url: data?.url || validatedUrl };
 }
 
+// ---------------------------------------------------------------------------
+// v55 readiness probing (initial navigation / post-navigation wait)
+// ---------------------------------------------------------------------------
+
+const PAGE_PROBE_EXPRESSION =
+  '(()=>{const b=document.body;return {url:(typeof location!=="undefined"?location.href:""),'
+  + 'title:(typeof document!=="undefined"?document.title:""),'
+  + 'readyState:(typeof document!=="undefined"?document.readyState:""),'
+  + 'text:(b?(b.innerText||b.textContent||""):"").slice(0,800)};})()';
+
+// Chromium network-error pages (ERR_CONNECTION_RESET, DNS_PROBE_*, "This site
+// can't be reached", 中文"无法访问此网站") are network failures, not search
+// results. Keep the check tight so a query *about* an error code still works.
+const ERROR_PHRASE_PATTERNS = [
+  /This site can(?:'|\u2019)t be reached/i,
+  /This page isn(?:'|\u2019)t working/i,
+  /无法访问此网站|网页无法正常运作|无法连接到/,
+  /DNS_PROBE_(?:FINISHED_)?[A-Z_]+/,
+  /\bnet::ERR_[A-Z_]+/,
+  /\bERR_(?:CONNECTION_RESET|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|TIMED_OUT|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|TOO_MANY_REDIRECTS|EMPTY_RESPONSE|SSL_[A-Z_]+|CERT_[A-Z_]+|QUIC_PROTOCOL_ERROR)\b/,
+];
+
+export function isNetworkErrorPage(text, url = '') {
+  const body = typeof text === 'string' ? text : String(text ?? '');
+  const href = typeof url === 'string' ? url : '';
+  if (href.startsWith('chrome-error://')) return true;
+  if (body.length > 2000) return false;
+  return ERROR_PHRASE_PATTERNS.some((re) => re.test(body));
+}
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function firstErrorLine(text) {
+  const lines = String(text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const hit = lines.find((line) => /ERR_|This site can|This page isn|无法访问此网站|网页无法正常运作|无法连接到|DNS_PROBE/i.test(line));
+  return (hit || lines[0] || '').slice(0, 160);
+}
+
+// Poll the live page until document.readyState === "complete" and (when
+// requireNonBlank) the page is no longer about:blank. Returns a structured
+// outcome instead of throwing so callers can report ready/failed to the model.
+export async function waitForPageReady(sessionId, { timeoutMs, requireNonBlank = true } = {}) {
+  const limit = Number.isFinite(Number(timeoutMs))
+    ? Math.max(100, Math.floor(Number(timeoutMs)))
+    : SESSION_OPEN_WAIT_MS;
+  const started = Date.now();
+  let last = { url: '', title: '', readyState: '', text: '' };
+  let lastError = null;
+  let lastProbeAt = 0;
+
+  while (Date.now() - started < limit) {
+    const elapsed = Date.now() - started;
+    if (elapsed < READY_MIN_SETTLE_MS) {
+      await waitMs(READY_MIN_SETTLE_MS - elapsed);
+    }
+    const remaining = Math.max(150, limit - (Date.now() - started));
+    let value = null;
+    try {
+      // Cap each probe so one slow evaluate cannot blow past our wait budget.
+      const data = await evaluate(sessionId, PAGE_PROBE_EXPRESSION, {
+        timeoutMs: Math.max(500, Math.min(5000, remaining)),
+      });
+      lastProbeAt = Date.now();
+      value = data?.value && typeof data.value === 'object' ? data.value : null;
+    } catch (error) {
+      lastError = error;
+      if (error?.code === 'SESSION_NOT_FOUND' || error?.code === 'NO_SESSION') {
+        return {
+          ok: false,
+          status: 'navigation_failed',
+          code: error.code || 'SESSION_NOT_FOUND',
+          url: last.url,
+          title: last.title,
+          waitedMs: Date.now() - started,
+          message: error.message || '浏览器会话不可用',
+        };
+      }
+    }
+    if (value) {
+      last = {
+        url: typeof value.url === 'string' ? value.url : '',
+        title: typeof value.title === 'string' ? value.title : '',
+        readyState: typeof value.readyState === 'string' ? value.readyState : '',
+        text: typeof value.text === 'string' ? value.text : '',
+      };
+      const href = last.url;
+      const blank = href === '' || href === 'about:blank';
+      const alreadyComplete = lastProbeAt - started >= READY_MIN_SETTLE_MS;
+      if (alreadyComplete && isNetworkErrorPage(`${last.title}\n${last.text}`, href)) {
+        const detail = firstErrorLine(`${last.title}\n${last.text}`);
+        return {
+          ok: false,
+          status: 'navigation_failed',
+          code: 'NAVIGATION_ERROR',
+          url: href,
+          title: last.title,
+          waitedMs: Date.now() - started,
+          message: `页面加载失败（网络错误）${detail ? `：${detail}` : ''}`,
+        };
+      }
+      if (last.readyState === 'complete' && !blank) {
+        return {
+          ok: true,
+          status: 'ready',
+          url: href,
+          title: last.title,
+          readyState: last.readyState,
+          waitedMs: Date.now() - started,
+        };
+      }
+      // about:blank is an acceptable idle page only when the caller asked for
+      // no meaningful navigation (e.g. session_open without initialUrl).
+      if (last.readyState === 'complete' && !requireNonBlank && blank && alreadyComplete) {
+        return {
+          ok: true,
+          status: 'ready',
+          url: href || 'about:blank',
+          title: last.title,
+          readyState: last.readyState,
+          waitedMs: Date.now() - started,
+        };
+      }
+    }
+    if (Date.now() - started >= limit) break;
+    await waitMs(READY_POLL_INTERVAL_MS);
+  }
+
+  const timedOut = {
+    ok: false,
+    status: 'navigation_timeout',
+    code: 'NAVIGATION_TIMEOUT',
+    url: last.url,
+    title: last.title,
+    waitedMs: Date.now() - started,
+    message: `页面在 ${limit}ms 内未完成加载`,
+  };
+  if (lastError) timedOut.detail = lastError.message || String(lastError);
+  return timedOut;
+}
+
+// Navigate and wait for the destination (or its error page) to settle. Never
+// throws for navigation/validation failures: returns the same structured
+// ready/failed shape as waitForPageReady so the tool can report it once.
+export async function navigateAndWait(sessionId, url, { timeoutMs } = {}) {
+  const limit = Number.isFinite(Number(timeoutMs))
+    ? Math.max(100, Math.floor(Number(timeoutMs)))
+    : SESSION_OPEN_WAIT_MS;
+  const started = Date.now();
+  let validatedUrl;
+  try {
+    validatedUrl = await validateNavigationUrl(url);
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'navigation_failed',
+      code: error?.code || 'INVALID_URL',
+      url: typeof url === 'string' ? url.slice(0, 1000) : '',
+      waitedMs: Date.now() - started,
+      message: error?.message || String(error),
+    };
+  }
+  try {
+    await request('POST', `/api/mirror/sessions/${encodeURIComponent(sessionId)}/navigate`, {
+      body: { url: validatedUrl },
+      sessionId,
+      // Keep the whole open-call bounded by the wait budget.
+      timeoutMs: Math.max(1000, limit),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'navigation_failed',
+      code: error?.code || 'NAVIGATE_FAILED',
+      url: validatedUrl,
+      waitedMs: Date.now() - started,
+      message: error?.message || String(error),
+    };
+  }
+  const remaining = Math.max(200, limit - (Date.now() - started));
+  const ready = await waitForPageReady(sessionId, { timeoutMs: remaining, requireNonBlank: true });
+  if (ready.ok) {
+    return { ...ready, requestedUrl: validatedUrl, waitedMs: Date.now() - started };
+  }
+  return {
+    ...ready,
+    requestedUrl: validatedUrl,
+    ...(ready.url ? {} : { url: validatedUrl }),
+    waitedMs: Date.now() - started,
+  };
+}
+
 export async function closeSession(sessionId) {
   let data;
   try {
@@ -274,7 +478,7 @@ export async function closeSession(sessionId) {
   return { ok: true, sessionId, status: data?.status || 'closed' };
 }
 
-export async function evaluate(sessionId, expression) {
+export async function evaluate(sessionId, expression, { timeoutMs } = {}) {
   if (typeof expression !== 'string' || !expression) {
     throw new GatewayError('expression 必须是非空字符串', { code: 'INVALID_EXPRESSION' });
   }
@@ -284,7 +488,7 @@ export async function evaluate(sessionId, expression) {
   const data = await request(
     'POST',
     `/internal/browser/${encodeURIComponent(sessionId)}/evaluate`,
-    { body: { expression }, sessionId, internal: true },
+    { body: { expression }, sessionId, internal: true, ...(timeoutMs ? { timeoutMs } : {}) },
   );
   if (data && data.ok === false) {
     throw new GatewayError(String(data.message || data.error || 'evaluate failed'), {

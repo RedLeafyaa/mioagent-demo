@@ -1,0 +1,428 @@
+/* ==========================================================================
+   MioAgent v5.5 — 独立验收卡片（grader-card.js）
+   Uses the v35-skin semantic tokens (warm white surface, #0064E0 accent,
+   12–16px radii) with safe fallbacks so the card also renders before
+   v35-skin.css loads. Verdict colors: success / failure / muted ungraded.
+   ========================================================================== */
+
+.grader-card-slot {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.grader-card-host {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.grader-card-host[hidden] {
+  display: none;
+}
+
+.grader-card {
+  font-family: var(
+    --font-ui,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    sans-serif
+  );
+  color: var(--color-text-1, #1a1a18);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e7e4de);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-1, 0 1px 2px rgba(26, 26, 24, 0.06));
+  overflow: hidden;
+  margin-top: 10px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border-left: 3px solid var(--color-border-strong, #d6d2ca);
+}
+
+.grader-card *,
+.grader-card *::before,
+.grader-card *::after {
+  box-sizing: border-box;
+}
+
+.grader-card--pass {
+  border-left-color: var(--color-success, #0f7a4d);
+}
+
+.grader-card--fail {
+  border-left-color: var(--color-danger, #c0392b);
+}
+
+.grader-card--ungraded {
+  border-left-color: var(--color-border-strong, #d6d2ca);
+}
+
+/* ---------- header ---------- */
+
+.grader-card__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.grader-card__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.grader-card__icon[data-verdict="pass"] {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.grader-card__icon[data-verdict="fail"] {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.grader-card__main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.grader-card__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.grader-card__title {
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--color-text-1, #1a1a18);
+}
+
+.grader-card__verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-full, 999px);
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.grader-card__verdict[data-verdict="pass"] {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.grader-card__verdict[data-verdict="fail"] {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.grader-card__count {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-full, 999px);
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--color-accent-soft, #eaf3ff);
+  color: var(--color-accent, #0064e0);
+}
+
+.grader-card__score {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.5;
+  color: var(--color-text-3, #6b675f);
+  font-variant-numeric: tabular-nums;
+}
+
+.grader-card__disclaimer {
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+.grader-card__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm, 8px);
+  background: transparent;
+  color: var(--color-text-3, #6b675f);
+  cursor: pointer;
+  transition: background var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.grader-card__close:hover {
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-1, #1a1a18);
+}
+
+.grader-card__close:focus-visible {
+  outline: none;
+  box-shadow: var(--ring, 0 0 0 3px rgba(0, 100, 224, 0.16));
+}
+
+/* ---------- body ---------- */
+
+.grader-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 12px;
+  min-width: 0;
+  border-top: 1px solid var(--color-border-subtle, #efede9);
+  padding-top: 10px;
+}
+
+.grader-card__injection {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-warning-soft, #fff4e5);
+  color: var(--color-warning, #a05a00);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.grader-card__failure {
+  padding: 8px 10px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-danger-soft, #fdecea);
+  border: 1px solid rgba(192, 57, 43, 0.16);
+  min-width: 0;
+}
+
+.grader-card__failure-label {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-danger, #c0392b);
+  margin-bottom: 2px;
+}
+
+.grader-card__failure-text {
+  margin: 0;
+  font-size: var(--text-sm, 13px);
+  line-height: 1.6;
+  color: var(--color-text-2, #3d3a35);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.grader-card__empty {
+  margin: 0;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+  color: var(--color-text-3, #6b675f);
+}
+
+.grader-card__section {
+  padding: 8px 10px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-surface-2, #f4f2ef);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.grader-card__section-title {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  color: var(--color-text-3, #6b675f);
+  margin-bottom: 6px;
+}
+
+/* ---------- criteria ---------- */
+
+.grader-card__criteria,
+.grader-card__gotchas {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.grader-card__criterion {
+  padding: 7px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+}
+
+.grader-card__criterion--fail {
+  border-color: rgba(192, 57, 43, 0.22);
+}
+
+.grader-card__crit-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.grader-card__crit-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-full, 999px);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--color-surface-2, #f4f2ef);
+  color: var(--color-text-3, #6b675f);
+}
+
+.grader-card__criterion--pass .grader-card__crit-mark {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.grader-card__criterion--fail .grader-card__crit-mark {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.grader-card__crit-id {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-text-1, #1a1a18);
+  overflow-wrap: anywhere;
+}
+
+.grader-card__crit-status {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-full, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-3, #6b675f);
+}
+
+.grader-card__crit-status[data-status="pass"] {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.grader-card__crit-status[data-status="fail"] {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.grader-card__crit-reason {
+  margin: 4px 0 0 24px;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+  color: var(--color-text-2, #3d3a35);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.grader-card__crit-evidence {
+  margin: 3px 0 0 24px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--color-text-3, #6b675f);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- gotchas ---------- */
+
+.grader-card__gotcha {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  min-width: 0;
+  font-size: var(--text-xs, 12px);
+  line-height: 1.6;
+}
+
+.grader-card__gotcha-origin {
+  color: var(--color-text-3, #6b675f);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.grader-card__gotcha-text {
+  color: var(--color-text-2, #3d3a35);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- small screens ---------- */
+
+@media (max-width: 720px) {
+  .grader-card__head {
+    padding: 9px 10px;
+    gap: 8px;
+  }
+
+  .grader-card__body {
+    padding: 8px 10px 10px;
+  }
+
+  .grader-card__icon {
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm, 8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grader-card__close {
+    transition: none;
+  }
+}

@@ -70,41 +70,41 @@ try {
     '住宿标准：一线城市每晚 600 元以内。',
     '',
   ].join('\n');
-  writeFile('alice/conv-a/报销标准.md', reimburseText);
-  writeFile('alice/conv-a/uploads/abc-周报.txt', '本周完成：登录页重构、资料索引联调。报销流程文档已更新。\n');
-  writeFile('alice/conv-b/notes.md', '项目复盘：差旅报销需要附上行程单。\n');
+  writeFile('tenant-a/alice/conv-a/报销标准.md', reimburseText);
+  writeFile('tenant-a/alice/conv-a/uploads/abc-周报.txt', '本周完成：登录页重构、资料索引联调。报销流程文档已更新。\n');
+  writeFile('tenant-a/alice/conv-b/notes.md', '项目复盘：差旅报销需要附上行程单。\n');
   // duplicate content in another conversation -> current conversation wins
-  writeFile('alice/conv-b/报销标准副本.md', reimburseText);
+  writeFile('tenant-a/alice/conv-b/报销标准副本.md', reimburseText);
   // duplicate content inside the current conversation -> lexicographically first kept
-  writeFile('alice/conv-a/dup1.md', '重复内容标记 报销 标准 去重测试\n');
-  writeFile('alice/conv-a/dup2.md', '重复内容标记 报销 标准 去重测试\n');
-  writeFile('alice/conv-a/sub dir/中文 文件.md', '会议室预定流程：提前一天在系统登记。\n');
+  writeFile('tenant-a/alice/conv-a/dup1.md', '重复内容标记 报销 标准 去重测试\n');
+  writeFile('tenant-a/alice/conv-a/dup2.md', '重复内容标记 报销 标准 去重测试\n');
+  writeFile('tenant-a/alice/conv-a/sub dir/中文 文件.md', '会议室预定流程：提前一天在系统登记。\n');
 
   // excluded: sensitive names
-  writeFile('alice/conv-a/secret.txt', '绝密暗号 报销 标准\n');
-  writeFile('alice/conv-a/api_token.md', '暗号令牌 报销\n');
-  writeFile('alice/conv-a/credentials.json', '{"token":"报销","note":"绝密凭证"}\n');
-  writeFile('alice/conv-a/private.key', '报销 标准 私钥\n');
-  writeFile('alice/conv-a/cert.pem', '报销 标准 证书\n');
-  writeFile('alice/conv-a/.env', 'API_KEY=报销标准\n');
-  writeFile('alice/conv-a/.hidden/hidden.md', '隐藏目录 报销\n');
+  writeFile('tenant-a/alice/conv-a/secret.txt', '绝密暗号 报销 标准\n');
+  writeFile('tenant-a/alice/conv-a/api_token.md', '暗号令牌 报销\n');
+  writeFile('tenant-a/alice/conv-a/credentials.json', '{"token":"报销","note":"绝密凭证"}\n');
+  writeFile('tenant-a/alice/conv-a/private.key', '报销 标准 私钥\n');
+  writeFile('tenant-a/alice/conv-a/cert.pem', '报销 标准 证书\n');
+  writeFile('tenant-a/alice/conv-a/.env', 'API_KEY=报销标准\n');
+  writeFile('tenant-a/alice/conv-a/.hidden/hidden.md', '隐藏目录 报销\n');
   // excluded: dirs
-  writeFile('alice/conv-a/node_modules/pkg/readme.md', '模块文档 报销\n');
-  writeFile('alice/conv-a/evidence/shot.md', '证据说明 报销\n');
+  writeFile('tenant-a/alice/conv-a/node_modules/pkg/readme.md', '模块文档 报销\n');
+  writeFile('tenant-a/alice/conv-a/evidence/shot.md', '证据说明 报销\n');
   // excluded: binary (NUL) and oversized (>256KB)
-  writeFile('alice/conv-a/bin.md', Buffer.concat([Buffer.from('二进制标记 '), Buffer.from([0, 1, 2]), Buffer.from('报销标准')]));
-  writeFile('alice/conv-a/big.md', `超限文件标记 ${'长'.repeat(300 * 1024)}`);
+  writeFile('tenant-a/alice/conv-a/bin.md', Buffer.concat([Buffer.from('二进制标记 '), Buffer.from([0, 1, 2]), Buffer.from('报销标准')]));
+  writeFile('tenant-a/alice/conv-a/big.md', `超限文件标记 ${'长'.repeat(300 * 1024)}`);
   // excluded: symlink pointing outside the user workspace
   let symlinkCreated = false;
   try {
     const outside = path.join(tmp, 'outside.md');
     fs.writeFileSync(outside, '外部文件 泄漏标记 报销\n', 'utf8');
-    fs.symlinkSync(outside, path.join(workspacesRoot, 'alice/conv-a/link.md'));
+    fs.symlinkSync(outside, path.join(workspacesRoot, 'tenant-a/alice/conv-a/link.md'));
     symlinkCreated = true;
   } catch { /* symlinks unavailable on this fs — assertion below is skipped */ }
 
   // bob workspace
-  writeFile('bob/conv-b/bob.md', '鲍勃专属 报销 标准 鲍勃标记\n');
+  writeFile('tenant-a/bob/conv-b/bob.md', '鲍勃专属 报销 标准 鲍勃标记\n');
 
   // --- fixtures: library ------------------------------------------------
   assert.equal(libraryStore.add(alice, {
@@ -279,13 +279,13 @@ try {
   // --- invalidate (explicit) + rebuild ----------------------------------
   const cachedMiss = await store.retrieve(alice, '闪现标记');
   assert.deepEqual(cachedMiss.hits, [], 'cached index does not see new file before invalidate');
-  writeFile('alice/conv-a/新资料.md', '闪现标记：新增内容已写入工作区。\n');
+  writeFile('tenant-a/alice/conv-a/新资料.md', '闪现标记：新增内容已写入工作区。\n');
   assert.deepEqual((await store.retrieve(alice, '闪现标记')).hits, [], 'still cached before invalidate');
   assert.equal(store.invalidate(alice).ok, true);
   const afterAdd = await store.retrieve(alice, '闪现标记');
   assert.ok(afterAdd.hits.some((h) => h.title === '新资料.md'), 'invalidate picks up new file');
   assert.ok((await store.stats(alice)).documents >= 8);
-  fs.rmSync(path.join(workspacesRoot, 'alice/conv-a/新资料.md'));
+  fs.rmSync(path.join(workspacesRoot, 'tenant-a/alice/conv-a/新资料.md'));
   store.invalidate(alice);
   assert.deepEqual((await store.retrieve(alice, '闪现标记')).hits, [], 'deleted file disappears after invalidate');
   const afterRemove = await store.stats(alice);
@@ -308,12 +308,12 @@ try {
 
   // --- TTL expiry (final safety net) ------------------------------------
   const ttlRoot = path.join(tmp, 'ttl-workspaces');
-  fs.mkdirSync(path.join(ttlRoot, 'ttluser/c1'), { recursive: true });
-  fs.writeFileSync(path.join(ttlRoot, 'ttluser/c1/a.md'), '初始缓存标记\n', 'utf8');
+  fs.mkdirSync(path.join(ttlRoot, 'tenant-t/ttluser/c1'), { recursive: true });
+  fs.writeFileSync(path.join(ttlRoot, 'tenant-t/ttluser/c1/a.md'), '初始缓存标记\n', 'utf8');
   const ttlStore = new KnowledgeStore({ libraryStore, workspacesRoot: ttlRoot, ttlMs: 40 });
   const ttlCtx = { tenantId: 'tenant-t', userId: 'ttluser', conversationId: 'c1' };
   assert.ok((await ttlStore.retrieve(ttlCtx, '初始缓存')).hits.length > 0);
-  fs.writeFileSync(path.join(ttlRoot, 'ttluser/c1/b.md'), '新增缓存标记\n', 'utf8');
+  fs.writeFileSync(path.join(ttlRoot, 'tenant-t/ttluser/c1/b.md'), '新增缓存标记\n', 'utf8');
   assert.deepEqual((await ttlStore.retrieve(ttlCtx, '新增缓存')).hits, [], 'cached within TTL');
   await sleep(80);
   assert.ok((await ttlStore.retrieve(ttlCtx, '新增缓存')).hits.length > 0, 'rebuilt after TTL');
@@ -321,7 +321,7 @@ try {
 
   // --- limits: 500 files / 400 chunks / 2MB text -------------------------
   const limitRoot = path.join(tmp, 'limit-workspaces');
-  const capDir = path.join(limitRoot, 'cap/conv1');
+  const capDir = path.join(limitRoot, 'tenant-t/cap/conv1');
   fs.mkdirSync(capDir, { recursive: true });
   for (let i = 0; i < 520; i += 1) {
     const id = String(i).padStart(3, '0');

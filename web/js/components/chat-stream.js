@@ -16,6 +16,7 @@ import { createAskUserCard } from './ask-user-card.js';
 import { createPlanReview } from './plan-review.js';
 import { createArtifactStrip } from './artifact-strip.js';
 import { createReceiptCard } from './receipt-card.js';
+import { createGraderCard } from './grader-card.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -311,6 +312,15 @@ function messageNode(message, state) {
     body.append(
       el('div', {
         class: 'receipt-card-slot',
+        dataset: { taskId: String(message.taskId) },
+      }),
+    );
+    // v5.5 — independent grader slot (independent acceptance). The card is
+    // moved into this slot by syncGraderCards() and stays hidden until a
+    // grade exists; the original answer is never modified.
+    body.append(
+      el('div', {
+        class: 'grader-card-slot',
         dataset: { taskId: String(message.taskId) },
       }),
     );
@@ -849,6 +859,8 @@ let artifactStrip = null;
 // the final agent event arrives.
 const receiptCards = new Map();
 const receiptRetries = new Map();
+// v5.5 — taskId -> grader card instance (independent acceptance verdict).
+const graderCards = new Map();
 const RUNNING_PHASES = ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'];
 const pausedTasks = new Set();
 
@@ -1134,6 +1146,44 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     }
   }
 
+  function syncGraderCards(state) {
+    if (!ctxRef) return;
+    const slots = Array.from(root.querySelectorAll('.grader-card-slot'));
+    const grades =
+      state && state.grades && typeof state.grades === 'object' ? state.grades : {};
+    const runningTaskId =
+      state && RUNNING_PHASES.includes(state.agentPhase) ? String(state.activeTaskId || '') : '';
+    const conversationId =
+      state && typeof state.activeConversationId === 'string' && state.activeConversationId
+        ? state.activeConversationId
+        : '';
+    const keep = new Set();
+    for (const slot of slots) {
+      const taskId = String(slot.getAttribute('data-task-id') || '');
+      if (!taskId) continue;
+      keep.add(taskId);
+      // Wait until the task is over; the grader only runs on completed tasks.
+      if (runningTaskId && taskId === runningTaskId) {
+        const busyCard = graderCards.get(taskId);
+        if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
+        continue;
+      }
+      let card = graderCards.get(taskId);
+      if (!card) {
+        card = createGraderCard(ctxRef);
+        graderCards.set(taskId, card);
+      }
+      card.update({ taskId, conversationId, grades });
+      if (card.el.parentNode !== slot) slot.append(card.el);
+    }
+    for (const [taskId, card] of [...graderCards.entries()]) {
+      if (keep.has(taskId)) continue;
+      if (card.el && card.el.parentNode) card.el.remove();
+      if (typeof card.destroy === 'function') card.destroy();
+      graderCards.delete(taskId);
+    }
+  }
+
   function update(state, prev, force = false) {
     ctxActions = ctx.actions;
     ctxState = state;
@@ -1153,6 +1203,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       JSON.stringify(state.planReviews || {}),
       JSON.stringify(state.artifacts || []),
       JSON.stringify(state.knowledgeApplied || {}),
+      JSON.stringify(state.grades || {}),
       state.agentPhase,
       state.activeTaskId,
     ];
@@ -1171,6 +1222,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     syncV38Cards(state);
     syncArtifactStrip(state);
     syncReceiptCards(state);
+    syncGraderCards(state);
     restoreFocusKey(root, focusKey);
 
     let forceScroll = false;
@@ -1225,6 +1277,10 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       if (retry && retry.timer) clearTimeout(retry.timer);
     }
     receiptRetries.clear();
+    for (const card of graderCards.values()) {
+      if (card && typeof card.destroy === 'function') card.destroy();
+    }
+    graderCards.clear();
   }
 
   return { el: root, update, destroy, scrollToLatest };

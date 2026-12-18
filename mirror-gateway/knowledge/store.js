@@ -387,51 +387,98 @@ export class KnowledgeStore {
     this.generations = new Map();
   }
 
-  /** Absolute `.agent-workspaces/<safe user>` directory for this context. */
+  /** Absolute tenant-scoped `.agent-workspaces/<tenant>/<user>` directory. */
   _userRoot(ctx) {
-    const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
-    return path.join(this.workspacesRoot, safeSegment(userId, 'default'));
+    return path.join(
+      this.workspacesRoot,
+      safeSegment(tenantOf(ctx), 'default'),
+      safeSegment(userOf(ctx), 'default'),
+    );
+  }
+
+  /** Legacy (pre-tenant) `.agent-workspaces/<user>` directory. */
+  _legacyUserRoot(ctx) {
+    return path.join(this.workspacesRoot, safeSegment(userOf(ctx), 'default'));
   }
 
   /**
-   * Build (or reuse) the index for the current user and return the internal
-   * entry. Single-flight: concurrent callers share one build promise.
+   * Workspace roots visible to this context. Only the configured legacy
+   * tenant may read the legacy unscoped layout; every other tenant is strictly
+   * confined to its own `<tenant>/<user>` directory.
+   */
+  _rootsFor(ctx) {
+    const roots = [this._userRoot(ctx)];
+    if (tenantOf(ctx) === this.legacyTenant) {
+      const legacy = this._legacyUserRoot(ctx);
+      if (legacy !== roots[0]) roots.push(legacy);
+    }
+    return roots;
+  }
+
+  /**
+   * Build (or reuse) the index for the current user/conversation and return
+   * the internal entry. Single-flight: concurrent callers share one build.
+   * If invalidate() runs mid-build the build promise rebuilds before resolving
+   * so callers never receive an index that predates their mutation.
    */
   async _ensureIndex(ctx) {
     const owner = ownerKey(ctx);
-    const cached = this.cache.get(owner);
+    const key = cacheKey(ctx);
+    const cached = this.cache.get(key);
     if (cached && Date.now() - cached.builtAt < this.ttlMs) return cached;
 
-    const pending = this.building.get(owner);
+    const pending = this.building.get(key);
     if (pending) return pending;
 
-    const generation = this.generations.get(owner) || 0;
     let promise;
-    promise = this._build(ctx)
-      .catch(() => emptyIndex())
-      .then((entry) => {
+    promise = (async () => {
+      let entry = emptyIndex();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const generation = this.generations.get(owner) || 0;
+        entry = await this._buildWithTimeout(ctx);
         if ((this.generations.get(owner) || 0) === generation) {
-          this.cache.set(owner, entry);
+          this.cache.set(key, entry);
+          return entry;
         }
-        return entry;
-      })
-      .finally(() => {
-        if (this.building.get(owner) === promise) this.building.delete(owner);
-      });
-    this.building.set(owner, promise);
+      }
+      // Still racing with invalidations after two attempts: return the latest
+      // result without caching it so the next call starts a clean build.
+      return entry;
+    })().finally(() => {
+      if (this.building.get(key) === promise) this.building.delete(key);
+    });
+    this.building.set(key, promise);
     return promise;
   }
 
-  /** Scan `.agent-workspaces/<safe user>/<conv>/` for text-file candidates. */
-  async _scanWorkspace(ctx) {
+  /** Build with the total wall-clock budget; never throws. */
+  async _buildWithTimeout(ctx) {
+    const deadline = Date.now() + this.buildTimeoutMs;
+    let timer = null;
+    try {
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), this.buildTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+      const entry = await Promise.race([this._build(ctx, deadline), timeout]);
+      if (!entry) return { ...emptyIndex(), timedOut: true };
+      return entry;
+    } catch {
+      return emptyIndex();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Scan tenant-scoped (and legacy, for the legacy tenant) workspace roots. */
+  async _scanWorkspace(ctx, deadline = Infinity) {
     const result = {
-      rootReal: null,
       files: [],
-      counters: { sensitive: 0, symlink: 0, excluded: 0 },
+      counters: { sensitive: 0, symlink: 0, excluded: 0, truncated: 0 },
+      timedOut: false,
     };
 
-    const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
-    const conversationId = ctx && typeof ctx.conversationId === 'string' ? ctx.conversationId : '';
+    const conversationId = conversationOf(ctx);
     const currentDirName = conversationId ? safeSegment(conversationId, 'default') : '';
 
     let workspacesReal;
@@ -441,120 +488,139 @@ export class KnowledgeStore {
       workspacesReal = path.resolve(this.workspacesRoot);
     }
 
-    const userRoot = path.join(this.workspacesRoot, safeSegment(userId, 'default'));
-    let rootReal;
-    try {
-      rootReal = await fsp.realpath(userRoot);
-    } catch {
-      return result;
-    }
-    if (!isInside(workspacesReal, rootReal)) return result;
-    let rootStat;
-    try {
-      rootStat = await fsp.stat(rootReal);
-    } catch {
-      return result;
-    }
-    if (!rootStat.isDirectory()) return result;
-    result.rootReal = rootReal;
-
-    let entries;
-    try {
-      entries = await fsp.readdir(rootReal, { withFileTypes: true });
-    } catch {
-      return result;
-    }
-
-    // Conversation directory names are conversation ids (not user filenames),
-    // so the sensitive-name filter is only applied to entries INSIDE them.
-    const dirs = entries
-      .filter((entry) => entry.isDirectory()
-        && !entry.name.startsWith('.')
-        && !SKIP_DIRS.has(entry.name))
-      .sort((a, b) => {
-        if (currentDirName) {
-          const ac = a.name === currentDirName ? 0 : 1;
-          const bc = b.name === currentDirName ? 0 : 1;
-          if (ac !== bc) return ac - bc;
-        }
-        return a.name.localeCompare(b.name);
-      });
-
     const files = result.files;
     let visited = 0;
     let stopped = false;
 
-    const walk = async (absDir, relDir, depth) => {
-      if (stopped) return;
-      let list;
-      try {
-        list = await fsp.readdir(absDir, { withFileTypes: true });
-      } catch {
-        result.counters.excluded += 1;
-        return;
+    for (const root of this._rootsFor(ctx)) {
+      if (stopped) break;
+      if (Date.now() >= deadline) {
+        result.timedOut = true;
+        result.counters.truncated += 1;
+        break;
       }
-      list.sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of list) {
+      let rootReal;
+      try {
+        rootReal = await fsp.realpath(root);
+      } catch {
+        continue;
+      }
+      if (!isInside(workspacesReal, rootReal)) continue;
+      let rootStat;
+      try {
+        rootStat = await fsp.stat(rootReal);
+      } catch {
+        continue;
+      }
+      if (!rootStat.isDirectory()) continue;
+
+      let entries;
+      try {
+        entries = await fsp.readdir(rootReal, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      // Conversation directory names are conversation ids (not user filenames),
+      // so the sensitive-name filter is only applied to entries INSIDE them.
+      const dirs = entries
+        .filter((entry) => entry.isDirectory()
+          && !entry.name.startsWith('.')
+          && !SKIP_DIRS.has(entry.name))
+        .sort((a, b) => {
+          if (currentDirName) {
+            const ac = a.name === currentDirName ? 0 : 1;
+            const bc = b.name === currentDirName ? 0 : 1;
+            if (ac !== bc) return ac - bc;
+          }
+          return a.name.localeCompare(b.name);
+        });
+
+      const walk = async (absDir, relDir, depth) => {
         if (stopped) return;
-        visited += 1;
-        if (visited > this.maxScanEntries) {
-          result.counters.excluded += 1;
+        if (Date.now() >= deadline) {
+          result.timedOut = true;
+          result.counters.truncated += 1;
           stopped = true;
           return;
         }
-        const name = entry.name;
-        if (name.startsWith('.')) continue;
-        const absPath = path.join(absDir, name);
-        if (entry.isSymbolicLink()) {
-          result.counters.symlink += 1;
-          continue;
+        let list;
+        try {
+          list = await fsp.readdir(absDir, { withFileTypes: true });
+        } catch {
+          result.counters.excluded += 1;
+          return;
         }
-        if (entry.isDirectory()) {
-          if (SKIP_DIRS.has(name)) continue;
+        list.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of list) {
+          if (stopped) return;
+          if (Date.now() >= deadline) {
+            result.timedOut = true;
+            result.counters.truncated += 1;
+            stopped = true;
+            return;
+          }
+          visited += 1;
+          if (visited > this.maxScanEntries) {
+            result.counters.excluded += 1;
+            stopped = true;
+            return;
+          }
+          const name = entry.name;
+          if (name.startsWith('.')) continue;
+          const absPath = path.join(absDir, name);
+          if (entry.isSymbolicLink()) {
+            result.counters.symlink += 1;
+            continue;
+          }
+          if (entry.isDirectory()) {
+            if (SKIP_DIRS.has(name)) continue;
+            if (SENSITIVE_NAME_RE.test(name)) {
+              result.counters.sensitive += 1;
+              continue;
+            }
+            if (depth >= this.maxDepth) continue;
+            await walk(absPath, relDir ? `${relDir}/${name}` : name, depth + 1);
+            continue;
+          }
+          if (!entry.isFile()) continue;
           if (SENSITIVE_NAME_RE.test(name)) {
             result.counters.sensitive += 1;
             continue;
           }
-          if (depth >= this.maxDepth) continue;
-          await walk(absPath, relDir ? `${relDir}/${name}` : name, depth + 1);
-          continue;
+          if (!ALLOWED_EXTS.has(path.extname(name).toLowerCase())) continue;
+          const relPath = relDir ? `${relDir}/${name}` : name;
+          const sourceType = relPath === 'uploads' || relPath.startsWith('uploads/') ? 'upload' : 'artifact';
+          files.push({
+            absPath,
+            relPath,
+            sourceType,
+            rootReal,
+            conversationId: dirNameFromRel(absPath, rootReal) || '',
+          });
+          if (files.length >= this.maxFiles) {
+            stopped = true;
+            return;
+          }
         }
-        if (!entry.isFile()) continue;
-        if (SENSITIVE_NAME_RE.test(name)) {
-          result.counters.sensitive += 1;
-          continue;
-        }
-        if (!ALLOWED_EXTS.has(path.extname(name).toLowerCase())) continue;
-        const relPath = relDir ? `${relDir}/${name}` : name;
-        const sourceType = relPath === 'uploads' || relPath.startsWith('uploads/') ? 'upload' : 'artifact';
-        files.push({
-          absPath,
-          relPath,
-          sourceType,
-          conversationId: dirNameFromRel(absPath, rootReal) || '',
-        });
-        if (files.length >= this.maxFiles) {
-          stopped = true;
-          return;
-        }
-      }
-    };
+      };
 
-    // Track the current conversation directory alongside each file by wrapping
-    // walk per conversation dir.
-    for (const dir of dirs) {
-      if (stopped) break;
-      const before = files.length;
-      await walk(path.join(rootReal, dir.name), '', 0);
-      for (let i = before; i < files.length; i += 1) {
-        if (!files[i].conversationId) files[i].conversationId = dir.name;
+      // Track the conversation directory alongside each file by walking each
+      // conversation dir separately.
+      for (const dir of dirs) {
+        if (stopped) break;
+        const before = files.length;
+        await walk(path.join(rootReal, dir.name), '', 0);
+        for (let i = before; i < files.length; i += 1) {
+          if (!files[i].conversationId) files[i].conversationId = dir.name;
+        }
       }
     }
     return result;
   }
 
   /** Read and validate one candidate file; returns `{text}` or null. */
-  async _readFileText(absPath, rootReal, skipped) {
+  async _readFileText(absPath, rootReal, skipped, timeoutMs = this.fileTimeoutMs) {
     let stat;
     try {
       stat = await fsp.lstat(absPath);
@@ -585,9 +651,12 @@ export class KnowledgeStore {
       skipped.excluded += 1;
       return null;
     }
+    const budget = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(this.fileTimeoutMs, Math.max(1, Math.trunc(timeoutMs)))
+      : this.fileTimeoutMs;
     let buffer;
     try {
-      buffer = await withTimeout(fsp.readFile(realPath), this.fileTimeoutMs);
+      buffer = await withTimeout(fsp.readFile(realPath), budget);
     } catch {
       skipped.unreadable += 1;
       return null;
@@ -605,8 +674,8 @@ export class KnowledgeStore {
     return { text: decoded.text };
   }
 
-  /** Build the full index for one user. Never throws to callers. */
-  async _build(ctx) {
+  /** Build the index for one (tenant, user, conversation). Never throws. */
+  async _build(ctx, deadline = Infinity) {
     const skipped = {
       sensitive: 0, binary: 0, tooLarge: 0, unreadable: 0, symlink: 0,
       duplicates: 0, truncated: 0, excluded: 0,
@@ -632,10 +701,11 @@ export class KnowledgeStore {
     }
 
     // Source 2: workspace text files.
-    const scan = await this._scanWorkspace(ctx);
+    const scan = await this._scanWorkspace(ctx, deadline);
     skipped.sensitive += scan.counters.sensitive;
     skipped.symlink += scan.counters.symlink;
     skipped.excluded += scan.counters.excluded;
+    if (scan.timedOut) skipped.truncated += scan.counters.truncated;
 
     const currentConv = ctx && typeof ctx.conversationId === 'string' ? ctx.conversationId : '';
     const currentDir = currentConv ? safeSegment(currentConv, 'default') : '';
@@ -662,6 +732,10 @@ export class KnowledgeStore {
     for (const candidate of ordered) {
       if (chunks.length >= this.maxChunks) break;
       if (textChars >= this.maxTextChars) break;
+      if (Date.now() >= deadline) {
+        skipped.truncated += 1;
+        break;
+      }
 
       let text = '';
       let sourceType = '';
@@ -672,7 +746,12 @@ export class KnowledgeStore {
       if (candidate.kind === 'file') {
         if (fileCount >= this.maxFiles) continue;
         const file = candidate.file;
-        const read = await this._readFileText(file.absPath, scan.rootReal, skipped);
+        const remaining = deadline === Infinity ? this.fileTimeoutMs : deadline - Date.now();
+        if (remaining <= 0) {
+          skipped.truncated += 1;
+          break;
+        }
+        const read = await this._readFileText(file.absPath, file.rootReal, skipped, remaining);
         if (!read) continue;
         text = read.text;
         sourceType = file.sourceType;
@@ -811,13 +890,52 @@ export class KnowledgeStore {
   }
 
   /**
+   * Drop hits whose workspace file disappeared since the last build (e.g. a
+   * deleted artifact without a server-side invalidate). Also invalidates the
+   * cache so the next call rebuilds without the ghost source.
+   */
+  async _filterAvailable(ctx, entry, hits) {
+    if (!hits.length) return hits;
+    const rootReals = [];
+    for (const root of this._rootsFor(ctx)) {
+      try {
+        rootReals.push(await fsp.realpath(root));
+      } catch { /* root may not exist */ }
+    }
+    let missing = false;
+    const out = [];
+    for (const hit of hits) {
+      const source = entry.sources.get(hit.sourceId);
+      if (!source || source.sourceType === 'library') {
+        out.push(hit);
+        continue;
+      }
+      let available = false;
+      try {
+        const stat = await fsp.lstat(source.sourceRef);
+        if (stat.isFile() && !stat.isSymbolicLink()) {
+          const real = await fsp.realpath(source.sourceRef);
+          available = rootReals.some((rootReal) => isInside(rootReal, real));
+        }
+      } catch {
+        available = false;
+      }
+      if (available) out.push(hit);
+      else missing = true;
+    }
+    if (missing) this.invalidate(ctx);
+    return out;
+  }
+
+  /**
    * Retrieve top fragments for a task prompt.
    * @returns {Promise<{hits:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
    */
   async retrieve(ctx, query, { limit = 4 } = {}) {
     const max = clampInt(limit, 4, 1, 20);
     const entry = await this._ensureIndex(ctx);
-    const hits = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.retrieve });
+    const rawHits = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.retrieve });
+    const hits = await this._filterAvailable(ctx, entry, rawHits);
     return { hits, stats: publicStats(entry) };
   }
 
@@ -828,7 +946,8 @@ export class KnowledgeStore {
   async search(ctx, query, { limit = 10 } = {}) {
     const max = clampInt(limit, 10, 1, 50);
     const entry = await this._ensureIndex(ctx);
-    const items = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.search });
+    const rawItems = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.search });
+    const items = await this._filterAvailable(ctx, entry, rawItems);
     return { items, stats: publicStats(entry) };
   }
 
@@ -864,17 +983,25 @@ export class KnowledgeStore {
       }
       text = item.text;
     } else {
-      // File source: re-validate containment inside this user's real root.
-      const userRoot = this._userRoot(ctx);
-      let userRootReal;
+      // File source: re-validate containment inside one of this context's
+      // tenant-allowed real roots.
       let fileReal;
       try {
-        userRootReal = await fsp.realpath(userRoot);
         fileReal = await fsp.realpath(source.sourceRef);
       } catch {
         return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
       }
-      if (!isInside(userRootReal, fileReal)) {
+      let contained = false;
+      for (const root of this._rootsFor(ctx)) {
+        try {
+          const rootReal = await fsp.realpath(root);
+          if (isInside(rootReal, fileReal)) {
+            contained = true;
+            break;
+          }
+        } catch { /* root may not exist */ }
+      }
+      if (!contained) {
         return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
       }
       const baseName = path.basename(source.sourceRef);
@@ -927,17 +1054,23 @@ export class KnowledgeStore {
    */
   invalidate(ctx) {
     if (!ctx || (typeof ctx !== 'object')) {
-      for (const owner of this.cache.keys()) {
+      const owners = new Set();
+      for (const key of this.cache.keys()) owners.add(ownerOfCacheKey(key));
+      for (const key of this.building.keys()) owners.add(ownerOfCacheKey(key));
+      for (const owner of owners) {
         this.generations.set(owner, (this.generations.get(owner) || 0) + 1);
       }
       this.cache.clear();
-      this.building.clear();
+      // In-flight builders stay registered: their generation check makes them
+      // rebuild before resolving, and new callers share that fresh promise.
       return { ok: true };
     }
     const owner = ownerKey(ctx);
     this.generations.set(owner, (this.generations.get(owner) || 0) + 1);
-    this.cache.delete(owner);
-    this.building.delete(owner);
+    const prefix = `${owner}\u0000`;
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
     return { ok: true };
   }
 

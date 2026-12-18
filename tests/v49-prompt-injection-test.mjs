@@ -129,11 +129,15 @@ async function runTaskAndCapture(prompt, conv, label) {
   const captured = await waitFor(() => {
     const fresh = listCaptures().filter((f) => !before.has(f));
     if (!fresh.length) return null;
-    const file = path.join(captureDir, fresh[0]);
-    const text = fs.readFileSync(file, 'utf8');
-    // wait until the fake DSH has flushed the complete stdin prompt
-    if (!text.endsWith(prompt)) return null;
-    return { file: fresh[0], text };
+    // Other background DSH runs (e.g. the v55 auto-grader) may also capture
+    // stdin in the same directory, so scan every fresh file rather than
+    // assuming fresh[0] is this task's prompt.
+    for (const name of fresh.sort()) {
+      const text = fs.readFileSync(path.join(captureDir, name), 'utf8');
+      // wait until the fake DSH has flushed the complete stdin prompt
+      if (text.endsWith(prompt)) return { file: name, text };
+    }
+    return null;
   }, 25000, 100);
   return { res, captured };
 }

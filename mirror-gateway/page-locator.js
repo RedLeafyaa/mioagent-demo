@@ -111,12 +111,14 @@ function pageRuntime(opts) {
     return el;
   }
 
-  function signatureOf(pairs) {
+  function signatureOf(collected) {
     var store = refStore();
     // Scroll-invariant: sort by document order and keep inViewport out of the
     // fingerprint, so scrolling an element into view (for a click) does not
-    // look like a page change.
-    var ordered = pairs.slice().sort(function (a, b) {
+    // look like a page change. The truncation marker + overflow digest cover
+    // candidates beyond MAX_SCAN, which are not part of the returned pairs but
+    // must still invalidate old refs when the page changes (P2-7).
+    var ordered = collected.pairs.slice().sort(function (a, b) {
       try { return docCompare(a.el, b.el); } catch (e) { return 0; }
     });
     var parts = [store.instanceId, String(location.href || ''), String(document.title || '')];
@@ -128,17 +130,19 @@ function pageRuntime(opts) {
         r.disabled ? '1' : '0',
       ].join('\u0001'));
     }
+    parts.push('truncated=' + (collected.truncated ? '1' : '0') + ':' + collected.scanned);
+    if (collected.overflow) parts.push('overflow=' + collected.overflow);
     var str = parts.join('\u0002');
     var hash = 2166136261;
     for (var j = 0; j < str.length; j += 1) {
       hash ^= str.charCodeAt(j);
       hash = Math.imul(hash, 16777619);
     }
-    return 's' + (hash >>> 0).toString(16) + '-' + pairs.length;
+    return 's' + (hash >>> 0).toString(16) + '-' + collected.pairs.length;
   }
 
   function pageSignature() {
-    return signatureOf(collectAll().pairs);
+    return signatureOf(collectAll());
   }
 
   function norm(value) {
@@ -468,9 +472,16 @@ function pageRuntime(opts) {
       }
     }
 
-    var reps = Array.from(seen.keys());
-    var truncated = reps.length > MAX_SCAN;
-    if (reps.length > MAX_SCAN) reps = reps.slice(0, MAX_SCAN);
+    var allReps = Array.from(seen.keys());
+    var scanned = allReps.length;
+    var truncated = scanned > MAX_SCAN;
+    var reps = truncated ? allReps.slice(0, MAX_SCAN) : allReps;
+    var enabledScanned = 0;
+    if (truncated) {
+      for (var di = 0; di < allReps.length; di += 1) {
+        if (!isDisabled(allReps[di])) enabledScanned += 1;
+      }
+    }
 
     var pairs = [];
     for (var k = 0; k < reps.length; k += 1) {
@@ -481,7 +492,43 @@ function pageRuntime(opts) {
       if (a.rec.inViewport !== b.rec.inViewport) return a.rec.inViewport ? -1 : 1;
       return docCompare(a.el, b.el);
     });
-    return { pairs: pairs, truncated: truncated };
+
+    // Cheap digest of the overflow candidates so the page signature notices
+    // changes after the MAX_SCAN cutoff. Only computed on truncated pages.
+    var overflow = '';
+    if (truncated) {
+      var oh = 2166136261;
+      for (var oi = MAX_SCAN; oi < allReps.length; oi += 1) {
+        var oe = allReps[oi];
+        var otag = oe.tagName ? oe.tagName.toLowerCase() : '';
+        var otext = '';
+        try { otext = norm(oe.textContent || '').slice(0, 120); } catch (e2) { otext = ''; }
+        var otoken = [
+          otag, oe.id || '',
+          (oe.getAttribute && oe.getAttribute('role')) || '',
+          (oe.getAttribute && oe.getAttribute('aria-label')) || '',
+          (oe.getAttribute && oe.getAttribute('name')) || '',
+          (oe.getAttribute && oe.getAttribute('placeholder')) || '',
+          (oe.getAttribute && oe.getAttribute('href')) || '',
+          otext,
+          (oe.disabled || (oe.getAttribute && oe.getAttribute('aria-disabled') === 'true')) ? '1' : '0',
+        ].join('\u0001');
+        for (var oj = 0; oj < otoken.length; oj += 1) {
+          oh ^= otoken.charCodeAt(oj);
+          oh = Math.imul(oh, 16777619);
+        }
+        oh ^= 2;
+        oh = Math.imul(oh, 16777619);
+      }
+      overflow = 'o' + (oh >>> 0).toString(16) + '-' + (allReps.length - MAX_SCAN);
+    }
+    return {
+      pairs: pairs,
+      truncated: truncated,
+      scanned: scanned,
+      enabledScanned: enabledScanned,
+      overflow: overflow,
+    };
   }
 
   function roleMatches(want, el) {
@@ -567,7 +614,7 @@ function pageRuntime(opts) {
 
   function locateOp() {
     var collected = collectAll();
-    var signature = signatureOf(collected.pairs);
+    var signature = signatureOf(collected);
     var elements = [];
     for (var i = 0; i < collected.pairs.length; i += 1) {
       var pair = collected.pairs[i];
@@ -580,7 +627,7 @@ function pageRuntime(opts) {
       page: pageInfo(),
       viewport: viewportInfo(),
       elements: elements,
-      total: elements.length,
+      total: collected.truncated ? collected.enabledScanned : elements.length,
       truncated: Boolean(collected.truncated),
       signature: signature,
     };
@@ -1121,9 +1168,12 @@ function pageRuntime(opts) {
       var resolved = resolveOp();
       if (resolved && resolved.ok === false && resolved.found === undefined) resolved.found = false;
       if (resolved && resolved.error === 'AMBIGUOUS') resolved.ambiguous = true;
-      if (resolved && typeof resolved === 'object') {
+      // Signature computation is a full-page scan, so only do it when the
+      // caller explicitly needs it for a STALE_REF check (P2-14).
+      if (resolved && typeof resolved === 'object' && opts.signatureCheck === true
+        && !resolved.signature) {
         try {
-          if (!resolved.signature) resolved.signature = pageSignature();
+          resolved.signature = pageSignature();
         } catch (e) {
           // ignore
         }
@@ -1543,10 +1593,12 @@ function roleMatchesText(want, role) {
 }
 
 function elementFingerprint(el) {
+  // Must use the same field set as signatureOf (which deliberately excludes
+  // inViewport): scrolling must not report elements as changed (P2-7).
   return [
     el.tag, el.role, el.type, el.text, el.label, el.ariaLabel,
     el.name, el.placeholder, el.href, el.selector,
-    el.disabled ? '1' : '0', el.inViewport ? '1' : '0',
+    el.disabled ? '1' : '0',
   ].join('\u0001');
 }
 
@@ -1595,6 +1647,7 @@ function diffElements(elements, prevSnapshot) {
       unchanged,
       removed: removedRefs.length,
       removedRefs: removedRefs.slice(0, 20),
+      removedRefsTruncated: removedRefs.length > 20,
     },
   };
 }
@@ -1656,8 +1709,40 @@ function signatureChanged(state, resolved) {
     && resolved.signature !== state.snapshot.signature);
 }
 
-export async function runLocateAction(cdp, options = {}) {
-  const { query, limit, session, incremental, since } = options;
+// Shared STALE_REF guard for click/fill after a resolve or hit-test result.
+function guardStale(state, resolved, { ref = '', revision = null, action = 'click' } = {}) {
+  if (!state.snapshot) return null;
+  if (resolved && resolved.error === 'STALE_REF') {
+    return staleRefResult({ ref, revision, currentRevision: state.revision, action });
+  }
+  if (signatureChanged(state, resolved)) {
+    return staleRefResult({ ref, revision, currentRevision: state.revision, action });
+  }
+  return null;
+}
+
+// Shared hit-test step: scroll settle, optional signature check, then return
+// the decorated hit result (or a STALE_REF result).
+async function runHitTest(cdp, state, element, { ref = '', expectedRevision = null, action = 'click' } = {}) {
+  await sleep(SCROLL_SETTLE_MS);
+  const needsGuard = Boolean((ref || expectedRevision !== null) && state.snapshot);
+  const hitExpr = needsGuard
+    ? buildHitTestExpression(element.selector, ref
+      ? { ref, signatureCheck: true }
+      : { signatureCheck: true })
+    : buildHitTestExpression(element.selector);
+  const hitEval = await evaluatePage(cdp, hitExpr, EVALUATE_TIMEOUT_MS);
+  if (!hitEval.ok) return hitEval;
+  const hit = decorateError(hitEval.value);
+  if (needsGuard) {
+    const stale = guardStale(state, hit, { ref, revision: expectedRevision, action });
+    if (stale) return stale;
+  }
+  if (hit.ok !== true) return hit;
+  return hit;
+}
+
+async function evaluateLocateSnapshot(cdp) {
   const evaluated = await evaluatePage(cdp, LOCATE_EXPRESSION, EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const raw = evaluated.value;
@@ -1677,9 +1762,47 @@ export async function runLocateAction(cdp, options = {}) {
   const allElements = Array.isArray(raw.elements)
     ? raw.elements.map((el, i) => sanitizeElement(el, i)).filter(Boolean)
     : [];
+  const total = Number.isInteger(raw.total) && raw.total >= allElements.length
+    ? raw.total
+    : allElements.length;
+  return {
+    ok: true,
+    page,
+    viewport,
+    signature,
+    allElements,
+    total,
+    truncated: Boolean(raw.truncated),
+  };
+}
+
+export async function runLocateAction(cdp, options = {}) {
+  const { query, limit, session, incremental, since } = options;
+  const captured = await evaluateLocateSnapshot(cdp);
+  if (!captured.ok) return captured;
+  const { page, viewport, signature, allElements, total: pageTotal, truncated: pageTruncated } = captured;
   const state = getLocatorState(session, cdp);
   const prev = state.snapshot;
   const previousRevision = Number.isInteger(state.revision) ? state.revision : 0;
+
+  const hasSince = since !== undefined && since !== null;
+  let sinceRevision = null;
+  if (hasSince) {
+    sinceRevision = Number(since);
+    if (!Number.isInteger(sinceRevision) || sinceRevision < 0) {
+      return {
+        ok: false,
+        error: 'INVALID_SINCE',
+        currentRevision: previousRevision,
+        message: 'since 必须是非负整数（上次 browser_locate 返回的 revision）；请重新 browser_locate。',
+      };
+    }
+  }
+  const sinceMismatch = Boolean(hasSince) && sinceRevision !== previousRevision;
+  // A stale since must never be advertised as an incremental baseline. Return
+  // a full result instead and say so explicitly (P2-6).
+  const wantIncremental = !sinceMismatch && (incremental === true || hasSince);
+
   const diff = diffElements(allElements, prev);
   state.revision = previousRevision + 1;
   state.snapshot = {
@@ -1688,10 +1811,9 @@ export async function runLocateAction(cdp, options = {}) {
     url: page.url,
     title: page.title,
     elements: diff.elements,
+    truncated: pageTruncated,
     at: Date.now(),
   };
-  const wantIncremental = incremental === true
-    || (since !== undefined && since !== null && Number(since) === previousRevision);
   let elements = diff.elements;
   const q = normalizeText(query);
   if (q) {
@@ -1702,14 +1824,19 @@ export async function runLocateAction(cdp, options = {}) {
   }
   const lim = clampLimit(limit);
   const filtered = wantIncremental ? elements.filter((el) => el.changed === true) : elements;
-  const truncated = Boolean(raw.truncated) || filtered.length > lim;
+  const matchedTotal = filtered.length;
+  const truncated = pageTruncated || matchedTotal > lim;
   const outElements = filtered.slice(0, lim).map((el, i) => ({ ...publicElement(el), index: i }));
   return {
     ok: true,
     page,
     viewport,
     elements: outElements,
-    total: allElements.length,
+    // total = all interactive elements on the page; matchedTotal = query /
+    // incremental result set before the display limit (P2-11).
+    total: pageTotal,
+    matchedTotal,
+    displayed: outElements.length,
     truncated,
     revision: state.revision,
     changed: diff.stats.added + diff.stats.changed,
@@ -1719,33 +1846,28 @@ export async function runLocateAction(cdp, options = {}) {
     ...(prev ? { baseRevision: previousRevision } : {}),
     ...(wantIncremental ? {
       incremental: true,
-      baseRevision: since !== undefined && since !== null ? Number(since) : previousRevision,
+      // The diff is always computed against the previous snapshot revision,
+      // never against an untrusted since value.
+      baseRevision: previousRevision,
       removedRefs: diff.stats.removedRefs,
+      ...(diff.stats.removedRefsTruncated ? { removedRefsTruncated: true } : {}),
+    } : {}),
+    ...(sinceMismatch ? {
+      sinceMismatch: true,
+      incremental: false,
+      requestedSince: sinceRevision,
+      currentRevision: previousRevision,
+      baseRevision: previousRevision,
+      message: `since=${sinceRevision} 与当前 revision=${previousRevision} 不一致，已返回全量结果；请以本次返回的 revision 重新定位。`,
     } : {}),
   };
 }
 
 export async function runFindAction(cdp, options = {}) {
   const { text, role, label, limit, session } = options;
-  const evaluated = await evaluatePage(cdp, LOCATE_EXPRESSION, EVALUATE_TIMEOUT_MS);
-  if (!evaluated.ok) return evaluated;
-  const raw = evaluated.value;
-  if (!raw || typeof raw !== 'object') {
-    return { ok: false, error: 'EVALUATION_FAILED', message: '页面返回了无法解析的查找结果' };
-  }
-  if (raw.ok === false) {
-    return {
-      ok: false,
-      error: String(raw.error || 'EVALUATION_FAILED'),
-      message: String(raw.message || '查找失败').slice(0, 500),
-    };
-  }
-  const page = sanitizePage(raw.page);
-  const viewport = sanitizeViewport(raw.viewport);
-  const signature = typeof raw.signature === 'string' ? raw.signature.slice(0, 200) : '';
-  const allElements = Array.isArray(raw.elements)
-    ? raw.elements.map((el, i) => sanitizeElement(el, i)).filter(Boolean)
-    : [];
+  const captured = await evaluateLocateSnapshot(cdp);
+  if (!captured.ok) return captured;
+  const { page, viewport, signature, allElements, total: pageTotal, truncated: pageTruncated } = captured;
   const state = getLocatorState(session, cdp);
   if (!state.snapshot || state.snapshot.signature !== signature) {
     state.revision = (Number.isInteger(state.revision) ? state.revision : 0) + 1;
@@ -1755,6 +1877,7 @@ export async function runFindAction(cdp, options = {}) {
       url: page.url,
       title: page.title,
       elements: allElements.map((el) => ({ ...el, fingerprint: elementFingerprint(el) })),
+      truncated: pageTruncated,
       at: Date.now(),
     };
   }
@@ -1787,9 +1910,19 @@ export async function runFindAction(cdp, options = {}) {
   }
   const lim = clampLimit(limit === undefined ? 20 : limit);
   const total = matches.length;
-  const truncated = Boolean(raw.truncated) || total > lim;
+  const truncated = pageTruncated || total > lim;
   const elements = matches.slice(0, lim).map((el, i) => ({ ...el, index: i }));
-  return { ok: true, page, viewport, elements, total, truncated, revision };
+  return {
+    ok: true,
+    page,
+    viewport,
+    elements,
+    total,
+    matchedTotal: total,
+    displayed: elements.length,
+    truncated,
+    revision,
+  };
 }
 
 export async function runClickAction(cdp, session, body = {}) {
@@ -1819,14 +1952,15 @@ export async function runClickAction(cdp, session, body = {}) {
         viewport: { width: vw, height: vh },
       };
     }
+    const pointGuard = expectedRevision !== null && Boolean(state.snapshot);
     const evaluated = await evaluatePage(
       cdp,
-      buildResolveExpression({ by: 'point', point: { x, y } }),
+      buildResolveExpression({ by: 'point', point: { x, y }, signatureCheck: pointGuard }),
       EVALUATE_TIMEOUT_MS,
     );
     if (!evaluated.ok) return evaluated;
     const resolved = decorateError(evaluated.value);
-    if (expectedRevision !== null && state.snapshot) {
+    if (pointGuard) {
       if (resolved.error === 'STALE_REF') {
         return staleRefResult({
           revision: expectedRevision, currentRevision: state.revision, action: 'click',
@@ -1855,44 +1989,17 @@ export async function runClickAction(cdp, session, body = {}) {
   const evaluated = await evaluatePage(cdp, buildResolveExpression(options), EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const resolved = decorateError(evaluated.value);
-  if ((ref || expectedRevision !== null) && state.snapshot) {
-    if (resolved.error === 'STALE_REF') {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
-      });
-    }
-    if (signatureChanged(state, resolved)) {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
-      });
-    }
+  const needsGuard = Boolean((ref || expectedRevision !== null) && state.snapshot);
+  if (needsGuard) {
+    const stale = guardStale(state, resolved, { ref, revision: expectedRevision, action: 'click' });
+    if (stale) return stale;
   }
   if (resolved.ok !== true) return resolved;
   const element = resolved.element;
   if (!element || (!ref && !element.selector)) {
     return { ok: false, error: 'NO_MATCH', message: '定位结果缺少唯一 selector，无法执行点击' };
   }
-  await sleep(SCROLL_SETTLE_MS);
-  const hitExpr = (ref || expectedRevision !== null)
-    ? buildHitTestExpression(element.selector, ref
-      ? { ref, signatureCheck: true }
-      : { signatureCheck: true })
-    : buildHitTestExpression(element.selector);
-  const hitEval = await evaluatePage(cdp, hitExpr, EVALUATE_TIMEOUT_MS);
-  if (!hitEval.ok) return hitEval;
-  const hit = decorateError(hitEval.value);
-  if ((ref || expectedRevision !== null) && state.snapshot) {
-    if (hit.error === 'STALE_REF') {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
-      });
-    }
-    if (signatureChanged(state, hit)) {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'click',
-      });
-    }
-  }
+  const hit = await runHitTest(cdp, state, element, { ref, expectedRevision, action: 'click' });
   if (hit.ok !== true) return hit;
   await dispatchClick(cdp, hit.point.x, hit.point.y);
   return {
@@ -1915,20 +2022,16 @@ export async function runFillAction(cdp, session, body = {}) {
   if (precheck) return precheck;
 
   const options = resolveOptionsFromBody(body, 'fill');
+  const needsGuard = Boolean((ref || expectedRevision !== null) && state.snapshot);
+  // Non-point fills are guarded again by the hit-test; point fills have no
+  // hit-test step, so ask resolve for the signature when needed.
+  if (needsGuard && options.by === 'point') options.signatureCheck = true;
   const evaluated = await evaluatePage(cdp, buildResolveExpression(options), EVALUATE_TIMEOUT_MS);
   if (!evaluated.ok) return evaluated;
   const resolved = decorateError(evaluated.value);
-  if ((ref || expectedRevision !== null) && state.snapshot) {
-    if (resolved.error === 'STALE_REF') {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
-      });
-    }
-    if (signatureChanged(state, resolved)) {
-      return staleRefResult({
-        ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
-      });
-    }
+  if (needsGuard) {
+    const stale = guardStale(state, resolved, { ref, revision: expectedRevision, action: 'fill' });
+    if (stale) return stale;
   }
   if (resolved.ok !== true) return resolved;
   let element = resolved.element;
@@ -1947,27 +2050,7 @@ export async function runFillAction(cdp, session, body = {}) {
 
   let point = null;
   if (by !== 'point') {
-    await sleep(SCROLL_SETTLE_MS);
-    const hitExpr = (ref || expectedRevision !== null)
-      ? buildHitTestExpression(element.selector, ref
-        ? { ref, signatureCheck: true }
-        : { signatureCheck: true })
-      : buildHitTestExpression(element.selector);
-    const hitEval = await evaluatePage(cdp, hitExpr, EVALUATE_TIMEOUT_MS);
-    if (!hitEval.ok) return hitEval;
-    const hit = decorateError(hitEval.value);
-    if ((ref || expectedRevision !== null) && state.snapshot) {
-      if (hit.error === 'STALE_REF') {
-        return staleRefResult({
-          ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
-        });
-      }
-      if (signatureChanged(state, hit)) {
-        return staleRefResult({
-          ref, revision: expectedRevision, currentRevision: state.revision, action: 'fill',
-        });
-      }
-    }
+    const hit = await runHitTest(cdp, state, element, { ref, expectedRevision, action: 'fill' });
     if (hit.ok !== true) return hit;
     point = hit.point;
     if (hit.element) element = hit.element;

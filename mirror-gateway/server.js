@@ -73,6 +73,9 @@ import { CompactionStore } from './compaction/store.js';
 import { ReceiptStore } from './receipt/store.js';
 import { FeedbackStore } from './feedback/store.js';
 import { NotesStore } from './notes/store.js';
+// v55: independent rubric grader (results stored outside the sandbox).
+import { GraderStore } from './grader/store.js';
+import { gradeTask } from './grader/run-grader.js';
 // v3.7 approval scopes (permission center): site/always grants for sandboxes.
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
@@ -300,6 +303,84 @@ const receiptStore = new ReceiptStore();
 const feedbackStore = new FeedbackStore();
 // v53: site experience notes (gotchas) per tenant+user.
 const notesStore = new NotesStore();
+// v55: independent rubric-grader results per tenant+user (key: taskId).
+const graderStore = new GraderStore();
+// One automatic grade attempt per completed task; capped to bound memory.
+const autoGradeAttempted = new Set();
+const AUTO_GRADE_ATTEMPTED_MAX = 500;
+
+// v55: after a task finishes NORMALLY, grade it once in the background. The
+// grader is independent of the task run: never await it, never let it change
+// the final answer, and never grade failed / timed-out / cancelled tasks.
+function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId }) {
+  try {
+    if (!result || result.ok !== true) return;
+    if (!finalRecord || finalRecord.status !== 'done') return;
+    const taskId = typeof task?.taskId === 'string' ? task.taskId : '';
+    if (!taskId || autoGradeAttempted.has(taskId)) return;
+    autoGradeAttempted.add(taskId);
+    if (autoGradeAttempted.size > AUTO_GRADE_ATTEMPTED_MAX) {
+      const oldest = autoGradeAttempted.values().next().value;
+      if (oldest !== undefined) autoGradeAttempted.delete(oldest);
+    }
+    const prompt = typeof task?.prompt === 'string' ? task.prompt : '';
+    if (!prompt.trim()) return;
+    const finalText = typeof result?.finalText === 'string' ? result.finalText : '';
+    void (async () => {
+      try {
+        const grade = await gradeTask({
+          taskId,
+          prompt,
+          finalText,
+          ...(typeof task.model === 'string' && task.model ? { model: task.model } : {}),
+        });
+        const saved = graderStore.add(ctx, {
+          taskId,
+          conversationId: ctx?.conversationId || '',
+          prompt,
+          finalText,
+          verdict: grade,
+        });
+        if (!saved || saved.ok === false) {
+          logger.warn('[grader] auto-grade save rejected', { taskId, error: saved?.error || 'UNKNOWN' });
+        }
+        // Only expose the sanitised stored record (never raw grader output).
+        const stored = saved && saved.ok ? saved.grade : null;
+        const verdictLabel = stored
+          ? (stored.verdict && typeof stored.verdict === 'object' ? stored.verdict.verdict : stored.verdict)
+          : 'ungraded';
+        const event = {
+          type: 'agent.grade',
+          taskId,
+          conversationId: ctx?.conversationId || '',
+          ...(stored
+            ? {
+                success: stored.success,
+                verdict: verdictLabel,
+                score: stored.score,
+                failureReason: stored.failureReason,
+                criteria: stored.criteria,
+                gotchas: stored.gotchas,
+                injectionDetected: stored.injectionDetected,
+              }
+            : {}),
+          grade: stored,
+          ts: new Date().toISOString(),
+        };
+        try {
+          wsGateway.broadcastControl(ctx?.conversationId, event);
+          if (browserSessionId) wsGateway.broadcast(browserSessionId, event);
+        } catch (error) {
+          logger.warn('[grader] auto-grade broadcast failed', { taskId, error: errorText(error) });
+        }
+      } catch (error) {
+        logger.warn('[grader] auto-grade failed', { taskId, error: errorText(error) });
+      }
+    })();
+  } catch (error) {
+    logger.warn('[grader] auto-grade schedule failed', { error: errorText(error) });
+  }
+}
 
 // v3.7: best-effort task-finished effects. Every store call is wrapped so a
 // notification/metering failure can never change the task outcome.
@@ -2143,6 +2224,9 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     }
     broadcastTaskEvent(payload);
   }
+
+  // v55: independent post-task grading (fire-and-forget; done tasks only).
+  autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId });
 
   logger.info('[tenant] task finished', {
     taskId: task.taskId,
@@ -4710,6 +4794,7 @@ const DIRECT_WS_TYPES = new Set([
   'agent.question',
   'plan.draft',
   'knowledge.applied',
+  'agent.grade',
 ]);
 
 function toWsEvent(type, data) {
@@ -4797,6 +4882,44 @@ async function handleFeedbackSummary(req, res) {
   const ctx = userContextFrom(req, {});
   const hints = feedbackStore.preferenceHints(ctx);
   sendJson(res, 200, { ok: true, hints });
+}
+
+// ----- v55 independent rubric grader -----
+
+async function handleGraderRun(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
+  if (!taskId) {
+    throw new HttpError(400, { ok: false, error: 'MISSING_TASK_ID', message: 'taskId 不能为空' });
+  }
+  const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+  const finalText = typeof body.finalText === 'string' ? body.finalText : '';
+  const requestedTimeout = Number(body.timeoutMs);
+  const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+    ? Math.min(Math.max(Math.floor(requestedTimeout), 1000), 300000)
+    : undefined;
+  const grade = await gradeTask({
+    taskId,
+    conversationId: ctx.conversationId || '',
+    prompt,
+    finalText,
+    criteria: body.criteria,
+    model: body.model,
+    ...(typeof body.traceSummary === 'string' ? { traceSummary: body.traceSummary } : {}),
+    ...(timeoutMs ? { timeoutMs } : {}),
+  });
+  const saved = graderStore.add(ctx, {
+    taskId,
+    conversationId: ctx.conversationId || '',
+    prompt,
+    finalText,
+    verdict: grade,
+  });
+  if (!saved || saved.ok === false) {
+    throwStoreError(saved, { status: 400, code: 'INVALID_GRADE', message: '无法保存验收结果' });
+  }
+  sendJson(res, 200, { ok: true, grade });
 }
 
 async function handleApi(req, res, pathname, method) {
@@ -4888,6 +5011,31 @@ async function handleApi(req, res, pathname, method) {
     if (method === 'POST') return handleFeedbackSubmit(req, res);
     if (method === 'GET') return handleFeedbackList(req, res, new URL(req.url || '/', 'http://localhost'));
     return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  // v55: independent rubric grader (list / detail / on-demand run).
+  if (pathname === '/api/mirror/grader/tasks') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    const ctx = userContextFrom(req, {});
+    const url = new URL(req.url || '/', 'http://localhost');
+    const limitRaw = url.searchParams.get('limit');
+    const limit = limitRaw !== null && limitRaw !== '' ? limitRaw : undefined;
+    const items = limit === undefined ? graderStore.list(ctx) : graderStore.list(ctx, { limit });
+    return sendJson(res, 200, { ok: true, items });
+  }
+  if (pathname === '/api/mirror/grader/run') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleGraderRun(req, res);
+  }
+  let graderMatch = /^\/api\/mirror\/grader\/tasks\/([^/]+)$/.exec(pathname);
+  if (graderMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    const ctx = userContextFrom(req, {});
+    const item = graderStore.get(ctx, decodeParam(graderMatch[1]));
+    if (!item) {
+      sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '验收结果不存在' });
+      return;
+    }
+    return sendJson(res, 200, { ok: true, item });
   }
   // v3.8 task control / plan mode
   if (pathname === '/api/mirror/task-control') {

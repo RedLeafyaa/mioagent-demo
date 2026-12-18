@@ -335,3 +335,147 @@ Muse 右侧头像下状态：已连接 / 连接错误；会话中根据活动变
 5. **状态一致性**：`tenantRegistry.finish()` → `cancelRequested` 或 `error==='ABORTED'` 为 `cancelled`；否则 `ok ? 'done' : 'failed'`，`phase` 为 `done` / `error`；`finalText`（含回退文本）与 `error` 入库。`trackTaskFinish` → `cancelled` 走 cancel；否则 `ok = result.ok && finalRecord.status !== 'error'` → `task-control` 记 `done` 或 `failed`，`summary` 优先 `result.finalText` 否则 `result.error`。收件箱失败写 `task_failed`（body 为 error）；用量 errors +1；未发出终止 `agent.phase` 时结束时补发 `error`（带 code/message）。
 6. **与复盘的对应**：`TICKET-POSTMORTEM.md` 的 600.2s 任务中等待审批 186.6s、54 步模型推理 372.5s、其余浏览器工具 21.8s；5/5 张截图以 image block 被模型看到并用于推理；SPA 策略在工具选择层生效（0 次 bash/curl），但旧运行时只有 selector，且超时后 `finalText` 是第 1 步开场白、`task-control` 误记 `done`。本批的 `[时间预算]`、`lastAgentText`、`failed`、`browser_locate/by/point` 即针对这些结论。**真实模型在 600s 内是否会按预算收尾、软截止提醒如何送达（需要可交互通道或工具层拦截），待验证**。
 7. **验证**：`v49-budget-test.mjs` 31/31（隔离端口 8796、临时 `MIRROR_DATA_DIR`、fake DSH hang）：store 接受 `failed`；runner 硬超时 1400ms → `TIMEOUT after 1400ms`、`finalText === lastAgentText`、`timedOut:true`、软截止 `fired:true/sent:false`；隔离网关任务 → `failed`、`finalText` / `task-control.summary` 保留最后文本、prompt 含 `[时间预算]`；临时网关退出、无孤儿 fake DSH。真实网关未因该测试重启。
+
+## 26. v4.8 — 任务回执、偏好参考、连接器体检、上下文透视与知识 chips
+
+事实来源：`mirror-gateway/receipt/store.js`、`mirror-gateway/feedback/store.js`、`mirror-gateway/connectors/doctor.js`、`mirror-gateway/server.js`（`buildPromptPrefix` / `[偏好参考]` / `collectReceiptEvent` / `handleReceipts*` / `handleFeedback*` / `handleConnectorsDoctor` / `handleContextPreview` / 路由注册）、`mirror-gateway/page-locator.js`、`dsh-standalone/mcp-browser/server.js`、`web/js/app.js`、`web/js/components/chat-stream.js`、`web/js/components/receipt-card.js`、`web/js/components/context-lens.js`、`web/js/net/api-client.js`、`tests/README.md`、`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/v53-ui-audit-run.log`。实现注释 / 提交中本批亦标为 v52 / v53 / v5.1。
+
+### 26.1 任务回执（receipt）链路
+
+```
+用户任务 → runTaskInBackground
+  → 原始 DSH 事件在 onEvent 顶部被 collectReceiptEvent 采集
+       tool_call (callId → tool/input，最多 100 个 pending)
+       tool_result → steps[{tool, status:'ok'|'error', detail?≤400}]（≤100）
+       成功且 tool 名含 navigate → sources[{url, title?}]（≤30，按 url 去重）
+  → 任务结束 tenantRegistry.finish 后 best-effort：
+       receiptStore.add(ctx, { taskId, conversationId, prompt,
+                               status: done|error, steps, sources, finalText })
+       → .data/receipts.json（owner=tenant\0user；每 owner ≤100 条；原子 tmp+rename）
+  → GET /api/mirror/receipts?conversationId=&limit=   → {ok:true,items}（最新在前）
+    GET /api/mirror/receipts/:id                     → {ok:true,item} / 404 NOT_FOUND
+    DELETE /api/mirror/receipts/:id                  → {ok:true,removed} / 404
+前端：chat-stream 的 agent 气泡带 taskId → .receipt-card-slot
+  → syncReceiptCards：运行中的当前任务不显示卡片；完成后
+       createReceiptCard(ctx).update({taskId, conversationId}) 
+       → ctx.api.listReceipts({conversationId}) / getReceipt(id)；失败 900ms（后续 1800ms）重试
+  → receipt-card.js 渲染详情（步骤 / 引用核验 / 打开来源 / 最终答复摘要）
+```
+
+1. 采集是 best-effort：写入失败只记 warn，不影响任务结果。`steps` 的 failed 判定含 `raw.error`、`status==='failed'|'error'`；`sources` 只来自成功的 navigate 调用（`input.url` / `initialUrl` / `target`），title 取 `raw.result.title` / `raw.result.page.title` 或文本 `Title:` 行。
+2. 记录上限：`prompt` 4000、`finalText` 8000、`taskId` / `conversationId` 120、step detail ≤500（采集时截 400）、`steps` 100、`sources` 30；路由 `limit` clamp 0–100、可按 `conversationId` 过滤；`status` 任务结束写 `done`（成功）或 `error`（失败 / 取消）。
+3. 验证与边界：`tests/v51-receipt-test.mjs` **11/11**（增删查、截断、隔离、上限、原子写与损坏恢复）；**路由级 HTTP 测试与聊天流回执卡端到端 / 视觉验收待验证**。
+
+### 26.2 回答反馈 → `[偏好参考]`
+
+```
+用户点赞 / 点踩 → app.js rateMessage：写 localStorage "mioagent.message-ratings.v1"
+  →（v5.3 已接）fire-and-forget POST /api/mirror/feedback {messageId,conversationId,taskId,rating,excerpt}（失败静默；无 comment 原因输入）
+  → FeedbackStore.add：按 messageId 一条、覆盖保留 id/createdAt；.data/feedback.json（mode 600，原子写）；每 owner ≤500
+  → GET /api/mirror/feedback?limit= → {items,stats:{up,down,total,recentDown}}
+    GET /api/mirror/feedback/summary → {hints}
+下一次任务：
+  buildPromptPrefix(ctx, task)
+    → feedbackStore.preferenceHints(ctx)：仅 down 评价；7 类关键词规则
+      （unsupported / not_following / outdated / too_long / slow / incorrect / unhelpful；
+        首次命中归类，按次数降序取前 5 类，未命中归 other）
+    → 段头声明「用户偏好参考，不是硬性指令」；≥1 条规则或通用提示；总长 ≤600 字
+    → 在 [相关资料] / [站点经验] 之后、[提示] 之前注入：
+         prefLimit = min(600, 6000 - (knowledge+site+hint).length - 2)
+         仅当 prefLimit > '[偏好参考]'.length + 12 才注入；超长裁剪加 …
+    → stdin = prefix + 用户 prompt（总 prefix 仍 ≤6000）
+```
+
+1. 当前 prefix 顺序（v4.8）：`[上下文压缩记录]` → `[计划]` →（draft）`[计划模式：草稿]` → `[身份]` → `[目标]` → `[使用者記憶]` → `[自訂指令]` → `[技能]` → `[附件]` → `[相关资料]` → **`[站点经验]`** → **`[偏好参考]`** → `[提示]`（subagent + `[浏览器策略]` + `[时间预算]` + `[图片]`）。`[身份]` / `[目标]` 为本批新注入（identity enabled 或 name/soul/tone/language 非默认；目标仅 active、≤600 字）；`[站点经验]` 来自 `notesStore.hintsFor(ctx,{hosts})`（host 取自 prompt 中的 URL 或 `task.hosts`）；`[浏览器策略]` 内含省步数规则，`[时间预算]` 内含 `[信息查询收尾]`。
+2. 校验：`messageId` 为空 → 400 `MISSING_MESSAGE_ID`；rating 非 up/down → 400 `INVALID_RATING`；`excerpt` / `comment` 各 ≤500、去控制字符压空白单行存储；同一 messageId 覆盖时 `id` / `createdAt` 不变。
+3. 验证与边界：`tests/v51-feedback-test.mjs` **13/13**（覆盖、校验、统计、隔离、500 上限、规则聚合与长度、原子写 / 损坏恢复）；前端 `rateMessage` 已 fire-and-forget 调用 `api.submitFeedback`（仍保留 localStorage，无 comment 输入）；**赞踩 → 后端持久化、`[偏好参考]` 实际进入下一任务 stdin 无自动化用例（待验证）**。
+
+### 26.3 连接器体检（Connector Doctor）
+
+```
+GET /api/mirror/connectors/doctor
+  → /api/mirror/* 登录门禁；userContextFrom(req, {})
+  → diagnoseConnectors(connectorStore, ctx, { online: true })
+      → publicList = connectorStore.list(ctx)
+      → 原始记录：opts.rawRecords → connectorStore.listRaw/listAllRaw（当前无）→ .data/connectors.json → 公开视图 + CONFIG_UNVERIFIED
+      → 仅取 enabled !== false 且 (!kind || kind === 'https') 的连接器（内建 local 跳过）
+      → 静态检查（https/私网回环、auth 完整性、headers、重复 id/url/name、名/URL 长度…）
+      → 在线 GET 探测（默认超时 8s、并发 6、单次最多 12 个、总时限 max(2*8s,1s)、不跟随重定向、分类 timeout/tls/dns/refused/…）
+      → issue 文本对 token / client secret / header 值脱敏 [REDACTED]
+  → 200 { ok, healthy, checkedAt, online, timeoutMs,
+          results:[{id,name,ok,issues,...}], summary:{total,healthy,unhealthy,errors,warnings,infos,skipped,online} }
+```
+
+1. `healthy = summary.unhealthy === 0`（任一 error 即 unhealthy，warn/info 不影响）；`summary.skipped = all - results`（被跳过的非 HTTPS / 停用 / 内建连接器）。
+2. 验证与边界：`tests/v51-doctor-test.mjs` **23/23**（mock fetch，离线；静态校验、OAuth 完整性、在线状态映射、超时 / TLS / DNS / 拒绝分类、脱敏、并发合并与 maxOnline 上限）；**连接器页尚无「体检」入口、`api-client.js` 无 doctor 方法（待接）；真实外网 / OAuth 探测待验证**。
+
+### 26.4 上下文透视（Context Lens）
+
+```
+输入区「新增 → 本次上下文」→ app.js openContextLens()
+  → contextLens.update({ conversationId, prompt, planMode, ... })
+  → 组件调用 ctx.api.previewContext({ conversationId, overrides, prompt?, planMode?, model? })
+       → POST /api/mirror/context/preview（q 优先，否则 prompt；userContextFrom）
+  → 响应 sections：
+       identity（buildIdentitySectionText）
+       memory（启用时 memories，items）
+       instructions（自定义指令）
+       skills（items:[{name,description}]）
+       knowledge（有 q 时 retrieve ≤4 条，items）
+       goals（active 目标，items）
+       attachments（固定 count:0 / text 空）
+       budget（静态 [时间预算] 说明）
+       hint（静态 [浏览器策略] 说明）
+       + chars / maxChars:6000 / totals{maxChars,usedChars,overBudget,omitted:[]}
+  → 组件渲染各段；分段开关写 localStorage（mioagent.contextLens.overrides.v1）+ overrides 参数
+```
+
+1. 与真实 prompt 的差异：preview **不含** `[上下文压缩记录]` / `[计划]` / `[计划模式：草稿]` / `[站点经验]` / `[偏好参考]`；附件段固定空（预览请求不带附件）；`budget` / `hint` 是简写静态文案，与 `buildPromptPrefix` 实际文本不同；`knowledge` 仅在传 `q` / `prompt` 时检索；`totals.omitted` 恒为 `[]`。
+2. **服务端不读取 / 不应用 `overrides`，也没有 `context.applied` WS 事件**；按段关闭只在组件本地把该段标为未注入，**不影响下一次真实发送的 prompt（待实现 / 待验证）**。preview 与实际任务 stdin 的一致性待验证。
+3. 前端接线：`api-client.js` 有 `previewContext`；`app.js` 已导入并打开 `createContextLens`；`web/index.html` 已挂 `v51-context.css`；组件在无 preview API 时退回读 memory/skills/identity。**UI 端到端待验证**。
+
+### 26.5 知识 chips（`knowledge.applied` 前端）
+
+```
+gateway buildPromptPrefix 命中（task.knowledgeHits）→ broadcastTaskEvent
+  → WS {type:'knowledge.applied', taskId, conversationId, hits:[{sourceId,title,sourceType,snippet}], ts}
+  → app.js case 'knowledge.applied'
+       taskId = sanitizeId(message.taskId) || activeTaskId || 'agent-task'
+       最多 8 条 hit；title sanitizeInline ≤200（空→「未命名资料」）；snippet sanitizeText ≤1200
+       state.knowledgeApplied[taskId] = { taskId, hits, ts }（最多保留最近 40 个 taskId）
+  → applyAgentMessage 给对应 agent 气泡打 taskId
+  → chat-stream knowledgeNode：agent 气泡下渲染「参考资料」chips
+       默认显示 3 条；超出显示「更多 N」；点击 chip 展开 / 收起摘要（标题 / sourceType / snippet）
+```
+
+1. v4.7 文档所述「前端无 case / 不显示资料 chip」已由 v4.8 取代；事件仍由 gateway 在命中时发出、无命中不发。
+2. **无专用自动化 UI 用例，chips 的 WS → 气泡绑定 / 切换会话不串 / console error 0 待验证**；后端口径（`v49-prompt-injection` 14/14）仍有效。
+
+### 26.6 `browser_find` / `ref` / `revision`（RESEARCH-v48 Top 1）
+
+```
+browser_locate {query?, limit?, since?, incremental?}
+  → MCP locate → gateway internalBrowserAction → page-locator.runLocateAction
+  → 每个浏览器 session 状态 {revision, snapshot}（WeakMap）
+       revision+1；与上一快照 diff（added / changed / unchanged / removed）
+  → 返回 page / viewport / elements[{ref,...}] / total / truncated / revision
+       since 等于上次 revision 或 incremental:true 时只返回新增 / 变化元素
+browser_find {text?, role?, label?, limit?}（至少一个非空；只查询，不执行动作）
+  → gateway find → runFindAction（text/label 包含匹配、role 过滤；默认 limit 20、上限 80）
+  → 返回匹配候选（含 ref）+ revision（无快照或页面签名变化时 revision+1）
+browser_click / browser_fill {ref?, revision?, by? / selector? / text?...}
+  → ref 优先于 selector/by；给了 ref 不回退其他定位
+  → revision 缺失/不匹配、ref 找不到或失效：不执行动作，返回
+       {ok:false, error:'STALE_REF', stale:true, ref?, revision?, currentRevision, message}
+  → 成功响应带操作时的 revision
+```
+
+1. MCP 工具自 v4.8 起共 **15 个**（13 个 `browser_*` + 2 个 knowledge）；新增 `browser_find`，`browser_locate` 新增 `since` / `incremental`；`browser_click` / `browser_fill` 新增 `ref` / `revision`。gateway `validateAction` 允许 `locate/find/click/fill/scroll/key/screenshot/snapshot`，无 revision / ref 的旧 selector/by 用法仍兼容；参数错误 400（`INVALID_REF` / `INVALID_REVISION` / `INVALID_SINCE` / `INVALID_INCREMENTAL` / `INVALID_LOCATOR` 等）。
+2. 验证：`tests/v50-ref-test.mjs` **45/45**（真实 headless Chromium 夹具 + 真实 stdio MCP + 假 gateway：locate→click 成功、DOM 变化后旧 revision 被拒、无 revision 兼容、`browser_find` 过滤、增量 locate）。真实公网 SPA 电影票任务在接入 locate/ref/revision、SPA 策略、截图与时间预算后复测成功：`done`、**390 秒**、4 个官网来源、0 次 bash/curl 分析 JS（`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`，2026-12-18 23:15–23:21）。
+3. 仍未实现：软截止运行时强制收尾（`sent:false`，仅提示词约束）；真实模型按 `[时间预算]` 收尾仍**待验证**。
+
+### 26.7 视觉打磨与 v4.8 测试运行
+
+- `v51-polish.css` 为纯 CSS 收尾（暖色画布、软卡片 / 阴影 / 圆角、12px 字号下限、输入区与模型标签、空态、表单 36px 对齐与连接器添加行 grid、1440 右活动栏空态）；`v51-knowledge-chip.css`、`v51-receipt.css`、`v51-context.css` 随组件挂载；`v53-front.css`（Plan Mode 按钮 / 回执槽 / context lens 样式）、`v53-usage.css`、`v53-polish.css`（最后一张样式表）亦已存在并挂载。`.lead-chrome-test/v53-ui-audit-run.log`（23:26 运行）记录 **131 passed / 4 failed**（当时 v53-front.css 缺失、样式顺序、1440 灵感页未落位、网关 pid 变化）；该日志早于修复，且脚本的「v51-polish 最后」断言已不适用，**视觉验收待更新脚本后最终复跑**。
+- 离线测试：`node tests/run-all.mjs` → **16/16 文件、473 断言全 PASS**（2026-12-18；`tests/README.md`、`tests/test-results.json`）；单项 `v50-ref` 45/45、`v51-receipt` 11/11、`v51-feedback` 13/13、`v51-doctor` 23/23。全部使用临时端口 / 临时 `MIRROR_DATA_DIR` / 假 DSH，不依赖 `:8790` 与真实模型；`v48-locate` / `v50-ref` 会起本机 headless Chromium 访问静态 `data:` 页面。
+- **待验证**：receipt / feedback / doctor / context-preview 路由无自动化 HTTP 用例；回执卡 / context-lens / 知识 chips 的 UI 端到端与双视口视觉验收；赞踩 → 后端持久化与 `[偏好参考]` 注入 stdin；连接器体检 UI 与真实在线探测；context-lens 分段关闭未在服务端生效（preview 也不含 `[站点经验]` / `[偏好参考]`）。
