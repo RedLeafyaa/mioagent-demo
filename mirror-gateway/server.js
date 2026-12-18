@@ -72,6 +72,7 @@ import { CompactionStore } from './compaction/store.js';
 // v52: task receipts (run evidence) and answer-feedback stores.
 import { ReceiptStore } from './receipt/store.js';
 import { FeedbackStore } from './feedback/store.js';
+import { NotesStore } from './notes/store.js';
 // v3.7 approval scopes (permission center): site/always grants for sandboxes.
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
@@ -297,6 +298,8 @@ const compactionStore = new CompactionStore();
 // v52: task receipts + answer feedback, isolated per tenant+user.
 const receiptStore = new ReceiptStore();
 const feedbackStore = new FeedbackStore();
+// v53: site experience notes (gotchas) per tenant+user.
+const notesStore = new NotesStore();
 
 // v3.7: best-effort task-finished effects. Every store call is wrapped so a
 // notification/metering failure can never change the task outcome.
@@ -1509,7 +1512,13 @@ async function buildPromptPrefix(ctx, task) {
   }
   const browserHint =
     '[浏览器策略]\n' +
-    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作：打开官网首页后用 browser_extract_page 读当前页面文本找导航，用 browser_click 点击导航元素；用 browser_search 搜索「站点名 + 场次/购票/showtimes」拿真实 URL 再 browser_navigate；可直接尝试常见路径 /showtimes、/cinema、/tickets、/movie；必要时用 browser_screenshot 确认页面已渲染（视觉模型会直接看到截图图片，非视觉模型只收到尺寸等元数据）。点击/填写前，优先调用 browser_locate 查看可交互元素，或直接用 browser_click {by:"text", text:"可见文字"}；不要凭页面文本凭空构造 CSS 选择器。返回「匹配到多个元素」时，用 nth 选择或改用唯一 selector，不要盲点第一个。browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。browser_locate 会返回 revision 和每个候选的 ref（如 e12）；页面没变时可直接 browser_click/browser_fill 带 {ref:"e12", revision:N} 复用 ref；若返回 STALE_REF（页面已变化或 ref 失效）必须重新 browser_locate，不要用旧 ref/selector 盲点。再次 locate 可带 since:<上次 revision> 或 incremental:true 只取新增/变化元素；browser_find 可按 text/role/label 只查候选与 ref（不执行动作）。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次，第 3 次失败必须换策略，不要反复重试同一 URL，避免在任务时限内空转。';
+    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作。省步数规则（每多一轮工具调用就多一次模型往返，约 5–7 秒）：\n' +
+    '1) 用 browser_navigate 直接打开官网或已拿到的真实 URL；browser_search 优先 engine:"bing"（沙盒内 google 的域名解析会被拦截），一次搜索合并关键词，不要反复换引擎或换说法重搜。\n' +
+    '2) 读页面优先用 browser_extract_page：页面文本、导航、场次、票价都在结果里。已经读到的文字不要再 browser_find / browser_locate / browser_get_links 查一遍；这些工具只在确需可点击元素、或文本里没有目标时使用。\n' +
+    '3) 点击优先直接 browser_click {by:"text", text:"可见文字"}（如导航「門票及表演」「銀河影院」、Cookie「接受所有」/「同意」），不要先 find/locate 再点 ref。仅当匹配多个元素或文字无法定位时才 browser_locate 取 ref；browser_locate 返回 revision 和 ref（如 e12），页面没变时可带 {ref:"e12", revision:N} 复用，返回 STALE_REF 必须重新 locate。任何点击/导航/页面变化后旧 ref 立即失效，不要复用。返回「匹配到多个元素」时用 nth 或唯一 selector，不要盲点第一个；不要凭页面文本凭空构造 CSS 选择器。\n' +
+    '4) 只有 browser_extract_page 返回空文本/明显未渲染，或必须看布局时才用 browser_screenshot；extract_page 已有实质文本时禁止截图，每个页面最多 1 张。点击被 Cookie 遮挡时直接用 by:"text" 点接受/同意类按钮。\n' +
+    '5) browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。browser_find 可按 text/role/label 只查候选与 ref（不执行动作）；再次 locate 可带 since:<上次 revision> 或 incremental:true 只取新增/变化元素。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。\n' +
+    '硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次；不要反复重试同一 URL。';
   const imageHint =
     '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
   // v49-budget: the gateway has a hard 600s timeout and kills the DSH child
@@ -1521,7 +1530,9 @@ async function buildPromptPrefix(ctx, task) {
     '[时间预算]\n' +
     '一个任务总时限约 8 分钟（网关硬超时约 10 分钟）。请在完成时尽快给出结论；如果 6 分钟内仍进不了目标页面/拿不到关键信息，停止继续尝试，直接输出已确认的结果（官网、已确认的场次/票价等），并诚实说明哪些未确认、为什么。' +
     '约 8.5 分钟时网关会尝试提醒你收尾；收到收尾提示后必须立即停止调用工具，用一段话给出已确认结论。' +
-    '你无法直接看钟时以步数估算：约 15 步或连续 3 次失败仍未拿到关键信息，就视为已到截止时间，不要再为了「再试一次」而继续猜选择器或反复搜索。';
+    '你无法直接看钟时以步数估算：信息查询类任务（查票/场次/票价/资料）目标 15–20 步、约 2–3 分钟完成；约 15 步或连续 3 次失败仍未拿到关键信息，就视为已到截止时间，不要再为了「再试一次」继续猜选择器或反复搜索；40 步是硬上限。\n' +
+    '[信息查询收尾]\n' +
+    '只要 browser_extract_page 返回了官方页面，且包含用户要的关键事实（如片名、场次、票价）和 URL，就视为关键信息已到手：先规划 1–2 步内收尾。需要补第二个官方来源时，只做必要导航与 extract，不要为了「更全」穷尽所有影院/制式，也不要再截图确认已经读到的文字；补完立即收尾。答案注明来源 URL 与查询时刻即可。';
   const hint =
     '[提示]\n你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。\n' +
     browserHint +
@@ -1530,13 +1541,26 @@ async function buildPromptPrefix(ctx, task) {
     '\n' +
     imageHint;
   const knowledgeSection = buildKnowledgeSection(ctx, task);
+  // v53: [站点经验] hints for hosts mentioned in the prompt (or task.hosts).
+  let siteSection = '';
+  try {
+    const hostList = Array.isArray(task?.hosts) && task.hosts.length
+      ? task.hosts
+      : Array.from(new Set((String(task?.prompt || '').match(/https?:\/\/[^\s<>"']+/g) || []).map((u) => {
+          try { return new URL(u).hostname; } catch { return ''; }
+        }).filter(Boolean)));
+    const siteHints = notesStore.hintsFor(ctx, { hosts: hostList });
+    if (typeof siteHints === 'string' && siteHints.trim()) siteSection = siteHints.trim();
+  } catch (error) {
+    logger.warn('[notes] prompt prefix failed', { error: errorText(error) });
+  }
   // v52: [偏好参考] from down-rated feedback. Non-binding, <=600 chars, placed
   // before [提示]; clipped to whatever room the fixed tail still leaves so the
   // PROMPT_PREFIX_MAX_CHARS budget is never exceeded.
   let preferenceSection = '';
   try {
     const prefHeader = '[偏好参考]';
-    const reservedTail = [knowledgeSection, hint].filter(Boolean).join('\n');
+    const reservedTail = [knowledgeSection, siteSection, hint].filter(Boolean).join('\n');
     const prefLimit = Math.min(600, PROMPT_PREFIX_MAX_CHARS - reservedTail.length - 2);
     if (prefLimit > prefHeader.length + 12) {
       const rawHints = feedbackStore.preferenceHints(ctx);
@@ -1552,6 +1576,7 @@ async function buildPromptPrefix(ctx, task) {
   }
   const tailParts = [];
   if (knowledgeSection) tailParts.push(knowledgeSection);
+  if (siteSection) tailParts.push(siteSection);
   if (preferenceSection) tailParts.push(preferenceSection);
   tailParts.push(hint);
   const tail = tailParts.join('\n');
@@ -1797,6 +1822,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   let messageIndex = 0;
   let toolCalls = 0;
   let toolErrors = 0;
+  const taskTokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, uncachedInputTokens: 0, totalTokens: 0 };
   // v52: receipt evidence, collected from raw events at the top of onEvent.
   const receiptSteps = [];
   const receiptSources = [];
@@ -1841,6 +1867,20 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     try {
       collectReceiptEvent(raw);
     } catch { /* receipts are best effort */ }
+    try {
+      if (raw && raw.type === 'status' && raw.phase === 'step_end' && raw.usage && typeof raw.usage === 'object') {
+        const u = raw.usage;
+        const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+        const input = num(u.inputTokens);
+        taskTokens.inputTokens += input;
+        taskTokens.uncachedInputTokens += input;
+        taskTokens.outputTokens += num(u.outputTokens);
+        taskTokens.cacheReadTokens += num(u.cacheReadTokens);
+        taskTokens.totalTokens += Number.isFinite(Number(u.totalTokens))
+          ? Number(u.totalTokens)
+          : input + num(u.outputTokens) + num(u.cacheReadTokens);
+      }
+    } catch { /* token metering is best effort */ }
     let event = null;
     try {
       event = core.normalizeEvent
@@ -2021,6 +2061,17 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   } catch (error) {
     logger.warn('[receipt] save failed', { error: errorText(error) });
   }
+  // v53: site experience notes (gotchas) from this run, best effort.
+  try {
+    notesStore.recordFromTask(ctx, {
+      status: result?.ok ? 'done' : 'error',
+      sources: receiptSources,
+      finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+      taskId: task.taskId,
+    });
+  } catch (error) {
+    logger.warn('[notes] record failed', { error: errorText(error) });
+  }
   if (task.planMode === 'draft' && typeof result?.finalText === 'string' && result.finalText.trim()) {
     try {
       const created = planStore.create(ctx, { taskId: task.taskId, planText: result.finalText });
@@ -2042,6 +2093,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   notifyTaskFinished(ctx, task, result, finalRecord, {
     toolCalls,
     errors: toolErrors,
+    tokens: { ...taskTokens },
   });
 
   // v3.5: keep the final answer in the user's library (kind:'document').
@@ -3044,13 +3096,13 @@ async function handleContextPreview(req, res) {
     key: 'budget',
     title: '时间预算',
     count: 1,
-    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟时网关会提醒收尾，收到后必须停止调用工具并给出已确认结论；约 15 步或连续 3 次失败仍未拿到关键信息即视为截止，不要继续猜选择器或反复搜索。',
+    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟时网关会提醒收尾，收到后必须停止调用工具并给出已确认结论；信息查询类任务目标 15–20 步、约 2–3 分钟完成，40 步硬上限；browser_extract_page 已拿到官方页面关键事实与 URL 后，1–2 步内收尾，不再重复截图或穷尽来源。',
   });
   sections.push({
     key: 'hint',
     title: '浏览器策略',
     count: 1,
-    text: '[浏览器策略]\n优先在浏览器里操作：browser_navigate / browser_extract_page / browser_click / browser_fill / browser_locate / browser_search / browser_screenshot；不凭页面文本凭空构造 CSS 选择器；同一 URL 或同一策略连续失败 2 次立即换策略，单一策略最多尝试 3 次；SPA 页面先读当前页文本找导航，必要时用 browser_screenshot 确认已渲染。',
+    text: '[浏览器策略]\n优先在浏览器里操作：browser_navigate / browser_extract_page / browser_click / browser_fill / browser_locate / browser_search / browser_screenshot；读页面用 browser_extract_page，读到的文字不再 find/locate；点击优先 browser_click {by:"text"}，仅在多匹配或需 ref 时 locate；extract_page 有实质文本时不截图；browser_search 优先 bing；不凭页面文本凭空构造 CSS 选择器；同一 URL 或同一策略连续失败 2 次立即换策略，单一策略最多尝试 3 次。',
   });
 
   const chars = sections.reduce((sum, section) => sum + String(section.text || '').length, 0);
@@ -4782,6 +4834,41 @@ async function handleApi(req, res, pathname, method) {
     return methodNotAllowed(res, ['GET', 'POST']);
   }
   // v52: task receipts + answer feedback.
+  if (pathname === '/api/mirror/notes') {
+    if (method === 'GET') {
+      const ctx = userContextFrom(req, {});
+      const url = new URL(req.url || '/', 'http://localhost');
+      const host = url.searchParams.get('host') || undefined;
+      return sendJson(res, 200, { ok: true, items: notesStore.list(ctx, host ? { host } : {}) });
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(req, JSON_BODY_LIMIT);
+      const ctx = userContextFrom(req, body);
+      const result = notesStore.add(ctx, {
+        host: body.host, note: body.note, tags: body.tags, taskId: body.taskId,
+      });
+      if (result && result.ok === false) {
+        throwStoreError(result, { status: 400, code: 'INVALID_NOTE', message: '无法新增站点经验' });
+      }
+      return sendJson(res, result.created ? 201 : 200, {
+        ok: true,
+        created: Boolean(result.created),
+        duplicate: Boolean(result.duplicate),
+        item: result.note,
+      });
+    }
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  let notesMatch = /^\/api\/mirror\/notes\/([^/]+)$/.exec(pathname);
+  if (notesMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    const ctx = userContextFrom(req, {});
+    const result = notesStore.remove(ctx, decodeParam(notesMatch[1]));
+    if (!result || result.ok === false) {
+      throwStoreError(result, { status: 404, code: 'NOTE_NOT_FOUND', message: '站点经验不存在' });
+    }
+    return sendJson(res, 200, { ok: true });
+  }
   if (pathname === '/api/mirror/receipts') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     return handleReceiptsList(req, res, new URL(req.url || '/', 'http://localhost'));

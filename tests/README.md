@@ -21,7 +21,7 @@ node tests/run-all.mjs
 `node tests/run-all.mjs`（2026-12-18，Node v24.23.0）：
 
 ```
-13/13 test files passed, 0 failed, 23349ms total
+16/16 test files passed, 0 failed, 22634ms total
 ```
 
 | 测试文件 | 覆盖内容 | 断言 | 结果 |
@@ -39,12 +39,15 @@ node tests/run-all.mjs
 | `v51-doctor-test.mjs` | 连接器 doctor 离线检查：带凭据/URL/headers 静态校验、OAuth 完整性、在线探测状态映射、超时/TLS/DNS/拒绝分类、token 脱敏、并发合并与 maxOnline 上限（mock fetch，无外网） | 23/23 | PASS (exit 0) |
 | `v51-feedback-test.mjs` | feedback store：up/down 覆盖、校验、列表/统计/租户隔离、500 条上限、preferenceHints 规则聚合与长度约束、原子写入与损坏恢复 | 13/13 | PASS (exit 0) |
 | `v51-receipt-test.mjs` | receipt store：增删查、字段截断与畸形丢弃、租户/用户隔离、100 条上限、持久化与损坏恢复、原子写入 | 11/11 | PASS (exit 0) |
+| `v53-grader-test.mjs` | grader store 增删查/upsert/租户隔离/200 条上限/持久化与损坏容忍 + run-grader 评分提示词、JSON 解析、失败降级、同步/异步假模型（不调用真实 LLM） | 23/23 | PASS (exit 0) |
+| `v53-notes-test.mjs` | site gotchas store：增删查/校验/去重、单 host 20 与单用户 200 上限、租户隔离、搜索与 hintsFor 截断、recordFromTask 记录策略、损坏恢复（临时数据目录） | 21/21 | PASS (exit 0) |
+| `v53-usage-test.mjs` | usage store token/cache 计数：日桶与总计累加、字段别名与 total 回退、非法值归零、零增量不写盘、旧 usage.json 无损升级、owner 隔离（临时数据目录） | 29/29 | PASS (exit 0) |
 
-合计 400 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
+合计 473 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
 
 ## 从 `.lead-chrome-test/` 已合并的测试
 
-`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`、`v51-doctor-test`、`v51-feedback-test`、`v51-receipt-test`。
+`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`、`v51-doctor-test`、`v51-feedback-test`、`v51-receipt-test`、`v53-usage-test`、`v53-grader-test`、`v53-notes-test`。
 
 适配改动仅限：
 - 注释中的 Run 路径 `.lead-chrome-test/` → `tests/`；
@@ -68,4 +71,8 @@ node tests/run-all.mjs
 
 `v47-ui-smoke.mjs` 生成的截图/JSON 证据与 `v47-regression-report.md` 原样保留在 `.lead-chrome-test/`，未复制到仓库 `tests/`。
 
-`v53-usage-test.mjs`、`v53-grader-test.mjs`、`v53-notes-test.mjs` 在本次合并时未在 `.lead-chrome-test/` 中找到（`find` 全仓库也没有 `v53-*` 文件），因此跳过，待脚本产出后再合并。
+v54 合并说明：`v53-usage-test.mjs`、`v53-grader-test.mjs`、`v53-notes-test.mjs` 已从 `.lead-chrome-test/` 合并进 `tests/`，仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，逻辑未改；三者均基于 `import.meta.url` 解析仓库路径，临时数据写入 `os.tmpdir()`，完全离线。
+
+`.lead-chrome-test/` 中仍保留但本次未合并的 v53 脚本：
+- `v53-trust-test.mjs`：未在本次合并清单内（本任务仅要求合并 usage/grader/notes 三个），待后续任务确认后合并。
+- `v53-ui-audit.mjs` 及其截图/JSON/日志证据：依赖运行中的网关与真实浏览器页面审计，不满足离线条件。
