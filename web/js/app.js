@@ -60,6 +60,21 @@ import {
   listWorkspaceUserIds,
   deleteUserWorkspace,
 } from './state/conversations.js';
+// v60 — timeline data layer (per-task runs / turn ownership; DOM-free pure
+// helpers shared with chat-stream.js and the Node tests).
+import {
+  registerRun,
+  applyPhaseEvent,
+  applyErrorEvent,
+  applyStepEvent,
+  applyServerTasks,
+  applyThinkingItem,
+  normalizeThinkingItem,
+  cancelRun,
+  touchRun,
+  phaseTargetsActive,
+  upsertStep,
+} from './state/timeline.js';
 
 // ---------------------------------------------------------------------------
 // DOM
@@ -247,6 +262,9 @@ const initialState = {
   steps: [],
   thinking: [],
   tasks: [],
+  // v60 — timeline data layer: taskId -> run state machine + taskId -> userMessageId.
+  taskRuns: {},
+  taskTurns: {},
   // v3.6 Plan Mode: taskId -> { taskId, todos, updatedAt }
   plans: {},
   // v5.1 — taskId -> { taskId, hits: [{ sourceId, title, sourceType, snippet }], ts }
@@ -405,39 +423,25 @@ function normalizeSuggestions(raw) {
 }
 
 function normalizeThinking(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const thoughtId =
-    sanitizeId(raw.thoughtId || raw.id || raw.stepId || raw.messageId, 180) || uid('think');
-  const stream = raw.stream === 'delta' || raw.delta !== undefined ? 'delta' : 'snapshot';
-  const snapshot = sanitizeText(raw.text ?? raw.reasoning ?? raw.thinking ?? raw.content, 12000);
-  const delta = sanitizeText(raw.delta, 12000);
-  return {
-    thoughtId,
-    kind: sanitizeInline(raw.kind || raw.type || 'thinking', 40) || 'thinking',
-    text: stream === 'delta' ? delta : snapshot || delta,
-    stream,
-    ts: normalizeTimestamp(raw.ts, Date.now()),
-    seq: Number(raw.seq) || nextSeq(),
-  };
+  // v60: delegate to the timeline module; keeps taskId, drops empty text and
+  // owns the snapshot/delta merge shape (see timeline.js).
+  const item = normalizeThinkingItem(raw, {
+    activeTaskId: '',
+    now: Date.now(),
+    seq: 0,
+  });
+  if (!item) return null;
+  if (!item.thoughtId) item.thoughtId = uid('think');
+  if (!item.seq) item.seq = nextSeq();
+  // Keep the normalizeTimestamp contract for callers that inspect ts.
+  item.ts = normalizeTimestamp(item.ts, Date.now());
+  return item;
 }
 
 function applyThinking(raw) {
   const item = normalizeThinking(raw);
-  if (!item || (!item.text && item.stream !== 'snapshot')) return;
-  store.setState((current) => {
-    const index = current.thinking.findIndex((entry) => entry.thoughtId === item.thoughtId);
-    let next;
-    if (index === -1) {
-      next = [...current.thinking, item];
-    } else if (item.stream === 'delta') {
-      next = current.thinking.map((entry, i) =>
-        i === index ? { ...entry, text: sanitizeText(entry.text + item.text, 12000) } : entry,
-      );
-    } else {
-      next = current.thinking.map((entry, i) => (i === index ? { ...entry, ...item } : entry));
-    }
-    return { thinking: next.slice(-200) };
-  });
+  if (!item) return;
+  store.setState((current) => applyThinkingItem(current, item, Date.now()));
   scheduleHistorySave();
 }
 
@@ -1076,6 +1080,10 @@ function persistActiveConversation() {
     tasks: state.tasks,
     steps: state.steps,
     thinking: state.thinking,
+    // v60: in-memory timeline state; the stored snapshot normalizer may drop
+    // these fields, in which case syncConversationTasks re-seeds from the server.
+    taskRuns: state.taskRuns || {},
+    taskTurns: state.taskTurns || {},
     approvals: state.approvals,
     activity: state.activity,
     activeCaseId: state.activeCaseId || null,
@@ -1109,6 +1117,10 @@ function conversationStateFor(conversation) {
     tasks: snapshot.tasks,
     steps: snapshot.steps,
     thinking: snapshot.thinking,
+    // v60: never leak the previous conversation's runs; sessions re-seed from
+    // the gateway via syncConversationTasks after a switch/refresh.
+    taskRuns: snapshot.taskRuns && typeof snapshot.taskRuns === 'object' ? snapshot.taskRuns : {},
+    taskTurns: snapshot.taskTurns && typeof snapshot.taskTurns === 'object' ? snapshot.taskTurns : {},
     plans: {},
     knowledgeApplied: {},
     // v55 — grade results are per task and re-fetched/arrive via WS; never
@@ -1206,9 +1218,12 @@ async function syncConversationTasks() {
       messages.filter((m) => m.role === 'agent').map((m) => String(m.text || '').trim()),
     );
     let runningTask = null;
+    const ACTIVE_SERVER_STATUSES = [
+      'queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
+    ];
     for (const task of payload.tasks) {
       if (!task || typeof task.taskId !== 'string') continue;
-      if (['queued', 'running', 'cancelling'].includes(task.status)) runningTask = task;
+      if (ACTIVE_SERVER_STATUSES.includes(task.status)) runningTask = task;
       const finalText = typeof task.finalText === 'string' ? task.finalText.trim() : '';
       if (task.status === 'done' && finalText && !knownTexts.has(finalText)) {
         messages.push({
@@ -1226,12 +1241,33 @@ async function syncConversationTasks() {
       store.setState({ messages: messages.slice(-300) });
       scheduleHistorySave();
     }
-    if (runningTask && !isAgentRunningState(store.getState())) {
+    // v60: seed taskRuns/taskTurns from the server task statuses. A task that
+    // already finished must never be rehydrated as running after a refresh.
+    const latest = store.getState();
+    if (latest.activeConversationId !== conversationId) return;
+    const seedPatch = applyServerTasks(latest, payload.tasks, Date.now());
+    if (Object.keys(seedPatch).length) store.setState(seedPatch);
+    const seeded = store.getState();
+    const activeRun = seeded.activeTaskId ? (seeded.taskRuns || {})[seeded.activeTaskId] : null;
+    const activeFinished = Boolean(activeRun && activeRun.terminal);
+    if (runningTask && (!isAgentRunningState(seeded) || activeFinished)) {
+      const run = (seeded.taskRuns || {})[runningTask.taskId];
+      const restoredPhase =
+        run && !run.terminal && ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(run.status)
+          ? run.status
+          : 'planning';
       store.setState({
         activeTaskId: runningTask.taskId,
-        agentPhase: 'planning',
-        phaseLabel: 'MioAgent 正在运行（后台恢复）',
+        agentPhase: restoredPhase,
+        phaseLabel:
+          restoredPhase === 'planning'
+            ? 'MioAgent 正在运行（后台恢复）'
+            : (run && run.label) || 'MioAgent 正在运行（后台恢复）',
       });
+    } else if (!runningTask && isAgentRunningState(seeded) && activeFinished) {
+      // The gateway says nothing is running and the seeded run is terminal:
+      // a late/missed terminal event must not leave the global phase stuck.
+      store.setState({ agentPhase: 'idle', phaseLabel: '' });
     }
   } catch {
     /* sync is best-effort */
@@ -1974,11 +2010,25 @@ function handleServerMessage(message) {
         done: '已完成',
         error: '发生错误',
       };
-      store.setState({
-        agentPhase: phase,
-        phaseLabel: sanitizeInline(message.label, 120) || labels[phase],
-      });
-      if (phase === 'done' || phase === 'error' || message.final === true) {
+      // v60: per-task run state machine. The global agentPhase is ONLY driven
+      // by the active task (or legacy events without taskId); a late terminal
+      // from an old task updates its own run and nothing global.
+      const now = Date.now();
+      const rawTaskId = sanitizeId(message.taskId);
+      const ownsGlobal = phaseTargetsActive(state, message);
+      const targetTaskId = rawTaskId || sanitizeId(state.activeTaskId);
+      const prevRun = targetTaskId ? (state.taskRuns || {})[targetTaskId] : null;
+      // Once a run is terminal (local cancel, done, failed), late events for
+      // it — terminal or not — never touch the global phase again.
+      const lateTerminal = Boolean(prevRun && prevRun.terminal);
+      const runPatch = applyPhaseEvent(state, message, now);
+      const nextPatch = { ...runPatch };
+      if (ownsGlobal && !lateTerminal) {
+        nextPatch.agentPhase = phase;
+        nextPatch.phaseLabel = sanitizeInline(message.label, 120) || labels[phase];
+      }
+      if (Object.keys(nextPatch).length) store.setState(nextPatch);
+      if (ownsGlobal && !lateTerminal && (phase === 'done' || phase === 'error' || message.final === true)) {
         clearPendingUser();
         void flushPendingPrompt();
         // v44: a finished task may have produced deliverables.
@@ -2192,6 +2242,13 @@ function handleServerMessage(message) {
           suggestions: message.suggestions || message.options,
           taskId: message.taskId,
         });
+        // v60: any agent message counts as liveness for its task run.
+        {
+          const msgTaskId = sanitizeId(message.taskId) || sanitizeId(state.activeTaskId);
+          if (msgTaskId) {
+            store.setState((current) => touchRun(current, msgTaskId, {}, Date.now()));
+          }
+        }
         break;
       }
       if (
@@ -2234,38 +2291,26 @@ function handleServerMessage(message) {
       const stepTitle = sanitizeText(message.title, 300) || '步骤';
       const detail = sanitizeText(message.detail, 4000);
       const isToolResult = /^tool (result|error)$/i.test(stepTitle);
+      const now = Date.now();
+      const seq = nextSeq();
       store.setState((current) => {
-        const index = current.steps.findIndex(
-          (item) => item.taskId === taskId && item.stepId === stepId,
-        );
-        if (index === -1) {
-          const step = {
-            taskId, stepId,
-            title: isToolResult ? '工具结果' : stepTitle,
-            tool: stepTitle,
-            status: stepStatus,
-            inputDetail: isToolResult ? '' : detail,
-            resultDetail: isToolResult ? detail : '',
-            detail,
-            ts: Date.now(),
-            seq: nextSeq(),
-          };
-          return { steps: [...current.steps, step].slice(-600) };
-        }
-        const steps = current.steps.map((item, i) => {
-          if (i !== index) return item;
-          return {
-            ...item,
-            title: isToolResult ? (stepStatus === 'failed' ? '工具失败' : '工具结果') : (item.title === '工具结果' || item.title === '工具失败' ? stepTitle : item.title),
-            tool: isToolResult ? item.tool : stepTitle,
-            status: stepStatus,
-            inputDetail: isToolResult ? item.inputDetail : detail,
-            resultDetail: isToolResult ? detail : item.resultDetail,
-            detail: isToolResult ? (item.inputDetail ? item.inputDetail + '\n结果：' + detail : detail) : detail,
-            finished: isToolResult ? true : item.finished,
-          };
-        });
-        return { steps: steps.slice(-600) };
+        // v60: new steps get startedAt; results get finishedAt; active steps
+        // of a terminal run are flagged interrupted. Late results after a
+        // terminal only fill step content — the run is left untouched.
+        const run = (current.taskRuns || {})[taskId];
+        const terminal = Boolean(run && run.terminal);
+        const { steps } = upsertStep(current.steps, {
+          taskId,
+          stepId,
+          status: stepStatus,
+          title: stepTitle,
+          isToolResult,
+          detail,
+          seq,
+          terminal,
+        }, now);
+        const runPatch = applyStepEvent(current, { taskId, stepId, status: stepStatus }, now);
+        return { steps: steps.slice(-600), ...runPatch };
       });
       scheduleHistorySave();
       break;
@@ -2320,6 +2365,7 @@ function handleServerMessage(message) {
           text,
           stream: message.stream || (message.delta !== undefined ? 'delta' : 'snapshot'),
           ts,
+          taskId: message.taskId || meta.taskId || '',
         });
         break;
       }
@@ -2361,8 +2407,26 @@ function handleServerMessage(message) {
         break;
       }
       toast(`实时错误：${text}`, 'error');
-      clearPendingUser();
-      store.setState({ agentPhase: 'error', phaseLabel: text });
+      // v60: write the failure onto the owning task run (by taskId, falling
+      // back to the active task). Only the active task may flip global phase;
+      // a run that already reached a terminal state keeps its outcome.
+      const rawTaskId = sanitizeId(message.taskId);
+      const ownsGlobal = phaseTargetsActive(state, message);
+      const targetTaskId = rawTaskId || sanitizeId(state.activeTaskId);
+      const prevRun = targetTaskId ? (state.taskRuns || {})[targetTaskId] : null;
+      const lateTerminal = Boolean(prevRun && prevRun.terminal);
+      if (targetTaskId) {
+        const runPatch = applyErrorEvent(state, { ...message, taskId: targetTaskId }, Date.now());
+        if (Object.keys(runPatch).length) {
+          store.setState(ownsGlobal && !lateTerminal
+            ? { ...runPatch, agentPhase: 'error', phaseLabel: text }
+            : runPatch);
+        }
+      }
+      if (ownsGlobal && !lateTerminal) {
+        clearPendingUser();
+        store.setState({ agentPhase: 'error', phaseLabel: text });
+      }
       addSystemMessage('任务失败：' + (code ? code + ' · ' : '') + text, 'error');
       if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
       break;
@@ -2521,6 +2585,15 @@ async function interjectPrompt(text, caseId, ideaId, opts = {}) {
   pendingInterject = { text, caseId, ideaId, opts, at: Date.now() };
   addActivity('info', '用户插话：将中断当前任务并立即发送。', { source: 'client' });
   if (taskId) {
+    // v60: the old run is cancelled immediately (terminal + outcome
+    // 'cancelled', in-flight steps interrupted). Late server terminal events
+    // for it must not block the new prompt or revive the old run.
+    const now = Date.now();
+    store.setState((current) => ({
+      ...cancelRun(current, taskId, now),
+      agentPhase: 'idle',
+      phaseLabel: '',
+    }));
     try {
       await api.cancelAgent(taskId);
     } catch {
@@ -2710,6 +2783,14 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     }
     const taskId = sanitizeId(payload.taskId) || uid('task');
     store.setState((current) => ({
+      // v60: one authoritative run per task attempt + turn ownership.
+      ...registerRun(current, taskId, userMsgId, now, {
+        status: 'queued',
+        outcome: null,
+        label: '',
+        startedAt: now,
+        lastEventAt: now,
+      }),
       tasks: [
         ...current.tasks,
         {
@@ -4023,7 +4104,14 @@ async function cancelTask() {
   const taskId = state.activeTaskId;
   pendingInterject = null;
   clearPendingUser();
-  store.setState({ agentPhase: 'idle', phaseLabel: '已停止' });
+  // v60: mark the run terminal/cancelled locally right away and interrupt
+  // in-flight steps; a late server done/error terminal must not override it.
+  const now = Date.now();
+  store.setState((current) => ({
+    ...(taskId ? cancelRun(current, taskId, now) : {}),
+    agentPhase: 'idle',
+    phaseLabel: '已停止',
+  }));
   addActivity('info', '用户按下停止，已中断当前任务。', { source: 'client' });
   if (taskId) {
     try {
