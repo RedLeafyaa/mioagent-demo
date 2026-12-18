@@ -21,7 +21,7 @@ node tests/run-all.mjs
 `node tests/run-all.mjs`（2026-12-18，Node v24.23.0）：
 
 ```
-10/10 test files passed, 0 failed, 20540ms total
+13/13 test files passed, 0 failed, 23349ms total
 ```
 
 | 测试文件 | 覆盖内容 | 断言 | 结果 |
@@ -36,18 +36,22 @@ node tests/run-all.mjs
 | `v49-budget-test.mjs` | 时间预算提示、软截止、超时回退最后一次文本、任务 failed 状态（隔离网关 + 假 DSH） | 31/31 | PASS (exit 0) |
 | `v49-prompt-injection-test.mjs` | `buildPromptPrefix` 命中时注入 `[相关资料]`、未命中不注入（隔离网关 + 假 DSH） | 14/14 | PASS (exit 0) |
 | `v50-ref-test.mjs` | 页面 revision + ref + `STALE_REF` 保护 + `browser_find` + 增量 locate | 45/45 | PASS (exit 0) |
+| `v51-doctor-test.mjs` | 连接器 doctor 离线检查：带凭据/URL/headers 静态校验、OAuth 完整性、在线探测状态映射、超时/TLS/DNS/拒绝分类、token 脱敏、并发合并与 maxOnline 上限（mock fetch，无外网） | 23/23 | PASS (exit 0) |
+| `v51-feedback-test.mjs` | feedback store：up/down 覆盖、校验、列表/统计/租户隔离、500 条上限、preferenceHints 规则聚合与长度约束、原子写入与损坏恢复 | 13/13 | PASS (exit 0) |
+| `v51-receipt-test.mjs` | receipt store：增删查、字段截断与畸形丢弃、租户/用户隔离、100 条上限、持久化与损坏恢复、原子写入 | 11/11 | PASS (exit 0) |
 
-合计 353 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
+合计 400 项断言全部 PASS。`v49-prompt-injection-test.mjs` 会在本目录写 `v49-prompt-injection-result.json` 作为证据；`run-all.mjs` 写 `test-results.json`。
 
 ## 从 `.lead-chrome-test/` 已合并的测试
 
-`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`。
+`v42-mcp-links-test`、`v42-rate-backpressure-test`、`v48-knowledge-test`、`v48-locate-test`、`v49-budget-test`、`v49-prompt-injection-test`、`v50-ref-test`、`v51-doctor-test`、`v51-feedback-test`、`v51-receipt-test`。
 
 适配改动仅限：
 - 注释中的 Run 路径 `.lead-chrome-test/` → `tests/`；
 - `v48-knowledge-test.mjs` 的硬编码 `REPO = '/home/aoi/bishe/dockerdemo'` 改为基于 `import.meta.url` 的 `path.resolve(__dirname, '..')`；
 - `v42-mcp-links-test.mjs` 的硬编码 `SERVER` 路径改为基于 `__dirname` 拼 `dsh-standalone/mcp-browser/server.js`；
-- `v48-locate-test.mjs` / `v50-ref-test.mjs` 的 Chromium 候选路径保留原有回退（可用 `CHROME_PATH` 覆盖）。
+- `v48-locate-test.mjs` / `v50-ref-test.mjs` 的 Chromium 候选路径保留原有回退（可用 `CHROME_PATH` 覆盖）；
+- `v51-*-test.mjs` 仅把注释中的 Run 路径 `.lead-chrome-test/` 改为 `tests/`，其余源码原样保留（均用 `import.meta.url` 解析仓库路径，临时数据写入 `os.tmpdir()`）。
 
 ## 未合并（跳过）的测试及原因
 
@@ -63,3 +67,5 @@ node tests/run-all.mjs
 | `v35-qa-*` 系列、`e2e-*`、`*-test.mjs`（依赖 CDP/实时网关的探索脚本） | 依赖运行中的外部服务/浏览器会话，属于阶段性调查脚本 |
 
 `v47-ui-smoke.mjs` 生成的截图/JSON 证据与 `v47-regression-report.md` 原样保留在 `.lead-chrome-test/`，未复制到仓库 `tests/`。
+
+`v53-usage-test.mjs`、`v53-grader-test.mjs`、`v53-notes-test.mjs` 在本次合并时未在 `.lead-chrome-test/` 中找到（`find` 全仓库也没有 `v53-*` 文件），因此跳过，待脚本产出后再合并。

@@ -1,78 +1,99 @@
 {
-  "startedAt": "2026-12-18T15:17:21.903Z",
-  "finishedAt": "2026-12-18T15:17:42.432Z",
-  "totalMs": 20529,
-  "passed": 10,
+  "startedAt": "2026-12-18T15:24:21.459Z",
+  "finishedAt": "2026-12-18T15:24:44.808Z",
+  "totalMs": 23349,
+  "passed": 13,
   "failed": 0,
   "results": [
     {
       "file": "v42-mcp-links-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 314,
+      "durationMs": 341,
       "ok": true
     },
     {
       "file": "v42-rate-backpressure-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 2629,
+      "durationMs": 2656,
       "ok": true
     },
     {
       "file": "v47-http-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 6983,
+      "durationMs": 7080,
       "ok": true
     },
     {
       "file": "v47-mcp-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 280,
+      "durationMs": 314,
       "ok": true
     },
     {
       "file": "v47-store-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 101,
+      "durationMs": 105,
       "ok": true
     },
     {
       "file": "v48-knowledge-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1272,
+      "durationMs": 1732,
       "ok": true
     },
     {
       "file": "v48-locate-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 2463,
+      "durationMs": 3076,
       "ok": true
     },
     {
       "file": "v49-budget-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 4025,
+      "durationMs": 4052,
       "ok": true
     },
     {
       "file": "v49-prompt-injection-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 915,
+      "durationMs": 914,
       "ok": true
     },
     {
       "file": "v50-ref-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1547,
+      "durationMs": 1717,
+      "ok": true
+    },
+    {
+      "file": "v51-doctor-test.mjs",
+      "exitCode": 0,
+      "signal": null,
+      "durationMs": 220,
+      "ok": true
+    },
+    {
+      "file": "v51-feedback-test.mjs",
+      "exitCode": 0,
+      "signal": null,
+      "durationMs": 1026,
+      "ok": true
+    },
+    {
+      "file": "v51-receipt-test.mjs",
+      "exitCode": 0,
+      "signal": null,
+      "durationMs": 116,
       "ok": true
     }
   ]
