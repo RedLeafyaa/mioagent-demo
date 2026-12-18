@@ -2,7 +2,7 @@
 
 > 调研日期：2026-12-18（Asia/Shanghai）
 > 作者：v48-research（子代理）
-> 基线：`dockerdemo` HEAD `5eada61`（`browser_locate` + 个人资料索引已提交）。**工作区当时有并发未提交改动**（`mirror-gateway/server.js`、`dsh-standalone/mcp-browser/{server,client}.js`、`web/js/net/api-client.js`，v4.8 knowledge 接线；另有 `TICKET-POSTMORTEM.md`）。本文的“现状”以 2026-12-18 22:40–23:10 观察为准，开工前请再 `git log` / grep 复核。
+> 基线：调研开始时 HEAD `5eada61`（`browser_locate` + knowledge store）。调研期间并发提交了 `14d8df9`（knowledge 接入 gateway/API/MCP/prompt）与 `82fb11b`（时间预算/超时强制收尾/最后文本回退/task-control failed）。**本文“现状”以 2026-12-18 23:05 的 `82fb11b` 为准**；并发仍在进行，开工前请再 `git log` / grep 复核。
 > 已读：`INNOVATION-v47.md`（8 个点子 + 3 个规格）、`FEATURE-RESEARCH.md`（Top 12）、`MUSE-RESEARCH.md`（Top 10）、`CODE-AUDIT.md`（v43 审计），并对照了 `TICKET-POSTMORTEM.md`。**只写它们之外的新角度**；重叠处会明确说边界。
 > 方法：`web_search` 返回「无可用凭据」，改用 `curl` 直接抓官方文档 / GitHub Releases / ArXiv（网络通畅）。`web_fetch` 不需要。**未使用真实浏览器、未登录任何站点、未读用户数据。**
 > 证据等级：**[A] 官方原文/官方仓库 Release**；**[B] 二手报道/第三方评测/他人研究**；**[C] 待核实**。
@@ -35,12 +35,12 @@ MioAgent 已有：真实隔离浏览器（本地 Chrome / Docker、实时 JPEG�
 
 ### 1.2 与本文相关的现状细节（均来自当前工作区）
 - **页面定位**：`dsh-standalone/mcp-browser/server.js` 已有 12 个 `browser_*` 工具（含 `browser_locate`）；`mirror-gateway/page-locator.js` 实现 locate/resolve/click/fill；**没有** revision、快照 diff、`browser_find`、页面网络/控制台诊断。
-- **个人资料**：`mirror-gateway/knowledge/store.js` + `buildPromptPrefix` 的 `[相关资料]` 段（最多 4 条）+ `knowledge_search/knowledge_read` 工具已接通（并发改动，尚未提交）。
+- **个人资料**：`mirror-gateway/knowledge/store.js` + `buildPromptPrefix` 的 `[相关资料]` 段（最多 4 条）+ `knowledge_search/knowledge_read` 工具已接通（`14d8df9` 已提交）。
 - **审批**：`approval-store.js`、`approval-scopes.js`、`dsh-standalone/bridge/sentinel-hook.js` 已有一次性审批、`once/task/site/always` 作用域、task grant、fingerprint；但 **fingerprint 只覆盖 `taskId/risk/action/actionKey/summary/url`，不含本次调用的完整参数/表单值**。`mcp-browser` 的 `browser_click/browser_fill` 本身不经 Sentinel（grep 未见接线）；浏览器侧审批目前主要是“沙盒申请”。
 - **用量**：`mirror-gateway/usage/store.js` 的 `COUNTER_KEYS` 只有 `tasks/prompts/promptChars/toolCalls/errors`；`usage-page.js` 无 token/缓存字段。DSH 会话快照里能看到 `tokenUsage.totals.{uncachedInputTokens,outputTokens,cacheReadTokens,cacheWriteTokens}`；`agent-core/event-stream.js` 的 `status` 分支也预留了 `event.usage` 透传到 `agent.phase.meta.usage`。**中间没有聚合**。
 - **前缀**：`buildPromptPrefix` 仍按 `压缩摘要 → 计划 → 记忆 → 技能 → 附件 → [相关资料]+[提示]` 拼接，上限 `PROMPT_PREFIX_MAX_CHARS = 6000`，超限从前面截断。**identity/goals 仍未进 prefix**（v47 已指出，当前代码读到的仍只有 memory/skills/attachments/hints/knowledge）。这既影响“上下文透视”，也影响“稳定前缀”。
 - **v47 #3 上下文透视**：截至观察时未见 `/api/mirror/context*` 或对应 UI（v47 #1、#4 已落地）。
-- **并发基线**：`5eada61` 之后工作区有未提交改动；`TICKET-POSTMORTEM.md` 的 10 分钟超时复盘与本文方向一致（先解决 SPA 可操作/时间收尾，而不是只加超时）。
+- **并发基线**：调研期间 `14d8df9`、`82fb11b` 已落地；后者对应 `TICKET-POSTMORTEM.md` P0-2/P1（给 agent 时间预算、软截止强制收尾、保留最后有效文本、失败状态一致），本文不重复复盘内容。
 
 ---
 ## 2. 竞品功能对照（表格）
@@ -50,7 +50,7 @@ MioAgent 已有：真实隔离浏览器（本地 Chrome / Docker、实时 JPEG�
 | 产品（版本 / 日期 / 证据） | 页面表示与定位 | 页面状态 / 差异 | 视觉 | 人工控制 / 审批 | 验收 / 判断 | 学习 / 复用 | 对 MioAgent 的启示 |
 |---|---|---|---|---|---|---|---|
 | **Playwright MCP** v0.0.88（文档抓取 12-18；release 12-17）[A] | 无障碍树快照（role + name + `ref=eN`），不是像素；`browser_find` 按文本/正则只找匹配节点 | 快照有 revision（如 `r1`），动作后只返回**自上一版的 diff**；`browser_run_code_unsafe` 运行 Playwright 脚本（RCE 等价） | 截图/元素截图；`--caps=vision` 可按坐标点击/拖动 | 默认有头便于接管；host 侧审批由其客户端负责；不内建记忆 | 无内建 judge | 无长期记忆；持久状态、标签、storage 状态由 `--caps=storage` 等提供 | ①revision/ref/diff 是 v47 #1 的协议补全；②`browser_find` 比全量 locate 更省 token；③网络/控制台等按能力组 opt-in |
-| **Stagehand** v4.5.0（release 2026-12-16）[A] | `act/extract/observe` 自然语言 + Playwright `page.locator()/goto` 确定性 API；自愈；自动处理 iFrame/Shadow DOM | v4 **删除 `agent()`**：要么「code mode」（模型写一次脚本，人审阅/diff，只重跑坏的一步）要么「tool calling」；`observe` 先发现可执行动作再执行 | 不以视觉为核心；Browserbase 云浏览器 | 官方 cookbook：提交前必须人工批准**确切值**，提交前立即复核，改值即失效、最多一次、状态不明则停下不自动重试 | 官方评测文档见 v3；v4 推荐给外部 agent 做评测 | 服务端缓存 `act/observe/extract`（key=指令+页面内容+options，不含模型配置）；`browse` CLI + skill 目录 | ①缓存与自愈可降低重复站点成本；②`observe→plan→act` 与 `browser_locate→click` 同构；③审批样例可直接改造 |
+| **Stagehand** v4.5.0（release 2026-12-16）[A] | `act/extract/observe` 自然语言 + Playwright `page.locator()/goto` 确定性 API；自愈；自动处理 iFrame/Shadow DOM | v4 **删除 `agent()`**：要么「code mode」（模型写一次脚本，人审阅/diff，只重跑坏的一步）要么「tool calling」；`observe` 先发现可执行动作再执行 | 不以视觉为核心；Browserbase 云浏览器 | 官方 cookbook：提交前必须人工批准**确切值**，提交前立即复核，改值即失效、最多一次、状态不明则停下不自动重试 | 无内建 judge；v3 有 Evaluations & Metrics 文档；v4 未见独立验收器 | 服务端缓存 `act/observe/extract`（key=指令+页面内容+options，不含模型配置）；`browse` CLI + skill 目录 | ①缓存与自愈可降低重复站点成本；②`observe→plan→act` 与 `browser_locate→click` 同构；③审批样例可直接改造 |
 | **Browser Use** 1.0.12（release 2026-12-08；1.0.0 2026-11-10）[A] | 1.0 重写：模型写 Python 单元，在**持久 REPL**里直接调 CDP / browser-harness；无 DOM serializer、无 action schema；`ultrafast` 模式用无障碍树 id | 每步是代码执行；最近 20 个含截图的工具结果批量裁剪以保护 prompt cache；动作高亮用 DevTools overlay（页面脚本看不到） | 截图可开关；judge 会看最后截图 | judge 把 `prompt_injection_detected`、`bot_block_or_captcha_detected` 标出来；`allowed_domains`；代理轮换；captcha 事件 | **judge**：独立低耗请求填 `result.judgement.{success,failure_reason,description,prompt_injection_detected,bot_block...,gotchas}`；gotchas 15/15（原 6/15） | gotchas 仅在单次结果里；judge 复用缓存；模型/浏览器分开计费；小余额预留 16,384 output tokens | ①judge + gotchas 是最可直接抄的“成功/失败判定”；②批量裁剪保护缓存；③代码即动作不适合我们（见 §5） |
 | **Anthropic browser use tool**（`browser_toolset_20260801`；抓取 12-18）[A] | 一个 toolset 27 个成员工具（navigate/read_page/left_click/screenshot…，另有 4 个可选）；**同时**用无障碍树/元素/表单/标签页 + 截图/视口坐标；客户端执行 | 工具协议由 Anthropic 定义，应用自己执行；可选成员按需启用 | 截图 + 坐标点击 | 文档明确：页面提供的一切都是不可信输入；建议最小权限 VM、域名 allowlist、后果性动作要人确认 | 不在 Managed Agents 里提供 | 无；配套有 memory tool / context editing / compaction（独立 API 能力） | 与 v47 #1 的“语义+视觉双通道”高度同构（官方背书）；值得对齐其 security 文案与“页面内容不可信” |
 | **Meta Muse 浏览器子 Agent**（沿用 MUSE-RESEARCH，抓取 12-18）[B/官方] | 读无障碍树快照而非原始 DOM；不能执行页面 JS；CDP 由容器外 broker 管 | 用户接管时 Agent 暂停；凭证保险库 | 截图观看窗口 | 审批卡 5 个 scope；接管即暂停；凭证模型不可见 | 未公开 judge | 主 Agent + 独立 Sentinel | 不要把密码/凭证交给模型、接管时暂停，已在 MUSE-RESEARCH Top 9；v48 不重复 |
@@ -339,7 +339,7 @@ MioAgent 已有：真实隔离浏览器（本地 Chrome / Docker、实时 JPEG�
   1. **采集**：确认 DSH headless 输出中 `usage` 的字段名（`event-stream.js` 已在 `status` 的 `meta.usage` 透传 `event.usage`；DSH 会话快照有 `tokenUsage.totals.{uncachedInputTokens,outputTokens,cacheReadTokens,cacheWriteTokens}`）。网关在 `runTaskInBackground` 的 event 处理里累计到任务对象，`notifyTaskFinished` 时写入 `usageStore.record(ctx, {..., tokens})`。
   2. **存储**：`mirror-gateway/usage/store.js` 的 `COUNTER_KEYS` 保持兼容（旧数据无 tokens），新增 `tokens: {uncachedInput, output, cacheRead, cacheWrite}` 以及按日/总计的聚合；`get()` 返回 `cacheHitRate = cacheRead / (cacheRead + uncachedInput)`（分母为 0 时 null）；不要用假定价算钱，最多显示“节省的输入 token 数/比例”，如要显示金额需读 DeepSeek 价格配置并标注估算。
   3. **展示**：`web/js/components/usage-page.js` 增加“本次/本周输入 tokens、缓存命中率、输出 tokens”卡片；任务完成后可在任务摘要显示“缓存命中 X%、步数、用时”（与 v47 #2 回执共用位置更省事）。
-  4. **稳定前缀**：在 `buildPromptPrefix` 内把**慢变段**（identity/goals/memory/skills；注意 identity/goals 目前尚未注入）放前，**快变段**（compaction 摘要、附件、knowledge hits、hints）放后；避免每次任务把不同的 compaction 放最前挤掉稳定段；保留 6000 字符预算，但展示被截断的段（与 v47 #3 配合）。这不会改变 DSH 的 system prompt/tool schema，但能让同会话多任务的公共前缀更稳定。
+  4. **稳定前缀（防截断，不是缓存魔法）**：在 `buildPromptPrefix` 内把**慢变段**（identity/goals/memory/skills；注意 identity/goals 目前尚未注入）放前，**快变段**（compaction 摘要、附件、knowledge hits、hints）放后。理由主要是当前 6000 字符上限从前面截断，而 compaction 摘要随任务变化，放最前会把记忆/身份挤掉（与 v47 #3 的预算规则一致）；跨轮缓存真正依赖的是**不改写历史消息、系统提示/工具集稳定**，网关能做到的是不中途重拼 prefix、展示截断，而不是靠调段序改变缓存。
   5. **不要动**：DSH 自身的 compaction 策略；不主动重写历史消息；不在每步重算/重拼 prompt prefix（任务内保持冻结）。若以后要加“批量裁剪旧截图”，需由 DSH 侧做并配合缓存测试。
 - **落点文件**：`mirror-gateway/usage/store.js`、`mirror-gateway/server.js`（`notifyTaskFinished`、`handleUsage` 或解析 usage 事件）、`mirror-gateway/agent-core/event-stream.js`（如需补字段）、`web/js/components/usage-page.js`、`web/js/net/api-client.js`、`web/js/app.js`、`web/css/v*.css`、tests。
 - **验收**：
