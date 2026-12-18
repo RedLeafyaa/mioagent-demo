@@ -1,0 +1,185 @@
+/* ==========================================================================
+   v43-browsercard — Muse-style compact browser card
+   The browser is a SECONDARY artifact in the chat stream: a small card with
+   status + thumbnail + "打开浏览器". AI text replies remain the main content.
+   The full browser view is an on-demand overlay reusing the existing card.
+   This file layers on top of viewport.css / v35-skin.css / v42-tabs.css.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Inline compact card (chat stream)
+   -------------------------------------------------------------------------- */
+
+.chat-browser-host:has(.browser-card:not([hidden])) {
+  margin-top: 4px;
+}
+
+.browser-card:not(.is-expanded) {
+  gap: 8px;
+  max-width: 520px;
+  margin: 6px 0;
+  padding: 10px 12px 11px;
+  border: 1px solid var(--color-border, rgba(127, 127, 127, 0.22));
+  border-radius: 12px;
+  background: var(--color-surface-2, rgba(0, 0, 0, 0.02));
+  box-shadow: none;
+  color: var(--color-text-3, #6b7280);
+}
+
+.browser-card:not(.is-expanded) .browser-card__head {
+  gap: 8px;
+  min-height: 28px;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.browser-card:not(.is-expanded) .browser-card__icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--color-surface, #fff);
+  color: var(--color-text-3, #6b7280);
+}
+
+.browser-card:not(.is-expanded) .browser-card__icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.browser-card:not(.is-expanded) .browser-card__title {
+  color: var(--color-text-2, #5b6068);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.browser-card:not(.is-expanded) .browser-card__sub {
+  color: var(--color-text-3, #8a8f98);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.browser-card:not(.is-expanded) .browser-card__live {
+  padding: 1px 6px;
+  background: rgba(22, 163, 74, 0.1);
+  color: #16803e;
+  font-size: 9px;
+}
+
+/* v43: the thumbnail replaces the full stage in compact mode. */
+.browser-card__thumb {
+  position: relative;
+  width: 100%;
+  height: 104px;
+  overflow: hidden;
+  border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.16));
+  border-radius: 8px;
+  background: var(--color-surface-2, rgba(0, 0, 0, 0.025));
+}
+
+.browser-card__thumb canvas {
+  display: none;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  opacity: 0.92;
+}
+
+.browser-card__thumb.has-frame canvas {
+  display: block;
+}
+
+.browser-card__thumb-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  color: var(--color-text-3, #9aa0a6);
+  font-size: 11px;
+  text-align: center;
+}
+
+.browser-card__thumb-placeholder[hidden] { display: none; }
+
+.browser-card:not(.is-expanded) .browser-card__footer {
+  padding: 0;
+}
+
+.browser-card:not(.is-expanded) .browser-open-btn {
+  width: auto;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border, rgba(127, 127, 127, 0.28));
+  border-radius: 999px;
+  background: var(--color-surface, rgba(255, 255, 255, 0.7));
+  color: var(--color-text-2, #5b6068);
+  font-size: 11.5px;
+  font-weight: 560;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease;
+}
+
+.browser-card:not(.is-expanded) .browser-open-btn:hover {
+  border-color: var(--color-text-3, #8a8f98);
+  color: var(--color-text-1, #1a1d21);
+  transform: none;
+  box-shadow: none;
+}
+
+.browser-card:not(.is-expanded) .browser-open-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.browser-card:not(.is-expanded) .sandbox-idle {
+  padding: 6px 10px;
+  border-top: 0;
+  background: transparent;
+  font-size: 11px;
+}
+
+.browser-card:not(.is-expanded) .sandbox-idle__reclaim {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* Total compact height: head ~28 + thumb 104 + footer ~30 + paddings/gaps
+   ~40 = ~200px, and never larger than the message area. */
+.browser-card:not(.is-expanded) {
+  max-height: 210px;
+}
+
+/* --------------------------------------------------------------------------
+   Expanded overlay: keep v42 tabs/controls, full-size screencast, calm shell
+   -------------------------------------------------------------------------- */
+
+.browser-overlay-host:has(.browser-card.is-expanded) {
+  padding: 18px;
+}
+
+.browser-card.is-expanded .browser-card__thumb {
+  display: none;
+}
+
+.browser-card.is-expanded .browser-card__head {
+  border-bottom: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.16));
+}
+
+@media (max-width: 600px) {
+  .browser-card:not(.is-expanded) {
+    max-width: 100%;
+  }
+  .browser-card__thumb {
+    height: 88px;
+  }
+  .browser-card:not(.is-expanded) {
+    max-height: 190px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .browser-card:not(.is-expanded) .browser-open-btn { transition: none; }
+}

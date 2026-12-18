@@ -1,0 +1,11 @@
+/* v3.5 — MioAgent brand avatar.
+   The new mark is a squircle baked into the SVG itself, so drop the legacy
+   circular crop and let the artwork own its silhouette at every size. */
+.rail-brand__avatar,
+.rail-avatar img,
+.muse-status__avatar,
+.drawer-avatar,
+.activity-avatar,
+.boot-screen__avatar {
+  border-radius: 0;
+}

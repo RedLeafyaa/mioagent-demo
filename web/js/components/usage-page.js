@@ -1,0 +1,352 @@
+/* ==========================================================================
+   MioAgent v3.7 — usage page (today's quota + 14-day bar chart + totals)
+   Zero-build ES module. Safe DOM only: el()/textContent, never innerHTML.
+   Data comes from GET /api/mirror/usage (UsageStore.get), so the page never
+   computes quota itself — it only renders what the gateway reports.
+   ========================================================================== */
+
+import { el, clear, svgIcon } from '../utils/dom.js';
+
+const VIEW_ID = 'usage';
+const LOAD_INTERVAL_MS = 3000;
+const CHART_DAYS = 14;
+
+const COUNTER_KEYS = ['tasks', 'prompts', 'promptChars', 'toolCalls', 'errors'];
+const COUNTER_LABELS = {
+  tasks: '任务数',
+  prompts: '提示词',
+  promptChars: '提示词字符',
+  toolCalls: '工具调用',
+  errors: '错误',
+};
+
+function notify(ctx, message, kind) {
+  try {
+    if (ctx && typeof ctx.toast === 'function') ctx.toast(message, kind || 'info');
+  } catch {
+    /* a broken toast must never break the page */
+  }
+}
+
+function apiOf(ctx) {
+  return (ctx && ctx.api) || {};
+}
+
+async function call(ctx, name, ...args) {
+  const api = apiOf(ctx);
+  const fn = api[name];
+  if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+  return fn.apply(api, args);
+}
+
+function errorText(error) {
+  if (!error) return '未知错误';
+  if (typeof error === 'string') return error.slice(0, 200);
+  const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
+  const message = error.message || (payload && payload.message) || error.error || error.code;
+  return String(message || error).slice(0, 200);
+}
+
+/** Non-negative integer counter; anything else becomes 0. */
+function toCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.trunc(n);
+}
+
+function formatCount(value) {
+  return toCount(value).toLocaleString('zh-CN');
+}
+
+function normalizeQuota(raw) {
+  const q = raw && typeof raw === 'object' ? raw : {};
+  const unlimited = q.unlimited === true;
+  const dailyTasks = toCount(q.dailyTasks);
+  const usedToday = toCount(q.usedToday);
+  let remaining = null;
+  if (!unlimited) {
+    remaining = q.remaining === null || q.remaining === undefined
+      ? Math.max(0, dailyTasks - usedToday)
+      : toCount(q.remaining);
+  }
+  return {
+    plan: typeof q.plan === 'string' && q.plan ? q.plan : 'free',
+    dailyTasks,
+    usedToday,
+    remaining,
+    unlimited,
+  };
+}
+
+/** Accept the bare store payload or a {ok, data:{...}} envelope. */
+function normalizePayload(payload) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  const source = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
+
+  const days = [];
+  for (const item of Array.isArray(source.days) ? source.days : []) {
+    const d = item && typeof item === 'object' ? item : {};
+    const day = { date: typeof d.date === 'string' ? d.date.slice(0, 10) : '' };
+    for (const key of COUNTER_KEYS) day[key] = toCount(d[key]);
+    days.push(day);
+  }
+
+  const totalsRaw = source.totals && typeof source.totals === 'object' ? source.totals : {};
+  const totals = {};
+  for (const key of COUNTER_KEYS) totals[key] = toCount(totalsRaw[key]);
+
+  const today = typeof source.today === 'string' && source.today
+    ? source.today.slice(0, 10)
+    : (days.length ? days[days.length - 1].date : '');
+
+  return { days, totals, quota: normalizeQuota(source.quota), today };
+}
+
+export function createUsagePage(ctx) {
+  // --- Today's quota card ------------------------------------------------
+  const todayTasksValue = el('span', { class: 'usage-stat__value', text: '—' });
+  const todayTasksUnit = el('span', { class: 'usage-stat__unit' });
+  const todayRemainingValue = el('span', { class: 'usage-stat__value', text: '—' });
+  const todayRemainingUnit = el('span', { class: 'usage-stat__unit' });
+
+  const todayFill = el('div', { class: 'usage-today__fill' });
+  const todayTrack = el('div', { class: 'usage-today__track' }, todayFill);
+  const todayNote = el('div', { class: 'usage-today__note', text: '正在读取用量…' });
+
+  const refreshBtn = el(
+    'button',
+    {
+      class: 'icon-btn',
+      type: 'button',
+      attrs: { 'aria-label': '刷新用量', title: '刷新用量' },
+      on: { click: () => { void load(true); } },
+    },
+    svgIcon('refresh', 15),
+  );
+
+  const todayPanel = el(
+    'section',
+    { class: 'v35-panel usage-today' },
+    el('div', { class: 'usage-panel__head' },
+      el('div', { class: 'v35-panel__title', text: '今日用量' }),
+      refreshBtn,
+    ),
+    el('div', { class: 'usage-today__stats' },
+      el('div', { class: 'usage-stat' },
+        el('div', { class: 'usage-stat__label', text: '任务数 / 配额' }),
+        el('div', { class: 'usage-stat__line' }, todayTasksValue, todayTasksUnit),
+      ),
+      el('div', { class: 'usage-stat' },
+        el('div', { class: 'usage-stat__label', text: '剩余' }),
+        el('div', { class: 'usage-stat__line' }, todayRemainingValue, todayRemainingUnit),
+      ),
+    ),
+    todayTrack,
+    todayNote,
+  );
+
+  // --- 14-day bar chart (pure CSS bars, no canvas) -----------------------
+  const chartHost = el('div', {
+    class: 'usage-chart',
+    attrs: { role: 'img', 'aria-label': `近 ${CHART_DAYS} 天每日任务数柱状图` },
+  });
+  const chartSummary = el('div', { class: 'usage-chart__summary', text: '正在读取用量…' });
+
+  const chartPanel = el(
+    'section',
+    { class: 'v35-panel' },
+    el('div', { class: 'v35-panel__title', text: `近 ${CHART_DAYS} 天` }),
+    chartHost,
+    chartSummary,
+  );
+
+  // --- All-time totals ----------------------------------------------------
+  const totalValueNodes = new Map();
+  const totalsGrid = el('div', { class: 'usage-totals' });
+  for (const key of COUNTER_KEYS) {
+    const value = el('span', { class: 'usage-total__value', text: '—' });
+    totalValueNodes.set(key, value);
+    totalsGrid.append(
+      el('div', { class: 'usage-total' },
+        el('span', { class: 'usage-total__label', text: COUNTER_LABELS[key] }),
+        value,
+      ),
+    );
+  }
+  const totalsPanel = el(
+    'section',
+    { class: 'v35-panel' },
+    el('div', { class: 'v35-panel__title', text: '总计' }),
+    totalsGrid,
+    el('div', {
+      class: 'usage-totals__note',
+      text: '全部时间累计。只保存计数，不保存提示词与回答正文。',
+    }),
+  );
+
+  // --- Explanation --------------------------------------------------------
+  const noteItems = {
+    reset: el('li', { text: '配额按 Asia/Shanghai 每日 0 点重置。' }),
+    limit: el('li', { text: '免费版每日 50 个任务；可用环境变量 MIRROR_DAILY_TASK_QUOTA 调整。' }),
+    exceeded: el('li', { text: '超出配额后，新建任务会收到 429 QUOTA_EXCEEDED 并提示明日再试。' }),
+    privacy: el('li', { text: '这里只保存计数（任务 / 提示词 / 字符 / 工具调用 / 错误），不保存任何正文。' }),
+  };
+  const notesPanel = el(
+    'section',
+    { class: 'v35-panel usage-note' },
+    el('div', { class: 'v35-panel__title', text: '说明' }),
+    el('ul', { class: 'usage-note__list' }, noteItems.reset, noteItems.limit, noteItems.exceeded, noteItems.privacy),
+  );
+
+  // --- Status line --------------------------------------------------------
+  const statusNode = el('div', { class: 'v35-status', attrs: { 'aria-live': 'polite' } });
+
+  const root = el(
+    'section',
+    { class: 'v35-page v35-page--usage', attrs: { role: 'region', 'aria-label': '用量' } },
+    el('header', { class: 'v35-page__head' },
+      el('div', { class: 'v35-page__heading' },
+        el('div', { class: 'v35-page__icon' }, svgIcon('activity', 20)),
+        el('div', {},
+          el('h2', { class: 'v35-page__title', text: '用量' }),
+          el('p', {
+            class: 'v35-page__subtitle',
+            text: '查看每日任务消耗与配额。',
+          }),
+        ),
+      ),
+    ),
+    el('div', { class: 'v35-page__scroll' },
+      statusNode,
+      todayPanel,
+      chartPanel,
+      totalsPanel,
+      notesPanel,
+    ),
+  );
+
+  function renderToday(data) {
+    const q = data.quota;
+    const used = q.usedToday;
+
+    if (q.unlimited) {
+      todayTasksValue.textContent = formatCount(used);
+      todayTasksUnit.textContent = ' / 无限制';
+      todayRemainingValue.textContent = '无限制';
+      todayRemainingUnit.textContent = '';
+      todayTrack.hidden = true;
+      todayNote.textContent = '当前配额为无限制（MIRROR_DAILY_TASK_QUOTA=0）。';
+      todayNote.classList.remove('is-exhausted');
+      return;
+    }
+
+    todayTasksValue.textContent = formatCount(used);
+    todayTasksUnit.textContent = ` / ${formatCount(q.dailyTasks)}`;
+    todayRemainingValue.textContent = formatCount(q.remaining);
+    todayRemainingUnit.textContent = ' 次';
+    todayTrack.hidden = false;
+
+    const pct = q.dailyTasks > 0 ? Math.min(100, Math.round((used / q.dailyTasks) * 100)) : 0;
+    todayFill.style.setProperty('width', `${pct}%`);
+    const exhausted = q.remaining <= 0;
+    todayFill.classList.toggle('is-exhausted', exhausted);
+
+    if (exhausted) {
+      todayNote.textContent = '今日配额已用完：新建任务会提示 QUOTA_EXCEEDED，明天 0 点（Asia/Shanghai）重置。';
+      todayNote.classList.add('is-exhausted');
+    } else {
+      todayNote.textContent = `今日还可创建 ${formatCount(q.remaining)} 个任务。`;
+      todayNote.classList.remove('is-exhausted');
+    }
+  }
+
+  function renderChart(data) {
+    clear(chartHost);
+    const days = data.days;
+    if (!days.length) {
+      chartHost.append(el('div', { class: 'usage-chart__empty', text: '暂无用量数据。' }));
+      chartSummary.textContent = '';
+      return;
+    }
+
+    let max = 0;
+    for (const day of days) {
+      if (day.tasks > max) max = day.tasks;
+    }
+
+    for (const day of days) {
+      const tasks = day.tasks;
+      // Give any non-zero day a visible stub so a single task is not a 1px bar.
+      const pct = max > 0 ? Math.max(tasks > 0 ? 6 : 0, Math.round((tasks / max) * 100)) : 0;
+      const isToday = Boolean(data.today) && day.date === data.today;
+      const tip = `${day.date || '未知日期'}：${formatCount(tasks)} 个任务 · ${formatCount(day.toolCalls)} 次工具调用`;
+      chartHost.append(
+        el('div', {
+          class: `usage-bar${isToday ? ' is-today' : ''}`,
+          attrs: { title: tip },
+        },
+          el('div', { class: 'usage-bar__value', text: tasks > 0 ? formatCount(tasks) : '' }),
+          el('div', { class: 'usage-bar__track' },
+            el('div', { class: 'usage-bar__fill', style: { height: `${pct}%` } }),
+          ),
+          el('div', { class: 'usage-bar__label', text: day.date ? day.date.slice(5) : '' }),
+        ),
+      );
+    }
+
+    let sumTasks = 0;
+    let sumTools = 0;
+    for (const day of days) {
+      sumTasks += day.tasks;
+      sumTools += day.toolCalls;
+    }
+    chartSummary.textContent = `近 ${days.length} 天合计：${formatCount(sumTasks)} 个任务 · ${formatCount(sumTools)} 次工具调用`;
+  }
+
+  function renderTotals(totals) {
+    for (const key of COUNTER_KEYS) {
+      const node = totalValueNodes.get(key);
+      if (node) node.textContent = formatCount(totals[key]);
+    }
+  }
+
+  function render(data) {
+    renderToday(data);
+    renderChart(data);
+    renderTotals(data.totals);
+    noteItems.limit.textContent = data.quota.unlimited
+      ? '当前配额无限制（MIRROR_DAILY_TASK_QUOTA=0）。'
+      : `免费版每日 ${formatCount(data.quota.dailyTasks)} 个任务；可用环境变量 MIRROR_DAILY_TASK_QUOTA 调整。`;
+  }
+
+  let lastLoadedAt = 0;
+  let loading = false;
+
+  async function load(force) {
+    if (loading) return;
+    if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL_MS) return;
+    loading = true;
+    lastLoadedAt = Date.now();
+    statusNode.textContent = '载入中…';
+    try {
+      const payload = await call(ctx, 'getUsage', CHART_DAYS);
+      if (payload && payload.ok === false) {
+        throw new Error(payload.message || payload.error || '载入用量失败');
+      }
+      render(normalizePayload(payload));
+      statusNode.textContent = '';
+    } catch (error) {
+      statusNode.textContent = '';
+      notify(ctx, `载入用量失败：${errorText(error)}`, 'error');
+    } finally {
+      loading = false;
+    }
+  }
+
+  function update(state) {
+    if (state && state.view && state.view !== VIEW_ID) return;
+    void load(false);
+  }
+
+  return { el: root, update };
+}

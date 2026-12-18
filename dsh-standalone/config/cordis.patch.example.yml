@@ -1,0 +1,17 @@
+# Home-level DSH patch for the demo model endpoint.
+# Copy to $DSH_HOME/cordis.patch.yml (start-dsh.sh does this automatically if
+# the home-level file is missing). Verified with:
+#   dsh --profile web --dump-config
+# Do not add a `protocol` field to llm-deepseek.
+- id: llm-deepseek
+  config:
+    baseURL: https://llm.mioai.cloud/v1
+    models:
+      - id: deepseek-v4.1-flash
+        name: DeepSeek-V4.1-Flash
+        contextWindow: 1000000
+        inputModalities: [text, image]
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-v4.1-flash

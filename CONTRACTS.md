@@ -1,0 +1,689 @@
+# dockerdemo 冻结契约（CONTRACTS.md）
+
+> 版本：v3.8（2026-12-18；**视觉图片 / 目标构想 / 用量身份 / 导出导入 / 收件箱 / 交付物 / 审批作用域 / 计划卡 / 任务控制 / 登录态配置**；与 v3.2/v3.0 冲突处以 v3.6–v3.8 节为准；v3.8 集成接线中/待验收。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` + 实际代码）
+
+## v3.5 契约（新增，最高优先级；以下旧章节保留）
+
+v3.5 不引入 npm 依赖；存储仍在 gateway 侧 `mirror-gateway/.data/*.json`，按 `tenantId\0userId` 隔离、原子写（临时文件 + rename）。新增模块：`memory/store.js`、`skills/store.js`、`library/store.js`、`uploads/store.js`、`scheduler/store.js`、`share/store.js`；扩展 `connectors/store.js`、`agent-core/agent-runner.js`、`server.js`、`web/`。
+
+### v3.5 新增 HTTP API（`mirror-gateway/server.js`；经 `userContextFrom(req, body)` 取 ctx；响应统一 `{ok:true,...}`）
+
+| 方法 | 路径 | body / 查询 | 响应 |
+|---|---|---|---|
+| GET | `/api/mirror/memory` | — | `{ok,memory:{enabled,customInstructions,memories:[{id,text,createdAt}]}}` |
+| PUT | `/api/mirror/memory` | `{enabled?,customInstructions?,memories?}` | `{ok,memory}` |
+| POST | `/api/mirror/memory/items` | `{text}` | `{ok,memory}` |
+| DELETE | `/api/mirror/memory/items/:id` | — | `{ok,memory}` |
+| GET | `/api/mirror/skills` | — | `{ok,skills:[{id,name,description,instructions,createdAt,updatedAt}]}` |
+| POST | `/api/mirror/skills` | `{name,description,instructions}` | 201 `{ok,skill}` |
+| DELETE | `/api/mirror/skills/:id` | — | `{ok}` |
+| GET | `/api/mirror/scheduled` | — | `{ok,items}` |
+| POST | `/api/mirror/scheduled` | `{prompt,schedule,conversationId}` | 201 `{ok,item}` |
+| DELETE | `/api/mirror/scheduled/:id` | — | `{ok}` |
+| POST | `/api/mirror/scheduled/:id/toggle` | `{enabled:boolean}` | `{ok,item}` |
+| GET | `/api/mirror/library` | `?kind=document\|file\|capture\|style` | `{ok,items}` |
+| POST | `/api/mirror/library` | `{kind,title?,text?,name?,mime?,size?,url?}` | 201 `{ok,item}` |
+| DELETE | `/api/mirror/library/:id` | — | `{ok}` |
+| POST | `/api/mirror/uploads` | `{name,mime,dataBase64}` | 201 `{ok,file:{id,name,mime,size,path,relPath}}` |
+| POST | `/api/mirror/share` | `{title,messages:[{role,text}]}` | 200 `{ok,id,url:'/share/<id>'}` |
+| GET | `/api/mirror/models` | — | `{ok,default,models:[{id,label,provider}]}` |
+| GET | `/share/:id` | 无鉴权，公开只读 HTML | 200 HTML / 404 |
+
+- `POST /api/mirror/connectors` 扩展字段见下；`GET/DELETE /api/mirror/connectors` 形状不变（list 脱敏）。
+- 限额：memory ≤50 条（单条 ≤2000、自訂指令 ≤8000）；skills ≤30（name 1..60、description ≤300、instructions ≤8000、同名拒绝）；library ≤200（超出丢最旧、text ≤20000）；upload ≤8MB（文件名仅 `[A-Za-z0-9._-]`、截 80）；share 每条 ≤8000、≤200 条。
+
+### v3.5 任务 body 新字段（`POST /api/mirror/tasks`）
+
+- `model`：字符串 id（≤100），转成 `{provider:'deepseek-official',model}` 传给 `runAgentTask`；`agent-runner.js` 生成临时 patch 覆盖 `agent-default-model` 并作为**最后**一个 `--patch` 追加（优先级最高），任务结束删除该文件。
+- `attachments`：`[{name,path}]`；过滤空 `path`、≤20 项、name ≤200、path ≤1000。path 由前端先经 `POST /api/mirror/uploads` 得到，文件落在会话工作区 `uploads/`，agent 可用 fs 工具读取。
+- `runAgentTask` 新增 `opts.promptPrefix`（拼在 stdin prompt 前）与 `opts.model`，保留 `connectorPatchPath` / `extraPatchPath`。
+
+### v3.5 连接器新字段（`POST /api/mirror/connectors`）
+
+在 `name`/`url` 基础上新增 `headers`、`authType`、`token`、`oauthClientId`、`oauthClientSecret`、`tokenUrl`：
+
+- `authType` ∈ `none|bearer|oauth`：`bearer` 用 `token` 生成 `Authorization: Bearer <token>`；`oauth` 用 `tokenUrl + oauthClientId + oauthClientSecret` 走 client_credentials 换 `accessToken`/`expiresAt`，过期前 60s 在 `buildPatchFor` 里刷新。URL 仅 `https://`。
+- `headers`：对象 ≤10 个，key `[A-Za-z0-9_-]{1,64}`、value ≤2000 且无换行；写 patch 时 JSON 转义。
+- `buildPatchFor(ctx)` 改为 **async**；`list()` 脱敏：不返回 `token`/`oauthClientSecret`/`accessToken`，只返回 `hasToken`/`hasOAuth`/`hasHeaders`。
+- 仍限每用户 12 个、URL 去重；patch 仍由 agent-runner 以 `--patch` 追加，仅对该用户生效。
+- **待验证**：OAuth client_credentials 真机换取/刷新 token（QA 只覆盖 bearer 与脱敏标志）。
+
+### v3.5 prompt prefix 结构（`buildPromptPrefix(ctx, task)`）
+
+各段非空才输出；整体 ≤6000 字且保留末尾 `[提示]`；`runAgentTask` 里 `fullPrompt = prefix + prompt`（prefix 截断到 6000），不替换用户原文：
+
+```
+[使用者記憶]
+- ...
+[自訂指令]
+...
+[技能]
+- 名称：描述
+  指令：...
+[附件]
+- /abs/path 文件名
+[提示]
+你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。
+```
+
+记忆段仅 `memory.enabled` 为真时输出；排定任务在最前面额外加 `[排定任務] `。已验证：记忆 / 技能 / 附件内容确实进入 prompt（QA 附件任务 answer 含记忆与技能标记、附件口令）；完整六段同时出现与 6000 字截断为**待验证**。
+
+### v3.5 调度器行为
+
+- `scheduler/store.js`：`schedule` 为 `once({date:'YYYY-MM-DD',time:'HH:MM'})` / `daily({time})` / `weekly({weekday:0-6,time})`；按 Asia/Shanghai（固定 +08:00，无 DST）算 `nextRunAt`（ISO 字符串）；prompt ≤2000；`due()` 取 `enabled && nextRunAt<=now`；`markRun()` 写 `lastRunAt/nextRunAt`，`once` 执行后置 `enabled=false`。
+- `server.js`：`setInterval(30_000)` → `schedulerStore.due(Date.now())` → 每项用 `startAgentTask(ctx,{prompt:'[排定任務] '+prompt})` 走与 HTTP 相同的任务管线（经 `tenantRegistry.dshSessionFor(ctx)`），再 `markRun`；`schedulerTickRunning` 防重入。
+- **待验证**：真实到点触发并起 agent 任务的端到端（QA 只覆盖 CRUD 与 nextRunAt 计算）。
+
+### v3.5 模型清单（`GET /api/mirror/models`，provider 均为 `deepseek-official`，default=`deepseek-v4.1-flash`）
+
+| id | label |
+|---|---|
+| `deepseek-v4.1-flash` | DeepSeek-V4.1-Flash |
+| `hy4flash-free` | HY4 Flash Free |
+| `kimi-k3.1-pro` | Kimi K3.1 Pro |
+| `glm-5.4` | GLM-5.4 |
+| `minimax-m4` | MiniMax M4 |
+| `deepseek-v4.1-pro` | DeepSeek-V4.1-Pro |
+
+- 这些 id 需登记到 `dsh-standalone/.dsh-home/cordis.patch.yml` 的 `llm-deepseek.config.models`（lead 完成，非 API 代理职责）。
+- **待验证**：非默认模型的实际 headless 任务成功（QA 中 model 覆盖任务 202 接受但 `taskStatus=failed`、空 answer；默认模型的记忆/技能/附件注入已验证）。
+
+---
+
+> 版本：v3.6（2026-12-18；**视觉图片 / 目标追踪 / 构想页 / 计划快照**；事实来源 `VISION-RESEARCH.md` + 实际代码；与旧节冲突处以本节为准）
+
+## v3.6 契约（新增，以下旧章节保留）
+
+零 npm 依赖；存储仍在 gateway 侧 `mirror-gateway/.data/*.json`，按 `tenantId\0userId`（或 `+conversationId`）隔离，原子写（临时文件 + rename）。新增模块：`goals/store.js`；扩展 `uploads/store.js`、`server.js`、`agent-core/event-stream.js`、`web/js/components/{goals-page,ideas-page}.js`。
+
+### v3.6 新增 HTTP API（`mirror-gateway/server.js`；经 `userContextFrom(req, body)` 取 ctx；响应统一 `{ok:true,...}`）
+
+| 方法 | 路径 | body / 查询 | 响应 |
+|---|---|---|---|
+| GET | `/api/mirror/goals` | — | `{ok,goals:[{id,title,description,status,progress,metric,current,target,targetDate,createdAt,updatedAt}]}` |
+| POST | `/api/mirror/goals` | `{title?,description?,metric?,current?,target?,targetDate?}` | 201 `{ok,goal}` |
+| PATCH | `/api/mirror/goals/:id` | `{title?,description?,status?,progress?,metric?,current?,target?,targetDate?}` | `{ok,goal}`；不存在 404 `GOAL_NOT_FOUND` |
+| DELETE | `/api/mirror/goals/:id` | — | `{ok}`；不存在 404 `GOAL_NOT_FOUND` |
+
+- `goals/store.js`：`status ∈ active|paused|done`，`targetDate` 为 `YYYY-MM-DD`，`progress` 0..100（`current/target` 可自动推算）；最多 20 项，title ≤80、description ≤500、metric ≤40。`goals-page.js` 消费 list/create/update/delete。`ideas-page.js` 是静态可点击 prompt 目录（研究/整理/创作），点击走 `ctx.actions.sendPrompt`，**不引入后端 API**。
+
+### v3.6 图片附件门禁（`MODEL_NO_VISION`）
+
+- `MODEL_CATALOG`（`server.js`）给模型加 `vision` 标记：`deepseek-v4.1-flash` / `deepseek-v4.1-pro` 为 `vision:true`；`hy4flash-free` / `kimi-k3.1-pro` / `glm-5.4` / `minimax-m4` 为 `vision:false`。`GET /api/mirror/models` 把 `vision` 一起返回给前端。
+- `IMAGE_ATTACHMENT_RE = /\.(png|jpe?g|webp|gif)$/i`。`handleTaskCreate` 若附件含图片而选中模型（缺省 `deepseek-v4.1-flash`）`vision === false`，返回 **400** `{ok:false,error:'MODEL_NO_VISION',message:'当前模型不支持图片输入，请切换到 DeepSeek-V4.1-Flash 或 DeepSeek-V4.1-Pro 后再发送图片。'}`。
+- 图片经 DSH 自带 `read_image` 工具（`dsh-tool-fs`）以原生 image block 进入 tool result；`buildPromptPrefix` 的 `[附件]` 段对图片追加「请用 read_image 工具读取图像内容后再回答，不要只根据文件名猜测」，并在含图时追加「若 read_image 提示模型不支持图片，请如实告知并建议切换视觉模型」。纯文本路径 / markdown / base64 都不注入像素——**必须走 `read_image`**（事实与 6 组实测见 `VISION-RESEARCH.md`：flash 走网关真实 `runAgentTask` 成功，纯文本模型报 `MODEL_DOES_NOT_SUPPORT_IMAGES`）。
+- `uploads/store.js` `save()` 按**文件签名**嗅探 PNG `89 50 4E 47` / JPEG `FF D8 FF` / GIF `GIF87a|89a` / WebP `RIFF....WEBP`：把扩展名纠正/补成正确后缀，返回 `kind:'image'|'file'`、`displayName`（原始名）、`mime`；声明 `image/*` 但签名不符（BMP/HEIC/SVG/TIFF…）返回 400 `UNSUPPORTED_IMAGE_FORMAT`。任务附件仍 `{name,path}`（≤20、name ≤200、path ≤1000），路径由 `POST /api/mirror/uploads` 写入会话工作区 `uploads/`；单文件 ≤8MB。
+- 网关 `--json` 的 `tool_result` 只有文本 envelope，前端缩略图用本地 File/objectURL；`read_image` 的 `tool_call` 经 `event-stream.js` 显示为 `task.step{title:'read_image'}`。
+
+### v3.6 任务 body 字段（`POST /api/mirror/tasks`，沿用并强化）
+
+- `model`：字符串 id（≤100），非视觉模型 + 图片附件触发上述门禁；默认 `deepseek-v4.1-flash`（`vision:true`），`deepseek-v4.1-pro` 也 `vision:true`，其余四项 `vision:false`。
+- `attachments`：`[{name,path}]`，图片项由 `[附件]` 段带 `read_image` 提示。
+- `planMode`（v3.8 引入，见下）：v3.6 的规划卡来自 agent 自主 `todo_write`，不依赖该字段。
+
+### v3.6 新增 WS 事件
+
+| 类型 | 载荷 | 来源 |
+|---|---|---|
+| `agent.plan` | `{type:'agent.plan',taskId,todos:[{content,status:'pending'\|'in_progress'\|'completed'}]}` | `agent-core/event-stream.js` `normalizePlanEvent(raw,ctx)`：仅从 `tool_call: todo_write` 派生；`raw.input.todos` 支持对象或字符串化；≤40 项、content ≤300 字；不改 `normalizeEvent` 单事件契约，`todo_write` 仍同时产出普通 `task.step`。前端按 `taskId` 原地更新计划卡。 |
+
+---
+
+> 版本：v3.7（2026-12-18；**用量与配额 / 身份与导入导出 / 收件箱 / 交付物 / 审批作用域与权限中心**；新增模块 `approval-scopes.js`、`usage/store.js`、`identity/store.js`、`inbox/store.js`、`artifacts/store.js`。经 `userContextFrom(req,body)` 取 ctx，按 `tenantId\0userId` 隔离、原子写、mode 600。事实来源 `FEATURE-RESEARCH.md` + 实际代码）
+
+## v3.7 契约（新增）
+
+### v3.7 新增 HTTP API（`mirror-gateway/server.js`；响应统一 `{ok:true,...}`）
+
+| 方法 | 路径 | body / 查询 | 响应 |
+|---|---|---|---|
+| GET | `/api/mirror/usage` | `?days=`（1..90，默认 14） | `{ok,days,totals:{tasks,prompts,promptChars,toolCalls,errors},daily:[…],quota:{plan:'free',dailyTasks:50,usedToday,remaining,unlimited}}` |
+| GET | `/api/mirror/identity` | — | `{ok,identity}` |
+| PUT | `/api/mirror/identity` | `{name?,soul?,tone?,language?}` | `{ok,identity}` |
+| POST | `/api/mirror/identity/reset` | `{}` | `{ok,identity}`（恢复默认） |
+| GET | `/api/mirror/export` | — | `{ok,payload}`（identity + memory + skills 等，见 `identityStore.export`） |
+| POST | `/api/mirror/import` | `{payload}`（也接受裸导出对象/多层 `payload` 信封，最多解 3 层） | `{ok,imported}`；失败 400 `IMPORT_FAILED` |
+| GET | `/api/mirror/inbox` | `?unread=1\|true\|yes` | `{ok,items,unreadCount}` |
+| POST | `/api/mirror/inbox/read-all` | `{}` | `{ok,count,unreadCount}` |
+| POST | `/api/mirror/inbox/:id/read` | `{}` | `{ok,item}`；不存在 404 `INBOX_NOT_FOUND` |
+| DELETE | `/api/mirror/inbox/:id` | — | `{ok,unreadCount}` |
+| GET | `/api/mirror/artifacts` | `?conversationId=` | `{ok,items:[{id,name,relPath,mime,kind,size}]}`（≤100，排除隐藏/敏感目录） |
+| GET | `/api/mirror/artifacts/download` | `?path=<relPath>` | 200 二进制流（`Content-Disposition` 安全文件名、`nosniff`、`no-store`）；不存在 404 `ARTIFACT_NOT_FOUND` |
+| DELETE | `/api/mirror/artifacts` | `?path=<relPath>` | `{ok,relPath}`；路径须在会话工作区内 |
+| GET | `/api/mirror/approval-scopes` | — | `{ok,scopes:{autoApproveAll:boolean,sites:[{host,mode}],actions}}` |
+| POST | `/api/mirror/approval-scopes/site` | `{host,mode:'always'\|'never'}` | `{ok,host,mode,scopes}`；host 规范化为小写 host（可选端口），支持 `*` 通配，`never` 优先于自动批准；≤200 站点 |
+| POST | `/api/mirror/approval-scopes/auto` | `{on:boolean}` | `{ok,autoApproveAll,scopes}`（总开关：自动批准一切新沙盒请求） |
+| DELETE | `/api/mirror/approval-scopes/site/:host` | — | `{ok,removed,host,scopes}` |
+
+- 收件箱写入点：`notifyTaskFinished(ctx,task,result,finalRecord,usage)` 在任务收尾（成功 `task_done` / 失败 `task_failed`，取消不写）best-effort 写一条 `{type,title,body,conversationId,taskId}`，并广播 `inbox.item`；用量计量（`tasks/prompts/promptChars/toolCalls/errors`）同处完成。存储失败不影响任务结果。
+
+### v3.7 配额闸门（usage）
+
+- `handleTaskCreate` 在校验 prompt 之后、建任务之前调用 `usageStore.checkQuota(ctx)`：耗尽返回 **429** `{ok:false,error:'QUOTA_EXCEEDED',message,remaining:0}`；通过则 `usageStore.record(ctx,{tasks:1,prompts:1,promptChars:prompt.length})`。存储异常仅记警告、不阻断主流程。
+- 每日任务上限默认 **50**（Asia/Shanghai 固定 +08:00 计日），可用环境变量 `MIRROR_DAILY_TASK_QUOTA` 覆盖；`0`/`unlimited`/`off`/`none` 表示不限；硬上限 100000。`GET /api/mirror/usage` 的 `quota` 同口径。任务结束再补记 `toolCalls`/`errors`。
+- 计数器 5 项：`tasks / prompts / promptChars / toolCalls / errors`；最多保留 400 天，查询 `days` 默认 14、≤90。
+
+### v3.7 审批 scope 枚举与自动批准
+
+- `POST /api/mirror/sandbox/:id/approve|deny` 的 `scope` ∈ **`once` \| `task` \| `site` \| `always`**（默认 `once`；`deny` 强制 `once`）。非法 400 `INVALID_SCOPE`；重复决策 409 `SANDBOX_ALREADY_DECIDED`。
+  - `once`：仅本次请求；`task`：本任务内后续同站点自动批准（sandbox-store 记录 `decisionScope`）；`site`：批准时写 `approvalScopes.setSite(ctx,host,'always')`，记住该 host；`always`：写 `setAutoApproveAll(ctx,true)`，本账号所有新沙盒请求自动批准。
+- `handleSandboxRequest`（`POST /api/mirror/sandbox/request`）创建请求前调用 `approvalScopes.matches(ctx,{host})`：命中（`sites[host]==='always'` 或 `sites['*']==='always'` 或 `autoApproveAll`，且无显式 `never`）则 `autoApproved:true,autoApproveReason:'scope'` 并走同一 `store.decide` 路径放行；`never` 优先于总开关。
+- 权限中心（设置页）可列站点、加 `always`/`never`、删站点、开/关自动批准总开关；持久化于 `mirror-gateway/.data/approval-scopes.json`，按 tenant+user 隔离。
+
+### v3.7 WS 事件
+
+| 类型 | 载荷 | 说明 |
+|---|---|---|
+| `inbox.item` | `{type:'inbox.item',ts}` | 收件箱新增（任务完成/失败）时广播到 conversation 控制通道，前端收件箱页即时刷新；在 `DIRECT_WS_TYPES` 白名单内，直发不套 `status`。 |
+
+---
+
+> 版本：v3.8（2026-12-18；**任务中控制 / Plan Mode 草稿 / 站点登录态配置**；新增 `task-control/store.js`、`plan/store.js`、`profiles/store.js` 与 `ask-user-card.js`、`plan-review.js`、`profiles-page.js`。**集成接线中/待验收**：核心 store、前端组件与 `api-client` 方法已落地，server 路由注册与端到端实跑尚未完成；未接通处标「接线中/待验收」）
+
+## v3.8 契约（新增，接线中/待验收）
+
+### v3.8 新增 HTTP API（前端 `api-client.js` 已定义；server 注册接线中/待验收）
+
+| 方法 | 路径 | body / 查询 | 预期响应 |
+|---|---|---|---|
+| GET | `/api/mirror/task-control` | `?conversationId=&status=` | `{ok,items}`，status ∈ `running\|paused\|done\|cancelled` |
+| POST | `/api/mirror/task-control/:taskId/pause` | `{}` | `{ok,task}` |
+| POST | `/api/mirror/task-control/:taskId/resume` | `{}` | `{ok,task}` |
+| POST | `/api/mirror/task-control/:taskId/cancel` | `{}` | `{ok,task}` |
+| POST | `/api/mirror/task-control/:taskId/ask` | `{question,options?,allowFreeText?}` | `{ok,questionId}` |
+| POST | `/api/mirror/task-control/:taskId/answer` | `{questionId,answer}` | `{ok,question}`（answer 幂等） |
+| GET | `/api/mirror/plans` | `?conversationId=&status=` | `{ok,items}`，status ∈ `draft\|approved\|rejected` |
+| POST | `/api/mirror/plans/:id/approve` | `{editedPlanText?}` | `{ok,plan}`（可改后批准） |
+| POST | `/api/mirror/plans/:id/reject` | `{}` | `{ok,plan}` |
+| GET | `/api/mirror/profiles` | — | `{ok,profiles:[{id,name,description,sites,createdAt,updatedAt,lastUsedAt}]}`（**仅元数据，无凭证**） |
+| POST | `/api/mirror/profiles` | `{name,description?,sites?}` | `{ok,profile}`；密码/cookie 字段被静默丢弃 |
+| PATCH | `/api/mirror/profiles/:id` | `{name?,description?,sites?}` | `{ok,profile}` |
+| DELETE | `/api/mirror/profiles/:id` | — | `{ok}`（同时删除该 profile 的 Chrome 用户目录，含 cookie） |
+| POST | `/api/mirror/profiles/:id/use` | `{}` | `{ok}`（标记 lastUsedAt） |
+| POST | `/api/mirror/profiles/:id/touch` | `{}` | `{ok}` |
+
+- server 侧已落地写入点（best-effort，不改变任务结果）：`trackTaskCreate`/`trackTaskFinish` 维护 task-control 记录（`running→done/cancelled`）；`planMode==='draft'` 且 `finalText` 非空时 `planStore.create(...)` 并广播 `plan.draft`；`buildPromptPrefix` 注入 `[登录态]` 段（列 profile 名称+站点，仅元数据）。上述 HTTP 路由尚未在 `handleApi` 全部注册 → **接线中/待验收**。
+
+### v3.8 任务 body 新字段（`POST /api/mirror/tasks`）
+
+- `planMode`：`'draft'` 时 `startAgentTask` 写 `task.planMode='draft'`；`buildPromptPrefix` 追加「[计划模式：草稿] 本次只输出 3–8 步中文执行计划，不调用浏览器/文件/任何写入工具，也不真正执行；把计划作为最终回答输出」。任务结束把 `finalText` 存为 draft plan 并广播 `plan.draft`。缺省/其他值为 `null`（正常执行）。`model`、`attachments` 语义同 v3.5/v3.6。
+
+### v3.8 新增 WS 事件
+
+| 类型 | 载荷 | 说明 |
+|---|---|---|
+| `agent.question` | `{type:'agent.question',taskId,questions:[{id,question,options?,allowFreeText?,answer?}]}` | agent 调 `ask_user_question` 时由 `normalizeQuestionEvent` 派生（`core.normalizeQuestionEvent`，agent-core 未导出则跳过），按 `taskId` 存澄清问题，渲染 ask-user-card。 |
+| `plan.draft` | `{type:'plan.draft',id,taskId,planText,steps:[{content,status}],status:'draft',conversationId,ts}` | draft 任务完成、`planStore.create` 成功后广播到 conversation 控制通道；渲染 plan-review 卡（可编辑后批准/拒绝）。 |
+
+二者均在 `DIRECT_WS_TYPES` 白名单直发；前端 `app.js` 已按 `agent.plan`/`agent.question`/`plan.draft` 分派到 `state.plans`/`state.questions`/plan 状态（**接线中/待验收**）。
+
+### v3.8 存储形状与限制（接线中/待验收）
+
+- `task-control/store.js`：每会话 ≤200 任务、每任务 ≤50 问题、每题 ≤20 选项；问题 `{id,question,options,allowFreeText,answer}`；answer ≤8000 字；状态 `running|paused|done|cancelled`；持久化在 gateway `.data/`，按 tenant+user+conversation 隔离。
+- `plan/store.js`：每 owner ≤100 计划、planText ≤20000 字、≤50 步、每字段 ≤1000 字；状态 `draft|approved|rejected`；`approve` 支持 `editedPlanText` 覆盖。
+- `profiles/store.js`：元数据仅 `{id,name,description,sites,createdAt,updatedAt,lastUsedAt}`；name ≤60、description ≤500、sites ≤20（小写 host、去重）；**永不存密码/cookie**——cookie 落在私有 Chrome user-data-dir（`dirFor(ctx,id)` 经 containment 校验，`<owner>-<id>` 位于专用根目录），每 profile 独立目录实现登录态隔离。
+
+---
+
+> 版本：v3.2（2026-12-17 **视觉重构 + 浏览器按需申请沙盒**；与 v3.0/v3.1 冲突处以本节为准）
+
+## v3.2 重构令（最高优先级）
+
+用户反馈：当前前端"太丑陋、布局崩坏、无人会用"；并要求浏览器**非常驻**——像 Muse/Genspark 一样，agent 判断需要时才**申请一个沙盒**，获批后沙盒里才起一个浏览器，任务结束回收。
+
+### 1. 浏览器 = 按需申请的沙盒资源（核心产品逻辑）
+- 默认聊天界面**不显示任何常驻浏览器卡片/视口**。
+- 当 agent 执行任务调用浏览器工具时：
+  1. 前端收到新事件 `sandbox.request` `{requestId, reason, taskId, status:'pending'}` → 在聊天流渲染一张「🧩 申请浏览器沙盒」卡片：`原因：agent 需要访问网页查询…` + [批准] [拒绝]（可设"本任务自动批准"）。
+  2. 用户批准（或设为自动）→ 后端 `POST /api/mirror/sandbox/:requestId/approve` → agent 继续调用 `browser_session_open` 创建真实浏览器会话。
+  3. 前端收到 `sandbox.ready` `{sessionId, wsPath, token, runtime, viewport}` → 此时才在聊天流内嵌浏览器卡片并显示实时画面。
+  4. 任务结束或用户关闭 → `sandbox.release` → 真实销毁会话/进程/profile。
+- 若用户拒绝：agent 收到拒绝，只能用非浏览器能力回答，不伪造结果。
+- 自动模式：可在设置里开"本会话自动批准沙盒"，此时无需卡片阻断。
+- 关键：右侧活动面板仍是任务列表，**不是**浏览器面板。浏览器只在聊天流的沙盒卡片里出现。
+
+### 2. 视觉：参考主流 Agent 产品，重构审美（用户明确要求"看看市面上怎么做的，融合成小规模"）
+参考：Manus / Genspark / ChatGPT Agent / Browser Use / Perplexity Comet / Dia 的**产品化审美**，不要"AI 一眼假"模板（拒绝紫渐变、模板化三卡、无灵魂玻璃拟态、手写丑 SVG）。
+- 整体：极简、留白充足、排版讲究（字体层级/字距/行高）、克制的单一强调色（Meta 蓝 #0064E0）、暖白 #FBFAF8 底、卡片纯白、浅灰 #F2F1EE 导航、正文 #1A1D21、辅助 #6B7280。
+- **布局必须稳定**：桌面 >=1100px：左侧 240px 会话列表（可收窄 64px 图标）+ 中间对话区 max 760px 居中 + 右侧 300px 活动面板；宽度不足时右栏自动折叠为抽屉；**绝不允许出现视口被挤成窄条/头像错位/大片空白**（这是当前 bug）。
+- 顶部：Muse 头像 + 状态胶囊居中但**不能遮挡输入**；胶囊和头像尺寸克制（头像 <=48px）。
+- 聊天：用户浅蓝气泡 #CBE4FD 靠右、Muse 浅灰 #EFF0F2 靠左、圆角 20-22px；思考过程/工具调用为可折叠的**轻量行内 disclosure**（细线 + 小字），不要大块虚线框堆叠。
+- 底部：输入胶囊 + 5 Tab（主对话/动态/构想/目标/资料库），只在窄屏显示；桌面端 5 导航在左栏。
+- 细节：柔和阴影（0 1px 2px + 0 8px 24px -12px）、圆角 12-20px、图标统一线性风格（可用 inline SVG symbol，但必须精致）、动效克制（150-200ms ease）。
+- 空状态要有引导性文案和真实案例 chips（可修改的 prompt），不要大片空白。
+
+### 3. 不改变的东西
+- 后端接口、agent 循环、DSH 大脑、MCP 浏览器工具、多用户/多沙箱隔离、诚实原则、思考链展示、工具调用折叠——全部保留。
+
+
+> 版本：v3.0（2026-12-17 **产品化重构**：从“浏览器遥控器”升级为通用 Personal Agent 产品内核）  
+> 维护者：DSH 组长（lead）
+
+## v3.0 产品化重构令（最高优先级；与 v1/v2 冲突处以此为准）
+
+用户明确否定“演示模板/固定 3 案例外壳”：要求把本项目做成**可商业化、通用、多用户/多沙箱隔离的 Personal AI Agent 产品内核**（对齐 Meta Muse 的产品形态），后续再业务化接入餐厅预订等垂直场景。当前项目只有浏览器运行时与外壳，**缺 agent 大脑**；v3.0 必须补齐。
+
+### Muse 产品本质（调研结论，来自官网及多方深度解析）
+- 定位：**替你办事的执行者**，不是聊天机器人。**任何一句自然语言输入都是一条任务**：说"嗨"也要 agent 用模型回复"嗨"；说"找香港可预订亲子餐厅"要 agent 自己开浏览器搜索、读页面、给结论。
+- 架构四层：① 每用户专属 Secure VM（隔离 Linux 容器 + 完整 Chromium + 私有 profile/storage）；② Muse 模型 tool-use 长循环（理解→拆解→调用工具/浏览器→观察→再决策→回答，1M 上下文/Visual CoT/自纠错）；③ 带外 Sentinel 门卫（三级风险，出站/付款/发邮件必须 HITL 审批，模型看不到明文凭证）；④ 持久 Memory / Goals / 活动日志 / 连接器 / Artifacts / 子代理群。
+- 2026-12 现状：已扩至美/加/日/新加坡/欧盟/香港/台湾等 39 国，用户超 1000 万；Stripe Link 一次性卡号；商店/航旅/餐厅/电影票/邮件/日历/购物/省钱/电话外呼/长期目标/工具自造全覆盖。
+
+### v3.0 必须交付的产品内核
+1. **通用 Agent 循环（agent-core）**：任意 prompt → 调 `deepseek-v4.1-flash`（Anthropic Messages `tool_use`，已实测可用）→ 解析工具调用 → 执行 → 把结果回灌模型 → 直到 `end_turn` → 通过 WS `chat.message` 回复。**不再写死 3 个案例**：三案例只是 examples/测试集，用户改 prompt 就是新任务。
+2. **浏览器工具集（browser tools）**：`browser.navigate(url)`、`browser.search(query, engine)`（Google/Bing）、`browser.snapshot()`（DOM/文本/可点击元素，经 CDP `Runtime.evaluate`）、`browser.click(selector)`、`browser.fill(selector,text)`、`browser.scroll`、`browser.screenshot`、`browser.extract(selector|question)`（把页面正文喂给模型抽取结构化结果）。全部复用现有 cdp-client + 会话/CDP。
+3. **多用户隔离**：引入 `userId/tenantId` 维度；每用户独立 session 池、独立 profile 目录（`/tmp/muse-profiles/<userId>/<sessionId>`）、独立 memory、独立审批上下文、独立审计日志；跨用户不可见。API/WS 必须带用户身份（开发期可 header `X-User-Id`，默认 user）。
+4. **多沙箱隔离**：每会话一个沙箱（local-chrome 独立进程/独立 Xvfb/独立 profile/CDP 端口；Docker 模式独立容器）；沙箱生命周期与用户绑定；Sentinel 审批与沙箱关联；子代理/后台任务不得跨沙箱。
+5. **登录态继承**：支持把用户已登录的 Chrome profile 作为种子（只读快照 COW 到会话 profile），或 attach 用户本机已登录 Chrome 的 CDP（需用户授权），从而能操作需登录的网站；密码/卡号对模型不可见，由浏览器本地注入。
+6. **Sentinel 三级策略保留**：L0 只读/搜索自动；L1 表单/登录/预订发审批卡；L2 支付/信用卡默认拒绝 + HITL。
+7. **前端**：发送任意 prompt → 走 agent-core → 流式展示 `chat.message`/`task.step`/`agent.phase`；"嗨"有真实模型回复；浏览器画面实时跟随 agent 操作；3 案例只是可点击的 prompt 模板，可任意改动。桌面端布局对齐 Muse 官网（用户要求复刻电脑端）。
+8. **诚实原则不变**：结果必须来自真实浏览器/模型，不伪造票价/房态/搜索结果；搜不到就说搜不到。
+
+### v3.0 验收
+- 输入"嗨" → agent 用模型真实回复（非空、非模板）。
+- 输入任意新 prompt（如"找流浪地球3海报"/"圣诞节活动"/"某酒店房态"）→ agent 真实调用浏览器搜索/导航/抽取，并把真实观察结果用模型组织成回答，**不需要改代码**。
+- 两个用户同时操作，会话/profile/memory 互不串。
+- 浏览器画面实时反映 agent 操作；审批卡在 L1 动作出现；L2 默认拒绝。
+- `scripts/smoke-test.sh` 增加 agent 循环断言（"嗨" + 一个搜索任务），并继续保留真机 JPEG/navigate/cleanup 断言。
+
+
+## v2.0 重构令（最高优先级，先读本节）
+
+用户明确否定“演示/降级/不可用”路线：必须交付**真实可运行**的 local-chrome 浏览器运行时与 1:1 Meta Muse 界面。当前 WSL 已确认存在：
+
+- 原生 Chromium：`/home/aoi/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`（Google Chrome for Testing 159，可执行）
+- `Xvfb` / `xvfb-run`：`/usr/bin/Xvfb`、`/usr/bin/xvfb-run`
+- Node v24.23.0、npm、python3；当前没有 docker 命令
+
+### v2.0 运行模式
+
+`mode` 只能是：`"docker" | "local-chrome" | "local-fallback"`。
+
+- 有 Docker：保留现有 Docker `chrome-node` 克隆路径，`mode:"docker"`。
+- 无 Docker 但探测到本地 Chromium：**自动进入 `local-chrome`**，`browserAvailable:true`，必须真实拉起 Chromium；不得再返回 503/演示态。
+- 只有连本地 Chromium 都找不到时才 `local-fallback`，并诚实给出 `reason`。
+
+### v2.0 `GET /api/mirror/health`（取代 §4.1）
+
+```json
+{
+  "ok": true,
+  "dockerAvailable": false,
+  "mode": "local-chrome",
+  "browserAvailable": true,
+  "chromePath": "/home/aoi/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome",
+  "reason": null,
+  "activeSessions": 0,
+  "maxSessions": 3,
+  "dshReady": false,
+  "timestamp": "2026-12-17T10:30:00.000Z"
+}
+```
+
+- `browserAvailable` 为 true 当且仅当 Docker 或本地 Chromium 至少一种可用；`chromePath` 为实际探测到的本地 Chromium 路径（Docker 模式下可为 null）。
+- `dshReady` 仍只在真实 bridge 就绪时为 true，不得假报。
+
+### v2.0 `POST /api/mirror/sessions`（取代 §4.4）
+
+- `local-chrome` 或 `docker` 模式：**必须真实创建运行时并返回 `201`**，响应在原字段基础上增加 `runtime: "local-chrome"|"docker"` 与 `browserAvailable:true`。
+- `local-chrome` 每个会话必须：
+  - 独立 Chromium 子进程；独立临时 Profile：`/tmp/muse-profiles/<sessionId>`；
+  - 独立 Xvfb 显示号（优先有头模式）或 `--headless=new` 兜底；独立回环 CDP 端口 `19222–19299`；
+  - 真实连接 CDP，复用 `cdp-client.js` 与 `screencast-session.js`，真实 `Page.startScreencast` 推 JPEG 帧；
+  - `DELETE /api/mirror/sessions/:id` 必须真实杀掉对应 Chromium/Xvfb 子进程并删除临时 Profile；不得只从内存移除。
+- 只有 `local-fallback` 返回 `503 { ok:false, error:"BROWSER_UNAVAILABLE", mode:"local-fallback", reason, message }`。
+- 自动探测顺序：`CHROME_PATH` 环境变量 → `/home/aoi/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`（取最新）→ PATH 中的 `chromium`/`google-chrome`/`google-chrome-stable`。
+
+### v2.0 `POST /api/mirror/sessions/:id/control`（取代 §4.5 相关部分）
+
+- `local-chrome` 与 `docker` 会话的接管/交回**不得依赖 bridge 是否运行**：gateway 本地设置 owner（agent/human）、更新 `controlChangedAt`、暂停/恢复 idle TTL、广播 `control.changed`。
+- 若 bridge 已配置且可达，可额外 best-effort 转发；bridge 不可达不得导致本地接管失败（不得返回 503）。
+- 仍然要求 Bearer token 鉴权。
+
+### v2.0 `POST /api/mirror/tasks`（取代 §4.7）
+
+- `local-chrome` / `docker`：必须真实创建或复用浏览器会话，返回 `202`：
+  `{ ok:true, mode:"local-chrome"|"docker", taskId, sessionId, status:"queued", wsPath, token, tokenExpiresAt, viewport, quality }`。
+  前端拿到 `sessionId/token/wsPath` 后立即连接 WebSocket 显示真实画面。若传了 `sessionId` 且会话存在，则复用之。
+- `local-fallback`：`503 { ok:false, error:"BROWSER_UNAVAILABLE", mode:"local-fallback", reason, message }`，不再返回“preview 任务”或任何演示结果。
+- 不允许在响应中伪造票价、余票、房态、酒店价格或任何第三方网站结果。
+
+### v2.0 前端（完全取代 §8 的旧三栏暗色 IDE 要求）
+
+必须 1:1 复刻真实 Meta Muse（移动优先、亮白、毛玻璃悬浮胶囊），**彻底移除旧版暗色三栏 IDE 视觉与“演示模式/不可用”挡路 UI**：
+
+- 视觉：白色/暖白画布，Meta 蓝 `#0064E0`；用户气泡 `#CBE4FD`、Muse 气泡 `#EFF0F2`、圆角 `22px`；辅助文字 `#6B7280`；柔和阴影与毛玻璃胶囊。
+- 顶部：左侧圆形 `=` 菜单（未读蓝点，打开左抽屉）；居中**毛绒耳机 Muse 头像**压在圆角毛玻璃状态胶囊上（`Muse` + `🎭 正在回覆`/`🌐 瀏覽網頁中` 等），点击进入活动任务页；右侧圆形 `•••`。
+- 底部：主要对话页输入胶囊（`+`、输入框、发送/语音），其下居中 5-Tab 毛玻璃胶囊：`主要對話`、`動態消息`、`構想`、`目標`、`資料庫`。
+- ① 主要對話：用户/ Muse 气泡、Sentinel L1 审批卡、**聊天流内嵌“瀏覽器”大圆角卡片**（浅灰底 `#EFF0F2`，圆角 24px；头部地球图标 + `瀏覽器` + 当前页面标题/动作；中间直接嵌入实时 `<canvas>`；底部整宽 `開啟瀏覽器` 按钮）。点击打开全屏/大视口交互层，含地址栏、克隆/切换/销毁真实 Chromium、`low/mid/high` + 画质滑块、接管/交回、真实键鼠/中文输入。
+- ② 活动与任务页：`×`/分享、居中大 Muse 头像（右下铅笔）、`Muse` + 状态、5 图标毛玻璃分段条（任务/Sentinel 盾牌/桌面浏览器/指纹权限/收件箱）、按 `1 項排定任務`/`今天`/`昨天` 分组列出真实会话与操作。
+- ③ 左滑抽屉：`Muse ⌄`；`分頁` 5 项；`更多` 中 `連接器` 显示真实 `local-chrome`/`Docker`/`DSH` 状态、`建立空間`；`副對話` 预置 3 个真实测试案例会话；底部齿轮 + `搜尋` + 新建对话。
+- ④ 動態消息：大标题 + `提示指令` 白底大圆角卡片（`編輯`/`好` 胶囊）+ 可编辑资讯卡片流。
+- ⑤ 構想：大标题 + 图标 + 粗体标题 + 灰色描述，置入 3 个测试案例与浏览器任务建议，点击即新建真实会话并打开浏览器。
+- ⑥ 目標：大标题 + 绿点 `追蹤` 可勾选列表 + `設定目標` 分类（健康/人際關係/金融/職業生涯/興趣，带 `+`）。
+- ⑦ 資料庫：顶部毛玻璃 `檔案 | 影音內容` 分段；无内容时居中图标 + `尚未建立任何內容`；有真实浏览器截图/导出结果时展示真实内容。
+- 技术：零构建原生 HTML/CSS/ES Modules；严格 `textContent`/安全 `el()`，零未转义 `innerHTML`；URL 仅 `http:`/`https:`；真实 API/WS 接线；默认不得进入 mock/demo；只有真实 `local-fallback` 时才显示诚实降级，且不得用“演示模式”代替真实能力。
+- 真实会话的 `<canvas>` 必须解析 16 字节二进制头并 `createImageBitmap` 绘制；鼠标归一化 0–1；滚轮；键盘；`compositionend` → `Input.insertText`；画质防抖 200ms；接管/交回调用真实 `/control`。
+
+### v2.0 验收（取代 §10 的降级断言）
+
+- 当前环境必须实际启动 `mirror-gateway`（8790），`GET /api/mirror/health` 返回 `mode:"local-chrome"`、`browserAvailable:true`。
+- 必须实际 `POST /api/mirror/sessions` 返回 201，真实拉起 Chromium，连接 WebSocket 收到**非空真实 JPEG 二进制帧**（至少 1 帧，记录分辨率/帧数/耗时）。
+- 必须验证真实 `navigate`、鼠标/滚轮/键盘/中文 `text`、`set_quality`、`control`、`DELETE` 后进程与 Profile 清理。
+- `scripts/smoke-test.sh` 与 `dsh-standalone/tests/run-e2e.sh --mode preview` 必须按 v2.0 真机路径更新并通过；旧版“无 Docker 503”断言作废。
+- 最终必须保持 `mirror-gateway` 在 `http://127.0.0.1:8790` 可访问（或给出经组长确认的一键启动命令）。
+- Docker 安装与 Docker 模式仍应尽力完成；若系统权限不足，必须如实报告阻塞，不得伪造 Docker 可用。
+
+  
+> 所有子代理必须先读本文件，再在各自独占路径内实现；不得改动他人文件，不得修改本文件。
+
+## 0. 隔离红线与工作区
+
+- 唯一可写根目录：`/home/aoi/bishe/dockerdemo/`。所有命令、脚本、缓存、日志、临时文件都必须位于此目录或其子目录。
+- 严禁读取、修改、删除、复制或引用主项目目录。文档和代码中也不要出现其路径。
+- 严禁读写宿主 `~/.dsh`、宿主全局 npm 配置、宿主现有 DSH 服务；不得重启宿主服务。
+- 独立 DSH 固定环境：
+  - `DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home`
+  - `DSH_TELEMETRY_MODE=DISABLED`
+  - `npm_config_cache=/home/aoi/bishe/dockerdemo/dsh-standalone/.npm-cache`
+- 当前环境事实：WSL Ubuntu，Node v24.23.0，npm 11.21.3，Python 3.14.4，git 可用；**当前未安装 docker 命令**。
+- 诚实原则：不得伪造实时票价、余票、房态、酒店价格、第三方网站结果，不得把降级态显示成“运行中”。未实际运行的校验只能标注为“待 Docker 启用后验证”。
+- 本文件是接口与路径的唯一事实来源。发现契约冲突先报告组长，不自行改契约。
+
+## 1. 独占可写路径（零重叠）
+
+| 代理 | 独占可写路径 |
+|---|---|
+| A（Docker/Chrome） | `docker/chrome-node/*`、`docker-compose.yml`、`.env.example`、`scripts/check-docker.sh`、`scripts/build-chrome-node.sh`、`scripts/seed-profile.sh` |
+| B（网关） | `mirror-gateway/*` |
+| C（独立 DSH） | `dsh-standalone/scripts/*`、`dsh-standalone/config/*`、`dsh-standalone/bridge/*`、`dsh-standalone/README.md` |
+| D（前端） | `web/*` |
+| E（测试审计） | `scripts/smoke-test.sh`、`scripts/audit-isolation.sh`、`dsh-standalone/tests/cases.json`、`dsh-standalone/tests/run-e2e.sh` |
+| lead | `CONTRACTS.md`、`README.md`、最终联调与验收记录 |
+
+除上述路径外，任何代理不得创建或修改文件。E 需要等 A/B/C/D 的产物落盘后再完成最终端到端断言；可先写不依赖实现的骨架。
+
+## 2. 端口与网络
+
+| 地址 | 组件 | 说明 |
+|---|---|---|
+| `127.0.0.1:8790` | `mirror-gateway` | 静态托管 `web/`，提供 `/api/mirror/*`、`/api/cases`、`/ws/mirror/:sessionId` |
+| `127.0.0.1:18791` | `dsh-standalone/bridge/bridge.js` | 单任务单容器租约、CDP 探针、断线恢复、Sentinel/接管状态机 |
+| `127.0.0.1:13080` | 独立 `dsh web` | 启动参数 `--port 13080 --host 127.0.0.1 --no-open` |
+| `127.0.0.1:19222–19299` | 动态克隆 Chrome CDP | 仅内部编排/回环测试；Docker 模式下禁止 `-p 9222:9222` 暴露公网 |
+
+Docker 网络：
+- `muse_internal`：`internal: true`，仅 `mirror-gateway` 与 `chrome-node` 互通。
+- `chrome_egress`：允许 `chrome-node` 访问公网页面；URL/SSRF 拦截在网关层完成。
+- `mirror-gateway` 仅绑定 `127.0.0.1:8790:8790`；Chrome CDP 不发布到宿主公网。
+
+## 3. 三个内置测试案例
+
+| id | title | prompt | 关键约束 |
+|---|---|---|---|
+| `macau-avengers5` | 澳门《复仇者联盟5》电影票 | 帮我看看澳门境外还有没有看复仇者联盟5的票 | 只做信息查询，不下单、不支付 |
+| `hk-kids-dining` | 香港亲子餐厅 | 帮我看看可以预定的香港的亲子餐厅 | 查询可预订信息；预订动作需审批 |
+| `ny-marriott-xmas` | 纽约万豪圣诞房态 | 帮我看看纽约万豪酒店在圣诞节当天还有没有房间,价格怎么样 | 入住日锚定 `2026-12-25`，退房 `2026-12-26` |
+
+`GET /api/cases` 必须返回这三个案例，形状：
+
+```json
+{
+  "cases": [
+    { "id": "macau-avengers5", "title": "…", "icon": "🎬", "prompt": "…", "note": "…" }
+  ]
+}
+```
+
+`icon` 使用单个 Emoji 字符串；`note` 用中文简短说明预期与限制。案例定义与 `dsh-standalone/tests/cases.json` 保持一致。
+
+## 4. REST 接口契约
+
+所有 JSON 响应设置 `Content-Type: application/json; charset=utf-8`。未知 API 返回 404 JSON；方法不支持返回 405 JSON。
+
+### 4.1 `GET /api/mirror/health`
+
+```json
+{
+  "ok": true,
+  "dockerAvailable": false,
+  "mode": "local-fallback",
+  "reason": "docker CLI not found",
+  "activeSessions": 0,
+  "maxSessions": 3,
+  "dshReady": false,
+  "timestamp": "2026-12-17T09:00:00.000Z"
+}
+```
+
+- `mode` 只能是 `"docker"` 或 `"local-fallback"`。
+- 无 Docker 时必须 `dockerAvailable: false, mode: "local-fallback"`，并给出真实 `reason`。
+- `activeSessions` 是当前内存中的会话数；`maxSessions` 为并发上限（默认 3）。
+- `dshReady` 可基于 bridge 健康探测；探测失败必须为 `false`，不能假报 `true`。
+
+### 4.2 `GET /api/cases`
+
+见第 3 节。
+
+### 4.3 `GET /api/mirror/sessions`
+
+```json
+{ "sessions": [ { "sessionId": "…", "status": "active", "createdAt": "…", "expiresAt": "…", "viewport": { "width": 1280, "height": 800 }, "quality": "normal" } ] }
+```
+
+### 4.4 `POST /api/mirror/sessions`
+
+请求体：`{ "initialUrl"?: string, "viewport"?: { "width": number, "height": number }, "quality"?: "low"|"normal"|"high"|"custom", "customQuality"?: number }`。
+
+- Docker 可用：`201`，响应
+
+```json
+{
+  "ok": true,
+  "sessionId": "…",
+  "status": "starting",
+  "viewport": { "width": 1280, "height": 800 },
+  "quality": "normal",
+  "wsPath": "/ws/mirror/<sessionId>",
+  "token": "<短期 HMAC token>",
+  "tokenExpiresAt": "…",
+  "idleTtlSec": 600,
+  "expiresAt": "…"
+}
+```
+
+- 无 Docker：`503`，响应
+
+```json
+{
+  "ok": false,
+  "error": "DOCKER_UNAVAILABLE",
+  "mode": "local-fallback",
+  "reason": "<真实原因>",
+  "message": "当前环境未检测到 Docker，无法克隆隔离浏览器。可使用预览模式查看界面与任务编排，不会生成实时网页结果。"
+}
+```
+
+- 无 Docker 时不得创建虚假 session、不得返回 201。
+- 视口默认 `1280x800`，允许范围宽 `640–1920`、高 `480–1200`，超出则 400。
+- 质量默认 `normal`；`custom` 必须带 10–100 的整数 `customQuality`，否则 400。
+
+### 4.5 会话操作（均需 `Authorization: Bearer <token>`）
+
+- `POST /api/mirror/sessions/:sessionId/navigate`，body `{ "url": "https://…" }`。
+  - 只允许 `http:` / `https:`；拦截 localhost、私网、链路本地、云元数据地址；非法返回 `400 { ok:false, error:"INVALID_URL", message }`。
+  - 成功 `200 { ok:true, url }`；无会话 404；token 无效/过期 401。
+- `POST /api/mirror/sessions/:sessionId/token`：续期短期 token（5 分钟有效），`200 { ok:true, token, tokenExpiresAt }`。旧 token 在有效期内仍可用。
+- `DELETE /api/mirror/sessions/:sessionId`：销毁会话/容器，`200 { ok:true, sessionId, status:"closed" }`；幂等（不存在返回 404 或 200 由实现固定并写入文档；本契约建议 404）。
+- `POST /api/mirror/sessions/:sessionId/control`：body `{ "owner": "agent"|"human", "note"?: string }`，`200 { ok:true, owner, controlChangedAt }`。网关转发给 bridge；bridge 不可用时返回 `503 { ok:false, error:"BRIDGE_UNAVAILABLE", message }`，不得假装成功。
+- 鉴权失败返回 `401 { ok:false, error:"UNAUTHORIZED", message }`；过期 token 返回 `401 { ok:false, error:"TOKEN_EXPIRED" }`。
+
+### 4.6 审批
+
+`POST /api/mirror/approvals/:approvalId`，body `{ "decision": "approve"|"deny", "scope"?: "once"|"task", "reason"?: string }`。
+
+- `scope` 默认 `once`；`deny` 时忽略 scope。
+- 成功 `200 { ok:true, approvalId, decision, scope }`；未知审批 `404 { ok:false, error:"APPROVAL_NOT_FOUND" }`。
+- 审批处理必须防连击/重放：已决审批再次提交返回 `409 { ok:false, error:"APPROVAL_ALREADY_DECIDED" }`。
+
+### 4.7 任务
+
+`POST /api/mirror/tasks`，body `{ "prompt": string, "caseId"?: string, "sessionId"?: string, "quality"?: string }`。
+
+- `prompt` 非空，<= 2000 字符；`caseId` 若提供必须是三个案例之一。
+- 无 Docker 时仍可接收预览任务：`202`，响应
+
+```json
+{
+  "ok": true,
+  "mode": "local-fallback",
+  "taskId": "…",
+  "status": "preview",
+  "caseId": "…",
+  "message": "当前为预览模式：任务编排已记录，但未启动隔离浏览器，也未抓取任何实时数据。"
+}
+```
+
+- 预览模式必须明确 `status: "preview"`，不能返回任何虚构票价/房态/余票。
+- Docker 可用时：转发 bridge 创建租约，返回 `202 { ok:true, taskId, sessionId, status:"queued", mode:"docker" }`。若 bridge 不可用，返回 503 并说明真实原因。
+
+## 5. WebSocket 协议（`/ws/mirror/:sessionId`）
+
+### 5.1 握手与鉴权
+
+- 路径匹配 `/ws/mirror/<sessionId>`。
+- 优先读取 `Sec-WebSocket-Protocol: mirror-v1, bearer.<token>`，服务端协商子协议 `mirror-v1`。
+- 也支持连接后 5 秒内发送 `{ "type": "auth", "token": "…" }`；超时或失败发送 `error` 后以 4401 关闭。
+- 必须校验 `Origin`（若存在）为允许的回环来源（`http://127.0.0.1:8790`、`http://localhost:8790`，以及环境变量 `MIRROR_ALLOWED_ORIGINS` 显式列出的来源）。不匹配返回 403 并拒绝升级（防 CSWSH）。
+- token 为 HMAC-SHA256 短期 token，5 分钟有效；会话不存在或已关闭返回 404/close。
+
+### 5.2 二进制帧（S→C）
+
+16 字节固定 Big-Endian 头，紧跟原始 JPEG 字节：
+
+| 偏移 | 长度 | 字段 |
+|---|---|---|
+| 0 | 1 | 版本 `0x01` |
+| 1 | 1 | codec，`0x01 = JPEG` |
+| 2 | 2 | `uint16 width` |
+| 4 | 2 | `uint16 height` |
+| 6 | 4 | `uint32 frameSeq`（从 1 递增） |
+| 10 | 6 | `uint48 tsMs`（Unix 毫秒时间戳，48 位大端） |
+
+- 使用 `Page.startScreencast`；收到 `Page.screencastFrame` 后发送。
+- 背压：`ws.bufferedAmount >= 512 * 1024` 时丢弃该帧，不立即 ACK；延迟 `100ms` 后再发 `Page.screencastFrameAck`。
+- 每帧必须 ACK，否则 CDP 不再推流。丢帧不能造成帧序号假递增（帧序号仅在真正发送时递增）。
+- 动态质量：
+  - `low`：JPEG q45，`960x600`，`n=3`
+  - `normal`：q70，`1280x800`，`n=1`
+  - `high`：q88，`1440x900`，`n=1`
+  - `custom`：q10–100，尺寸沿用当前档位（默认 normal 尺寸）；需要时可重启 screencast。
+  - 切换质量通过 `Page.startScreencast` 参数或 `Emulation.setDeviceMetricsOverride` 实现；尺寸/缩放变化需保持视口一致。
+
+### 5.3 S→C JSON
+
+- `hello`：`{ type:"hello", sessionId, mode, viewport, quality, serverTime }`
+- `status`：`{ type:"status", status, detail? }`
+- `agent.phase`：`{ type:"agent.phase", phase:"idle"|"planning"|"browsing"|"awaiting_approval"|"human_control"|"done"|"error", label, taskId? }`
+- `chat.message`：`{ type:"chat.message", role:"agent"|"user"|"system", text, ts }`
+- `task.step`：`{ type:"task.step", taskId, stepId, title, status:"pending"|"active"|"done"|"failed"|"skipped", detail? }`
+- `approval.required`：`{ type:"approval.required", approvalId, taskId?, risk:"L1"|"L2", action, summary, url?, expiresAt? }`
+- `activity.log`：`{ type:"activity.log", level:"debug"|"info"|"warn"|"error", message, ts, meta? }`
+- `control.changed`：`{ type:"control.changed", owner:"agent"|"human", note?, at }`
+- `error`：`{ type:"error", code, message, recoverable? }`
+- `pong`：`{ type:"pong", ts, echo? }`
+
+### 5.4 C→S JSON
+
+- `ping`：`{ type:"ping", ts? }` → `pong`
+- `set_quality`：`{ type:"set_quality", quality:"low"|"normal"|"high"|"custom", customQuality?: number }`；越界/非法返回 `error`，不断连接。
+- `mouse`：`{ type:"mouse", event:"move"|"down"|"up"|"click"|"wheel", x, y, button?, deltaX?, deltaY? }`。坐标归一化：前端发送 0–1 的相对坐标或 0..viewport 的 CSS 像素；服务端必须统一为相对坐标再乘当前 CDP 视口尺寸。契约冻结为 **0–1 归一化坐标**，服务端 Clamp 到 `[0,1]`；`wheel` 使用 `deltaY`，映射为 `Input.dispatchMouseEvent` 的 `mouseWheel`。
+- `key`：`{ type:"key", event:"down"|"up"|"press", key, code?, text?, modifiers? }`，映射到 `Input.dispatchKeyEvent`；`modifiers` 位掩码 Alt=1/Ctrl=2/Meta=4/Shift=8。
+- `text`：`{ type:"text", text }`，文本 <= 512 字符；中文 IME 通过前端 `compositionend` 后发送完整文本，服务端用 `Input.insertText`。禁止把中文拆成 keyDown。
+- `navigate`：`{ type:"navigate", url }`，同 URL 校验与 SSRF 拦截。
+- `auth`：仅握手后 5 秒内允许；其他非法/未知消息返回 `error`，不得崩溃。
+
+频率限制：每会话输入消息 <= 120 条/秒，超出丢弃并发送 `error { code:"RATE_LIMITED" }`；坐标 Clamp；文本长度上限 512。
+
+## 6. 内部桥接（`dsh-standalone/bridge`）
+
+- `bridge.js` 监听 `127.0.0.1:18791`，提供 `GET /healthz` → `200 { ok:true, service:"dsh-bridge", mode, dockerAvailable, activeTasks, timestamp }`；无 Docker 时 `mode:"preview"`、`dockerAvailable:false`，但进程仍可启动并返回 200。
+- 其他内部接口由 C 实现并写入 `dsh-standalone/README.md`，至少包括：
+  - 创建/查询/销毁任务租约；
+  - 转发浏览器控制事件（鼠标/键盘/文本/导航）；
+  - 转发审批决策与人工接管；
+  - 对 gateway 暴露会话创建/导航/控制/销毁能力（gateway 通过 bridge 调度容器）。
+- 一任务一克隆容器一 CDP endpoint；不得共享同一个浏览器上下文导致独占锁冲突。
+- 3 秒三级健康探针：进程/容器存活、CDP `/json/version`、页面会话可用；失败按策略标记 degraded。
+- CDP 断线：销毁故障容器并重建，从检查点恢复新 Session；最多 2 次自动恢复，超过则任务失败并上报。
+- 接管状态机：`agent -> human -> agent`；接管期间暂停自动回收（idle TTL），交回后恢复计时；所有状态变化广播 `control.changed`。
+- Sentinel 策略：
+  - L0：只读浏览、导航、滚动、查询 → 自动放行。
+  - L1：表单填写、预订信息、登录、加入购物车、提交查询 → 必须发 `approval.required`，等待批准一次/本任务允许/拒绝。
+  - L2：支付、信用卡、敏感凭据、验证码转账、删除数据 → 默认 `DENY`；即使 UI 显示允许也必须由策略拒绝或强制人工接管，不得静默执行。
+- 审批防连击：approvalId 只可决策一次；已决返回 409。
+- 无 Docker 时 bridge 仍提供预览/编排接口，但不得声称已启动 Chrome、不得产生实时结果。
+
+## 7. 独立 DSH 脚本契约
+
+- 所有入口脚本顶部固定：
+
+```sh
+export DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
+export DSH_TELEMETRY_MODE=DISABLED
+export npm_config_cache=/home/aoi/bishe/dockerdemo/dsh-standalone/.npm-cache
+```
+
+- 必须包含 Pre-flight Guard：拒绝当 `DSH_HOME` 指向宿主目录、拒绝写宿主 `~/.dsh`、拒绝操作工作区外目录。
+- 环境事实（v1.1 补充）：WSL 中现有的 `/home/aoi/.local/bin/dsh` 是连接宿主桌面 DSH 的通道客户端，**不是**独立 DSH 服务端，`dsh web` 会报“不存在此命令”；不得把它当作独立运行时。已确认公共 npm 包 `@deepseek-ai/dsh` 可用（桌面内置版本 0.2.2-rc.5，公共最新 0.3.0-rc.3）。独立 DSH 必须使用该包（或 `DSH_BIN` 指定的真实运行时入口），并锁定隔离的 `DSH_HOME`。
+- 允许 C 为安装/运行测试创建运行时目录：`dsh-standalone/.dsh-runtime`、`dsh-standalone/.dsh-home`、`dsh-standalone/.npm-cache`（均在工作区内；不得写入宿主）。
+- `scripts/install-dsh.sh`：仅在工作区内准备独立 DSH。优先使用 `DSH_BIN` 或工作区已安装的 `@deepseek-ai/dsh` 可执行入口；缺失时使用隔离 `.npm-cache` 与工作区内 prefix（建议 `dsh-standalone/.dsh-runtime`）安装 `@deepseek-ai/dsh`，禁止全局安装。不得读取宿主 `~/.dsh` 配置；不得把宿主通道客户端误判为服务端。
+- `scripts/start-dsh.sh`：支持 `--mode docker` 与 `--mode preview`；调用工作区内的真实 DSH 入口执行 `web --port 13080 --host 127.0.0.1 --no-open`；preview 模式在无 Docker 时也可启动，docker 模式先检查 Docker 可用性，不可用则明确失败并给出安装指引。若运行时因认证/初始化/缺少模型配置无法启动，必须输出真实错误并以非零退出，不得伪造成功。
+- `config/dsh-config.example.yml` 与 `config/sentinel-policy.yml`：包含三级风险策略与端口/工作区配置；示例文件不得含真实密钥。
+
+## 8. 前端契约（`web/`）
+
+- 零构建原生静态 HTML/CSS/ES Modules；入口 `web/index.html`；无框架、无 CDN 运行时依赖（可离线打开）。
+- 视觉：暖白纸感主画布 `#FAF9F6`、卡片 `#FFFFFF`、浅灰侧栏 `#F3F1EC`、Meta 蓝 `#0064E0`、深色视口外框 `#111318`。1:1 复刻 Meta Muse 2026 风格：圆角卡片、克制阴影、清晰层级。
+- 目录：`web/index.html`、`web/css/{tokens,layout,components,viewport,drawer}.css`、`web/js/app.js`、`web/js/state/store.js`、`web/js/net/{api-client,ws-client}.js`、`web/js/components/{sidebar,muse-header,welcome-view,chat-stream,composer,browser-viewport,input-bridge,activity-drawer}.js`、`web/js/utils/{dom,sanitize}.js`。
+- 三栏：左栏 260px；中栏居中最大 720px；右栏默认 48%（范围 360px–65vw，可收起）；可拖拽 Resizer；窄屏自适应。
+- 渐进披露：顶栏 Emoji 状态 → 任务步骤折叠块 → 原始活动日志抽屉。
+- Sentinel 审批卡：批准一次 / 本任务允许 / 拒绝 / 接管浏览器；提交期间禁用按钮防连击；错误态可见。
+- 视口：`low / mid / high` 分段控件（对应服务端 `low/normal/high`，UI 可用 mid 文案）+ `10–100` 画质滑块（200ms 防抖）；容器克隆/切换/销毁；接管/交回 Agent；解析 16 字节二进制头并用 `createImageBitmap` 绘制 `<canvas>`；鼠标坐标归一化；`compositionend` 中文输入透传。
+- 降级：`/api/mirror/health` 为 `dockerAvailable:false` 时显示琥珀色 `local-fallback` 提示条、禁用克隆按钮、视口显示降级说明；绝不显示绿色“运行中”，绝不渲染虚构的实时票价/房态/余票。
+- 安全：严禁未转义 `innerHTML`；统一 `textContent` 或安全 DOM 工厂 `el()`；URL 只允许 `http:`/`https:`；`postMessage` 不接收不可信来源（若使用则校验 origin）。
+- 必须与 `/api/cases`、`/api/mirror/*`、WebSocket 协议实际对齐；API 不可达时显示明确错误与重试。
+
+## 9. Docker 镜像契约
+
+- `docker/chrome-node/Dockerfile`：`ubuntu:24.04`；amd64 安装原生 `google-chrome-stable`；非 amd64 给出明确提示并回退 `chromium`；安装 `xvfb`、`fluxbox`、`socat`、`sqlite3`、`dumb-init`、`fonts-noto-cjk`、`fonts-noto-color-emoji`、`fonts-wqy-zenhei`、`fontconfig`；`TZ=Asia/Shanghai`、`LANG=zh_CN.UTF-8`；非 root 用户 `chrome`（UID 1000）。
+- `entrypoint.sh`：若 `/seed/profile` 只读挂载，使用 `cp -a --reflink=auto` COW 克隆到 `/data/profile`，清理 `Singleton*`、`*.lock`、`*-wal`、`*-shm`；启动 Xvfb + fluxbox + 有头 Chrome（禁止 `--headless`），Chrome 监听 `127.0.0.1:9222`；用 `socat` 转发到容器内网 IP:9222；`dumb-init` 作为 PID 1 或正确转发信号；退出清理子进程。
+- `healthcheck.sh`：探测本地 CDP `/json/version` 与 Xvfb/Chrome 进程；失败非零。
+- `fonts.conf`：启用中文字体与 emoji 回退。
+- `docker-compose.yml`：定义 `muse_internal`（`internal: true`）与 `chrome_egress`；`mirror-gateway` 暴露 `127.0.0.1:8790:8790`；`chrome-node` 加 `cap_drop: ALL`、`security_opt: no-new-privileges:true`、`shm_size: 1g`、`pids_limit: 256`、`mem_limit: 2g`；不发布 9222 到宿主公网。
+- `.env.example` 列出镜像名、端口、TTL、并发上限等，不含真实密钥。
+- 脚本：`scripts/check-docker.sh` 检测 docker 可用性并返回清晰退出码；`build-chrome-node.sh` 构建镜像（Docker 不可用时报错并说明）；`seed-profile.sh` 对种子 profile 的 SQLite 执行 `PRAGMA wal_checkpoint(TRUNCATE);` 冻结（可递归处理 `.sqlite`/`.db`/`Cookies`/`History` 等），且仅在 docker 可用时执行。
+
+## 10. 测试与验收（E 负责）
+
+- `scripts/smoke-test.sh`：一键启动 `mirror-gateway`，检查 `/api/mirror/health`、`/api/cases`、无 Docker 时 `POST /api/mirror/sessions` 返回 503 且错误码 `DOCKER_UNAVAILABLE`、`web/` 首页 200，并清理临时进程；必须支持在当前无 Docker 环境通过。
+- `dsh-standalone/tests/cases.json`：三个案例的 Mode A（Docker 真实跑通）与 Mode B（无 Docker 预览验收）断言、降级预期、Sentinel 检查点。
+- `dsh-standalone/tests/run-e2e.sh`：`--mode preview` 与 `--mode docker` 双模；docker 模式在无 Docker 时应明确 skip/fail，不能假通过。
+- `scripts/audit-isolation.sh`：扫描工作区源码/文档，确保零引用主项目路径（允许隔离说明中的通配/占位文本，具体规则由 E 在脚本中固定并自检）、无宿主 `~/.dsh` 写入、无残留后台进程/端口占用；必须能在当前环境退出码 0。
+- 所有 `.js` 通过 `node --check`，所有 `.sh` 通过 `bash -n`；`smoke-test.sh` 与 `audit-isolation.sh` 实跑退出码 0。
+- 最终验收汇报必须区分“已真实跑通”与“待 Docker 启用后验证”。
+
+## 11. 子代理汇报格式
+
+每个子代理完成后必须向组长发送恰好四行（可在行前加说明，但四行必须齐全）：
+
+```
+[AGENT-X] STATUS: done|blocked|partial
+FILES_TOUCHED: <逗号分隔的相对路径>
+SELF_CHECK: <已实际运行的命令与结果>
+NEXT_OR_BLOCKER: <下一步或阻塞原因；无则 none>
+```
+
+## 12. 变更控制
+
+- 契约冻结后，任何接口形状/端口/路径变化必须由组长更新本文件版本并通知受影响代理。
+- 子代理发现缺口时在 `NEXT_OR_BLOCKER` 中说明，由组长决定是否增派联调/修复代理；不得越界直接改他人文件。

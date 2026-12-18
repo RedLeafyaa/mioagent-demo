@@ -1,0 +1,128 @@
+/* ==========================================================================
+   v42-images — inline image rendering for MioAgent chat
+   Images created by markdown.js are DOM nodes (never innerHTML). This file
+   only styles them and provides the optional lightbox overlay.
+   ========================================================================== */
+
+.md__img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  margin: 8px 0;
+  cursor: zoom-in;
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+}
+
+.md__img--card {
+  width: 100%;
+  max-width: 360px;
+  margin: 0;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+
+.v42-image {
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.v42-image__fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted, #6b7280);
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+  border: 1px dashed var(--border, rgba(127, 127, 127, 0.35));
+  border-radius: 8px;
+  text-decoration: none;
+}
+.v42-image__fallback:hover {
+  color: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+}
+.v42-image__fallback-icon {
+  font-size: 14px;
+}
+
+.md__image-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+  margin: 10px 0;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.06));
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+}
+.md__image-card__caption {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted, #6b7280);
+  word-break: break-all;
+}
+
+/* Lightbox: full-screen preview, closed by x / backdrop / Escape. */
+.v42-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: rgba(0, 0, 0, 0.82);
+}
+.v42-lightbox__img {
+  max-width: 94vw;
+  max-height: 84vh;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.45);
+}
+.v42-lightbox__caption {
+  position: absolute;
+  left: 24px;
+  bottom: 20px;
+  max-width: 80vw;
+  color: #f3f4f6;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v42-lightbox__close {
+  position: absolute;
+  right: 22px;
+  top: 18px;
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+}
+.v42-lightbox__close:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+.v42-lightbox__error {
+  max-width: 80vw;
+  padding: 20px 28px;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  font-size: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md__img { transition: none; }
+}

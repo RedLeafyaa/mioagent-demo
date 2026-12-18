@@ -1,0 +1,958 @@
+/* ==========================================================================
+   MioAgent v2 — chat stream: bubbles, real task steps, Sentinel approvals
+   ========================================================================== */
+
+import {
+  el,
+  clear,
+  svgIcon,
+  formatClock,
+  shortId,
+  captureFocusKey,
+  restoreFocusKey,
+} from '../utils/dom.js';
+import { renderMarkdown, isImageFileUrl } from '../utils/markdown.js';
+import { createAskUserCard } from './ask-user-card.js';
+import { createPlanReview } from './plan-review.js';
+
+const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
+const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
+
+/** Extract at most six unique http(s) URLs from message text. */
+function extractSources(text) {
+  const matches = String(text || '').match(URL_PATTERN) || [];
+  const seen = new Set();
+  const sources = [];
+  for (const match of matches) {
+    const url = match.replace(URL_TRAILING_PUNCTUATION, '');
+    if (!url || seen.has(url)) continue;
+    // v42: bare image URLs are rendered as preview cards by markdown.js;
+    // including them again as "来源" chips would duplicate the same picture.
+    if (isImageFileUrl(url)) continue;
+    let label = '';
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      label = parsed.hostname.replace(/^www\./i, '');
+    } catch {
+      continue;
+    }
+    if (!label) continue;
+    seen.add(url);
+    sources.push({ url, label });
+    if (sources.length >= 6) break;
+  }
+  return sources;
+}
+
+function sourcesNode(sources) {
+  const row = el(
+    'div',
+    { class: 'msg__sources', attrs: { 'aria-label': '来源' } },
+    el(
+      'span',
+      { class: 'msg__sources-label' },
+      svgIcon('globe', 12),
+      el('span', { text: '来源' }),
+    ),
+  );
+  for (const source of sources) {
+    row.append(
+      el('a', {
+        class: 'msg__source',
+        attrs: {
+          href: source.url,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          title: source.url,
+        },
+        text: source.label,
+      }),
+    );
+  }
+  return row;
+}
+
+function actionButton(message, { action, icon, label, iconClass, run }) {
+  const messageId = message && message.id ? String(message.id) : '';
+  return el(
+    'button',
+    {
+      class: 'msg__action',
+      type: 'button',
+      dataset: { focusKey: `msg-action:${messageId}:${action}` },
+      attrs: { title: label, 'aria-label': label },
+      on: { click: run },
+    },
+    svgIcon(icon, 13, iconClass || ''),
+    el('span', { class: 'msg__action-label', text: label }),
+  );
+}
+
+function agentActions(message) {
+  return el(
+    'div',
+    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': '消息操作' } },
+    actionButton(message, {
+      action: 'copy',
+      icon: 'layers',
+      label: '复制',
+      run: () => ctxActions?.copyMessage?.(message),
+    }),
+    actionButton(message, {
+      action: 'retry',
+      icon: 'refresh',
+      label: '重试',
+      run: () => ctxActions?.retryMessage?.(message),
+    }),
+    actionButton(message, {
+      action: 'up',
+      icon: 'arrow-up',
+      label: '赞',
+      run: () => ctxActions?.rateMessage?.(message, 'up'),
+    }),
+    actionButton(message, {
+      action: 'down',
+      icon: 'arrow-up',
+      iconClass: 'msg__action-icon--down',
+      label: '踩',
+      run: () => ctxActions?.rateMessage?.(message, 'down'),
+    }),
+    actionButton(message, {
+      action: 'share',
+      icon: 'share',
+      label: '分享',
+      run: () => ctxActions?.shareMessage?.(message),
+    }),
+  );
+}
+
+function userActions(message) {
+  return el(
+    'div',
+    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': '消息操作' } },
+    actionButton(message, {
+      action: 'edit',
+      icon: 'pencil',
+      label: '编辑',
+      run: () => ctxActions?.editMessage?.(message),
+    }),
+  );
+}
+
+function messageNode(message) {
+  if (message.role === 'system') {
+    const cls =
+      message.kind === 'error'
+        ? 'msg__system is-error'
+        : message.kind === 'preview'
+          ? 'msg__system is-preview'
+          : 'msg__system';
+    return el('div', { class: 'msg msg--system' }, el('div', { class: cls, text: message.text }));
+  }
+  if (message.role === 'user') {
+    const body = el('div', { class: 'msg__body' });
+    body.append(el('div', { class: 'msg__bubble', text: message.text }));
+    if (/^(嗨|你好|哈啰|hi|hello)/i.test(String(message.text || '').trim())) {
+      body.append(el('span', { class: 'msg__reaction', attrs: { 'aria-label': '挥手回应' } }, svgIcon('sparkles', 15)));
+    }
+    if (message.pending) body.append(el('div', { class: 'msg__sending', text: '仍在发送中' }));
+    body.append(userActions(message));
+    return el('div', { class: 'msg msg--user' }, body);
+  }
+
+  const body = el('div', { class: 'msg__body' });
+  body.append(el('div', { class: 'msg__bubble' }, renderMarkdown(message.text)));
+  const sources = extractSources(message.text);
+  if (sources.length) body.append(sourcesNode(sources));
+  body.append(agentActions(message));
+  if (Array.isArray(message.suggestions) && message.suggestions.length) {
+    const list = el('div', { class: 'msg__suggestions' });
+    for (const label of message.suggestions) {
+      list.append(
+        el(
+          'button',
+          {
+            class: 'msg__suggestion',
+            type: 'button',
+            on: { click: () => ctxActions?.sendPrompt?.(label) },
+          },
+          el('span', { text: label }),
+        ),
+      );
+    }
+    body.append(list);
+  }
+  return el('div', { class: 'msg msg--agent' }, body);
+}
+
+const TOOL_LABELS = [
+  [/browser_search/i, '搜索网页'],
+  [/browser_navigate|navigate/i, '打开网页'],
+  [/browser_extract|extract/i, '读取页面'],
+  [/browser_click|click/i, '点击'],
+  [/browser_fill|fill/i, '填写表单'],
+  [/browser_snapshot|snapshot/i, '查看页面'],
+  [/browser_scroll|scroll/i, '滚动页面'],
+  [/browser_screenshot|screenshot/i, '截取画面'],
+  [/mcp__.*browser/i, '浏览器工具'],
+];
+
+function toolLabel(tool) {
+  const value = String(tool || '');
+  for (const [re, label] of TOOL_LABELS) if (re.test(value)) return label;
+  return value.slice(0, 22) || '工具';
+}
+
+function stepIcon(status) {
+  if (status === 'done') return svgIcon('check', 12);
+  if (status === 'failed') return svgIcon('x', 12);
+  if (status === 'skipped') return svgIcon('minus', 12);
+  if (status === 'active') return el('span', { class: 'step__spinner' });
+  return svgIcon('circle', 12);
+}
+
+function traceChevron(expanded) {
+  return el('span', { class: 'trace__chev' }, svgIcon(expanded ? 'chevron-down' : 'chevron-right', 12));
+}
+
+function toolStepNode(step) {
+  const key = `tool:${step.stepId}`;
+  const expanded = Boolean(ctxState && ctxState.ui && ctxState.ui.collapsedTools && ctxState.ui.collapsedTools[key]);
+  const bodyId = `tool-body-${step.stepId}`;
+  const label = toolLabel(step.tool || step.title);
+  const statusText = step.status === 'active' ? '进行中' : step.status === 'done' ? '完成' : step.status === 'failed' ? '失败' : '等待';
+  return el(
+    'div',
+    { class: `trace trace--tool trace--${step.status}`, attrs: { 'aria-label': '工具调用' } },
+    el(
+      'button',
+      {
+        class: 'trace__head',
+        type: 'button',
+        dataset: { focusKey: 'tool-toggle:' + step.stepId },
+        attrs: { 'aria-expanded': String(expanded), 'aria-controls': bodyId },
+        on: { click: () => ctxActions.toggleTool(key) },
+      },
+      traceChevron(expanded),
+      el('span', { class: 'trace__label', text: '工具调用' }),
+      el('span', { class: 'trace__name', text: label }),
+      el('span', { class: 'trace__status' },
+        step.status === 'active' ? el('span', { class: 'spinner spinner--xs' }) : null,
+        el('span', { text: statusText })),
+    ),
+    el('div', { class: 'trace__body', id: bodyId, hidden: !expanded },
+      step.inputDetail
+        ? el('div', { class: 'trace__section' },
+            el('span', { class: 'trace__section-label', text: '参数' }),
+            el('pre', { class: 'trace__text', text: step.inputDetail }))
+        : null,
+      step.resultDetail
+        ? el('div', { class: 'trace__section' },
+            el('span', { class: 'trace__section-label', text: '结果' }),
+            el('pre', { class: 'trace__text', text: step.resultDetail }))
+        : (!step.inputDetail && step.detail
+            ? el('pre', { class: 'trace__text', text: step.detail })
+            : null),
+    ),
+  );
+}
+
+function thinkingNode(thought) {
+  const key = `think:${thought.thoughtId}`;
+  const expanded = Boolean(ctxState && ctxState.ui && ctxState.ui.expandedThinking && ctxState.ui.expandedThinking[key]);
+  const length = Array.from(thought.text || '').length;
+  const bodyId = `think-body-${thought.thoughtId}`;
+  return el(
+    'div',
+    { class: 'trace trace--think', attrs: { 'aria-label': '思考' } },
+    el(
+      'button',
+      {
+        class: 'trace__head',
+        type: 'button',
+        dataset: { focusKey: 'think-toggle:' + thought.thoughtId },
+        attrs: { 'aria-expanded': String(expanded), 'aria-controls': bodyId },
+        on: { click: () => ctxActions.toggleThinking(key) },
+      },
+      traceChevron(expanded),
+      el('span', { class: 'trace__label', text: '思考' }),
+      el('span', { class: 'trace__meta', text: length ? `已思考 ${length} 字` : '思考中…' }),
+    ),
+    el('div', { class: 'trace__body', id: bodyId, hidden: !expanded },
+      el('pre', { class: 'trace__text', text: thought.text || '思考中…' })),
+  );
+}
+
+function planStatusLabel(status) {
+  if (status === 'completed') return '已完成';
+  if (status === 'in_progress') return '进行中';
+  return '待办';
+}
+
+// v3.6 Plan Mode: todo_write snapshot rendered above the task's run group.
+// The card is derived from state.plans[taskId]; repeated agent.plan events
+// replace the snapshot in place, so there is always at most one card per task.
+function planCardNode(plan) {
+  const todos = Array.isArray(plan && plan.todos) ? plan.todos : [];
+  const done = todos.filter((item) => item && item.status === 'completed').length;
+  const list = el('ol', { class: 'plan-card__list' });
+  for (const item of todos) {
+    const status =
+      item && (item.status === 'completed' || item.status === 'in_progress')
+        ? item.status
+        : 'pending';
+    const icon =
+      status === 'completed'
+        ? el(
+            'span',
+            { class: 'plan-card__icon plan-card__icon--done', attrs: { 'aria-hidden': 'true' } },
+            svgIcon('check', 12),
+          )
+        : status === 'in_progress'
+          ? el(
+              'span',
+              { class: 'plan-card__icon plan-card__icon--active', attrs: { 'aria-hidden': 'true' } },
+              el('span', { class: 'spinner spinner--xs' }),
+            )
+          : el(
+              'span',
+              { class: 'plan-card__icon plan-card__icon--pending', attrs: { 'aria-hidden': 'true' } },
+              svgIcon('circle', 12),
+            );
+    list.append(
+      el(
+        'li',
+        { class: `plan-card__item plan-card__item--${status}` },
+        icon,
+        el('span', { class: 'plan-card__text', text: String(item?.content || '') }),
+        el('span', { class: 'plan-card__status', text: planStatusLabel(status) }),
+      ),
+    );
+  }
+  return el(
+    'section',
+    { class: 'plan-card', attrs: { 'aria-label': '执行计划' } },
+    el(
+      'div',
+      { class: 'plan-card__head' },
+      el('span', { class: 'plan-card__title', text: '执行计划' }),
+      el('span', { class: 'plan-card__progress', text: `已完成 ${done}/${todos.length}` }),
+    ),
+    list,
+  );
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Icon set has no "pause" glyph and dom.js is outside this module's write
+ * scope, so draw the two bars with the same DOM-only SVG contract as svgIcon
+ * (no HTML strings). Play reuses the shared svgIcon.
+ */
+function pauseGlyph(size = 12) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.7');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('class', 'run-group__pause-icon');
+  for (const x of ['9', '15']) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', `M${x} 5v14`);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+function runGroupKey(firstSeq) {
+  return `run:${firstSeq}`;
+}
+
+function runGroupNode(group, state) {
+  const key = runGroupKey(group.seq);
+  const expanded = Boolean(ctxState && ctxState.ui && ctxState.ui.expandedRuns && ctxState.ui.expandedRuns[key]);
+  const bodyId = `run-body-${group.seq}`;
+  const taskId = groupTaskId(group);
+  let thinkCount = 0;
+  let toolCount = 0;
+  for (const entry of group.entries) {
+    if (entry.kind === 'think') thinkCount += 1;
+    else if (entry.kind === 'step') toolCount += 1;
+  }
+  const metaParts = [];
+  if (thinkCount) metaParts.push(`思考 ${thinkCount}`);
+  if (toolCount) metaParts.push(`工具 ${toolCount}`);
+  const title = group.active ? '运行中' : '已完成';
+  const body = el('div', { class: 'run-group__body', id: bodyId, hidden: !expanded },
+    group.entries.map((entry) => (entry.kind === 'think' ? thinkingNode(entry.payload) : toolStepNode(entry.payload))));
+  // v3.8 slots host the persistent ask-card / plan-review instances. They are
+  // siblings of the collapsible body so the cards stay visible by default;
+  // syncV38Cards moves them into the group whose taskId matches.
+  const v38Slots = el('div', { class: 'run-group__v38' },
+    el('div', { class: 'ask-card-slot', attrs: { 'data-kind': 'ask' } }),
+    el('div', { class: 'plan-review-slot', attrs: { 'data-kind': 'plan' } }),
+  );
+  const head = el(
+    'button',
+    {
+      class: 'run-group__head',
+      type: 'button',
+      dataset: { focusKey: 'run-toggle:' + group.seq },
+      attrs: { 'aria-expanded': String(expanded), 'aria-controls': bodyId },
+      on: { click: () => ctxActions.toggleRun(key) },
+    },
+    el('span', { class: 'run-group__chev' }, svgIcon(expanded ? 'chevron-down' : 'chevron-right', 13)),
+    el('span', { class: 'run-group__title', text: title }),
+    group.active ? el('span', { class: 'spinner spinner--xs' }) : null,
+    el('span', { class: 'run-group__meta', text: metaParts.join(' · ') }),
+  );
+  // v3.9 — pause/resume sits at the right end of the header row as a quiet
+  // icon-only button, instead of a full-width row of its own below the fold.
+  // Optional chaining keeps an unwired backend safe.
+  const paused = taskId ? pausedTasks.has(taskId) : false;
+  const pauseButton = taskId
+    ? el(
+        'button',
+        {
+          class: `run-group__pause${paused ? ' is-paused' : ''}`,
+          type: 'button',
+          dataset: { focusKey: `run-pause:${taskId}` },
+          attrs: {
+            title: paused ? '继续执行该任务' : '暂停该任务',
+            'aria-label': paused ? '继续' : '暂停',
+          },
+          on: {
+            click: (event) => {
+              event.stopPropagation();
+              if (pausedTasks.has(taskId)) {
+                pausedTasks.delete(taskId);
+                void ctxActions?.resumeTask?.(taskId);
+              } else {
+                pausedTasks.add(taskId);
+                void ctxActions?.pauseTask?.(taskId);
+              }
+              if (typeof forceUpdateRef === 'function') forceUpdateRef();
+            },
+          },
+        },
+        paused ? svgIcon('play', 12, 'run-group__pause-icon') : pauseGlyph(12),
+      )
+    : null;
+  return el(
+    'section',
+    {
+      class: `run-group${group.active ? ' is-active' : ''}`,
+      attrs: { 'aria-label': '执行过程' },
+    },
+    el('div', { class: 'run-group__header' }, head, pauseButton),
+    v38Slots,
+    body,
+  );
+}
+
+function approvalExpired(approval) {
+  if (approval.status !== 'pending' || !approval.expiresAt) return false;
+  const time = Date.parse(approval.expiresAt);
+  return Number.isFinite(time) && time <= Date.now();
+}
+
+function approvalNode(approval, state) {
+  const actions = ctxActions;
+  const expired = approvalExpired(approval);
+  const submitting = approval.status === 'submitting';
+  const takeoverSubmitting = approval.takeover === 'submitting';
+  const decided = approval.status === 'approved' || approval.status === 'denied';
+  const stale = approval.status === 'stale';
+  const disabled = submitting || expired;
+
+  const children = [
+    el(
+      'div',
+      { class: 'approval__head' },
+      el('span', { class: 'approval__icon' }, svgIcon('shield', 16)),
+      el(
+        'div',
+        { class: 'approval__heading' },
+        el('div', { class: 'approval__kicker', text: 'SENTINEL · 审批请求' }),
+        el('div', {
+          class: 'approval__title',
+          text: approval.risk === 'L2' ? '高风险操作需要确认' : '需要你的确认',
+        }),
+      ),
+      el('span', {
+        class: 'approval__risk',
+        text: approval.risk === 'L2' ? 'L2 · 高风险' : 'L1 · 需确认',
+      }),
+    ),
+    el(
+      'div',
+      { class: 'approval__body' },
+      el('p', { class: 'approval__summary', text: approval.summary }),
+      el('code', { class: 'approval__action', text: approval.action }),
+      el(
+        'div',
+        { class: 'approval__meta' },
+        approval.taskId
+          ? el(
+              'span',
+              { class: 'approval__meta-item' },
+              svgIcon('terminal', 12),
+              el('span', { text: `任务 ${shortId(approval.taskId)}` }),
+            )
+          : null,
+        approval.expiresAt
+          ? el(
+              'span',
+              { class: 'approval__meta-item' },
+              svgIcon('clock', 12),
+              el('span', {
+                text: expired
+                  ? `已过期（${formatClock(Date.parse(approval.expiresAt))}）`
+                  : `有效至 ${formatClock(Date.parse(approval.expiresAt))}`,
+              }),
+            )
+          : null,
+        approval.url
+          ? el(
+              'span',
+              { class: 'approval__meta-item' },
+              svgIcon('globe', 12),
+              el('span', { text: approval.url }),
+            )
+          : null,
+      ),
+    ),
+  ];
+
+  if (approval.risk === 'L2' && !decided && !stale) {
+    children.push(
+      el('p', {
+        class: 'approval__note approval__note--warn',
+        text: 'L2 高风险操作：Sentinel 策略预设拒绝；即使这里提交批准，也可能被服务端强制拒绝或要求人工接管。',
+      }),
+    );
+  }
+
+  if (approval.status === 'pending' && (approval.takeover === 'done' || state.owner === 'human')) {
+    children.push(
+      el('p', {
+        class: 'approval__note approval__note--ok',
+        text: '你正在接管浏览器；这张审批仍需单独决定。',
+      }),
+    );
+  }
+
+  if (decided) {
+    const approved = approval.status === 'approved';
+    const label = approved
+      ? approval.scope === 'task'
+        ? '已批准 · 本任务允许'
+        : '已批准 · 仅此一次'
+      : '已拒绝，未执行该操作';
+    children.push(
+      el(
+        'div',
+        {
+          class: `approval__resolved approval__resolved--${approved ? 'approved' : 'denied'}`,
+        },
+        svgIcon(approved ? 'check-circle' : 'x', 15),
+        el('span', { text: label }),
+      ),
+    );
+  } else if (stale) {
+    children.push(
+      el(
+        'div',
+        { class: 'approval__resolved approval__resolved--stale' },
+        svgIcon('info', 15),
+        el('span', { text: approval.error || '该审批已处理或已失效，未执行任何操作。' }),
+      ),
+    );
+  } else {
+    children.push(
+      el(
+        'div',
+        { class: 'approval__actions' },
+        el(
+          'button',
+          {
+            class: 'btn btn--primary btn--sm',
+            type: 'button',
+            disabled,
+            dataset: { focusKey: `approval:${approval.approvalId}:once` },
+            attrs: { title: approval.risk === 'L2' ? 'L2 操作可能被策略拒绝' : '仅批准这一次操作' },
+            on: { click: () => actions.decideApproval(approval.approvalId, 'approve', 'once') },
+          },
+          el('span', { text: '批准一次' }),
+        ),
+        el(
+          'button',
+          {
+            class: 'btn btn--secondary btn--sm',
+            type: 'button',
+            disabled,
+            dataset: { focusKey: `approval:${approval.approvalId}:task` },
+            attrs: { title: approval.risk === 'L2' ? 'L2 操作可能被策略拒绝' : '在本任务内允许同类操作' },
+            on: { click: () => actions.decideApproval(approval.approvalId, 'approve', 'task') },
+          },
+          el('span', { text: '本任务允许' }),
+        ),
+        el(
+          'button',
+          {
+            class: 'btn btn--danger btn--sm',
+            type: 'button',
+            disabled,
+            dataset: { focusKey: `approval:${approval.approvalId}:deny` },
+            attrs: { title: '拒绝该操作' },
+            on: { click: () => actions.decideApproval(approval.approvalId, 'deny') },
+          },
+          el('span', { text: '拒绝' }),
+        ),
+        el(
+          'button',
+          {
+            class: 'approval__takeover',
+            type: 'button',
+            disabled:
+              disabled ||
+              takeoverSubmitting ||
+              approval.takeover === 'done' ||
+              state.owner === 'human',
+            dataset: { focusKey: `approval:${approval.approvalId}:takeover` },
+            attrs: { title: '接管克隆浏览器，自己完成这一步' },
+            on: { click: () => actions.takeoverFromApproval(approval.approvalId) },
+          },
+          takeoverSubmitting ? el('span', { class: 'spinner spinner--sm' }) : svgIcon('hand', 13),
+          el('span', {
+            text: takeoverSubmitting
+              ? '接管中…'
+              : approval.takeover === 'done' || state.owner === 'human'
+                ? '你已接管浏览器'
+                : '接管浏览器',
+          }),
+        ),
+      ),
+    );
+  }
+
+  if (approval.error) {
+    children.push(
+      el('p', { class: 'approval__error', attrs: { role: 'alert' }, text: approval.error }),
+    );
+  }
+  if (approval.takeoverError) {
+    children.push(
+      el('p', {
+        class: 'approval__error',
+        attrs: { role: 'alert' },
+        text: `接管浏览器失败：${approval.takeoverError}`,
+      }),
+    );
+  }
+
+  if (!decided && !stale) {
+    let footText = '';
+    if (submitting) footText = '正在提交审批决定…';
+    else if (expired) footText = '审批已过期，未执行任何操作。';
+    else if (takeoverSubmitting) footText = '正在请求接管浏览器…';
+    else if (approval.taskId) footText = `任务 ${shortId(approval.taskId)}`;
+    else footText = '决定只会提交一次；已决审批不会重放。';
+    children.push(
+      el(
+        'div',
+        { class: 'approval__foot' },
+        el(
+          'span',
+          { class: 'approval__meta-item' },
+          submitting || takeoverSubmitting ? el('span', { class: 'spinner spinner--sm' }) : null,
+          el('span', { text: footText }),
+        ),
+        el('span', { text: 'Sentinel 审批 · 一次性' }),
+      ),
+    );
+  }
+
+  return el(
+    'section',
+    {
+      class: `approval${approval.risk === 'L2' ? ' is-L2' : ''}`,
+      attrs: { 'aria-label': 'Sentinel 审批卡' },
+    },
+    children,
+  );
+}
+
+let ctxActions = null;
+let ctxState = null;
+let ctxRef = null;
+let forceUpdateRef = null;
+// v3.8 — stateful cards persist across the stream's full re-render; they are
+// moved into the run group whose taskId matches the question / draft plan.
+let askCard = null;
+let planReview = null;
+const pausedTasks = new Set();
+
+function groupTaskId(group) {
+  for (const entry of group.entries || []) {
+    const taskId = entry && entry.payload ? entry.payload.taskId : '';
+    if (taskId) return String(taskId);
+  }
+  return '';
+}
+
+function v38Cards() {
+  if (!askCard && ctxRef) askCard = createAskUserCard(ctxRef);
+  if (!planReview && ctxRef) planReview = createPlanReview(ctxRef);
+  return { askCard, planReview };
+}
+
+export function createChatStream(ctx, { scrollRoot } = {}) {
+  ctxRef = ctx;
+  forceUpdateRef = () => { if (ctxState) update(ctxState, ctxState, true); };
+  const root = el('div', { class: 'stream', attrs: { role: 'log', 'aria-label': '对话与任务' } });
+  let lastSlices = null;
+  let lastState = null;
+  let lastCounts = null;
+  let expiryTimer = null;
+  const expiredSeen = new Set();
+
+  function buildItems(state) {
+    const raw = [];
+    for (const message of state.messages) {
+      raw.push({ seq: Number.isFinite(message.seq) ? message.seq : 0, kind: 'message', payload: message });
+    }
+    for (const thought of state.thinking || []) {
+      raw.push({ seq: Number.isFinite(thought.seq) ? thought.seq : 0, kind: 'think', payload: thought });
+    }
+    for (const step of state.steps || []) {
+      raw.push({ seq: Number.isFinite(step.seq) ? step.seq : 0, kind: 'step', payload: step });
+    }
+    for (const approval of state.approvals) {
+      raw.push({ seq: Number.isFinite(approval.seq) ? approval.seq : 0, kind: 'approval', payload: approval });
+    }
+    raw.sort((a, b) => a.seq - b.seq);
+
+    // WorkBuddy-style grouping: consecutive thinking/tool entries between
+    // messages form one collapsible "执行中"/"已完成" run group.
+    const built = [];
+    let current = null;
+    for (const entry of raw) {
+      if (entry.kind === 'think' || entry.kind === 'step') {
+        if (!current) {
+          current = { seq: entry.seq, entries: [], active: false };
+          built.push({ type: 'run', group: current });
+        }
+        current.entries.push(entry);
+        if (entry.kind === 'step' && entry.payload && entry.payload.status === 'active') current.active = true;
+      } else {
+        current = null;
+        built.push({ type: entry.kind, payload: entry.payload, seq: entry.seq });
+      }
+    }
+    const running = ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);
+    for (let i = built.length - 1; i >= 0; i -= 1) {
+      if (built[i].type === 'run') {
+        if (running) built[i].group.active = true;
+        break;
+      }
+      if (built[i].type === 'message' && built[i].payload && built[i].payload.role === 'agent') break;
+    }
+
+    const plans = state.plans && typeof state.plans === 'object' ? state.plans : {};
+    const renderedPlanTasks = new Set();
+    const items = [];
+    for (const item of built) {
+      if (item.type === 'run') {
+        let plan = null;
+        for (const entry of item.group.entries) {
+          const taskId = entry && entry.payload ? entry.payload.taskId : '';
+          if (taskId && plans[taskId]) {
+            plan = plans[taskId];
+            break;
+          }
+        }
+        if (plan && plan.taskId && !renderedPlanTasks.has(plan.taskId)) {
+          renderedPlanTasks.add(plan.taskId);
+          items.push({ seq: item.group.seq - 0.5, create: () => planCardNode(plan) });
+        }
+        items.push({ seq: item.group.seq, create: () => {
+          const node = runGroupNode(item.group, state);
+          node.__v38Group = item.group;
+          return node;
+        } });
+      } else if (item.type === 'message') {
+        items.push({ seq: item.seq, create: () => messageNode(item.payload) });
+      } else if (item.type === 'approval') {
+        items.push({ seq: item.seq, create: () => approvalNode(item.payload, state) });
+      } else {
+        items.push({ seq: item.seq, create: () => null });
+      }
+    }
+
+    const hasAgent = state.messages.some((m) => m.role === 'agent' && !m.pending);
+    if (hasAgent && !running) {
+      items.push({
+        seq: Number.MAX_SAFE_INTEGER,
+        create: () => el('div', { class: 'stream-end', attrs: { 'aria-label': '结束' } },
+          el('span', { text: '结束' })),
+      });
+    }
+    return items;
+  }
+
+  function scrollToLatest() {
+    if (!scrollRoot) return;
+    const reduce =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    requestAnimationFrame(() => {
+      try {
+        scrollRoot.scrollTo({
+          top: scrollRoot.scrollHeight,
+          behavior: reduce ? 'auto' : 'smooth',
+        });
+      } catch {
+        scrollRoot.scrollTop = scrollRoot.scrollHeight;
+      }
+    });
+  }
+
+  // v3.8 — move the persistent cards into the run group owning their taskId,
+  // then feed them the latest question / draft-plan data.
+  function syncV38Cards(state) {
+    const pair = v38Cards();
+    const questions = state.questions && typeof state.questions === 'object' ? state.questions : {};
+    const plans = state.planReviews && typeof state.planReviews === 'object' ? state.planReviews : {};
+    const groups = [...root.querySelectorAll('.run-group')];
+    const groupsByTask = new Map();
+    for (const groupNode of groups) {
+      const group = groupNode.__v38Group;
+      if (!group) continue;
+      const tid = groupTaskId(group);
+      if (tid && !groupsByTask.has(tid)) groupsByTask.set(tid, groupNode);
+    }
+    // A group's slot may be hidden (collapsed) but is always present.
+    const questionEntry = Object.entries(questions).find(([, value]) => value && (value.questions || value.question));
+    if (questionEntry && pair.askCard) {
+      const [tid, value] = questionEntry;
+      const host = groupsByTask.get(String(tid)) || groupsByTask.get(String(value.taskId || ''));
+      pair.askCard.update(value);
+      if (host) {
+        const slot = host.querySelector('.ask-card-slot');
+        if (slot && pair.askCard.el.parentNode !== slot) slot.append(pair.askCard.el);
+      } else if (pair.askCard.el.parentNode) {
+        pair.askCard.el.remove();
+      }
+    } else if (pair.askCard && pair.askCard.el.parentNode) {
+      pair.askCard.el.remove();
+    }
+    const planEntry = Object.entries(plans).find(([, value]) => value && value.id);
+    if (planEntry && pair.planReview) {
+      const [, value] = planEntry;
+      const host = groupsByTask.get(String(value.taskId || ''));
+      pair.planReview.update(value);
+      if (host) {
+        const slot = host.querySelector('.plan-review-slot');
+        if (slot && pair.planReview.el.parentNode !== slot) slot.append(pair.planReview.el);
+      } else if (pair.planReview.el.parentNode) {
+        pair.planReview.el.remove();
+      }
+    } else if (pair.planReview && pair.planReview.el.parentNode) {
+      pair.planReview.el.remove();
+    }
+  }
+
+  function update(state, prev, force = false) {
+    ctxActions = ctx.actions;
+    ctxState = state;
+    const slices = [
+      state.messages.map((m) => `${m.id}:${m.text}:${m.pending ? 'p' : ''}:${(m.suggestions || []).join(',')}`).join('|'),
+      state.tasks,
+      JSON.stringify(state.plans || {}),
+      state.steps.map((x) => `${x.stepId}:${x.status}:${x.inputDetail}:${x.resultDetail}:${x.seq}`).join('|'),
+      (state.thinking || []).map((x) => `${x.thoughtId}:${x.text}:${x.seq}`).join('|'),
+      state.approvals,
+      state.ui.collapsedTasks,
+      state.ui.expandedThinking,
+      state.ui.collapsedTools,
+      state.ui.expandedRuns,
+      state.owner,
+      JSON.stringify(state.questions || {}),
+      JSON.stringify(state.planReviews || {}),
+    ];
+    const unchanged = lastSlices && slices.every((value, index) => value === lastSlices[index]);
+    if (unchanged && !force) {
+      lastState = state;
+      return;
+    }
+
+    const wasNearBottom = scrollRoot
+      ? scrollRoot.scrollHeight - scrollRoot.scrollTop - scrollRoot.clientHeight < 180
+      : false;
+    const focusKey = captureFocusKey(root);
+    clear(root);
+    for (const item of buildItems(state)) root.append(item.create());
+    syncV38Cards(state);
+    restoreFocusKey(root, focusKey);
+
+    let forceScroll = false;
+    if (!lastCounts) {
+      // Don't scroll an empty conversation to the bottom — keep the
+      // guiding welcome card and case chips at the top of the view.
+      forceScroll = state.messages.length > 0 || (state.steps || []).length > 0;
+    } else {
+      if (state.messages.length > lastCounts.messages) {
+        const lastMessage = state.messages[state.messages.length - 1];
+        if (lastMessage && lastMessage.role === 'user') forceScroll = true;
+      }
+      if (state.approvals.length > lastCounts.approvals) forceScroll = true;
+      if (state.tasks.length > lastCounts.tasks) forceScroll = true;
+      if ((state.steps || []).length > (lastCounts.steps || 0)) forceScroll = true;
+      if ((state.thinking || []).length > (lastCounts.thinking || 0)) forceScroll = true;
+    }
+    if (forceScroll || wasNearBottom) scrollToLatest();
+
+    lastCounts = {
+      messages: state.messages.length,
+      approvals: state.approvals.length,
+      tasks: state.tasks.length,
+      steps: (state.steps || []).length,
+      thinking: (state.thinking || []).length,
+    };
+    lastSlices = slices;
+    lastState = state;
+  }
+
+  if (typeof setInterval === 'function') {
+    expiryTimer = setInterval(() => {
+      if (!lastState) return;
+      const now = Date.now();
+      let changed = false;
+      for (const approval of lastState.approvals) {
+        if (approval.status !== 'pending' || !approval.expiresAt) continue;
+        const time = Date.parse(approval.expiresAt);
+        if (Number.isFinite(time) && time <= now && !expiredSeen.has(approval.approvalId)) {
+          expiredSeen.add(approval.approvalId);
+          changed = true;
+        }
+      }
+      if (changed) update(lastState, lastState, true);
+    }, 20000);
+  }
+
+  function destroy() {
+    if (expiryTimer) clearInterval(expiryTimer);
+    expiryTimer = null;
+  }
+
+  return { el: root, update, destroy, scrollToLatest };
+}

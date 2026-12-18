@@ -1,0 +1,668 @@
+/* ==========================================================================
+   MioAgent — REST client for /api/cases and /api/mirror/*
+   Same-origin only. Tokens are passed explicitly and never persisted.
+   ========================================================================== */
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = 'REQUEST_FAILED', payload = null, cause = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.payload = payload;
+    this.cause = cause;
+  }
+}
+
+function fallbackMessage(status, code) {
+  if (status === 401) return '未授权：访问令牌无效或已过期。';
+  if (status === 403) return '请求被拒绝（403）。';
+  if (status === 404) return '请求的资源不存在（404）。';
+  if (status === 409) return '该操作已被处理过（409）。';
+  if (status === 400) return '请求参数无效（400）。';
+  if (status === 503) return '服务暂时不可用（503）。';
+  if (status >= 500) return `网关内部错误（${status}）。`;
+  return code ? `请求失败（${code}）。` : `请求失败（${status}）。`;
+}
+
+/**
+ * v3.2 sandbox UI bridge (tool-level, agent-decided).
+ *
+ * Architecture correction: the front-end does NOT request a sandbox for every
+ * message. createTask() defaults to sandboxMode:'auto' and the agent decides
+ * on its own whether to call browser_session_open. Only when the agent actually
+ * needs a browser does the backend broadcast `sandbox.request` over WS; the
+ * approval card registers here and renders on that event. WS `sandbox.*`
+ * events are forwarded into the generic sandbox event bus below.
+ *
+ * The legacy `onSandboxRequest`/`pendingSandboxRequests` helpers are kept only
+ * for backwards compatibility with the retired task-level `ask` flow; the
+ * default UI path never triggers them.
+ */
+let sandboxRequestHandler = null;
+export function onSandboxRequest(handler) {
+  sandboxRequestHandler = typeof handler === 'function' ? handler : null;
+  return () => {
+    if (sandboxRequestHandler === handler) sandboxRequestHandler = null;
+  };
+}
+
+// Generic sandbox lifecycle bus (sandbox.request / ready / idle / denied /
+// release). The approval card, browser viewport and app orchestrator all
+// subscribe here. WS `sandbox.*` messages and the local release hook emit into
+// this bus so a tool-level request can be surfaced without changing createTask.
+// This also keeps the on-demand browser card in sync with the sandbox TTL.
+const sandboxEventHandlers = new Set();
+export function onSandboxEvent(handler) {
+  if (typeof handler !== 'function') return () => {};
+  sandboxEventHandlers.add(handler);
+  return () => sandboxEventHandlers.delete(handler);
+}
+export function emitSandboxEvent(event) {
+  for (const handler of [...sandboxEventHandlers]) {
+    try { handler(event); } catch { /* a broken listener must not break the flow */ }
+  }
+}
+
+// Minimal decoupled hook for the app orchestrator (owned by another agent) to
+// signal task completion. Calling window.__MUSE_SANDBOX_RELEASE__() on a final
+// agent.phase hides/unmounts the on-demand browser viewport.
+if (typeof window !== 'undefined') {
+  window.__MUSE_SANDBOX_RELEASE__ = function releaseSandbox() {
+    emitSandboxEvent({ type: 'sandbox.release' });
+  };
+}
+
+export function createApiClient({
+  baseUrl = '',
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  timeoutMs = 15000,
+  identity = null,
+} = {}) {
+  async function request(path, { method = 'GET', body, token, signal, timeoutMs: customTimeout } = {}) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }, Number.isFinite(customTimeout) ? customTimeout : timeoutMs);
+
+    const onAbort = () => {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const headers = { Accept: 'application/json' };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = `Bearer ${token}`;
+      // v3.0 multi-user isolation: every API call carries the active user id.
+      if (identity && typeof identity.headers === 'function') {
+        for (const [key, value] of Object.entries(identity.headers())) {
+          if (key && value) headers[key] = String(value);
+        }
+      }
+
+      let response;
+      try {
+        response = await fetchImpl(`${baseUrl}${path}`, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+          credentials: 'omit',
+          cache: 'no-store',
+        });
+      } catch (error) {
+        if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+          throw new ApiError('请求超时，网关没有及时响应。', { code: 'TIMEOUT', cause: error });
+        }
+        throw new ApiError(
+          '无法连接网关。请确认 mirror-gateway 已在本机启动（默认 http://127.0.0.1:8790）。',
+          { code: 'NETWORK_ERROR', cause: error },
+        );
+      }
+
+      let text = '';
+      try {
+        text = await response.text();
+      } catch {
+        text = '';
+      }
+      let payload = null;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok) {
+        const code =
+          payload && typeof payload.error === 'string' && payload.error
+            ? payload.error
+            : `HTTP_${response.status}`;
+        const message =
+          payload && typeof payload.message === 'string' && payload.message
+            ? payload.message
+            : fallbackMessage(response.status, code);
+        // v3.5d: a password-protected account needs a login. Keep the payload so
+        // the app can open the login sheet, and make the message actionable.
+        if (response.status === 401 && code === 'LOGIN_REQUIRED') {
+          throw new ApiError(
+            message && message !== '此账号需要登录'
+              ? message
+              : '此账号需要登录，请输入密码后再试。',
+            { status: 401, code: 'LOGIN_REQUIRED', payload },
+          );
+        }
+        throw new ApiError(message, {
+          status: response.status,
+          code,
+          payload,
+        });
+      }
+
+      if (payload === null) {
+        if (text) {
+          throw new ApiError('网关返回了无法解析的 JSON 响应。', {
+            status: response.status,
+            code: 'INVALID_RESPONSE',
+          });
+        }
+        return {};
+      }
+      return payload;
+    } finally {
+      clearTimeout(timeout);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  const sessionPath = (sessionId, suffix = '') =>
+    `/api/mirror/sessions/${encodeURIComponent(sessionId)}${suffix}`;
+
+  // Sandbox requests this client is currently polling. A conversation switch
+  // denies them so the gateway does not keep an orphaned task parked forever.
+  const pendingSandboxRequests = new Set();
+
+  const apiMethods = {
+    request,
+
+    // v3.5d — optional account password login. The token is stored by the
+    // caller in sessionStorage via identity.setSessionToken() and then sent as
+    // X-Session-Token by identity.headers().
+    registerAccount(userId, password) {
+      return request('/api/auth/register', { method: 'POST', body: { userId, password } });
+    },
+
+    loginAccount(userId, password) {
+      return request('/api/auth/login', { method: 'POST', body: { userId, password } });
+    },
+
+    logoutAccount() {
+      return request('/api/auth/logout', { method: 'POST', body: {} });
+    },
+
+    getAuthMe() {
+      return request('/api/auth/me');
+    },
+
+    getHealth() {
+      return request('/api/mirror/health');
+    },
+
+    getCases() {
+      return request('/api/cases');
+    },
+
+    getSessions() {
+      return request('/api/mirror/sessions');
+    },
+
+    createSession(body) {
+      return request('/api/mirror/sessions', { method: 'POST', body });
+    },
+
+    renewToken(sessionId, token) {
+      return request(sessionPath(sessionId, '/token'), { method: 'POST', token });
+    },
+
+    navigate(sessionId, url, token) {
+      return request(sessionPath(sessionId, '/navigate'), {
+        method: 'POST',
+        token,
+        body: { url },
+      });
+    },
+
+    // v42-tabs: whole-browser tab management. list=all open page targets,
+    // activate=switch the live view to a tab, new/close=create/destroy tabs.
+    listTabs(sessionId, token) {
+      return request(sessionPath(sessionId, '/tabs'), { token });
+    },
+
+    activateTab(sessionId, targetId, token) {
+      return request(sessionPath(sessionId, '/tabs/activate'), {
+        method: 'POST',
+        token,
+        body: { targetId },
+      });
+    },
+
+    createTab(sessionId, url, token) {
+      return request(sessionPath(sessionId, '/tabs'), {
+        method: 'POST',
+        token,
+        body: { url: url || 'about:blank' },
+      });
+    },
+
+    closeTab(sessionId, targetId, token) {
+      return request(sessionPath(sessionId, '/tabs/' + encodeURIComponent(targetId)), {
+        method: 'DELETE',
+        token,
+      });
+    },
+
+    destroySession(sessionId, token) {
+      return request(sessionPath(sessionId), { method: 'DELETE', token });
+    },
+
+    setControl(sessionId, owner, note, token) {
+      const body = { owner };
+      if (note) body.note = note;
+      return request(sessionPath(sessionId, '/control'), { method: 'POST', token, body });
+    },
+
+    decideApproval(approvalId, body) {
+      return request(`/api/mirror/approvals/${encodeURIComponent(approvalId)}`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    compactConversation(body = {}) {
+      return request('/api/mirror/compaction', { method: 'POST', body });
+    },
+
+    createTask(body) {
+      // v3.2 architecture correction: the AGENT decides whether a browser sandbox
+      // is needed. The UI must NOT unconditionally request one. Default to
+      // `auto` so a plain chat ("hi") starts the agent directly with no sandbox
+      // and no approval card. A tool-level gate is raised only if the agent
+      // actually calls browser_session_open (backend emits `sandbox.request`).
+      // Direct HTTP callers can still override by passing their own sandboxMode.
+      return request('/api/mirror/tasks', {
+        method: 'POST',
+        body: { sandboxMode: 'auto', ...body },
+      });
+    },
+
+    /** Deny every sandbox request this client is still polling (used when the
+        user leaves the conversation before deciding). */
+    async cancelPendingSandboxRequests() {
+      const ids = [...pendingSandboxRequests];
+      for (const requestId of ids) {
+        pendingSandboxRequests.delete(requestId);
+        try {
+          await apiMethods.denySandbox(requestId, {});
+        } catch {
+          /* already decided or expired */
+        }
+      }
+      return ids.length;
+    },
+
+    // v3.2 tool-level sandbox: a dedicated control channel is required because
+    // sandbox.request fires mid-task, before any browser session (and therefore
+    // before any /ws/mirror/:sessionId socket) exists. Token is short-lived and
+    // carried in the WS path; the browser client must never persist it.
+    createSandboxControl() {
+      return request('/api/mirror/sandbox/control', { method: 'POST', body: {} });
+    },
+
+    requestSandbox(body) {
+      return request('/api/mirror/sandbox/request', { method: 'POST', body });
+    },
+
+    getSandboxRequest(requestId) {
+      return request(`/api/mirror/sandbox/${encodeURIComponent(requestId)}`);
+    },
+
+    approveSandbox(requestId, body = {}) {
+      return request(`/api/mirror/sandbox/${encodeURIComponent(requestId)}/approve`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    denySandbox(requestId, body = {}) {
+      return request(`/api/mirror/sandbox/${encodeURIComponent(requestId)}/deny`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    // v3.4: real stop button + conversation task sync + per-user connectors.
+    cancelAgent(taskId) {
+      return request('/api/mirror/agent/cancel', { method: 'POST', body: { taskId } });
+    },
+
+    listTasks(conversationId) {
+      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/tasks${query}`);
+    },
+
+    getConnectors() {
+      return request('/api/mirror/connectors');
+    },
+
+    addConnector(body) {
+      return request('/api/mirror/connectors', { method: 'POST', body });
+    },
+
+    removeConnector(id) {
+      return request(`/api/mirror/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.5 — personal memory (tenant + user scoped)
+    getMemory() {
+      return request('/api/mirror/memory');
+    },
+
+    saveMemory(body) {
+      return request('/api/mirror/memory', { method: 'PUT', body });
+    },
+
+    addMemoryItem(text) {
+      return request('/api/mirror/memory/items', { method: 'POST', body: { text } });
+    },
+
+    deleteMemoryItem(id) {
+      return request(`/api/mirror/memory/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.5 — skills
+    listSkills() {
+      return request('/api/mirror/skills');
+    },
+
+    addSkill(body) {
+      return request('/api/mirror/skills', { method: 'POST', body });
+    },
+
+    removeSkill(id) {
+      return request(`/api/mirror/skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.5 — scheduler
+    listScheduled() {
+      return request('/api/mirror/scheduled');
+    },
+
+    addScheduled(body) {
+      return request('/api/mirror/scheduled', { method: 'POST', body });
+    },
+
+    removeScheduled(id) {
+      return request(`/api/mirror/scheduled/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    toggleScheduled(id, enabled) {
+      return request(`/api/mirror/scheduled/${encodeURIComponent(id)}/toggle`, {
+        method: 'POST',
+        body: { enabled },
+      });
+    },
+
+    // v3.5 — library
+    listLibrary(kind) {
+      const query = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+      return request(`/api/mirror/library${query}`);
+    },
+
+    addLibrary(body) {
+      return request('/api/mirror/library', { method: 'POST', body });
+    },
+
+    removeLibrary(id) {
+      return request(`/api/mirror/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.5 — uploads, models, share
+    uploadFile(body) {
+      return request('/api/mirror/uploads', { method: 'POST', body });
+    },
+
+    getModels() {
+      return request('/api/mirror/models');
+    },
+
+    createShare(body) {
+      return request('/api/mirror/share', { method: 'POST', body });
+    },
+
+    // v3.6 — goals
+    listGoals() {
+      return request('/api/mirror/goals');
+    },
+
+    addGoal(body) {
+      return request('/api/mirror/goals', { method: 'POST', body });
+    },
+
+    updateGoal(id, body) {
+      return request(`/api/mirror/goals/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+    },
+
+    removeGoal(id) {
+      return request(`/api/mirror/goals/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.7 — usage metering + daily quota
+    getUsage(days) {
+      const query = Number.isFinite(Number(days)) && Number(days) > 0
+        ? `?days=${encodeURIComponent(Math.trunc(Number(days)))}`
+        : '';
+      return request(`/api/mirror/usage${query}`);
+    },
+
+    // v3.7 — identity / soul document + whole-profile transfer
+    getIdentity() {
+      return request('/api/mirror/identity');
+    },
+
+    saveIdentity(body) {
+      return request('/api/mirror/identity', { method: 'PUT', body });
+    },
+
+    resetIdentity() {
+      return request('/api/mirror/identity/reset', { method: 'POST', body: {} });
+    },
+
+    exportMirror() {
+      return request('/api/mirror/export');
+    },
+
+    importMirror(payload) {
+      return request('/api/mirror/import', { method: 'POST', body: { payload } });
+    },
+
+    // v3.7 — notification inbox
+    listInbox({ unreadOnly = false } = {}) {
+      const query = unreadOnly ? '?unread=1' : '';
+      return request(`/api/mirror/inbox${query}`);
+    },
+
+    markInboxRead(id) {
+      return request(`/api/mirror/inbox/${encodeURIComponent(id)}/read`, { method: 'POST', body: {} });
+    },
+
+    markAllInboxRead() {
+      return request('/api/mirror/inbox/read-all', { method: 'POST', body: {} });
+    },
+
+    removeInboxItem(id) {
+      return request(`/api/mirror/inbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    // v3.7 — artifacts (delivery files). Downloads are a plain same-origin URL
+    // so <a href>/window.open work without fetch CORS or token plumbing.
+    listArtifacts(conversationId) {
+      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/artifacts${query}`);
+    },
+
+    downloadArtifact(relPath) {
+      return `/api/mirror/artifacts/download?path=${encodeURIComponent(String(relPath || ''))}`;
+    },
+
+    removeArtifact(relPath) {
+      return request(`/api/mirror/artifacts?path=${encodeURIComponent(String(relPath || ''))}`, {
+        method: 'DELETE',
+      });
+    },
+
+    // v3.7 — approval scopes (permission center). Consumed by the settings
+    // block and the sandbox approval card wired by the approval agent.
+    getApprovalScopes() {
+      return request('/api/mirror/approval-scopes');
+    },
+
+    setApprovalSite(host, mode) {
+      return request('/api/mirror/approval-scopes/site', {
+        method: 'POST',
+        body: { host, mode },
+      });
+    },
+
+    setApprovalAuto(on) {
+      return request('/api/mirror/approval-scopes/auto', {
+        method: 'POST',
+        body: { on },
+      });
+    },
+
+    removeApprovalSite(host) {
+      return request(`/api/mirror/approval-scopes/site/${encodeURIComponent(String(host || ''))}`, {
+        method: 'DELETE',
+      });
+    },
+
+    // v3.8 — in-task control (pause / resume / cancel / ask / answer).
+    getTaskControl(params = {}) {
+      const query = new URLSearchParams();
+      for (const [key, value] of Object.entries(params || {})) {
+        if (value !== undefined && value !== null && String(value) !== '') {
+          query.set(key, String(value));
+        }
+      }
+      const suffix = query.toString() ? `?${query.toString()}` : '';
+      return request(`/api/mirror/task-control${suffix}`);
+    },
+
+    pauseTask(taskId) {
+      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/pause`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+
+    resumeTask(taskId) {
+      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/resume`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+
+    cancelTaskV2(taskId) {
+      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/cancel`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+
+    askTaskQuestion(taskId, body) {
+      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/ask`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    answerQuestion(taskId, questionId, answer) {
+      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/answer`, {
+        method: 'POST',
+        body: { questionId, answer },
+      });
+    },
+
+    // v3.8 — Plan Mode draft review (approve optionally with edited text).
+    listPlans(conversationId) {
+      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/plans${query}`);
+    },
+
+    approvePlan(id, editedPlanText) {
+      return request(`/api/mirror/plans/${encodeURIComponent(id)}/approve`, {
+        method: 'POST',
+        body: { editedPlanText },
+      });
+    },
+
+    rejectPlan(id) {
+      return request(`/api/mirror/plans/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+  };
+  bootSandboxUi(apiMethods);
+  return apiMethods;
+}
+
+// v3.2: lazily boot the on-demand sandbox UI. api-client is the single module
+// every app entry already imports, so this wires the card + viewport without
+// requiring edits to the central orchestrator (owned by another agent).
+let sandboxUiBooted = false;
+function bootSandboxUi(api) {
+  if (sandboxUiBooted || typeof document === 'undefined' || typeof import.meta.url !== 'string') return;
+  sandboxUiBooted = true;
+  import('../components/sandbox-card.js')
+    .then((mod) => {
+      if (typeof mod.autoMountSandboxUi === 'function') mod.autoMountSandboxUi(api);
+    })
+    .catch(() => { /* sandbox UI is optional for non-browser callers */ });
+}
+
+/** Human-friendly, honest description of an ApiError. */
+export function describeApiError(error) {
+  if (!error) return '未知错误';
+  const message = typeof error.message === 'string' && error.message ? error.message : '请求失败';
+  const code = typeof error.code === 'string' && error.code ? error.code : '';
+  if (code && !message.includes(code)) return `${message}（${code}）`;
+  return message;
+}
+
+/** Build display metadata for the activity drawer. */
+export function apiErrorMeta(error) {
+  if (!error) return null;
+  const meta = {};
+  if (error.status) meta.status = error.status;
+  if (error.code) meta.code = error.code;
+  if (error.payload && typeof error.payload === 'object') {
+    if (error.payload.reason) meta.reason = error.payload.reason;
+    if (error.payload.mode) meta.mode = error.payload.mode;
+  }
+  return Object.keys(meta).length ? meta : null;
+}

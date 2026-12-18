@@ -1,0 +1,117 @@
+/* ==========================================================================
+   MioAgent v3.2 — design tokens
+   Quiet product aesthetic: warm white canvas, single blue accent,
+   generous whitespace, disciplined typographic scale.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* palette — v3.2 spec */
+  --canvas: #fbfaf8;
+  --canvas-warm: #fbfaf8;
+  --nav-bg: #f2f1ee;
+  --surface: #ffffff;
+  --surface-2: #f7f6f4;
+  --surface-3: #eff0f2;
+  --ink: #1a1d21;
+  --ink-2: #343a42;
+  --muted: #6b7280;
+  --muted-2: #9aa1ab;
+  --line: #e8e7e3;
+  --line-soft: #f0efec;
+  --blue: #0064e0;
+  --blue-strong: #0053bd;
+  --blue-bright: #2d9dff;
+  --blue-soft: #eaf3ff;
+  --blue-line: #cfe3fb;
+  --user-bubble: #cbe4fd;
+  --muse-bubble: #eff0f2;
+  --green: #0f9d58;
+  --green-soft: #e9f7ef;
+  --amber: #a05a00;
+  --amber-soft: #fff4e5;
+  --amber-line: #f1d8ae;
+  --red: #c9352a;
+  --red-soft: #fdecea;
+  --red-line: #f2c9c5;
+  --violet: #6d4aff;
+  --violet-soft: #f1edff;
+  --violet-line: #dcd3ff;
+
+  /* restrained glass — only for floating pills */
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-bg-strong: rgba(255, 255, 255, 0.9);
+  --glass-border: rgba(255, 255, 255, 0.9);
+  --glass-blur: 12px;
+
+  /* typography */
+  --font-ui: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans CJK SC", sans-serif;
+  --font-display: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "Cascadia Code", "Roboto Mono", Menlo,
+    Consolas, monospace;
+
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 28px;
+
+  /* shape */
+  --r-xs: 8px;
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 18px;
+  --r-xl: 21px;
+  --r-2xl: 22px;
+  --r-3xl: 26px;
+  --r-4xl: 32px;
+  --r-pill: 999px;
+
+  /* elevation — soft, layered */
+  --shadow-xs: 0 1px 2px rgba(22, 27, 34, 0.05);
+  --shadow-sm: 0 1px 2px rgba(22, 27, 34, 0.05),
+    0 8px 24px -14px rgba(22, 27, 34, 0.16);
+  --shadow-md: 0 2px 6px rgba(22, 27, 34, 0.05),
+    0 16px 40px -22px rgba(22, 27, 34, 0.22);
+  --shadow-lg: 0 24px 60px -28px rgba(22, 27, 34, 0.3),
+    0 4px 12px rgba(22, 27, 34, 0.05);
+  --shadow-blue: 0 8px 20px -10px rgba(0, 100, 224, 0.5);
+  --shadow-avatar: 0 10px 22px -12px rgba(22, 27, 34, 0.24);
+
+  /* motion — restrained 150–200ms */
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 150ms;
+  --dur: 180ms;
+  --dur-slow: 220ms;
+
+  /* layout */
+  --rail-w: 240px;
+  --rail-collapsed-w: 64px;
+  --activity-w: 300px;
+  --header-h: 64px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  /* layers */
+  --z-header: 20;
+  --z-drawer: 50;
+  --z-sheet: 60;
+  --z-browser: 80;
+  --z-toast: 95;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur: 0ms;
+    --dur-slow: 0ms;
+  }
+}

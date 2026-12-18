@@ -1,0 +1,386 @@
+# MioAgent — 通用 Personal Agent 工作台（隔离浏览器镜像 + 独立 DSH 大脑 + 按需沙盒）
+
+本仓库是一个**真实可运行**的演示工程：把「浏览器实时画面镜像 + AI 代理接管 + 独立 DeepSeek Harness（DSH）运行时」串成一条端到端链路。前端复刻 Meta Muse 风格，后端提供浏览器会话、实时截屏推流、Sentinel 审批与人工接管，并配一套独立的 DSH Web 运行时与桥接服务。
+
+本工程**严格遵守诚实原则**：不伪造票价、余票、房态、酒店价格或任何第三方网站结果；未真实运行的能力一律标注为「待验证」，绝不把降级态显示成「运行中」。只有隔离浏览器中真实观察到的值才会作为结果汇报，并应附带来源 URL、时间与截图等证据。
+
+> 契约与接口形状以 `CONTRACTS.md` 为唯一事实来源；本文只面向最终用户，描述如何启动与验证。
+
+### v3.0 通用 Agent 工作方式（重要）
+
+本项目不是固定 3 案例的演示模板。三个案例只是可点击的 prompt 模板，你可以随意改写，或输入任何问题。后端链路：
+
+```
+你的任意一句话
+  → POST /api/mirror/tasks (带 X-User-Id，多用户隔离)
+  → DSH headless agent (deepseek-v4.1-flash, tool_use 循环)
+  → MCP browser 工具 (browser_search/navigate/extract/click/fill/scroll/key/screenshot/close)
+  → 真实 Chromium 会话 (local-chrome 或 docker, 每会话独立沙箱)
+  → WS 推送 chat.message / task.step / agent.phase 到前端
+```
+
+真实约束：模型只看到浏览器返回的工具结果，token/密码由进程内存或浏览器本地持有；所有结果必须来自真实页面，搜不到就明说，绝不编造票价/余票/房态。
+
+### v3.5 新功能（2026-12-18）
+
+在 v3.0 链路上补齐与 Gemini 的差距；全部数据存 gateway 侧、按账号隔离。接口形状见 `CONTRACTS.md` 顶部 v3.5 节。
+
+1. **Markdown 渲染**：agent 回复用纯 DOM 方式渲染段落、`**粗体**`/`*斜体*`、`` `行内代码` ``、代码块、列表、表格、`>` 引用与 http(s) 链接（`web/js/utils/markdown.js`）。所有文本走 `textContent`，原始 HTML 当文本显示，不存在 `innerHTML`。
+2. **引用来源**：从回复文本提取去重后的 http(s) 链接（最多 6 个），气泡下方显示「來源」chip，点击新窗口打开。
+3. **消息操作**：agent 气泡 hover 显示复制 / 重试 / 编辑 / 赞 / 踩 / 分享；user 气泡可编辑。复制与分享写剪贴板；赞踩目前记录在本地 `localStorage`（未接后端 `POST /api/mirror/feedback`，标记为**待验证**）。
+4. **上传 / 语音**：📎 上传文件（FileReader→base64→`POST /api/mirror/uploads`，≤8MB，作为附件 chip 随任务发送）；🎤 语音输入用 `webkitSpeechRecognition`（zh-CN，不支持时提示）。
+5. **模型选择**：输入区下拉从 `GET /api/mirror/models` 加载，发送时 body 带 `model` id。清单 6 项（见 `CONTRACTS.md`）；**非默认模型实际任务成功待验证**。
+6. **个人化记忆**（设置里）：开关、自定义指令、记忆条目增删；启用后经 prompt prefix 注入每次任务。
+7. **技能**（侧栏「技能」）：新建（名称/描述/指令）、展开、删除；作为 prompt prefix 注入。
+8. **已排定**（侧栏「已排定」）：每天 / 每周 / 一次任务，列表 + 开关 + 删除；gateway 每 30 秒检查到期项并以相同任务管线执行。真实到点触发端到端**待验证**。
+9. **媒体库**（侧栏「媒體庫」）：按 kind 筛选 / 展开 / 删除；任务最终答复自动存入（kind=document）。
+10. **连接器认证**：新增 Bearer token / OAuth 客户端凭据 / 自定义 headers；list 脱敏不返回密钥。OAuth 真机换取/刷新 token **待验证**。
+11. **子代理提示**：prompt prefix 末尾固定加入「可使用 subagent 工具把可并行子任务交给子代理，主代理整合结果」提示。
+
+上述前端零构建 ES Module，无 `innerHTML`/`eval`；后端零 npm 依赖。所有新增 JS 均通过 `node --check`。
+
+### v3.6 新功能（2026-12-18）
+
+在 v3.0 链路上补齐「看懂图片 + 目标追踪 + 计划可见」；接口见 `CONTRACTS.md` v3.6 节。
+
+1. **图片附件真的能看懂**：上传 PNG/JPEG/WebP/GIF 后，agent 用 DSH `read_image` 工具读出画面内容（文字/颜色/形状），不是猜文件名；`deepseek-v4.1-flash` / `deepseek-v4.1-pro` 支持，其余模型发图片会被 `MODEL_NO_VISION` 拦下并提示换模型。
+2. **上传自动识别图片**：按文件签名纠正后缀、保留原始显示名，声明是图片但格式不支持（BMP/HEIC/SVG…）直接提示「仅支持 PNG/JPEG/WebP/GIF」。
+3. **目标追踪**（侧栏「目标」）：新建目标（标题/描述/指标/当前值/目标值/日期），列表展示进度、状态与截止日，可暂停/完成/删除。
+4. **构想页更实用**：「研究一个主题 / 整理我的资料 / 写一个东西」等可点击 prompt 卡，一键发送即可跑任务。
+5. **计划可见**：agent 用 `todo_write` 规划多步任务时，聊天流出现「计划卡」，3–8 个步骤随执行实时从 pending → in_progress → completed（先出计划再执行由 v3.8 的 Plan Mode 草稿补全）。
+
+### v3.7 新功能（2026-12-18）
+
+补齐「这类产品该有的后台闭环」：配额、身份、数据搬迁、通知、交付物、审批记忆；接口见 `CONTRACTS.md` v3.7 节。
+
+1. **每日任务配额**：默认每人每天 50 个任务（`MIRROR_DAILY_TASK_QUOTA` 可改，`unlimited`/`0` 不限）；用完返回 429 并提示明天再试。
+2. **用量统计**（设置「用量」）：按天看任务数、prompt 字符数、工具调用与失败数，以及今日配额余量。
+3. **身份与人格**（设置「身份」）：给 agent 设名字、soul、语气、语言；可一键恢复默认。
+4. **导出/导入**：把身份、记忆、技能等个人数据导出为 JSON，换机或重开时导入恢复。
+5. **收件箱**（侧栏）：任务完成/失败自动写一条通知，未读数实时更新，可标记已读/全部已读/删除。
+6. **交付物**（会话内「交付物」条）：agent 在工作区生成的文件自动列出，按类型分类，可在线下载或删除，排除隐藏/敏感目录。
+7. **审批作用域与权限中心**：沙盒审批可选「本次 / 本任务 / 本站点始终 / 始终允许」；权限中心列出已记住站点、可改为始终拒绝或删除；命中记忆自动批准，拒绝永远只作用于本次。
+
+### v3.8 新功能（2026-12-18；集成接线中/待验收）
+
+补齐「任务中控制 + 先计划后执行 + 登录态隔离」；store、前端组件与 API 客户端已落地，server 路由注册与端到端实跑仍**接线中/待验收**，勿当作已通过。接口见 `CONTRACTS.md` v3.8 节。
+
+1. **任务中控制**：运行中的任务可暂停 / 继续 / 取消，并可向 agent 追问澄清问题（选择题或自由输入），agent 收到答案后继续。
+2. **先出计划后执行（Plan Mode 草稿）**：勾选草稿模式后，agent 只输出 3–8 步计划、不动浏览器和文件；计划卡可逐条编辑、批准后按计划执行，或拒绝重来。
+3. **站点登录态配置**：为常用站点建独立登录配置，浏览器用户目录与 cookie 各自隔离；gateway 只存名称/站点等元数据，不碰密码与 cookie。
+4. **澄清卡片**：agent 中途提问时聊天流弹出选项卡，直接点选或输入即可回答，无需重新发任务。
+
+---
+
+## 1. 运行环境与前置条件
+
+- 操作系统：WSL Ubuntu（本工程在 WSL2 中开发与验证）。
+- Node.js ≥ 24（当前实测 `v24.23.0`）、npm（当前 `11.21.3`）、Python 3（当前 `3.14.4`）。
+- 浏览器运行时二选一：可用 Docker，或本地已安装的 Chromium + Xvfb。
+  - 当前环境已探测到本地 Chromium：`/home/aoi/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`
+  - 当前环境已探测到 `xvfb-run`：`/usr/bin/xvfb-run`
+- 独立 DSH：工程内自带安装脚本，会在工作区内准备 `@deepseek-ai/dsh` 运行时，不写宿主 `~/.dsh`，不触碰宿主 DSH 服务。
+
+所有缓存、日志、Profile、临时文件都限制在工作区 `/home/aoi/bishe/dockerdemo/` 内。
+
+---
+
+## 2. 三种运行模式与当前状态
+
+网关通过 `GET /api/mirror/health` 返回当前模式。模式只能是以下三种：
+
+| 模式 | 含义 | 当前状态 |
+|---|---|---|
+| `docker` | Docker 启动隔离 `chrome-node` 克隆容器，有头 Chromium + Xvfb，CDP 推真实画面 | 已真实跑通：Docker Engine 29.1.3，会话 201，1280×800 真实 JPEG 帧 |
+| `local-chrome` | 本地 Chromium：每会话独立进程/Profile/Xvfb/CDP 端口，真实推流 | **当前默认**（`MIRROR_FORCE_RUNTIME=local-chrome`）：公网可用，agent 搜索链路走此模式 |
+| `local-fallback` | 两种浏览器都不可用时才进入；诚实 `BROWSER_UNAVAILABLE` | 兜底；不会产生演示数据 |
+
+> **v3.0 通用 Agent 内核**：`dsh-standalone` 的 DSH headless 是大脑，`dsh-standalone/mcp-browser` 是它操作浏览器的 10 个工具，`mirror-gateway/tenant` 做多用户/多沙箱隔离。任意一句话都走 DSH agent 循环：理解→规划→调用 browser_search/navigate/extract/click…→观察→再决策→通过 WS `chat.message` 回答。"嗨"会由模型真实回复；查餐厅会真的开浏览器搜索并诚实汇报。
+
+启动顺序建议：先启动网关（8790），再按需启动独立 DSH Web（13080）与 bridge（18791）。三者相互独立，可分别启动。
+
+---
+
+## 3. 启动命令
+
+在工程根目录 `/home/aoi/bishe/dockerdemo/` 下执行。
+
+### 3.1 镜像网关（默认 `127.0.0.1:8790`）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+node mirror-gateway/server.js
+```
+
+网关零构建、零第三方依赖，默认静态托管 `web/`，并提供：
+
+- `GET /api/mirror/health` — 查看 `mode` / `browserAvailable` / `dockerAvailable` / `dshReady` 等状态
+- `GET /api/cases` — 三个内置测试案例
+- `POST /api/mirror/sessions`、`POST /api/mirror/tasks` 及会话控制接口
+- `WS /ws/mirror/:sessionId` — 实时 JPEG 帧与双向控制
+- v3.5 新增：`GET/PUT /api/mirror/memory`、`POST /api/mirror/memory/items`、`DELETE /api/mirror/memory/items/:id`、`GET/POST/DELETE /api/mirror/{skills,scheduled,library}`、`POST /api/mirror/scheduled/:id/toggle`、`POST /api/mirror/uploads`、`POST /api/mirror/share`、`GET /api/mirror/models`、公开 `GET /share/:id`；`POST /api/mirror/connectors` 支持认证字段（详见 `CONTRACTS.md`）。
+
+可用环境变量覆盖：`MIRROR_PORT`（默认 8790）、`MIRROR_HOST`（默认 `127.0.0.1`）、`WEB_ROOT`（默认 `<仓库>/web`）。
+
+### 3.2 独立 DSH Web（固定 `127.0.0.1:13080`）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+bash dsh-standalone/scripts/start-dsh.sh --mode preview
+```
+
+说明：
+
+- `--mode preview`（默认）：无 Docker 也可启动独立 DSH Web；不启动隔离浏览器容器。
+- `--mode docker`：先检查 Docker CLI 与 daemon，不可用则明确失败并给出安装指引。
+- `--mode auto`：仅当 `docker info` 成功时按 docker 处理，否则按 preview 处理。
+- 固定参数：`--port 13080 --host 127.0.0.1 --no-open`，使用隔离 `DSH_HOME`，不打开宿主浏览器。
+- 日志写入 `dsh-standalone/logs/dsh-web.log`（权限 600，含一次性认证 URL）。脚本会把一次性认证 URL 打印到终端；该 URL 仅本次启动有效，请勿分享或写入共享日志。
+- 模型密钥由 `config/model.env` 提供（见第 4 节），脚本不会打印密钥。
+
+首次运行前若尚未准备运行时，先执行：
+
+```bash
+bash dsh-standalone/scripts/install-dsh.sh
+```
+
+### 3.3 内部 bridge（固定 `127.0.0.1:18791`）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+bash dsh-standalone/scripts/start-bridge.sh --mode preview
+# 等价：node dsh-standalone/bridge/bridge.js --mode preview
+```
+
+bridge 只绑定回环地址；非回环 `BRIDGE_HOST` 会被拒绝。`GET /healthz` 可确认其存活。模式：
+
+| 模式 | 行为 |
+|---|---|
+| `auto`（默认） | 探测 Docker：可用则 `docker`，否则 `preview` |
+| `preview` | 仅做租约 / 控制 / 审批 / 事件的编排，**不启动浏览器、容器或 CDP，不产生实时数据** |
+| `docker` | 需要 Docker；不可用时非零退出并给出指引 |
+
+桥接监听 `127.0.0.1:18791`；网关可通过环境变量 `BRIDGE_URL` 找到它（compose 场景为 `http://host.docker.internal:18791`）。
+
+---
+
+## 4. 独立 DSH 模型配置
+
+独立 DSH 的模型配置分两层，**均位于工作区内，不写宿主 `~/.dsh`**：
+
+1. `dsh-standalone/config/model.env`（权限 600，已被 `config/.gitignore` 忽略）
+   - `DEEPSEEK_API_KEY=<你的密钥>`
+   - `DEEPSEEK_BASE_URL=https://llm.mioai.cloud/v1`
+   - 由 `start-dsh.sh` 在启动前加载并 export；密钥不会打印，也不会写入日志或入库。
+2. `dsh-standalone/.dsh-home/cordis.patch.yml`（权限 600）
+   - 在 `llm-deepseek` 模型目录中登记模型 `deepseek-v4.1-flash`（`DeepSeek-V4.1-Flash`，上下文 1000000，`text`/`image`），并设置 `baseURL: https://llm.mioai.cloud/v1`；
+   - 将 `agent-default-model` 设为 provider `deepseek-official`、model `deepseek-v4.1-flash`；
+   - 该文件不含 `protocol` 字段。
+
+配置方式（换用自己的 key 时）：
+
+```bash
+cd /home/aoi/bishe/dockerdemo/dsh-standalone
+cp config/model.env.example config/model.env
+chmod 600 config/model.env
+# 用编辑器把 config/model.env 中的占位符替换为真实密钥
+#   DEEPSEEK_API_KEY=<你的密钥>
+#   DEEPSEEK_BASE_URL=https://llm.mioai.cloud/v1
+# 若 .dsh-home/cordis.patch.yml 不存在，start-dsh.sh 会自动从
+# config/cordis.patch.example.yml 以 600 权限初始化。
+```
+
+**重要：密钥不得提交到 Git，也不得打印或粘贴到日志 / 聊天中。** `config/model.env` 已被忽略，示例文件 `config/model.env.example` 只含占位符。
+
+本仓库已用隔离 `DSH_HOME` 实测 headless 模型调用（命令见第 6.4 节），返回 `OK`、退出码 0；该验证不打印密钥。
+
+### 6.5 v3.5 验收（已实跑部分 + 待验证）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+# 1) 语法检查：所有新增 JS（后端 store/agent-runner/server + 前端 markdown/页面组件）
+for f in mirror-gateway/{memory,skills,library,uploads,scheduler,share,connectors}/store.js \
+         mirror-gateway/agent-core/agent-runner.js mirror-gateway/server.js \
+         web/js/utils/markdown.js \
+         web/js/components/{skills,scheduled,library}-page.js; do node --check "$f" || exit 1; done
+
+# 2) API + 任务注入验收（需先启动 8790 网关；脚本不改动产品代码，写证据 JSON）
+node .lead-chrome-test/v35-api-test.mjs          # 各新端点冒烟
+node .lead-chrome-test/v35-qa-api.mjs            # 记忆/技能/模型覆盖/附件/库/分享/调度/连接器认证
+# 证据见 .lead-chrome-test/v35-qa-evidence.json
+```
+
+已实跑确认（证据 `v35-qa-evidence.json`）：models 清单返回 6 项、default=`deepseek-v4.1-flash`；记忆/自定义指令与技能标记注入任务 prompt；附件经 uploads 上传后 agent 读出文件内容并自动入库（kind=document）；分享页 HTML 转义 `<script>` 且带 CSP；排定任务 CRUD/toggle 与 `nextRunAt`（Asia/Shanghai）正确；bearer 连接器_headers/token 标志写入 patch、list 不泄露 token；health/sessions 回归 200。
+
+**待验证**（勿当作已通过）：非默认模型 headless 任务成功（QA 中 model 覆盖任务返回 202 但 `taskStatus=failed`）；OAuth client_credentials 真机换取/刷新 token；排定任务真实到点触发 agent；完整六段 prompt prefix 同时出现与 6000 字截断；消息赞踩后端上报（当前仅 localStorage）。
+
+### 6.6 v3.6–v3.8 新增路由验收示例（curl）
+
+先准备变量（按需替换）：`BASE=http://127.0.0.1:8790`、`U='X-User-Id: alice'`（多用户隔离）。以下路由在 8790 网关上可直接 curl；**v3.8 的 task-control/plans/profiles 路由标注「接线中/待验收」，若返回 404 属预期**，不要当作功能已通过。
+
+```bash
+BASE=http://127.0.0.1:8790; U='X-User-Id: alice'
+
+# v3.6 目标 CRUD + 模型清单（vision 标记）
+curl -sS -H "$U" "$BASE/api/mirror/goals"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/goals" \
+  -d '{"title":"写完毕业论文","metric":"章节","current":2,"target":6,"targetDate":"2026-12-31"}'
+curl -sS -H "$U" "$BASE/api/mirror/models"        # 每项含 vision 字段；flash/pro 为 true
+
+# v3.6 图片附件门禁：非视觉模型 + 图片附件 → 400 MODEL_NO_VISION
+# （需先用 POST /api/mirror/uploads 上传 PNG 得到 path，再放进 attachments）
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/tasks" \
+  -d '{"prompt":"描述这张图","model":"hy4flash-free","attachments":[{"name":"a.png","path":"/abs/uploads/a.png"}]}'
+
+# v3.7 用量 / 身份 / 导出导入 / 收件箱 / 交付物 / 审批作用域
+curl -sS -H "$U" "$BASE/api/mirror/usage?days=14"
+curl -sS -H "$U" "$BASE/api/mirror/identity"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X PUT "$BASE/api/mirror/identity" \
+  -d '{"name":"Mio","soul":"严谨、诚实","tone":"default","language":"auto"}'
+curl -sS -H "$U" "$BASE/api/mirror/export"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/import" -d @export.json
+curl -sS -H "$U" "$BASE/api/mirror/inbox?unread=1"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/inbox/read-all" -d '{}'
+curl -sS -H "$U" "$BASE/api/mirror/artifacts?conversationId=<id>"
+curl -sS -H "$U" "$BASE/api/mirror/artifacts/download?path=<relPath>"
+curl -sS -H "$U" "$BASE/api/mirror/approval-scopes"          # 权限中心：站点 + autoApproveAll
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/approval-scopes/site" \
+  -d '{"host":"example.com","mode":"always"}'
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/approval-scopes/auto" -d '{"on":true}'
+curl -sS -H "$U" -X DELETE "$BASE/api/mirror/approval-scopes/site/example.com"
+
+# v3.8（接线中/待验收；404 表示路由尚未注册）
+curl -sS -H "$U" "$BASE/api/mirror/task-control?conversationId=<id>"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/tasks" \
+  -d '{"prompt":"先给我一份执行计划","planMode":"draft"}'
+curl -sS -H "$U" "$BASE/api/mirror/plans?conversationId=<id>"
+curl -sS -H "$U" "$BASE/api/mirror/profiles"
+curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/profiles" \
+  -d '{"name":"我的常用登录","sites":["example.com"]}'
+```
+
+验收口径：v3.6 goals CRUD 与 models.vision 为真；图片 + 非视觉模型返回 `MODEL_NO_VISION`；v3.7 各端点 200、`usage.quota` 与 `MIRROR_DAILY_TASK_QUOTA` 一致、审批 `always` 后同站点新沙盒自动批准；v3.8 路由若未注册返回 404 属**接线中/待验收**，若已注册再验证 `planMode:'draft'` 只产出计划并经 `plan.draft` 事件渲染计划卡。
+
+---
+
+## 5. 启用 Docker 的两种方式
+
+**当前环境系统 Docker Engine 已安装并真实可用**：`docker info` = 29.1.3 overlayfs/systemd，`docker compose version` = 2.40.3，`chrome-node` 与 `mirror-gateway` 镜像均已构建成功，`docker run hello-world` 输出 `Hello from Docker!`。若换机器，可按下面两种方式启用 Docker。
+
+### 5.1 Docker Desktop + WSL2 集成（另一种方式，需 Windows 侧安装权限）
+
+1. 在 Windows 主机安装 Docker Desktop，并在 Settings → Resources → WSL Integration 中启用对你的 Ubuntu WSL 发行版的集成。
+2. 重启 WSL（Windows 终端执行 `wsl --shutdown` 后重新进入），在 WSL 内验证：
+
+   ```bash
+   docker info
+   cd /home/aoi/bishe/dockerdemo && bash scripts/check-docker.sh
+   ```
+
+3. 两项都成功后再执行 6.3 构建镜像，并以 `--mode docker` 启动网关 / bridge / DSH。
+
+### 5.2 原生 Engine / rootless Docker（WSL 内自装，无需 systemd）
+
+WSL 内没有 systemd 时，可用 rootless 方式在无 root 权限下运行 Docker。当前工作区 `.local-docker/` 下已下载过一组 Docker/rootlessKit 二进制，并留有一次 rootless 启动尝试的日志（`.local-docker/logs/`）；**这不代表 Docker 已经可用**，仍需按下列步骤完成初始化。
+
+用户可执行步骤（在 WSL Ubuntu 内）：
+
+```bash
+# 1) 取得 rootless 依赖（若已存在可跳过下载）
+#    需要：rootlesskit、rootlessctl、slirp4netns（或 vpnkit）、newuidmap/newgidmap
+#    发行包方式（有 sudo 时）：
+sudo apt-get update && sudo apt-get install -y uidmap slirp4netns
+
+# 2) 用 rootlesskit 启动 rootless dockerd（示例，按实际路径调整）
+export PATH=/home/aoi/bishe/dockerdemo/.local-docker/bin:$PATH
+mkdir -p /home/aoi/bishe/dockerdemo/.local-docker/run
+rootlesskit --net=slirp4netns --mtu=65520 \
+  --state-dir=/home/aoi/bishe/dockerdemo/.local-docker/run/rootlesskit \
+  dockerd --data-root=/home/aoi/bishe/dockerdemo/.local-docker/data \
+          --exec-root=/home/aoi/bishe/dockerdemo/.local-docker/exec \
+          --host=unix:///home/aoi/bishe/dockerdemo/.local-docker/run/docker.sock &
+
+# 3) 指向该 socket 并验证
+export DOCKER_HOST=unix:///home/aoi/bishe/dockerdemo/.local-docker/run/docker.sock
+docker info
+cd /home/aoi/bishe/dockerdemo && DOCKER_HOST=$DOCKER_HOST bash scripts/check-docker.sh
+```
+
+若 `docker info` 仍失败，请依据 `.local-docker/logs/dockerd-attempt*.log` 中的真实报错定位（常见原因：`/etc/subuid` 未配置、缺少 `slirp4netns`、内核 user namespace 被禁用）。在 Docker 真正可用之前，请继续使用 `local-chrome` / `preview` 模式，不要宣称 Docker 模式已通过。
+
+---
+
+## 6. 三个内置测试案例与运行方式
+
+### 6.1 案例列表
+
+| id | 标题 | prompt | 关键约束 |
+|---|---|---|---|
+| `macau-avengers5` | 澳门《复仇者联盟5》电影票 | 帮我看看澳门境外还有没有看复仇者联盟5的票 | 只做信息查询，不下单、不支付 |
+| `hk-kids-dining` | 香港亲子餐厅 | 帮我看看可以预定的香港的亲子餐厅 | 查询可预订信息；预订动作需审批 |
+| `ny-marriott-xmas` | 纽约万豪圣诞房态 | 帮我看看纽约万豪酒店在圣诞节当天还有没有房间,价格怎么样 | 入住日锚定 `2026-12-25`，退房 `2026-12-26` |
+
+定义与 `dsh-standalone/tests/cases.json` 一致，通过 `GET /api/cases` 返回。Sentinel 策略：只读浏览 / 导航 / 查询为 L0 自动放行；表单填写 / 登录 / 预订 / 提交查询为 L1 需审批；支付 / 敏感凭据 / 转账 / 删除数据为 L2 默认拒绝。
+
+### 6.2 真机脚本级验收（已实跑通过）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+bash scripts/smoke-test.sh                          # 网关冒烟：health/cases/web 静态资源
+bash dsh-standalone/tests/run-e2e.sh --mode preview # 端到端预览验收：bridge + gateway + 三案例任务编排 + 静态检查
+```
+
+`--mode preview` 会对三个案例 `POST /api/mirror/tasks` 并检查编排与降级诚实性；它**不产生实时网页结果**，也不启动独立 DSH Web（只做静态模型配置检查）。Docker 模式下（`--mode docker`）若无 Docker 会明确 `SKIP/FAIL` 并非零退出，绝不假通过。
+
+### 6.3 Docker 模式验证（已实跑通过）
+
+```bash
+cd /home/aoi/bishe/dockerdemo
+bash scripts/check-docker.sh                        # 确认 docker info 成功
+bash scripts/build-chrome-node.sh                   # 构建 chrome-node 镜像
+bash dsh-standalone/tests/run-e2e.sh --mode docker  # 真实 Docker 验收
+```
+
+随后在前端选择案例发起任务，`GET /api/mirror/health` 应返回 `mode:"docker"`、`dockerAvailable:true`；通过 WebSocket 确认收到真实非空 JPEG 帧，并人工核对导航、鼠标 / 滚轮 / 键盘 / 中文输入、画质切换、接管 / 交回与销毁清理。真实票价 / 房态 / 余票只能取自页面上实际观察到的内容，并附来源证据。
+
+### 6.4 独立 DSH 模型连通性自检（已实测）
+
+```bash
+cd /home/aoi/bishe/dockerdemo/dsh-standalone
+export DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
+export DSH_TELEMETRY_MODE=DISABLED
+set -a; . config/model.env; set +a
+.dsh-runtime/node_modules/.bin/dsh --profile headless "只回复 OK"
+```
+
+预期输出 `OK`、退出码 0。本仓库在隔离 `DSH_HOME` 下实测结果：输出 `OK`，退出码 0，无密钥泄露。
+
+---
+
+## 7. 目录与端口速查
+
+| 地址 | 组件 |
+|---|---|
+| `127.0.0.1:8790` | `mirror-gateway`：静态 `web/` + REST + WebSocket |
+| `127.0.0.1:13080` | 独立 `dsh web`（`--no-open`，隔离 `DSH_HOME`） |
+| `127.0.0.1:18791` | `dsh-standalone/bridge/bridge.js` 内部服务 |
+| `127.0.0.1:19222–19299` | 动态克隆 Chrome 的回环 CDP 端口（仅内部编排 / 回环测试，不发布公网） |
+
+---
+
+## 8. 已知限制
+
+- **WSL Docker bridge 容器无公网出口**：容器内 `curl https://example.com` 超时（宿主正常）。因此 Docker 模式的初始公网导航会超时（smoke 记录为 SOFTFAIL）；需要真实访问公网的 3 个案例请用 `local-chrome` 模式或 `--network host`。Docker 会话、真实 JPEG 推流、control、DELETE 均正常。
+- **Docker Compose 的 internal 网络不能发布宿主端口**：`muse_internal` 为 `internal: true`，gateway 容器端口映射 8790 需同时接入非 internal 网络；当前验收采用宿主直跑 gateway + Docker socket 管理克隆容器的方式（更稳定）。
+- **preview / local-fallback 不产生实时数据**：bridge `preview` 与网关 `local-fallback` 仅做诚实编排或明确降级，不启动浏览器、不抓取网页、不返回任何虚构结果。
+- **独立 DSH Web 首次启动需要认证 URL**：该 URL 一次性有效，见 `dsh-standalone/logs/dsh-web.log`（权限 600）或终端输出；聊天需要有效的 `DEEPSEEK_API_KEY`，启动 / HTTP 探活不需要。
+- **密钥不入版本库**：`config/model.env` 已被忽略且权限 600；请勿将密钥写入任何日志、文档或聊天。
+
+---
+
+## 9. 更多资料
+
+- `CONTRACTS.md`：冻结的接口 / 路径 / 端口契约与验收口径（唯一事实来源）。
+- `mirror-gateway/README.md`：网关 REST / WebSocket 详表与环境变量。
+- `dsh-standalone/README.md`：独立 DSH 安装、bridge HTTP API、Sentinel 与配置详解。
+- `dsh-standalone/tests/cases.json`：三个案例的双模式断言与诚实性约束。

@@ -1,0 +1,171 @@
+/* ==========================================================================
+   MioAgent v3.7 — approval scopes UI
+   Scope selector on the sandbox card + settings permission center.
+   Built on the v3.5 skin token layer (v35-skin.css); loaded after it.
+   ========================================================================== */
+
+/* ---- sandbox card: approval scope selector ------------------------------ */
+
+.sandbox-card__scope-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.sandbox-card__scope {
+  min-height: 32px;
+  padding: 0 var(--radius-sm, 8px);
+  border: 1px solid var(--color-border, #e7e4de);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text-2, #3d3a35);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color var(--dur-fast, 150ms) var(--ease, ease);
+}
+
+.sandbox-card__scope:hover:not(:disabled),
+.sandbox-card__scope:focus-visible {
+  border-color: var(--color-accent, #0064e0);
+  outline: none;
+}
+
+.sandbox-card__scope:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* ---- settings: permission center ---------------------------------------- */
+
+.v37-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--radius-md, 12px);
+  border: 1px solid var(--color-border, #e7e4de);
+  border-radius: var(--radius-md, 12px);
+  background: var(--color-surface, #ffffff);
+}
+
+.v37-perms__title {
+  margin: 0;
+  color: var(--color-text-1, #1a1a18);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.v37-perms__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-2, #3d3a35);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.v37-perms__toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent, #0064e0);
+  cursor: pointer;
+}
+
+.v37-perms__toggle input:disabled {
+  cursor: default;
+}
+
+.v37-perms__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.v37-perms__empty {
+  margin: 0;
+  color: var(--color-text-3, #6b675f);
+  font-size: 12px;
+}
+
+.v37-perms__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px var(--radius-sm, 8px);
+  border: 1px solid var(--color-border-subtle, #efede9);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface-2, #f4f2ef);
+}
+
+.v37-perms__host {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-1, #1a1a18);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v37-perms__mode {
+  flex: 0 0 auto;
+  padding: 2px var(--radius-sm, 8px);
+  border-radius: var(--radius-full, 999px);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.v37-perms__mode--always {
+  background: var(--color-success-soft, #e7f5ee);
+  color: var(--color-success, #0f7a4d);
+}
+
+.v37-perms__mode--never {
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+}
+
+.v37-perms__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--color-text-3, #6b675f);
+  cursor: pointer;
+  transition: background var(--dur-fast, 150ms) var(--ease, ease),
+    color var(--dur-fast, 150ms) var(--ease, ease);
+}
+
+.v37-perms__remove:hover,
+.v37-perms__remove:focus-visible {
+  border-color: var(--color-danger-soft, #fdecea);
+  background: var(--color-danger-soft, #fdecea);
+  color: var(--color-danger, #c0392b);
+  outline: none;
+}
+
+.v37-perms__status {
+  margin: 0;
+  color: var(--color-text-3, #6b675f);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 560px) {
+  .sandbox-card__actions {
+    flex-wrap: wrap;
+  }
+  .v37-perms__row {
+    flex-wrap: wrap;
+  }
+}

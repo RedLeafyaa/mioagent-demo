@@ -1,0 +1,653 @@
+/* ==========================================================================
+   MioAgent v3.5 — floating composer pill
+   (+ / input / send or stop) with attachments, voice, model picker and @mentions
+   ========================================================================== */
+
+import { el, svgIcon } from '../utils/dom.js';
+import { sanitizeText, sanitizeInline } from '../utils/sanitize.js';
+
+const MAX_LENGTH = 2000;
+
+export function createComposer(ctx) {
+  const input = el('textarea', {
+    class: 'composer__input',
+    rows: 1,
+    maxlength: MAX_LENGTH,
+    placeholder: '消息 MioAgent…',
+    attrs: {
+      'aria-label': '消息 MioAgent',
+      spellcheck: 'false',
+      autocomplete: 'off',
+    },
+  });
+
+  const plusBtn = el(
+    'button',
+    {
+      class: 'composer__plus',
+      type: 'button',
+      attrs: { 'aria-label': '更多操作', title: '更多' },
+      on: { click: () => ctx.actions.openComposerMenu() },
+    },
+    svgIcon('plus', 20),
+  );
+
+  const sendBtn = el(
+    'button',
+    {
+      class: 'composer__send',
+      type: 'button',
+      disabled: true,
+      attrs: { 'aria-label': '发送消息', title: '发送消息（Enter）' },
+      on: { click: () => onSendClick() },
+    },
+    svgIcon('arrow-up', 19),
+  );
+
+  const modeLabel = el('span', { text: '插话' });
+  const modeBtn = el(
+    'button',
+    {
+      class: 'composer__mode',
+      type: 'button',
+      hidden: true,
+      attrs: { 'aria-label': '发送模式', title: '发送模式：插话 / 排队' },
+      on: { click: () => { if (ctx.actions.toggleSendMode) ctx.actions.toggleSendMode(); } },
+    },
+    modeLabel,
+  );
+  const note = el('div', { class: 'composer__note', hidden: true });
+
+  // --- v3.5: attachments ----------------------------------------------------
+  const attachmentHost = el('div', { class: 'composer__attachments', hidden: true });
+  const fileInput = el('input', {
+    type: 'file',
+    class: 'composer__file-input',
+    attrs: { multiple: 'multiple', 'aria-label': '选择附件' },
+  });
+  const attachBtn = el(
+    'button',
+    {
+      class: 'composer__tool-btn composer__attach-btn',
+      type: 'button',
+      attrs: { 'aria-label': '上传附件', title: '上传附件' },
+      on: { click: () => fileInput.click() },
+    },
+    svgIcon('paperclip', 18),
+  );
+  const attachments = [];
+
+  function renderAttachments() {
+    attachmentHost.replaceChildren();
+    attachmentHost.hidden = attachments.length === 0;
+    for (const item of attachments) {
+      const thumb = item.kind === 'image' && item.previewUrl
+        ? el('img', {
+            class: 'composer__attach-thumb',
+            src: item.previewUrl,
+            alt: item.name,
+            attrs: { loading: 'lazy' },
+          })
+        : null;
+      const chip = el(
+        'span',
+        { class: 'composer__attach-chip' },
+        thumb,
+        el('span', { class: 'composer__attach-name', text: item.displayName || item.name }),
+        el('button', {
+          class: 'composer__attach-remove',
+          type: 'button',
+          attrs: { 'aria-label': `移除附件 ${item.name}`, title: '移除附件' },
+          on: {
+            click: () => {
+              const idx = attachments.findIndex((a) => a.path === item.path && a.name === item.name);
+              if (idx >= 0) attachments.splice(idx, 1);
+              renderAttachments();
+            },
+          },
+        }, '×'),
+      );
+      attachmentHost.append(chip);
+    }
+  }
+
+  fileInput.addEventListener('change', () => {
+    const files = Array.from(fileInput.files || []);
+    fileInput.value = '';
+    if (!files.length) return;
+    if (typeof ctx.actions.uploadAttachment !== 'function') {
+      ctx.toast('附件上传尚未就绪。', 'warn');
+      return;
+    }
+    void (async () => {
+      for (const file of files) {
+        const uploaded = await ctx.actions.uploadAttachment(file);
+        if (uploaded && uploaded.name && uploaded.path) {
+          const item = {
+            name: uploaded.name,
+            path: uploaded.path,
+            kind: uploaded.kind || 'file',
+            mime: uploaded.mime || '',
+            displayName: uploaded.displayName || uploaded.name,
+          };
+          if (item.kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            try { item.previewUrl = URL.createObjectURL(file); } catch { /* preview is optional */ }
+          }
+          attachments.push(item);
+          renderAttachments();
+        }
+      }
+    })();
+  });
+
+  // --- v3.5: voice input ----------------------------------------------------
+  let recognition = null;
+  let recognizing = false;
+  const voiceBtn = el(
+    'button',
+    {
+      class: 'composer__tool-btn composer__voice-btn',
+      type: 'button',
+      attrs: { 'aria-label': '语音输入', title: '语音输入' },
+      on: { click: () => toggleVoice() },
+    },
+    svgIcon('mic', 18),
+  );
+
+  function toggleVoice() {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      ctx.toast('此浏览器不支持语音输入。', 'warn');
+      return;
+    }
+    if (recognizing) {
+      if (recognition) {
+        try { recognition.stop(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    try {
+      recognition = new SpeechRecognition();
+      recognition.lang = 'zh-CN';
+      recognition.interimResults = false;
+      recognition.continuous = false;
+      recognition.onresult = (event) => {
+        const result = event.results && event.results[0] && event.results[0][0];
+        const transcript = result ? String(result.transcript || '') : '';
+        if (transcript) {
+          const current = input.value;
+          input.value = sanitizeText(current ? `${current} ${transcript}` : transcript, MAX_LENGTH);
+          resize();
+          refresh();
+        }
+      };
+      recognition.onerror = (event) => {
+        ctx.toast(`语音输入失败：${event.error || '未知错误'}`, 'error');
+      };
+      recognition.onend = () => {
+        recognizing = false;
+        voiceBtn.classList.remove('is-recording');
+        voiceBtn.setAttribute('aria-label', '语音输入');
+        voiceBtn.title = '语音输入';
+      };
+      recognition.start();
+      recognizing = true;
+      voiceBtn.classList.add('is-recording');
+      voiceBtn.setAttribute('aria-label', '停止语音输入');
+      voiceBtn.title = '停止语音输入';
+      ctx.toast('正在聆听…再次点击可停止。', 'info');
+    } catch (error) {
+      recognizing = false;
+      voiceBtn.classList.remove('is-recording');
+      ctx.toast(`无法启动语音输入：${(error && error.message) || '未知错误'}`, 'error');
+    }
+  }
+
+  // --- v3.5: model picker ---------------------------------------------------
+  const modelSelect = el('select', {
+    class: 'composer__model',
+    attrs: { 'aria-label': '选择模型', title: '选择模型' },
+  });
+  let modelsLoaded = false;
+
+  async function loadModels() {
+    try {
+      let result = null;
+      if (typeof ctx.actions.loadModels === 'function') {
+        result = await ctx.actions.loadModels();
+      } else if (ctx.api && typeof ctx.api.getModels === 'function') {
+        const payload = await ctx.api.getModels();
+        const list = payload && Array.isArray(payload.models) ? payload.models : [];
+        result = {
+          default: typeof (payload && payload.default) === 'string' ? payload.default : '',
+          models: list
+            .filter((item) => item && typeof item.id === 'string' && item.id)
+            .map((item) => ({ id: item.id, label: item.label || item.id })),
+        };
+      }
+      if (!result || !Array.isArray(result.models)) return;
+      const current = modelSelect.value;
+      modelSelect.replaceChildren();
+      modelSelect.append(el('option', { value: '', text: '预设模型' }));
+      for (const model of result.models) {
+        modelSelect.append(el('option', { value: model.id, text: model.label }));
+      }
+      const desired = current || result.default || '';
+      if (desired && result.models.some((m) => m.id === desired)) modelSelect.value = desired;
+      modelsLoaded = true;
+    } catch {
+      /* loadModels() already toasted; leave the default option in place */
+    }
+  }
+  modelSelect.addEventListener('pointerdown', () => {
+    if (!modelsLoaded) void loadModels();
+  });
+  modelSelect.addEventListener('focus', () => {
+    if (!modelsLoaded) void loadModels();
+  });
+  void loadModels();
+
+  // --- v3.5: @mentions ------------------------------------------------------
+  const mentionHost = el('div', {
+    class: 'composer__mentions',
+    hidden: true,
+    attrs: { role: 'listbox', 'aria-label': '提及候选' },
+  });
+  let mentionCandidates = [];
+  let mentionToken = '';
+  let mentionActive = -1;
+  let mentionLoading = false;
+  let mentionCache = null;
+
+  async function ensureMentionCandidates() {
+    if (mentionCache) return mentionCache;
+    if (mentionLoading) return null;
+    mentionLoading = true;
+    const names = [];
+    try {
+      if (ctx.api && typeof ctx.api.getConnectors === 'function') {
+        const payload = await ctx.api.getConnectors();
+        const connectors = payload && Array.isArray(payload.connectors) ? payload.connectors : [];
+        for (const item of connectors) {
+          if (item && typeof item.name === 'string' && item.name) names.push(item.name);
+        }
+        const builtin = payload && Array.isArray(payload.builtin) ? payload.builtin : [];
+        for (const item of builtin) {
+          if (item && typeof item.name === 'string' && item.name) names.push(item.name);
+        }
+      }
+    } catch { /* connectors endpoint may be unavailable */ }
+    try {
+      if (ctx.api && typeof ctx.api.listSkills === 'function') {
+        const payload = await ctx.api.listSkills();
+        const skills = payload && Array.isArray(payload.skills) ? payload.skills : [];
+        for (const item of skills) {
+          if (item && typeof item.name === 'string' && item.name) names.push(item.name);
+        }
+      }
+    } catch { /* skills endpoint may be unavailable */ }
+    mentionLoading = false;
+    const unique = [];
+    for (const name of names) {
+      if (!unique.includes(name)) unique.push(name);
+    }
+    mentionCache = unique.slice(0, 30);
+    return mentionCache;
+  }
+
+  function detectMention() {
+    if (!slashHost.hidden) hideSlash();
+    const cursor = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, cursor);
+    const match = /@([^\s@]{0,40})$/.exec(before);
+    if (!match) {
+      mentionHost.hidden = true;
+      mentionToken = '';
+      mentionActive = -1;
+      return;
+    }
+    mentionToken = match[1];
+    void showMentionCandidates();
+  }
+
+  async function showMentionCandidates() {
+    const list = await ensureMentionCandidates();
+    if (!list) return;
+    const token = mentionToken.toLowerCase();
+    const matched = token ? list.filter((name) => name.toLowerCase().includes(token)) : list.slice(0, 8);
+    mentionCandidates = matched.slice(0, 8);
+    mentionActive = mentionCandidates.length ? 0 : -1;
+    mentionHost.replaceChildren();
+    if (!mentionCandidates.length) {
+      mentionHost.append(el('div', { class: 'composer__mention-empty', text: '没有符合的连接器或技能' }));
+      mentionHost.hidden = false;
+      return;
+    }
+    mentionCandidates.forEach((name, index) => {
+      const row = el('button', {
+        class: `composer__mention-item${index === mentionActive ? ' is-active' : ''}`,
+        type: 'button',
+        attrs: { role: 'option', 'aria-selected': index === mentionActive ? 'true' : 'false' },
+        on: {
+          mousedown: (event) => { event.preventDefault(); insertMention(name); },
+        },
+      }, el('span', { text: `@${name}` }));
+      mentionHost.append(row);
+    });
+    mentionHost.hidden = false;
+  }
+
+  function insertMention(name) {
+    const cursor = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, cursor);
+    const match = /@([^\s@]{0,40})$/.exec(before);
+    const start = match ? cursor - match[0].length : cursor;
+    const insert = `@${name} `;
+    input.value = sanitizeText(input.value.slice(0, start) + insert + input.value.slice(cursor), MAX_LENGTH);
+    const nextCursor = Math.min(start + insert.length, input.value.length);
+    try { input.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
+    mentionHost.hidden = true;
+    mentionToken = '';
+    mentionActive = -1;
+    resize();
+    refresh();
+    input.focus();
+  }
+
+  function moveMention(delta) {
+    if (!mentionCandidates.length || mentionHost.hidden) return false;
+    mentionActive = (mentionActive + delta + mentionCandidates.length) % mentionCandidates.length;
+    for (const [index, node] of Array.from(mentionHost.children).entries()) {
+      const active = index === mentionActive;
+      node.classList.toggle('is-active', active);
+      node.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    return true;
+  }
+
+  // --- v4.2-compact: slash command menu ------------------------------------
+  const SLASH_COMMANDS = [
+    { name: '/compact', description: '压缩当前会话上下文' },
+  ];
+  const slashHost = el('div', {
+    class: 'composer__slash',
+    hidden: true,
+    attrs: { role: 'listbox', 'aria-label': '斜杠命令' },
+  });
+  let slashActive = -1;
+
+  function hideSlash() {
+    slashHost.hidden = true;
+    slashActive = -1;
+  }
+
+  function chooseSlash(command) {
+    const cursor = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, cursor);
+    const match = /\/([a-z_-]*)$/i.exec(before);
+    const start = match ? cursor - match[0].length : cursor;
+    const insert = `${command} `;
+    input.value = sanitizeText(input.value.slice(0, start) + insert + input.value.slice(cursor), MAX_LENGTH);
+    const nextCursor = Math.min(start + insert.length, input.value.length);
+    try { input.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
+    hideSlash();
+    resize();
+    refresh();
+    input.focus();
+  }
+
+  function detectSlash() {
+    const cursor = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const before = input.value.slice(0, cursor);
+    const match = /\/([a-z_-]*)$/i.exec(before);
+    if (!match || before.trim() !== `/${match[1]}`) {
+      hideSlash();
+      return;
+    }
+    const token = match[1].toLowerCase();
+    const matched = SLASH_COMMANDS.filter((item) => item.name.slice(1).startsWith(token));
+    slashActive = matched.length ? 0 : -1;
+    slashHost.replaceChildren();
+    if (!matched.length) {
+      slashHost.append(el('div', { class: 'composer__slash-empty', text: '没有匹配的命令' }));
+      slashHost.hidden = false;
+      return;
+    }
+    matched.forEach((item, index) => {
+      slashHost.append(el('button', {
+        class: `composer__slash-item${index === slashActive ? ' is-active' : ''}`,
+        type: 'button',
+        attrs: { role: 'option', 'aria-selected': index === slashActive ? 'true' : 'false', 'data-command': item.name },
+        on: { mousedown: (event) => { event.preventDefault(); chooseSlash(item.name); } },
+      },
+        el('span', { class: 'composer__slash-name', text: item.name }),
+        el('span', { class: 'composer__slash-desc', text: item.description }),
+      ));
+    });
+    slashHost.hidden = false;
+  }
+
+  function moveSlash(delta) {
+    if (slashHost.hidden || slashActive < 0) return false;
+    const items = Array.from(slashHost.querySelectorAll('.composer__slash-item'));
+    if (!items.length) return false;
+    slashActive = (slashActive + delta + items.length) % items.length;
+    for (const [index, node] of items.entries()) {
+      const active = index === slashActive;
+      node.classList.toggle('is-active', active);
+      node.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    return true;
+  }
+
+  const pill = el('div', { class: 'composer' }, attachBtn, voiceBtn, plusBtn, modeBtn, input, modelSelect, sendBtn);
+  const root = el('div', { class: 'composer-wrap' }, attachmentHost, slashHost, pill, mentionHost, note, fileInput);
+
+  let lastState = null;
+  let localSending = false;
+
+  function resize() {
+    input.style.height = 'auto';
+    const height = Math.min(Math.max(input.scrollHeight, 24), 120);
+    input.style.height = `${height}px`;
+  }
+
+  function isAgentRunning() {
+    const phase = lastState && lastState.agentPhase;
+    return phase === 'planning' || phase === 'browsing' || phase === 'awaiting_approval';
+  }
+
+  function setSendMode(hasText, busy) {
+    if (busy) {
+      sendBtn.replaceChildren(el('span', { class: 'spinner' }));
+      sendBtn.disabled = true;
+      sendBtn.setAttribute('aria-label', '正在发送');
+      sendBtn.title = '正在发送';
+      return;
+    }
+    if (isAgentRunning()) {
+      if (hasText) {
+        sendBtn.replaceChildren(svgIcon('arrow-up', 17));
+        sendBtn.disabled = false;
+        const queueMode = lastState && lastState.ui && lastState.ui.sendMode === 'queue';
+        const label = queueMode ? '排队发送' : '发送插话';
+        sendBtn.setAttribute('aria-label', label);
+        sendBtn.title = `${label}（Enter）`;
+      } else {
+        sendBtn.replaceChildren(el('span', { class: 'composer__stop-ring' }));
+        sendBtn.disabled = false;
+        sendBtn.setAttribute('aria-label', '停止任务');
+        sendBtn.title = '停止任务';
+      }
+      return;
+    }
+    sendBtn.replaceChildren(svgIcon('arrow-up', 19));
+    sendBtn.disabled = Boolean(
+      !hasText || !lastState || lastState.connection !== 'online' || lastState.ui.sending || localSending,
+    );
+    sendBtn.setAttribute('aria-label', '发送消息');
+    sendBtn.title = '发送消息（Enter）';
+  }
+
+  function refresh() {
+    const value = input.value;
+    const busy = localSending || Boolean(lastState && (lastState.ui.sending || lastState.ui.compacting));
+    const hasText = value.trim().length > 0;
+    setSendMode(hasText, busy);
+    plusBtn.disabled = busy;
+    attachBtn.disabled = busy;
+    voiceBtn.disabled = busy;
+    const running = isAgentRunning();
+    modeBtn.hidden = !running;
+    const queueMode = Boolean(lastState && lastState.ui && lastState.ui.sendMode === 'queue');
+    modeLabel.textContent = queueMode ? '排队' : '插话';
+    modeBtn.dataset.mode = queueMode ? 'queue' : 'interject';
+    modeBtn.setAttribute('aria-label', queueMode ? '发送模式：排队发送，点击切换为插话发送' : '发送模式：插话发送，点击切换为排队发送');
+  }
+
+  function noteTextFor() {
+    if (!lastState) return '';
+    if (lastState.ui && lastState.ui.compacting) return '正在压缩上下文，请稍候…';
+    if (lastState.demo) return 'UI 自检模式：当前使用 ?mock=fallback，不会连接真实 gateway。';
+    if (lastState.connection === 'offline') return '无法连接 gateway，暂时不能发送消息。';
+    if (lastState.connection === 'booting') return '正在读取 gateway 状态…';
+    const health = lastState.health;
+    if (health && (health.mode === 'local-fallback' || health.browserAvailable === false)) {
+      return `浏览器当前不可用：${health.reason || 'local-fallback'}。消息仍会交给 gateway，并显示真实错误。`;
+    }
+    const queued = Array.isArray(lastState.promptQueue) ? lastState.promptQueue.length : 0;
+    if (queued > 0) return `排队中 ${queued} 则消息，当前任务结束后自动发送。`;
+    return '';
+  }
+
+  function update(state) {
+    lastState = state;
+    const noteText = noteTextFor();
+    note.hidden = !noteText;
+    note.textContent = noteText;
+    refresh();
+  }
+
+  async function submit() {
+    if (localSending) return;
+    const value = input.value;
+    const text = sanitizeText(value, MAX_LENGTH).trim();
+    if (!text) return;
+    if (!lastState || lastState.connection !== 'online' || lastState.ui.sending) return;
+    localSending = true;
+    refresh();
+    let accepted = false;
+    try {
+      const model = modelSelect.value || undefined;
+      const sendAttachments = attachments.map((item) => ({ name: item.name, path: item.path }));
+      accepted = await ctx.actions.sendPrompt(text, null, null, { model, attachments: sendAttachments });
+    } catch {
+      accepted = false;
+    } finally {
+      localSending = false;
+    }
+    if (accepted) {
+      input.value = '';
+      for (const item of attachments) {
+        if (item.previewUrl) { try { URL.revokeObjectURL(item.previewUrl); } catch { /* ignore */ } }
+      }
+      attachments.length = 0;
+      renderAttachments();
+      resize();
+    }
+    refresh();
+  }
+
+  function onSendClick() {
+    if (isAgentRunning() && !input.value.trim()) {
+      if (typeof ctx.actions.cancelTask === 'function') ctx.actions.cancelTask();
+      return;
+    }
+    if (input.value.trim().length > 0) {
+      submit();
+    }
+  }
+
+  input.addEventListener('input', () => {
+    resize();
+    refresh();
+    detectMention();
+    detectSlash();
+  });
+
+  input.addEventListener('click', () => { detectMention(); detectSlash(); });
+
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!slashHost.hidden && slashActive >= 0) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        moveSlash(event.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        const items = slashHost.querySelectorAll('.composer__slash-item');
+        const item = items[slashActive >= 0 ? slashActive : 0];
+        const command = item && item.getAttribute('data-command');
+        if (command) chooseSlash(command);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        hideSlash();
+        return;
+      }
+    }
+    if (!mentionHost.hidden && mentionCandidates.length) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        moveMention(event.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        insertMention(mentionCandidates[mentionActive >= 0 ? mentionActive : 0]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        mentionHost.hidden = true;
+        return;
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      submit();
+    }
+  });
+
+  function setText(value) {
+    input.value = sanitizeText(value, MAX_LENGTH);
+    resize();
+    refresh();
+  }
+
+  function clear() {
+    input.value = '';
+    attachments.length = 0;
+    renderAttachments();
+    resize();
+    refresh();
+  }
+
+  function focus() {
+    input.focus();
+    try {
+      input.setSelectionRange(input.value.length, input.value.length);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function getText() {
+    return input.value;
+  }
+
+  return { el: root, update, setText, clear, focus, getText, submit };
+}

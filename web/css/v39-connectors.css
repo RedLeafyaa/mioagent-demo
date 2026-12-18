@@ -1,0 +1,72 @@
+/* ==========================================================================
+   MioAgent v3.9 — standalone connectors page styles.
+   Reuses v35-page / v35-panel / auth-form / connector-row from v35c, v35b,
+   v35-skin and v32.css; only connector-specific additions live here.
+   ========================================================================== */
+
+.v39-connectors.v35-page {
+  max-width: 880px;
+}
+
+/* Add form: give the URL field most of the space. */
+.v39-connectors .connector-add input {
+  flex: 1 1 260px;
+}
+
+.v39-connectors .connector-add input[type='url'] {
+  flex: 2 1 360px;
+}
+
+.v39-connectors .connectors-page__headers textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.v39-connectors .connectors-page__headers textarea:focus {
+  border-color: var(--blue-line);
+  background: var(--surface);
+  outline: none;
+}
+
+.v39-connectors .v35-panel__title + .connector-list {
+  padding-top: 2px;
+}
+
+/* Connector status badges: enabled / disabled and auth mode sit side by side. */
+.v39-connectors .connector-row__badge--state {
+  background: var(--green-soft, #d1fae5);
+  color: var(--green-strong, #047857);
+}
+
+.v39-connectors .connector-row__badge--state.is-off {
+  background: var(--surface-3, #f1f5f9);
+  color: var(--muted, #64748b);
+}
+
+.v39-connectors .connector-row__badge--auth {
+  white-space: nowrap;
+}
+
+.v39-connectors .connectors-page__status {
+  padding-bottom: 4px;
+}
+
+@media (max-width: 640px) {
+  .v39-connectors.v35-page {
+    padding: 20px 16px 24px;
+  }
+
+  .v39-connectors .connector-add input,
+  .v39-connectors .connector-add input[type='url'] {
+    flex-basis: 100%;
+  }
+}

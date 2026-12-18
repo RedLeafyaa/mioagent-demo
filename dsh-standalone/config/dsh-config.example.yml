@@ -1,0 +1,78 @@
+# dsh-standalone configuration example (safe to commit).
+# Copy values as needed; the bridge reads runtime settings from environment
+# variables (see README.md). Never put real API keys or credentials here.
+# The frozen isolation paths are defined by CONTRACTS.md.
+
+version: 1
+profile: dsh-standalone
+
+workspace:
+  root: /home/aoi/bishe/dockerdemo/dsh-standalone
+  dshHome: /home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
+  npmCache: /home/aoi/bishe/dockerdemo/dsh-standalone/.npm-cache
+  runtimeDir: /home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-runtime
+  logsDir: /home/aoi/bishe/dockerdemo/dsh-standalone/logs
+
+dsh:
+  telemetryMode: DISABLED
+  web:
+    host: 127.0.0.1
+    port: 13080
+    noOpen: true
+    firstRunInitializesProfile: true
+  apiKeyEnv: DEEPSEEK_API_KEY
+  apiKeyValue: ""
+  cliPackage: "@deepseek-ai/dsh"
+  cliVersion: "0.3.0-rc.3"
+  localPrefix: .dsh-runtime
+  binaryCandidates:
+    - .dsh-runtime/node_modules/.bin/dsh
+
+bridge:
+  host: 127.0.0.1
+  port: 18791
+  mode: preview
+  gatewayUrl: http://127.0.0.1:8790
+  gatewayEventPath: /internal/bridge/events
+  gatewayPushTimeoutMs: 1500
+  probeIntervalMs: 3000
+  probeFailureThreshold: 2
+  maxAutoRecoveries: 2
+  recoveryRetryMs: 3000
+  idleTtlSec: 600
+  sweepIntervalMs: 5000
+  requestBodyLimitBytes: 1048576
+  maxActiveTasks: 0
+  cdpReadyTimeoutMs: 30000
+  allowedOrigins:
+    - http://127.0.0.1:8790
+    - http://localhost:8790
+
+docker:
+  image: dockerdemo/chrome-node:latest
+  network: ""
+  cdpPortRange:
+    start: 19222
+    end: 19299
+  container:
+    memory: 2g
+    shmSize: 1g
+    pidsLimit: 256
+    capDrop: ALL
+    noNewPrivileges: true
+    publishHost: 127.0.0.1
+    publishPort: 9222
+  cdpPath: /json/version
+
+gateway:
+  host: 127.0.0.1
+  port: 8790
+  websocketPath: /ws/mirror
+
+sentinel:
+  policyFile: ../config/sentinel-policy.yml
+  approvalTtlSec: 600
+  l2Decision: deny
+  l2RequiresHumanTakeover: true
+  taskScopeGrant: true
+  unknownRisk: L1

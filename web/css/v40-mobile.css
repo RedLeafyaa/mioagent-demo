@@ -1,0 +1,66 @@
+/* ==========================================================================
+   v40 — mobile drawer page navigation
+   Makes every real page reachable at <1024px, where the desktop rail is
+   hidden. Reuses the existing drawer tokens for a consistent look.
+   ========================================================================== */
+
+.drawer-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drawer-nav .drawer-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.drawer-nav .drawer-nav-item:hover {
+  background: var(--surface-2);
+}
+
+.drawer-nav .drawer-nav-item:active {
+  background: var(--blue-soft);
+}
+
+.drawer-nav .drawer-nav-item[aria-current="page"] {
+  background: var(--blue-soft);
+  color: var(--blue-strong);
+}
+
+.drawer-nav .drawer-nav-item__icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.drawer-nav .drawer-nav-item[aria-current="page"] .drawer-nav-item__icon {
+  color: var(--blue);
+}
+
+.drawer-nav .drawer-nav-item__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+}
+
+@media (max-width: 360px) {
+  .drawer-nav .drawer-nav-item__label {
+    font-size: 12px;
+  }
+}

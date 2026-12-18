@@ -1,0 +1,358 @@
+/**
+ * agent-core/event-stream.js
+ *
+ * Normalize raw DSH headless `--json` NDJSON events into mirror-gateway WS protocol
+ * events (CONTRACTS.md §5.3). Zero third-party dependencies, Node ESM.
+ *
+ * DSH --json event vocabulary (verified against @deepseek-ai/dsh-headless):
+ *   session    { type, sessionId, cwd }
+ *   status     { type, phase:'turn_start'|'step_start'|'step_end'|'turn_end', turn?, step?, reason?, usage? }
+ *   thinking   { type, text }
+ *   text       { type, text }                       // full committed-message snapshot, NOT a delta
+ *   tool_call  { type, callId, tool, input }
+ *   tool_result{ type, callId, status, result?, error? }
+ *   final      { type, sessionId, reason, text }
+ *   error      { type, message, code? }
+ *
+ * Every string / structured field is truncated and sanitized before it reaches WS.
+ */
+
+// Limits keep a single WS frame well under any practical cap.
+const LIMITS = Object.freeze({
+  text: 8000,        // chat.message / activity.log body
+  detail: 2000,      // task.step detail
+  title: 200,        // task.step title
+  label: 200,        // agent.phase label
+  message: 2000,     // error.message
+  json: 1500,        // serialized tool input / result
+  arrayItems: 20,    // max elements rendered from an array
+});
+
+/** Strip control chars that would break JSON / confuse the renderer, normalize CRLF. */
+function cleanString(value, max = LIMITS.text) {
+  if (value === undefined || value === null) return '';
+  let s = typeof value === 'string' ? value : String(value);
+  // Drop C0/C1 control characters except \t \n \r; collapse CRLF.
+  s = s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '');
+  s = s.replace(/\r\n?/g, '\n');
+  if (s.length > max) return s.slice(0, max) + '…[truncated]';
+  return s;
+}
+
+/** Deterministic, bounded JSON preview for tool inputs / results. */
+function preview(value, max = LIMITS.json) {
+  if (value === undefined) return '';
+  if (typeof value === 'string') return cleanString(value, max);
+  try {
+    let out;
+    if (Array.isArray(value)) {
+      const items = value.slice(0, LIMITS.arrayItems).map((v) =>
+        typeof v === 'string' ? cleanString(v, 200) : v
+      );
+      out = JSON.stringify(items);
+      if (value.length > LIMITS.arrayItems) out += `…(+${value.length - LIMITS.arrayItems} items)`;
+    } else {
+      out = JSON.stringify(value);
+    }
+    if (out === undefined) out = String(value);
+    if (out.length > max) out = out.slice(0, max) + '…[truncated]';
+    return out;
+  } catch {
+    return cleanString(String(value), max);
+  }
+}
+
+function nowTs() {
+  return new Date().toISOString();
+}
+
+/** Map DSH status.phase to the CONTRACTS agent.phase vocabulary. */
+function phaseFromStatus(status) {
+  switch (status) {
+    case 'turn_start':
+    case 'step_start':
+    case 'step_end':
+      return 'planning';
+    case 'turn_end':
+      return 'done';
+    default:
+      return 'planning';
+  }
+}
+
+function reasonKind(reason) {
+  if (reason && typeof reason === 'object' && typeof reason.kind === 'string') return reason.kind;
+  if (typeof reason === 'string') return reason;
+  return null;
+}
+
+/**
+ * Normalize one raw DSH event into exactly one (or zero) gateway WS events.
+ *
+ * @param {object} event  raw DSH NDJSON event (agent-runner has added `.sessionId`)
+ * @param {object} [ctx]  { taskId?, sessionId?, conversationId?, userId?, messageIndex? }
+ * @returns {object|null} gateway WS event object, or null when nothing should be broadcast
+ */
+export function normalizeEvent(event, ctx = {}) {
+  if (!event || typeof event !== 'object') return null;
+  const type = event.type;
+  const sessionId = cleanString(ctx.sessionId || event.sessionId, 200) || undefined;
+  const taskId = cleanString(ctx.taskId, 200) || undefined;
+  const ts = nowTs();
+
+  switch (type) {
+    case 'text': {
+      const text = cleanString(event.text, LIMITS.text);
+      if (!text) return null;
+      // DSH emits full committed-message snapshots (no token deltas). UI keys by
+      // messageId and REPLACES the bubble text on repeat, never appends.
+      const index = Number.isInteger(ctx.messageIndex) ? ctx.messageIndex : 0;
+      return {
+        type: 'chat.message',
+        role: 'agent',
+        text,
+        ts,
+        messageId: sessionId ? `${sessionId}:m${index}` : `m${index}`,
+        stream: 'snapshot',
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+
+    case 'thinking': {
+      const text = cleanString(event.text, LIMITS.text);
+      if (!text) return null;
+      return {
+        type: 'activity.log',
+        level: 'debug',
+        message: text,
+        ts,
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        meta: { source: 'dsh.thinking' },
+      };
+    }
+
+    case 'tool_call': {
+      const tool = cleanString(event.tool, LIMITS.title) || 'tool';
+      const detail = preview(event.input, LIMITS.detail);
+      return {
+        type: 'task.step',
+        taskId: taskId || 'agent-task',
+        stepId: cleanString(event.callId, 200) || `call-${ts}`,
+        title: tool,
+        status: 'active',
+        detail,
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+
+    case 'tool_result': {
+      const ok = !event.error && event.status !== 'failed' && event.status !== 'error';
+      const body = event.error ? event.error : event.result;
+      const detail = preview(body, LIMITS.detail);
+      return {
+        type: 'task.step',
+        taskId: taskId || 'agent-task',
+        stepId: cleanString(event.callId, 200) || `call-${ts}`,
+        title: ok ? 'tool result' : 'tool error',
+        status: ok ? 'done' : 'failed',
+        detail,
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+
+    case 'status': {
+      const phase = phaseFromStatus(event.phase);
+      const label = cleanString(event.phase, LIMITS.label);
+      return {
+        type: 'agent.phase',
+        phase,
+        label,
+        ts,
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        meta: {
+          turn: event.turn,
+          step: event.step,
+          ...(event.usage ? { usage: preview(event.usage, 500) } : {}),
+        },
+      };
+    }
+
+    case 'final': {
+      const kind = reasonKind(event.reason);
+      const ok = kind === 'completed';
+      return {
+        type: 'agent.phase',
+        phase: ok ? 'done' : 'error',
+        label: ok ? 'completed' : cleanString(kind || 'error', LIMITS.label),
+        ts,
+        final: true,
+        ...(event.text ? { text: cleanString(event.text, LIMITS.text) } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+
+    case 'error': {
+      return {
+        type: 'error',
+        code: cleanString(event.code || 'DSH_ERROR', 200),
+        message: cleanString(event.message, LIMITS.message),
+        recoverable: false,
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    }
+
+    case 'session':
+      // Session identity is metadata; no WS payload needed.
+      return null;
+
+    default:
+      // Unknown future event: surface as debug log, truncated.
+      return {
+        type: 'activity.log',
+        level: 'debug',
+        message: `dsh event: ${cleanString(type, 100)}`,
+        ts,
+        meta: { source: 'dsh.unknown' },
+        ...(sessionId ? { sessionId } : {}),
+      };
+  }
+}
+
+/** Plan item statuses accepted from todo_write; anything else falls back to pending. */
+const PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const PLAN_MAX_ITEMS = 40;
+
+function parsePlanInput(input) {
+  if (typeof input !== 'string') return input;
+  try {
+    return JSON.parse(input);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * v3.6 Plan Mode: derive an `agent.plan` preview from a `todo_write` tool call.
+ *
+ * Kept separate from normalizeEvent so that function's one-event contract is
+ * untouched: a todo_write call still produces its normal task.step as well.
+ * `raw.input` may be an object or a stringified JSON object, and `todos` may
+ * itself be stringified, so both shapes are tolerated.
+ *
+ * @param {object} raw  raw DSH NDJSON event
+ * @param {object} [ctx] { taskId?, sessionId?, conversationId?, userId? }
+ * @returns {{type:'agent.plan', taskId:string, todos:Array<{content:string,status:string}>}|null}
+ */
+export function normalizePlanEvent(raw, ctx = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type !== 'tool_call' || raw.tool !== 'todo_write') return null;
+  const input = parsePlanInput(raw.input);
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  let rawTodos = input.todos;
+  if (typeof rawTodos === 'string') rawTodos = parsePlanInput(rawTodos);
+  if (!Array.isArray(rawTodos)) return null;
+  const todos = [];
+  for (const item of rawTodos.slice(0, PLAN_MAX_ITEMS)) {
+    if (!item || typeof item !== 'object') continue;
+    const content = cleanString(item.content, 300).trim();
+    if (!content) continue;
+    const status = PLAN_STATUSES.has(item.status) ? item.status : 'pending';
+    todos.push({ content, status });
+  }
+  if (!todos.length) return null;
+  const taskId = cleanString(ctx.taskId || raw.taskId, 200) || 'agent-task';
+  return { type: 'agent.plan', taskId, todos };
+}
+
+/**
+ * v3.8: derive an `agent.question` card from an `ask_user_question` tool call.
+ * Mirrors normalizePlanEvent's tolerant style: `raw.input` may be an object or
+ * stringified JSON, `questions` may itself be stringified, and a bare
+ * `question` field is accepted. normalizeEvent is deliberately left untouched.
+ *
+ * @param {object} raw  raw DSH NDJSON event
+ * @param {object} [ctx] { taskId?, sessionId?, conversationId?, userId? }
+ * @returns {{type:'agent.question', taskId:string, questions:Array}|null}
+ */
+const QUESTION_MAX_ITEMS = 20;
+const QUESTION_MAX_OPTIONS = 20;
+
+function parseQuestionInput(input) {
+  if (typeof input !== 'string') return input;
+  try {
+    return JSON.parse(input);
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeQuestionEvent(raw, ctx = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type !== 'tool_call' || raw.tool !== 'ask_user_question') return null;
+  const input = parseQuestionInput(raw.input);
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  let rawQuestions = input.questions;
+  if (typeof rawQuestions === 'string') rawQuestions = parseQuestionInput(rawQuestions);
+  if (!Array.isArray(rawQuestions)) {
+    if (typeof input.question === 'string' && input.question.trim()) rawQuestions = [input];
+    else return null;
+  }
+  const questions = [];
+  for (const item of rawQuestions.slice(0, QUESTION_MAX_ITEMS)) {
+    if (typeof item === 'string') {
+      const question = cleanString(item, 2000).trim();
+      if (question) questions.push({ question, options: [], allowFreeText: true });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const question = cleanString(item.question ?? item.text ?? item.prompt, 2000).trim();
+    if (!question) continue;
+    const options = [];
+    if (Array.isArray(item.options)) {
+      for (const option of item.options.slice(0, QUESTION_MAX_OPTIONS)) {
+        if (option && typeof option === 'object') {
+          const label = cleanString(option.label ?? option.text, 200).trim();
+          if (!label) continue;
+          const entry = { label };
+          const description = cleanString(option.description, 500).trim();
+          if (description) entry.description = description;
+          options.push(entry);
+        } else {
+          const label = cleanString(option, 200).trim();
+          if (label) options.push(label);
+        }
+      }
+    }
+    questions.push({
+      question,
+      options,
+      // A question with no choices must always remain answerable.
+      allowFreeText: options.length ? Boolean(item.allowFreeText) : true,
+    });
+  }
+  if (!questions.length) return null;
+  const taskId = cleanString(ctx.taskId || raw.taskId, 200) || 'agent-task';
+  return { type: 'agent.question', taskId, questions };
+}
+
+/** Normalize a batch of events (skips nulls). Useful for replaying `events`. */
+export function normalizeEvents(events, ctx = {}) {
+  if (!Array.isArray(events)) return [];
+  const out = [];
+  let messageIndex = Number.isInteger(ctx.messageIndex) ? ctx.messageIndex : 0;
+  for (const event of events) {
+    const normalized = normalizeEvent(event, { ...ctx, messageIndex });
+    if (normalized) {
+      out.push(normalized);
+      if (normalized.type === 'chat.message') messageIndex += 1;
+    }
+  }
+  return out;
+}
+
+export { cleanString, preview, LIMITS };

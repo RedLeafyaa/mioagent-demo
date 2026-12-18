@@ -1,0 +1,4150 @@
+/* ==========================================================================
+   MioAgent v2 — application orchestrator
+   Bright Meta MioAgent UI, real gateway/WS wiring. No default demo mode.
+   ========================================================================== */
+
+import { createStore, getActiveSession, upsertByKey } from './state/store.js';
+import {
+  createApiClient,
+  ApiError,
+  describeApiError,
+  apiErrorMeta,
+  emitSandboxEvent,
+} from './net/api-client.js';
+import { MirrorSocket } from './net/ws-client.js';
+import { createIdentity } from './state/identity.js';
+import { createDesktopRail } from './components/desktop-rail.js';
+import { createMuseHeader } from './components/muse-header.js';
+import { createWelcomeView } from './components/welcome-view.js';
+import { createChatStream } from './components/chat-stream.js';
+import { createComposer } from './components/composer.js';
+import { createBrowserCard } from './components/browser-viewport.js';
+import { createActivityPage } from './components/activity-page.js';
+import { createDrawer } from './components/drawer.js';
+import { createSkillsPage } from './components/skills-page.js';
+import { createScheduledPage } from './components/scheduled-page.js';
+import { createLibraryPage } from './components/library-page.js';
+import { createConnectorsPage } from './components/connectors-page.js';
+import { createGoalsPage } from './components/goals-page.js';
+import { createIdeasPage } from './components/ideas-page.js';
+// v3.7 — usage / identity / inbox pages.
+import { createUsagePage } from './components/usage-page.js';
+import { createIdentityPage } from './components/identity-page.js';
+import { createInboxPage } from './components/inbox-page.js';
+import { createSheet } from './components/sheet.js';
+import { createConfirmDialog } from './components/confirm-dialog.js';
+import { el, uid, shortId, clamp, debounce, svgIcon, shortAccountName } from './utils/dom.js';
+import {
+  sanitizeText,
+  sanitizeInline,
+  sanitizeId,
+  sanitizeToken,
+  sanitizeLevel,
+  sanitizeRole,
+  sanitizeStepStatus,
+  sanitizeOwner,
+  normalizeTimestamp,
+  normalizeQuality,
+  validateNavigateUrl,
+  firstGrapheme,
+} from './utils/sanitize.js';
+import { loadHistory, saveHistory } from './state/history.js';
+import {
+  loadWorkspace,
+  saveWorkspace,
+  loadConversationState,
+  saveConversationState,
+  deleteConversationState,
+  emptyConversationState,
+  listWorkspaceUserIds,
+  deleteUserWorkspace,
+} from './state/conversations.js';
+
+// ---------------------------------------------------------------------------
+// DOM
+// ---------------------------------------------------------------------------
+const dom = {
+  app: document.getElementById('app'),
+  viewRoot: document.getElementById('view-root'),
+  header: document.getElementById('header-slot'),
+  chatView: document.getElementById('chat-view'),
+  chatScroll: document.getElementById('chat-scroll'),
+  welcome: document.getElementById('welcome-slot'),
+  stream: document.getElementById('stream-slot'),
+  browserSlot: document.getElementById('browser-slot'),
+  desktopRail: document.getElementById('desktop-rail'),
+  desktopActivity: document.getElementById('desktop-activity'),
+  composer: document.getElementById('composer-slot'),
+  activity: document.getElementById('activity-slot'),
+  drawer: document.getElementById('drawer-slot'),
+  sheet: document.getElementById('sheet-slot'),
+  dialog: document.getElementById('dialog-slot'),
+  boot: document.getElementById('boot-screen'),
+  toast: document.getElementById('toast-region'),
+};
+
+if (!dom.app || !dom.chatView) {
+  throw new Error('MioAgent 页面结构缺少必要节点。');
+}
+
+// v3.0: always use the real gateway. No mock/demo backend path exists.
+const urlParams = new URLSearchParams(window.location.search);
+const demo = false;
+
+const historyLoaded = loadHistory();
+let seqCounter = Math.max(1, historyLoaded.maxSeq + 1);
+const QUALITY_VALUE = { low: 35, normal: 70, high: 90 };
+
+function nextSeq() {
+  return seqCounter++;
+}
+
+function localGet(key, fallback = '') {
+  try {
+    return window.localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function localSet(key, value) {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Known accounts (demo-level multi-user switcher)
+// A local list of user IDs; the current identity is always included. IDs use
+// the same safe alphabet as identity.js so switching back never re-encodes.
+// ---------------------------------------------------------------------------
+const KNOWN_USERS_KEY = 'mioagent.users.v1';
+// Tombstones for explicitly deleted accounts. Kept separate from the known-user
+// list so a stale workspace entry (or a pending debounced save) can never
+// resurrect an account the user removed.
+const DELETED_USERS_KEY = 'mioagent.users.deleted.v1';
+const ACCOUNT_ID_RE = /^[A-Za-z0-9_.:@-]{1,64}$/;
+
+function readDeletedUsers() {
+  let parsed = [];
+  try {
+    parsed = JSON.parse(localGet(DELETED_USERS_KEY, '[]'));
+  } catch {
+    parsed = [];
+  }
+  const users = [];
+  for (const item of Array.isArray(parsed) ? parsed : []) {
+    const id = sanitizeInline(typeof item === 'string' ? item : item && item.id, 64);
+    if (!id || !ACCOUNT_ID_RE.test(id) || users.includes(id)) continue;
+    users.push(id);
+  }
+  return users;
+}
+
+function writeDeletedUsers(ids) {
+  const clean = [];
+  for (const id of ids) {
+    const value = sanitizeInline(id, 64);
+    if (ACCOUNT_ID_RE.test(value) && !clean.includes(value)) clean.push(value);
+  }
+  localSet(DELETED_USERS_KEY, JSON.stringify(clean.slice(-100)));
+}
+
+function markUserDeleted(userId) {
+  const id = sanitizeInline(userId, 64);
+  if (!id || !ACCOUNT_ID_RE.test(id)) return;
+  const current = identity.getUserId();
+  // Never tombstone the active account: it must remain usable for this session.
+  if (id === current) return;
+  const users = readDeletedUsers();
+  if (!users.includes(id)) {
+    users.push(id);
+    writeDeletedUsers(users);
+  }
+}
+
+function clearDeletedUser(userId) {
+  const id = sanitizeInline(userId, 64);
+  if (!id) return;
+  const users = readDeletedUsers().filter((item) => item !== id);
+  writeDeletedUsers(users);
+}
+
+function readKnownUsers() {
+  let parsed = [];
+  try {
+    parsed = JSON.parse(localGet(KNOWN_USERS_KEY, '[]'));
+  } catch {
+    parsed = [];
+  }
+  const users = [];
+  for (const item of Array.isArray(parsed) ? parsed : []) {
+    const id = sanitizeInline(typeof item === 'string' ? item : item && item.id, 64);
+    if (!id || !ACCOUNT_ID_RE.test(id) || users.includes(id)) continue;
+    users.push(id);
+  }
+  return users;
+}
+
+function rememberUser(userId) {
+  const id = sanitizeInline(userId, 64);
+  if (!id || !ACCOUNT_ID_RE.test(id)) return;
+  // Re-adding a previously deleted user is an explicit action (switch/add),
+  // so it clears the tombstone.
+  clearDeletedUser(id);
+  const users = readKnownUsers();
+  if (users.includes(id)) return;
+  users.push(id);
+  localSet(KNOWN_USERS_KEY, JSON.stringify(users.slice(-50)));
+}
+
+function forgetKnownUser(userId) {
+  const id = sanitizeInline(userId, 64);
+  if (!id) return;
+  const users = readKnownUsers().filter((item) => item !== id);
+  localSet(KNOWN_USERS_KEY, JSON.stringify(users));
+  markUserDeleted(id);
+}
+
+function knownUsersWithCurrent() {
+  const current = identity.getUserId();
+  const deleted = readDeletedUsers();
+  const users = readKnownUsers().filter((id) => !deleted.includes(id));
+  // Include users that already have a stored conversation workspace, so a
+  // browser that used the app before this account list existed shows them too.
+  let workspaceUsers = [];
+  try {
+    workspaceUsers = listWorkspaceUserIds();
+  } catch {
+    workspaceUsers = [];
+  }
+  for (const id of workspaceUsers) {
+    if (ACCOUNT_ID_RE.test(id) && !deleted.includes(id) && !users.includes(id)) users.push(id);
+  }
+  if (!users.includes(current)) users.unshift(current);
+  return users;
+}
+
+const initialState = {
+  view: 'chat',
+  previousView: 'chat',
+  museName: localGet('muse.mirror.name.v1', 'MioAgent'),
+  connection: 'booting',
+  healthError: '',
+  demo,
+  health: null,
+  cases: [],
+  casesState: 'loading',
+  casesError: '',
+  activeCaseId: null,
+  activeTaskId: null,
+  sandboxIdle: null,
+  promptQueue: [],
+  messages: [],
+  steps: [],
+  thinking: [],
+  tasks: [],
+  // v3.6 Plan Mode: taskId -> { taskId, todos, updatedAt }
+  plans: {},
+  // v3.8 — taskId -> clarification questions; planId -> draft plan review.
+  questions: {},
+  planReviews: {},
+  approvals: [],
+  activity: [],
+  activityUnread: 0,
+  unreadCases: {},
+  agentPhase: 'idle',
+  phaseLabel: '',
+  owner: 'agent',
+  localSessions: [],
+  activeSessionId: null,
+  serverSessions: [],
+  activeSessions: 0,
+  ws: { state: 'idle', error: '', latencyMs: null, attempts: 0 },
+  frame: { seq: 0, width: 0, height: 0, fps: 0, lastAt: 0, dropped: 0, error: '' },
+  quality: { preset: 'normal', custom: 70 },
+  browserLabel: '隔离浏览器',
+  lastUrl: '',
+  ui: {
+    drawerOpen: false,
+    browserExpanded: false,
+    browserPanelVisible: true,
+    browserPanelCollapsed: false,
+    rightPanelVisible: true,
+    railCollapsed: false,
+    activityOpen: false,
+    creatingSession: false,
+    destroying: false,
+    switching: false,
+    sending: false,
+    compacting: false,
+    loadingIdeaId: null,
+    controlPending: false,
+    navigatePending: false,
+    capturePending: false,
+    collapsedTasks: {},
+    expandedThinking: {},
+    collapsedTools: {},
+    expandedRuns: {},
+    sendMode: localGet('mioagent.send-mode.v1', 'interject'),
+    browserError: '',
+    sessionError: '',
+  },
+  history: historyLoaded.items,
+  historyStorage: historyLoaded.storage,
+  userId: 'default',
+  tenantId: 'default',
+  conversations: [],
+  activeConversationId: null,
+  conversationId: '',
+  conversationTitle: '主会话',
+  conversationCreatedAt: Date.now(),
+  booted: false,
+};
+
+const store = createStore(initialState);
+const identity = createIdentity();
+// v3.5d: optional account password login. rawApi talks to the gateway without
+// interception; `api` is the proxy every call site uses. A LOGIN_REQUIRED
+// response opens the login sheet (single-flight), then retries that request.
+let loginPromptPromise = null;
+let loginPromptSuppressedFor = '';
+const rawApi = createApiClient({ identity });
+const api = new Proxy(rawApi, {
+  get(target, property, receiver) {
+    const value = Reflect.get(target, property, receiver);
+    if (typeof value !== 'function') return value;
+    return (...args) => {
+      const result = value.apply(target, args);
+      if (!result || typeof result.then !== 'function') return result;
+      return result.catch((error) => {
+        if (!isLoginRequiredError(error)) throw error;
+        // The gateway rejected our session: drop the stale client-side token
+        // so a cancel followed by Settings shows the explicit login entry.
+        identity.setSessionToken('');
+        return promptLogin().then((ok) => {
+          if (!ok) throw error;
+          return value.apply(target, args);
+        });
+      });
+    };
+  },
+});
+let conversationEpoch = 0;
+
+// ---------------------------------------------------------------------------
+// UI helpers
+// ---------------------------------------------------------------------------
+function updateUi(patch) {
+  store.setState((state) => ({ ui: { ...state.ui, ...patch } }));
+}
+
+function updateWs(patch) {
+  store.setState((state) => ({ ws: { ...state.ws, ...patch } }));
+}
+
+function updateLocalSession(sessionId, patch) {
+  store.setState((state) => ({
+    localSessions: state.localSessions.map((session) =>
+      session.sessionId === sessionId ? { ...session, ...patch } : session,
+    ),
+  }));
+}
+
+function getLocalSession(sessionId) {
+  return store.getState().localSessions.find((session) => session.sessionId === sessionId) || null;
+}
+
+function appendMessage(message) {
+  store.setState((state) => ({ messages: [...state.messages, message].slice(-300) }));
+  scheduleHistorySave();
+}
+
+/** Clear the still-sending marker on the last user message. */
+function clearPendingUser() {
+  // Clear every pending user marker in the active conversation. Do not depend
+  // on pendingUserEcho: it is nulled as soon as the task POST succeeds, long
+  // before the agent's chat.message / agent.phase=done arrives.
+  store.setState((current) => {
+    if (!current.messages.some((m) => m.role === 'user' && m.pending)) return {};
+    return {
+      messages: current.messages.map((m) =>
+        m.role === 'user' && m.pending ? { ...m, pending: false } : m,
+      ),
+    };
+  });
+}
+
+/** Suggested reply chips from an agent message (optional backend field). */
+function normalizeSuggestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) =>
+      typeof item === 'string'
+        ? sanitizeInline(item, 160)
+        : item && typeof item === 'object'
+          ? sanitizeInline(item.label || item.text || item.title, 160)
+          : '',
+    )
+    .filter(Boolean)
+    .slice(0, 6);
+}
+
+function normalizeThinking(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const thoughtId =
+    sanitizeId(raw.thoughtId || raw.id || raw.stepId || raw.messageId, 180) || uid('think');
+  const stream = raw.stream === 'delta' || raw.delta !== undefined ? 'delta' : 'snapshot';
+  const snapshot = sanitizeText(raw.text ?? raw.reasoning ?? raw.thinking ?? raw.content, 12000);
+  const delta = sanitizeText(raw.delta, 12000);
+  return {
+    thoughtId,
+    kind: sanitizeInline(raw.kind || raw.type || 'thinking', 40) || 'thinking',
+    text: stream === 'delta' ? delta : snapshot || delta,
+    stream,
+    ts: normalizeTimestamp(raw.ts, Date.now()),
+    seq: Number(raw.seq) || nextSeq(),
+  };
+}
+
+function applyThinking(raw) {
+  const item = normalizeThinking(raw);
+  if (!item || (!item.text && item.stream !== 'snapshot')) return;
+  store.setState((current) => {
+    const index = current.thinking.findIndex((entry) => entry.thoughtId === item.thoughtId);
+    let next;
+    if (index === -1) {
+      next = [...current.thinking, item];
+    } else if (item.stream === 'delta') {
+      next = current.thinking.map((entry, i) =>
+        i === index ? { ...entry, text: sanitizeText(entry.text + item.text, 12000) } : entry,
+      );
+    } else {
+      next = current.thinking.map((entry, i) => (i === index ? { ...entry, ...item } : entry));
+    }
+    return { thinking: next.slice(-200) };
+  });
+  scheduleHistorySave();
+}
+
+function makeConversationTitle(text, caseId, cases) {
+  if (caseId) {
+    const item = (cases || []).find((entry) => entry.id === caseId);
+    if (item) return sanitizeInline(item.displayTitle || item.title, 14);
+  }
+  const value = String(text || '').trim();
+  if (!value) return '新会话';
+  if (/^(嗨|嗨呀|你好|您好|哈啰|哈喽|hi|hello|hey)[!！。.～~\s]*$/i.test(value)) {
+    return '打招呼和闲聊';
+  }
+  const chars = Array.from(value);
+  return chars.slice(0, 12).join('') + (chars.length > 12 ? '…' : '');
+}
+
+/** Append an agent message by messageId: same id replaces (snapshot semantics),
+    new id appends. No id appends a fresh bubble. Defensively supports delta. */
+function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions }) {
+  const state = store.getState();
+  const id = sanitizeId(messageId, 180);
+  const incoming = sanitizeText(text, 12000);
+  const addition = sanitizeText(delta, 12000);
+  const isDelta = !incoming && Boolean(addition) && stream !== 'snapshot';
+  const safeSuggestions = normalizeSuggestions(suggestions);
+  if (!id) {
+    appendMessage({
+      id: uid('m'),
+      role: 'agent',
+      text: incoming || addition,
+      suggestions: safeSuggestions,
+      ts: normalizeTimestamp(ts, Date.now()),
+      seq: nextSeq(),
+    });
+    return;
+  }
+  const existing = state.messages.find((m) => m.messageId === id);
+  if (!existing) {
+    appendMessage({
+      id: uid('m'),
+      messageId: id,
+      role: 'agent',
+      text: incoming || addition,
+      stream: stream === 'snapshot' ? 'snapshot' : 'stream',
+      suggestions: safeSuggestions,
+      ts: normalizeTimestamp(ts, Date.now()),
+      seq: nextSeq(),
+    });
+    return;
+  }
+  store.setState((current) => ({
+    messages: current.messages.map((m) =>
+      m.messageId === id
+        ? {
+            ...m,
+            text: isDelta
+              ? sanitizeText(`${m.text || ''}${addition}`, 12000)
+              : incoming || m.text,
+            stream: stream === 'snapshot' ? 'snapshot' : m.stream,
+            suggestions: safeSuggestions.length ? safeSuggestions : m.suggestions || [],
+          }
+        : m,
+    ),
+  }));
+  scheduleHistorySave();
+}
+
+function addSystemMessage(text, kind) {
+  appendMessage({
+    id: uid('m'),
+    role: 'system',
+    ...(kind ? { kind } : {}),
+    text: sanitizeText(text, 4000),
+    ts: Date.now(),
+    seq: nextSeq(),
+  });
+}
+
+function patchApproval(approvalId, patch) {
+  store.setState((state) => ({
+    approvals: state.approvals.map((approval) =>
+      approval.approvalId === approvalId ? { ...approval, ...patch } : approval,
+    ),
+  }));
+}
+
+function addActivity(level, message, options = {}) {
+  const entry = {
+    id: uid('act'),
+    level: sanitizeLevel(level),
+    message: sanitizeText(message, 1200),
+    source: sanitizeInline(options.source || 'client', 40),
+    meta: options.meta && typeof options.meta === 'object' ? options.meta : null,
+    ts: Number(options.ts) || Date.now(),
+  };
+  store.setState((state) => ({
+    activity: [...state.activity, entry].slice(-160),
+    activityUnread: level === 'warn' || level === 'error' ? state.activityUnread + 1 : state.activityUnread,
+  }));
+}
+
+// v4.1 — recoverable realtime errors must never be rendered as task failure.
+// RATE_LIMITED / NOT_READY are transient back-pressure signals from the gateway;
+// fatal auth / backend errors keep the original loud treatment.
+const RECOVERABLE_WS_ERROR_CODES = new Set([
+  'RATE_LIMITED',
+  'NOT_READY',
+  'TASK_NOT_READY',
+]);
+const TOAST_DEDUP_MS = 3000;
+const TOAST_MAX_VISIBLE = 4;
+const TOAST_TTL_MS = { error: 6000, warn: 6000, success: 5200, info: 5200 };
+const activeToasts = new Map(); // text -> { node, timer, lastAt }
+
+function dismissToast(node) {
+  if (!node || !node.parentNode) return;
+  const key = node.dataset.toastKey || '';
+  const entry = activeToasts.get(key);
+  if (entry && entry.node === node) {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.node = null;
+    entry.timer = null;
+  }
+  node.parentNode.removeChild(node);
+}
+
+function toast(message, kind = 'info') {
+  const text = sanitizeText(message, 600);
+  if (!text || !dom.toast) return;
+  const key = text;
+  const now = Date.now();
+  const ttl = TOAST_TTL_MS[kind] || TOAST_TTL_MS.info;
+
+  // Same wording within 3s: refresh the existing toast's timer instead of
+  // stacking a new node. A previously dismissed message stays suppressed for
+  // the rest of the window so a burst cannot re-open it.
+  const existing = activeToasts.get(key);
+  if (existing && now - existing.lastAt < TOAST_DEDUP_MS) {
+    existing.lastAt = now;
+    if (existing.node && existing.node.parentNode) {
+      if (existing.timer) clearTimeout(existing.timer);
+      existing.timer = setTimeout(() => dismissToast(existing.node), ttl);
+    }
+    return;
+  }
+
+  if (activeToasts.size > 64) {
+    for (const [staleKey, stale] of activeToasts) {
+      if ((!stale.node || !stale.node.parentNode) && now - stale.lastAt > TOAST_DEDUP_MS) {
+        activeToasts.delete(staleKey);
+      }
+    }
+  }
+
+  const node = el(
+    'div',
+    {
+      class: `toast${kind === 'error' || kind === 'warn' || kind === 'success' ? ` toast--${kind}` : ''}`,
+      attrs: { role: kind === 'error' ? 'alert' : 'status' },
+      dataset: { toastKey: key },
+    },
+    el('span', { class: 'toast__text', text }),
+    el(
+      'button',
+      {
+        class: 'toast__close',
+        type: 'button',
+        attrs: { 'aria-label': '关闭通知' },
+        on: {
+          click: () => dismissToast(node),
+        },
+      },
+      '×',
+    ),
+  );
+  dom.toast.append(node);
+
+  // Hard cap: the container renders oldest-first, so trimming from the front
+  // keeps at most four toasts on screen no matter how noisy the channel gets.
+  const visible = Array.from(dom.toast.children);
+  for (let i = 0; i < visible.length - TOAST_MAX_VISIBLE; i += 1) {
+    dismissToast(visible[i]);
+  }
+
+  const entry = { node, timer: null, lastAt: now };
+  activeToasts.set(key, entry);
+  entry.timer = setTimeout(() => dismissToast(node), ttl);
+}
+
+const sheet = createSheet();
+const confirmDialog = createConfirmDialog();
+dom.sheet.append(sheet.el);
+dom.dialog.append(confirmDialog.el);
+
+const ctx = {
+  store,
+  identity,
+  api,
+  toast,
+  sheet,
+  confirm: (options) => confirmDialog.confirm(options),
+  getSocket: () => getOpenSocket(),
+  state: null,
+  actions: {},
+};
+
+// ---------------------------------------------------------------------------
+// v3.5d — optional account password login
+// ---------------------------------------------------------------------------
+function isLoginRequiredError(error) {
+  return Boolean(
+    error instanceof ApiError && error.status === 401 && error.code === 'LOGIN_REQUIRED',
+  );
+}
+
+/**
+ * Show the login sheet for the current account. Single-flight: parallel
+ * LOGIN_REQUIRED failures share one prompt. After a cancel, background calls
+ * stop re-prompting for this account until the user logs in explicitly or
+ * switches account (settings has a "登录已设密码的账号" entry).
+ */
+function promptLogin({ force = false } = {}) {
+  if (loginPromptPromise) return loginPromptPromise;
+  const userId = identity.getUserId();
+  if (!force && loginPromptSuppressedFor === userId) return Promise.resolve(false);
+  loginPromptPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      loginPromptPromise = null;
+      loginPromptSuppressedFor = value ? '' : userId;
+      resolve(Boolean(value));
+    };
+    const passwordInput = el('input', {
+      type: 'password',
+      maxlength: 128,
+      placeholder: '请输入密码',
+      attrs: { 'aria-label': '密码', autocomplete: 'current-password' },
+    });
+    const status = el('p', {
+      class: 'sheet-note login-sheet__status',
+      text: '此账号已设置密码，请输入密码后继续。',
+    });
+    async function submit() {
+      const password = passwordInput.value;
+      if (!password) {
+        status.classList.add('is-error');
+        status.textContent = '请输入密码。';
+        try { passwordInput.focus({ preventScroll: true }); } catch { /* ignore */ }
+        return false;
+      }
+      try {
+        const result = await rawApi.loginAccount(userId, password);
+        const token = result && typeof result.token === 'string' ? result.token : '';
+        if (!token) throw new ApiError('登录回应缺少 token。', { code: 'INVALID_RESPONSE' });
+        identity.setSessionToken(token);
+        finish(true);
+        toast('已登录。', 'success');
+        sheet.close(true);
+        return true;
+      } catch (error) {
+        status.classList.add('is-error');
+        status.textContent = `登录失败：${describeApiError(error)}`;
+        try { passwordInput.select(); } catch { /* ignore */ }
+        return false;
+      }
+    }
+    passwordInput.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      void submit();
+    });
+    sheet.show({
+      title: '登录账号',
+      content: [
+        el(
+          'div',
+          { class: 'login-sheet' },
+          el('p', { class: 'login-sheet__account', text: `账号：${shortAccountName(userId)}` }),
+          el(
+            'div',
+            { class: 'sheet-field login-sheet__field' },
+            el('label', { text: '密码' }),
+            passwordInput,
+          ),
+          status,
+        ),
+      ],
+      footer: [
+        {
+          label: '取消',
+          variant: 'btn--secondary',
+          onClick: () => {
+            finish(false);
+            return true;
+          },
+        },
+        { label: '登录', variant: 'btn--primary', onClick: () => submit() },
+      ],
+      onClose: () => {
+        if (!settled) finish(false);
+      },
+    });
+  });
+  return loginPromptPromise;
+}
+
+/** v3.5d — "设置账号密码": POST /api/auth/register, then keep the new session. */
+function openSetPassword() {
+  const userId = identity.getUserId();
+  const passwordInput = el('input', {
+    type: 'password',
+    maxlength: 128,
+    placeholder: '至少 6 个字符',
+    attrs: { 'aria-label': '新密码', autocomplete: 'new-password' },
+  });
+  const confirmInput = el('input', {
+    type: 'password',
+    maxlength: 128,
+    placeholder: '再次输入新密码',
+    attrs: { 'aria-label': '确认新密码', autocomplete: 'new-password' },
+  });
+  const status = el('p', {
+    class: 'sheet-note login-sheet__status',
+    text: '设置后，此账号在未登录时将无法使用对话、记忆与连接器。密码只以哈希形式存在 gateway。',
+  });
+  async function submit() {
+    const password = passwordInput.value;
+    if (Array.from(password).length < 6) {
+      status.classList.add('is-error');
+      status.textContent = '密码至少需要 6 个字符。';
+      return false;
+    }
+    if (password !== confirmInput.value) {
+      status.classList.add('is-error');
+      status.textContent = '两次输入的密码不一致。';
+      return false;
+    }
+    try {
+      const result = await rawApi.registerAccount(userId, password);
+      const token = result && typeof result.token === 'string' ? result.token : '';
+      if (!token) throw new ApiError('设置回应缺少 token。', { code: 'INVALID_RESPONSE' });
+      identity.setSessionToken(token);
+      loginPromptSuppressedFor = '';
+      toast('已设置账号密码，并已登录此账号。', 'success');
+      return true;
+    } catch (error) {
+      status.classList.add('is-error');
+      status.textContent = `设置失败：${describeApiError(error)}`;
+      return false;
+    }
+  }
+  confirmInput.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    void submit().then((ok) => {
+      if (ok) sheet.close(true);
+    });
+  });
+  sheet.show({
+    title: '设置账号密码',
+    content: [
+      el(
+        'div',
+        { class: 'login-sheet' },
+        el(
+          'div',
+          { class: 'sheet-field login-sheet__field' },
+          el('label', { text: '新密码' }),
+          passwordInput,
+        ),
+        el(
+          'div',
+          { class: 'sheet-field login-sheet__field' },
+          el('label', { text: '确认新密码' }),
+          confirmInput,
+        ),
+        status,
+      ),
+    ],
+    footer: [
+      { label: '取消', variant: 'btn--secondary', onClick: () => true },
+      { label: '设置', variant: 'btn--primary', onClick: () => submit() },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
+const desktopRail = createDesktopRail(ctx);
+dom.desktopRail.append(desktopRail.el);
+
+const header = createMuseHeader(ctx);
+dom.header.append(header.el);
+
+const welcome = createWelcomeView(ctx);
+dom.welcome.append(welcome.el);
+
+const chatStream = createChatStream(ctx, { scrollRoot: dom.chatScroll });
+dom.stream.append(chatStream.el);
+
+const composer = createComposer(ctx);
+dom.composer.append(composer.el);
+
+const browserCard = createBrowserCard(ctx);
+const overlayHost = el('div', { class: 'browser-overlay-host' });
+
+const activityPage = createActivityPage(ctx);
+const desktopActivityPage = createActivityPage(ctx);
+const drawer = createDrawer(ctx);
+dom.activity.append(activityPage.el);
+dom.desktopActivity.append(desktopActivityPage.el);
+dom.drawer.append(drawer.el);
+
+// Only the chat view exists now. The old feed/ideas/goals/library pages were
+// placeholders with no real backend; they are no longer rendered at all.
+// v3.5: skills / scheduled / library pages (each its own agent view).
+const skillsPage = createSkillsPage(ctx);
+const scheduledPage = createScheduledPage(ctx);
+const libraryPage = createLibraryPage(ctx);
+const goalsPage = createGoalsPage(ctx);
+const ideasPage = createIdeasPage(ctx);
+// v3.7 pages — usage / identity / inbox, all backed by real gateway routes.
+const usagePage = createUsagePage(ctx);
+const identityPage = createIdentityPage(ctx);
+const inboxPage = createInboxPage(ctx);
+// v3.9: connectors as a first-class page (was a settings sheet).
+const connectorsPage = createConnectorsPage(ctx);
+if (dom.viewRoot) dom.viewRoot.append(
+  skillsPage.el, scheduledPage.el, libraryPage.el, goalsPage.el, ideasPage.el,
+  usagePage.el, identityPage.el, inboxPage.el, connectorsPage.el,
+);
+
+const pages = {
+  chat: dom.chatView,
+  skills: skillsPage.el,
+  scheduled: scheduledPage.el,
+  library: libraryPage.el,
+  goals: goalsPage.el,
+  ideas: ideasPage.el,
+  usage: usagePage.el,
+  identity: identityPage.el,
+  inbox: inboxPage.el,
+  connectors: connectorsPage.el,
+};
+
+let browserMounted = 'inline';
+
+function mountBrowser(expanded) {
+  const target = expanded ? overlayHost : dom.browserSlot;
+  if (browserCard.el.parentNode === target) {
+    if (expanded && overlayHost.parentNode !== document.body) document.body.append(overlayHost);
+    return;
+  }
+  if (browserCard.el.parentNode) browserCard.el.parentNode.removeChild(browserCard.el);
+  target.append(browserCard.el);
+  if (expanded) {
+    if (overlayHost.parentNode !== document.body) document.body.append(overlayHost);
+  } else if (overlayHost.parentNode) {
+    overlayHost.parentNode.removeChild(overlayHost);
+  }
+  browserMounted = expanded ? 'overlay' : 'inline';
+}
+
+function isDesktop() {
+  // Three-column desktop starts at 1280px. Below that the activity panel is a
+  // toggleable drawer (1024–1279) or an overlay on smaller screens.
+  return Boolean(window.matchMedia && window.matchMedia('(min-width: 1280px)').matches);
+}
+
+// ---------------------------------------------------------------------------
+// Normalizers
+// ---------------------------------------------------------------------------
+function normalizeViewport(raw) {
+  const width = Number(raw && raw.width);
+  const height = Number(raw && raw.height);
+  return {
+    width: Number.isFinite(width) ? clamp(Math.round(width), 1, 4096) : 1280,
+    height: Number.isFinite(height) ? clamp(Math.round(height), 1, 4096) : 800,
+  };
+}
+
+function normalizeHealth(payload) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  let mode = raw.mode;
+  if (mode !== 'docker' && mode !== 'local-chrome' && mode !== 'local-fallback') {
+    mode = raw.dockerAvailable === true ? 'docker' : 'local-fallback';
+  }
+  const browserAvailable = mode === 'docker' || mode === 'local-chrome' ? true : raw.browserAvailable === true;
+  return {
+    ok: raw.ok === true,
+    dockerAvailable: raw.dockerAvailable === true,
+    browserAvailable,
+    mode,
+    chromePath: sanitizeInline(raw.chromePath, 400),
+    reason: sanitizeText(raw.reason, 500),
+    activeSessions: Number.isInteger(raw.activeSessions) && raw.activeSessions >= 0 ? raw.activeSessions : 0,
+    maxSessions: Number.isInteger(raw.maxSessions) && raw.maxSessions > 0 ? raw.maxSessions : 3,
+    dshReady: raw.dshReady === true,
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+  };
+}
+
+function normalizeCase(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sanitizeId(raw.id);
+  const prompt = sanitizeText(raw.prompt, 2000).trim();
+  if (!id || !prompt) return null;
+  return {
+    id,
+    title: sanitizeInline(raw.title, 160) || id,
+    displayTitle: sanitizeInline(raw.displayTitle || raw.title, 160) || id,
+    icon: firstGrapheme(raw.icon, ''),
+    prompt,
+    note: sanitizeInline(raw.note, 300),
+  };
+}
+
+function normalizeServerSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const sessionId = sanitizeId(raw.sessionId);
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    status: sanitizeInline(raw.status, 40) || 'unknown',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    expiresAt: typeof raw.expiresAt === 'string' ? raw.expiresAt : '',
+    viewport: normalizeViewport(raw.viewport),
+    quality: normalizeQuality(raw.quality, 'normal'),
+  };
+}
+
+function sessionFromPayload(payload, label = '浏览器') {
+  const sessionId = sanitizeId(payload && payload.sessionId);
+  const token = sanitizeToken(payload && payload.token);
+  if (!sessionId || !token) {
+    throw new ApiError('浏览器会话回应缺少 sessionId 或 token。', { code: 'INVALID_RESPONSE' });
+  }
+  return {
+    sessionId,
+    token,
+    tokenExpiresAt: typeof payload.tokenExpiresAt === 'string' ? payload.tokenExpiresAt : '',
+    wsPath: typeof payload.wsPath === 'string' ? payload.wsPath : '',
+    viewport: normalizeViewport(payload.viewport),
+    quality: normalizeQuality(payload.quality, 'normal'),
+    status: sanitizeInline(payload.status, 40) || 'starting',
+    runtime: sanitizeInline(payload.runtime, 40) || 'local-chrome',
+    browserAvailable: payload.browserAvailable !== false,
+    label,
+    createdAt: Date.now(),
+    expiresAt: typeof payload.expiresAt === 'string' ? payload.expiresAt : '',
+    idleTtlSec: Number.isFinite(Number(payload.idleTtlSec)) ? Number(payload.idleTtlSec) : null,
+    owner: 'agent',
+    authError: '',
+  };
+}
+
+function registerSession(session, { activate = true } = {}) {
+  store.setState((state) => ({
+    localSessions: upsertByKey(state.localSessions, 'sessionId', session),
+    activeSessionId: activate ? session.sessionId : state.activeSessionId,
+    owner: activate ? 'agent' : state.owner,
+    quality: {
+      ...state.quality,
+      preset: session.quality,
+      ...(session.quality === 'custom' ? {} : { custom: QUALITY_VALUE[session.quality] || 70 }),
+    },
+    ui: { ...state.ui, browserError: '', sessionError: '' },
+  }));
+  resetWsCounters();
+  if (activate) openSocketFor(session.sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+let historySaveTimer = null;
+function scheduleHistorySave() {
+  if (historySaveTimer) clearTimeout(historySaveTimer);
+  historySaveTimer = setTimeout(persistHistoryNow, 1200);
+}
+
+function persistHistoryNow() {
+  historySaveTimer = null;
+  const state = store.getState();
+  const title =
+    state.messages.find((message) => message.role === 'user')?.text.slice(0, 40) || 'MioAgent 对话';
+  const item = {
+    id: state.conversationId,
+    title,
+    caseId: state.activeCaseId || null,
+    createdAt: state.conversationCreatedAt,
+    updatedAt: Date.now(),
+    messages: state.messages.slice(-200),
+    tasks: state.tasks.slice(-30),
+    steps: state.steps.slice(-300),
+  };
+  const items = [item, ...state.history.filter((entry) => entry.id !== item.id)].slice(0, 20);
+  store.setState({ history: items });
+  saveHistory(items);
+  persistActiveConversation();
+}
+
+// ---------------------------------------------------------------------------
+// Conversation workspace (one always-present main + deletable sub sessions)
+// Each conversation is its own agent: its snapshot is swapped out of / into
+// the UI, and X-Conversation-Id follows the active conversation.
+// ---------------------------------------------------------------------------
+const MAX_CONVERSATIONS = 24;
+
+function sanitizeConversationTitle(value) {
+  return sanitizeInline(value, 60) || '新会话';
+}
+
+/** Snapshot the current UI state for the active conversation. */
+function persistActiveConversation() {
+  const state = store.getState();
+  const id = state.activeConversationId;
+  if (!id) return;
+  saveConversationState(id, {
+    title: state.conversationTitle || '新会话',
+    messages: state.messages,
+    tasks: state.tasks,
+    steps: state.steps,
+    thinking: state.thinking,
+    approvals: state.approvals,
+    activity: state.activity,
+    activeCaseId: state.activeCaseId || null,
+    createdAt: state.conversationCreatedAt || Date.now(),
+    updatedAt: Date.now(),
+  });
+  const conversations = state.conversations.map((item) =>
+    item.id === id
+      ? { ...item, title: state.conversationTitle || item.title, updatedAt: Date.now() }
+      : item,
+  );
+  saveWorkspace(identity.getUserId(), { activeId: id, conversations });
+}
+
+function flushConversationSave() {
+  if (historySaveTimer) {
+    clearTimeout(historySaveTimer);
+    historySaveTimer = null;
+  }
+  persistHistoryNow();
+}
+
+/** UI state hydrated from a conversation's stored snapshot. */
+function conversationStateFor(conversation) {
+  const snapshot =
+    loadConversationState(conversation.id) ||
+    emptyConversationState({ title: conversation.title, createdAt: conversation.createdAt });
+  seqCounter = Math.max(seqCounter, Number(snapshot.maxSeq || 0) + 1);
+  return {
+    messages: snapshot.messages,
+    tasks: snapshot.tasks,
+    steps: snapshot.steps,
+    thinking: snapshot.thinking,
+    plans: {},
+    approvals: snapshot.approvals,
+    activity: snapshot.activity,
+    activityUnread: 0,
+    activeCaseId: snapshot.activeCaseId || null,
+    activeTaskId: null,
+    agentPhase: 'idle',
+    phaseLabel: '',
+    owner: 'agent',
+    conversationTitle: conversation.title,
+    conversationCreatedAt: conversation.createdAt,
+    conversationId: conversation.id,
+    activeConversationId: conversation.id,
+    owner: 'agent',
+    lastUrl: '',
+    browserLabel: '隔离浏览器',
+    frame: { seq: 0, width: 0, height: 0, fps: 0, lastAt: 0, dropped: 0, error: '' },
+  };
+}
+
+function releaseSandboxUi() {
+  try {
+    emitSandboxEvent({ type: 'sandbox.release' });
+  } catch {
+    /* sandbox UI is optional */
+  }
+}
+
+/** Close the current conversation's browser sessions so nothing leaks into
+    the next conversation. Calls are made with the OLD identity headers. */
+function destroyLocalSessions() {
+  const state = store.getState();
+  for (const session of state.localSessions) {
+    if (!session || !session.sessionId || !session.token) continue;
+    try {
+      api.destroySession(session.sessionId, session.token).catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+  if (state.localSessions.length || state.activeSessionId || state.owner !== 'agent') {
+    store.setState({
+      localSessions: [],
+      activeSessionId: null,
+      owner: 'agent',
+      browserLabel: '隔离浏览器',
+      lastUrl: '',
+    });
+  }
+}
+
+/** Close only the UI's view socket and reset visible browser state.
+    Running tasks / browser sessions keep running server-side: leaving a
+    conversation or the page must not stop the agent unless the user pressed
+    the stop circle. */
+function resetConversationRuntime() {
+  pendingUserEcho = null;
+  pendingInterject = null;
+  closeWs();
+  releaseSandboxUi();
+  store.setState({
+    sandboxIdle: null,
+    promptQueue: [],
+    localSessions: [],
+    activeSessionId: null,
+    owner: 'agent',
+    browserLabel: '隔离浏览器',
+    lastUrl: '',
+    frame: { seq: 0, width: 0, height: 0, fps: 0, lastAt: 0, dropped: 0, error: '' },
+  });
+  browserCard.resetFrame();
+}
+
+async function syncConversationTasks() {
+  const conversationId = store.getState().activeConversationId;
+  if (!conversationId || store.getState().connection !== 'online') return;
+  try {
+    const payload = await api.listTasks(conversationId);
+    if (!payload || !Array.isArray(payload.tasks)) return;
+    if (store.getState().activeConversationId !== conversationId) return;
+    const current = store.getState();
+    const messages = [...current.messages];
+    const knownTexts = new Set(
+      messages.filter((m) => m.role === 'agent').map((m) => String(m.text || '').trim()),
+    );
+    let runningTask = null;
+    for (const task of payload.tasks) {
+      if (!task || typeof task.taskId !== 'string') continue;
+      if (['queued', 'running', 'cancelling'].includes(task.status)) runningTask = task;
+      const finalText = typeof task.finalText === 'string' ? task.finalText.trim() : '';
+      if (task.status === 'done' && finalText && !knownTexts.has(finalText)) {
+        messages.push({
+          id: uid('m'),
+          role: 'agent',
+          text: finalText,
+          ts: Date.now(),
+          seq: nextSeq(),
+          taskId: task.taskId,
+        });
+        knownTexts.add(finalText);
+      }
+    }
+    if (messages.length !== current.messages.length) {
+      store.setState({ messages: messages.slice(-300) });
+      scheduleHistorySave();
+    }
+    if (runningTask && !isAgentRunningState(store.getState())) {
+      store.setState({
+        activeTaskId: runningTask.taskId,
+        agentPhase: 'planning',
+        phaseLabel: 'MioAgent 正在运行（后台恢复）',
+      });
+    }
+  } catch {
+    /* sync is best-effort */
+  }
+}
+
+function switchConversation(conversationId) {
+  const state = store.getState();
+  const target = state.conversations.find((item) => item.id === conversationId);
+  if (!target || target.id === state.activeConversationId) return false;
+  flushConversationSave();
+  resetConversationRuntime();
+  conversationEpoch += 1;
+  identity.setConversationId(target.id);
+  saveWorkspace(identity.getUserId(), {
+    activeId: target.id,
+    conversations: store.getState().conversations,
+  });
+  const workspace = loadWorkspace(identity.getUserId());
+  const chosen =
+    workspace.conversations.find((item) => item.id === workspace.activeId) ||
+    workspace.conversations.find((item) => item.kind === 'main') ||
+    workspace.conversations[0];
+  if (!chosen) return false;
+  identity.setConversationId(chosen.id);
+  store.setState((current) => ({
+    ...conversationStateFor(chosen),
+    conversations: workspace.conversations,
+    ui: {
+      ...current.ui,
+      drawerOpen: false,
+      activityOpen: false,
+      browserExpanded: false,
+      browserError: '',
+      sessionError: '',
+      sending: false,
+      loadingIdeaId: null,
+    },
+  }));
+  composer.clear();
+  restartControlWs();
+  void syncConversationTasks();
+  return true;
+}
+
+function createConversation(rawTitle) {
+  const state = store.getState();
+  if (state.conversations.length >= MAX_CONVERSATIONS) {
+    toast(`会话数量已达上限（${MAX_CONVERSATIONS}）。`, 'warn');
+    return false;
+  }
+  flushConversationSave();
+  const id = uid('conv');
+  const now = Date.now();
+  const title = sanitizeConversationTitle(rawTitle);
+  const conversations = [
+    ...store.getState().conversations,
+    { id, kind: 'sub', title, createdAt: now, updatedAt: now },
+  ];
+  resetConversationRuntime();
+  conversationEpoch += 1;
+  identity.setConversationId(id);
+  saveWorkspace(identity.getUserId(), { activeId: id, conversations });
+  const workspace = loadWorkspace(identity.getUserId());
+  const chosen =
+    workspace.conversations.find((item) => item.id === workspace.activeId) ||
+    workspace.conversations.find((item) => item.kind === 'main');
+  if (!chosen) return false;
+  identity.setConversationId(chosen.id);
+  store.setState((current) => ({
+    ...conversationStateFor(chosen),
+    conversations: workspace.conversations,
+    ui: {
+      ...current.ui,
+      drawerOpen: false,
+      activityOpen: false,
+      browserExpanded: false,
+      browserError: '',
+      sessionError: '',
+      sending: false,
+      loadingIdeaId: null,
+    },
+  }));
+  composer.clear();
+  restartControlWs();
+  toast(`已建立新会话「${chosen.title}」。`, 'success');
+  return true;
+}
+
+async function deleteConversation(conversationId) {
+  const state = store.getState();
+  const target = state.conversations.find((item) => item.id === conversationId);
+  if (!target) return false;
+  if (target.kind === 'main') {
+    toast('主会话不能删除。', 'info');
+    return false;
+  }
+  const ok = await ctx.confirm({
+    title: '删除会话？',
+    message: `「${target.title}」的消息、任务与思考纪录将从此浏览器移除。`,
+    confirmLabel: '删除会话',
+    danger: true,
+  });
+  if (!ok) return false;
+  const current = store.getState();
+  if (current.activeConversationId === target.id) {
+    const main = current.conversations.find((item) => item.kind === 'main');
+    if (main) switchConversation(main.id);
+  }
+  const after = store.getState();
+  saveWorkspace(identity.getUserId(), {
+    activeId: after.activeConversationId,
+    conversations: after.conversations.filter((item) => item.id !== target.id),
+  });
+  deleteConversationState(target.id);
+  const workspace = loadWorkspace(identity.getUserId());
+  store.setState({
+    conversations: workspace.conversations,
+    activeConversationId: workspace.activeId,
+    conversationId: workspace.activeId,
+  });
+  toast('已删除会话。', 'success');
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// REST loaders
+// ---------------------------------------------------------------------------
+async function refreshHealth() {
+  try {
+    const payload = await api.getHealth();
+    const health = normalizeHealth(payload);
+    const prev = store.getState().health;
+    store.setState({ health, healthError: '', connection: 'online', activeSessions: health.activeSessions });
+    if (!prev || prev.mode !== health.mode || prev.browserAvailable !== health.browserAvailable) {
+      addActivity('info', `环境：${health.mode} · browserAvailable=${health.browserAvailable}`, {
+        source: 'client',
+      });
+    }
+    return health;
+  } catch (error) {
+    const message = describeApiError(error);
+    store.setState({ health: null, healthError: message, connection: 'offline', activeSessions: 0 });
+    toast(`无法连接 gateway：${message}`, 'warn');
+    return null;
+  }
+}
+
+async function loadCases() {
+  store.setState({ casesState: 'loading', casesError: '' });
+  try {
+    const payload = await api.getCases();
+    if (!payload || !Array.isArray(payload.cases)) {
+      throw new ApiError('示例数据格式异常。', { code: 'INVALID_RESPONSE' });
+    }
+    const cases = payload.cases.map(normalizeCase).filter(Boolean).slice(0, 8);
+    const unreadCases = {};
+    for (const item of cases) unreadCases[item.id] = true;
+    store.setState({ cases, casesState: 'ready', unreadCases });
+  } catch (error) {
+    store.setState({ cases: [], casesState: 'error', casesError: describeApiError(error) });
+  }
+}
+
+async function refreshSessions() {
+  try {
+    const payload = await api.getSessions();
+    const sessions = payload && Array.isArray(payload.sessions)
+      ? payload.sessions.map(normalizeServerSession).filter(Boolean)
+      : [];
+    store.setState({ serverSessions: sessions });
+  } catch {
+    /* health covers connectivity */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket manager
+// ---------------------------------------------------------------------------
+let wsSocket = null;
+let wsGeneration = 0;
+let wsSessionId = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let authRecoveryCount = 0;
+let pendingUserEcho = null;
+let pendingInterject = null;
+let flushingPrompt = false;
+const renewingTokens = new Set();
+
+function getOpenSocket() {
+  return wsSocket && typeof wsSocket.isOpen === 'function' && wsSocket.isOpen() ? wsSocket : null;
+}
+
+function resetWsCounters() {
+  reconnectAttempts = 0;
+  authRecoveryCount = 0;
+}
+
+function closeWs() {
+  wsGeneration += 1;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const socket = wsSocket;
+  wsSocket = null;
+  wsSessionId = null;
+  if (socket) {
+    try {
+      socket.close(1000, 'client closed');
+    } catch {
+      /* ignore */
+    }
+  }
+  browserCard.resetFrame();
+  updateWs({ state: 'idle', error: '', attempts: 0, latencyMs: null });
+}
+
+function scheduleReconnect(info) {
+  if (reconnectTimer || !wsSessionId) return;
+  const session = getLocalSession(wsSessionId);
+  if (!session || session.status === 'closed') return;
+  reconnectAttempts += 1;
+  if (reconnectAttempts > 8) {
+    updateWs({ state: 'error', error: '自动重连次数已达上限。' });
+    return;
+  }
+  const delay = Math.min(12000, 600 * 2 ** (reconnectAttempts - 1));
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    const id = wsSessionId;
+    if (id) openSocketFor(id);
+  }, delay);
+  if (info && info.reason) {
+    updateWs({ error: `连接中断：${info.reason}` });
+  }
+}
+
+function openSocketFor(sessionId) {
+  const session = getLocalSession(sessionId);
+  if (!session) {
+    updateWs({ state: 'error', error: '会话不存在，无法连接实时画面。' });
+    return;
+  }
+  wsGeneration += 1;
+  const generation = wsGeneration;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (wsSocket) {
+    const old = wsSocket;
+    wsSocket = null;
+    try {
+      old.close(1000, 'client reconnect');
+    } catch {
+      /* ignore */
+    }
+  }
+  wsSessionId = sessionId;
+  updateWs({
+    state: reconnectAttempts > 0 ? 'reconnecting' : 'connecting',
+    error: '',
+    attempts: reconnectAttempts,
+    latencyMs: null,
+  });
+  browserCard.resetFrame();
+
+  let socket;
+  try {
+    socket = new MirrorSocket({ sessionId, token: session.token, wsPath: session.wsPath });
+  } catch (error) {
+    updateWs({ state: 'error', error: describeApiError(error) });
+    return;
+  }
+  wsSocket = socket;
+
+  socket.on('open', () => {
+    if (generation !== wsGeneration) return;
+    reconnectAttempts = 0;
+    authRecoveryCount = 0;
+    updateWs({ state: 'open', error: '', attempts: 0 });
+    addActivity('info', `实时画面已连接 ${shortId(sessionId, 8)}`, { source: 'client' });
+  });
+  socket.on('json', (message) => {
+    if (generation === wsGeneration) handleServerMessage(message);
+  });
+  socket.on('frame', (frame) => {
+    if (generation === wsGeneration) browserCard.handleFrame(frame);
+  });
+  socket.on('close', (info) => {
+    if (generation !== wsGeneration) return;
+    wsSocket = null;
+    if (info && info.byUs) return;
+    const current = getLocalSession(wsSessionId);
+    if (current && current.status === 'closed') {
+      updateWs({ state: 'closed', error: '会话已关闭。' });
+      return;
+    }
+    updateWs({ state: 'reconnecting', error: info && info.reason ? info.reason : '' });
+    scheduleReconnect(info);
+  });
+  socket.on('socketError', () => {
+    if (generation === wsGeneration) updateWs({ error: 'WebSocket 错误，等待连接结果。' });
+  });
+  socket.on('latency', (ms) => {
+    if (generation === wsGeneration) updateWs({ latencyMs: ms });
+  });
+  socket.on('stale', () => {
+    if (generation !== wsGeneration) return;
+    addActivity('warn', '心跳超时，重新连接。', { source: 'client' });
+    try {
+      socket.close(4000, 'heartbeat timeout');
+    } catch {
+      /* ignore */
+    }
+    if (wsSocket === socket) wsSocket = null;
+    updateWs({ state: 'reconnecting', error: 'heartbeat timeout' });
+    scheduleReconnect({ reason: 'heartbeat timeout' });
+  });
+  socket.on('protocolError', (error) => {
+    if (generation !== wsGeneration) return;
+    addActivity('warn', `实时协定异常：${error && error.message ? error.message : '未知错误'}`, {
+      source: 'client',
+    });
+  });
+
+  try {
+    socket.connect();
+  } catch (error) {
+    wsSocket = null;
+    const message = describeApiError(error);
+    updateWs({ state: 'error', error: message });
+    addActivity('error', `实时连接失败：${message}`, { source: 'client' });
+  }
+}
+
+async function renewSessionToken(sessionId) {
+  const session = getLocalSession(sessionId);
+  if (!session || renewingTokens.has(sessionId)) return session ? session.token : '';
+  renewingTokens.add(sessionId);
+  try {
+    const payload = await api.renewToken(sessionId, session.token);
+    const token = sanitizeToken(payload && payload.token);
+    if (!token) throw new ApiError('令牌续期回应缺少 token。', { code: 'INVALID_RESPONSE' });
+    updateLocalSession(sessionId, {
+      token,
+      tokenExpiresAt: typeof payload.tokenExpiresAt === 'string' ? payload.tokenExpiresAt : '',
+      authError: '',
+    });
+    return token;
+  } finally {
+    renewingTokens.delete(sessionId);
+  }
+}
+
+async function runAuthorized(sessionId, operation) {
+  const session = getLocalSession(sessionId);
+  if (!session) {
+    throw new ApiError('会话不存在或已销毁。', { status: 404, code: 'SESSION_NOT_FOUND' });
+  }
+  try {
+    return await operation(session.token);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) throw error;
+    const token = await renewSessionToken(sessionId);
+    return operation(token);
+  }
+}
+
+async function recoverAuth() {
+  const state = store.getState();
+  if (!state.activeSessionId || authRecoveryCount >= 2) return;
+  authRecoveryCount += 1;
+  try {
+    const token = await renewSessionToken(state.activeSessionId);
+    const session = getLocalSession(state.activeSessionId);
+    if (session) openSocketFor(state.activeSessionId);
+    if (token) addActivity('info', '已续期访问令牌，正在重连。', { source: 'client' });
+  } catch (error) {
+    updateWs({ state: 'error', error: `令牌续期失败：${describeApiError(error)}` });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v3.2 sandbox control WebSocket (tool-level, agent-decided)
+// A dedicated WS is required: `sandbox.request` is emitted mid-task, before
+// any browser session exists, so the per-session MirrorSocket is not open yet.
+// The token is short-lived and carried in the WS path; never persisted.
+// ---------------------------------------------------------------------------
+let controlWs = null;
+let controlWsGeneration = 0;
+let controlReconnectTimer = null;
+let controlWsAttempts = 0;
+
+function closeControlWs() {
+  controlWsGeneration += 1;
+  if (controlReconnectTimer) {
+    clearTimeout(controlReconnectTimer);
+    controlReconnectTimer = null;
+  }
+  const socket = controlWs;
+  controlWs = null;
+  if (socket) {
+    try { socket.close(1000, 'client closed'); } catch { /* ignore */ }
+  }
+}
+
+function scheduleControlReconnect() {
+  if (controlReconnectTimer) return;
+  controlWsAttempts += 1;
+  // Retry indefinitely with capped backoff: the control endpoint may only
+  // become available after the gateway is upgraded; a failed attempt must
+  // not block chat. Backoff caps at 15s, and a successful open resets it.
+  const delayMs = Math.min(15000, 800 * 2 ** Math.min(controlWsAttempts - 1, 5));
+  controlReconnectTimer = setTimeout(() => {
+    controlReconnectTimer = null;
+    connectControlWs();
+  }, delayMs);
+}
+
+async function connectControlWs() {
+  // Re-acquire a token every time. If the gateway has not implemented the
+  // control endpoint yet, fail silently: the main chat flow is unaffected.
+  try {
+    const payload = await api.createSandboxControl();
+    const token = typeof payload && typeof payload.token === 'string' ? payload.token : '';
+    const convId = identity.getConversationId();
+    const wsPath = `/ws/mirror/control/${encodeURIComponent(convId)}`;
+    if (!token) throw new Error('invalid control channel');
+    if (!window.location || !window.location.host) return;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${protocol}//${window.location.host}${wsPath}`;
+    const generation = ++controlWsGeneration;
+    // Session-level auth: token is bound to the conversationId in the path.
+    // Offer ONLY the bearer subprotocol. The gateway now echoes every accepted
+    // protocol it was offered; offering mirror-v1 as well makes the server
+    // return two Sec-WebSocket-Protocol values, which browsers reject (the
+    // spec requires the server to select exactly one).
+    const socket = new WebSocket(url, [`bearer.${token}`]);
+    controlWs = socket;
+    socket.addEventListener('open', () => { controlWsAttempts = 0; });
+    socket.addEventListener('message', (event) => {
+      if (generation !== controlWsGeneration || typeof event.data !== 'string') return;
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (!message || typeof message.type !== 'string') return;
+      // The control channel's own `hello` is not a browser session handshake;
+      // feeding it to the session hello handler would corrupt the active state.
+      if (message.type === 'hello' && message.channel === 'sandbox.control') return;
+      // In auto mode there is no browser session (no MirrorSocket), so ALL
+      // agent events (chat.message/agent.phase/task.step/activity.log) arrive
+      // over this control channel. Forward everything to the central handler;
+      // handleServerMessage() also emits sandbox.* into the sandbox bus.
+      handleServerMessage(message);
+    });
+    socket.addEventListener('close', () => {
+      if (generation !== controlWsGeneration) return;
+      controlWs = null;
+      scheduleControlReconnect();
+    });
+    socket.addEventListener('error', () => { /* close handler drives reconnect */ });
+  } catch {
+    scheduleControlReconnect();
+  }
+}
+
+// Identity changes (user/conversation switch) change the fan-out scope, so the
+// control socket must be reconnected with fresh identity headers/token.
+function restartControlWs() {
+  closeControlWs();
+  controlWsAttempts = 0;
+  connectControlWs();
+}
+
+// ---------------------------------------------------------------------------
+// Server messages
+// ---------------------------------------------------------------------------
+function ensureTask(taskId, title) {
+  let task = store.getState().tasks.find((item) => item.taskId === taskId);
+  if (!task) {
+    task = {
+      taskId,
+      title: sanitizeInline(title, 160) || '浏览任务',
+      createdAt: Date.now(),
+      status: 'running',
+      seq: nextSeq(),
+    };
+    store.setState((state) => ({ tasks: [...state.tasks, task].slice(-40) }));
+  }
+  return task;
+}
+
+// v3.2: tool-level sandbox lifecycle handlers (see handleServerMessage below).
+function onSandboxReady(message) {
+  const payload = message.payload && typeof message.payload === 'object' ? message.payload : message;
+  const sessionId = sanitizeId(message.sessionId || payload.sessionId);
+  const token = sanitizeToken(message.token || payload.token);
+  if (!sessionId || !token) {
+    addActivity('warn', '沙盒已批准，但尚未附带会话凭证，等待后续事件。', { source: 'server' });
+    return;
+  }
+  try {
+    const session = sessionFromPayload(payload, '沙盒浏览器');
+    registerSession(session);
+    addActivity('info', `沙盒已启动 ${shortId(sessionId, 8)}`, { source: 'server' });
+    refreshSessions();
+    refreshHealth();
+    if (window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
+      updateUi({ browserPanelVisible: true });
+    }
+  } catch (error) {
+    addActivity('error', `沙盒会话注册失败：${describeApiError(error)}`, { source: 'server' });
+  }
+}
+
+// v3.2 sandbox.idle (10-minute TTL): keep the card mounted; show a light hint.
+function onSandboxIdle(message) {
+  const sessionId = sanitizeId(message.sessionId);
+  const ttlSec = Number(message.ttlSec);
+  const minutes = Number.isFinite(ttlSec) && ttlSec > 0 ? Math.max(1, Math.round(ttlSec / 60)) : 10;
+  store.setState((state) => ({
+    sandboxIdle: { sessionId, ttlSec, minutes, at: Date.now() },
+  }));
+  addActivity('info', `沙盒空闲保留中 · ${minutes} 分钟后可自动回收`, { source: 'server' });
+}
+
+const seenServerEvents = new Map();
+function isDuplicateServerEvent(message) {
+  const id =
+    sanitizeId(message.messageId || message.eventId || message.stepId || message.requestId, 200) ||
+    (message.type === 'activity.log' && message.ts
+      ? `${message.ts}:${sanitizeText(message.message, 60)}`
+      : '');
+  if (!id) return false;
+  // Include content so legitimate same-id updates (deltas, status changes)
+  // are not suppressed; only byte-identical replays are dropped.
+  const content = [
+    sanitizeText(message.text || message.message || message.detail, 80),
+    sanitizeInline(message.status || message.phase || message.stream, 40),
+    Number(message.seq) || 0,
+    Number(message.ts) || 0,
+  ].join('|');
+  const key = `${message.type}:${id}:${content}`;
+  const now = Date.now();
+  for (const [k, ts] of seenServerEvents) {
+    if (now - ts > 60000) seenServerEvents.delete(k);
+  }
+  if (seenServerEvents.has(key)) return true;
+  seenServerEvents.set(key, now);
+  return false;
+}
+
+function handleServerMessage(message) {
+  if (!message || typeof message !== 'object') return;
+  // The same event may arrive on both the control WS and a MirrorSocket.
+  // Drop short-window duplicates so a chat bubble/task step never renders twice.
+  if (isDuplicateServerEvent(message)) return;
+
+  // v3.2 tool-level sandbox events arrive over WS (fanned out by tenant/user/
+  // conversation). Forward every `sandbox.*` message to the sandbox event bus
+  // so the approval card and the on-demand browser viewport react without
+  // coupling createTask() to the approval flow. This is the ONLY path for
+  // sandbox.request in `auto` mode: the agent requests a browser mid-task.
+  if (typeof message.type === 'string' && message.type.startsWith('sandbox.')) {
+    try {
+      emitSandboxEvent(message);
+    } catch {
+      /* a broken sandbox listener must not break WS handling */
+    }
+    // sandbox.request / denied / release are fully handled by the bus listeners.
+    if (message.type !== 'sandbox.ready' && message.type !== 'sandbox.idle') return;
+  }
+
+  const state = store.getState();
+  switch (message.type) {
+    case 'sandbox.ready':
+      onSandboxReady(message);
+      break;
+    case 'sandbox.idle':
+      onSandboxIdle(message);
+      break;
+    case 'hello': {
+      const session = getLocalSession(state.activeSessionId);
+      if (!session) break;
+      const helloSessionId = sanitizeId(message.sessionId);
+      if (helloSessionId && helloSessionId !== session.sessionId) {
+        addActivity('warn', '握手 sessionId 与当前会话不一致。', { source: 'server' });
+      }
+      const quality = normalizeQuality(message.quality, state.quality.preset);
+      updateLocalSession(session.sessionId, {
+        status: 'active',
+        viewport: normalizeViewport(message.viewport),
+        quality,
+      });
+      store.setState((current) => ({
+        quality: {
+          ...current.quality,
+          preset: quality,
+          ...(quality === 'custom' ? {} : { custom: QUALITY_VALUE[quality] || 70 }),
+        },
+      }));
+      break;
+    }
+    case 'status': {
+      const status = sanitizeInline(message.status, 40) || 'unknown';
+      const session = getLocalSession(state.activeSessionId);
+      if (session) updateLocalSession(session.sessionId, { status });
+      if (status === 'closed') {
+        updateWs({ state: 'closed', error: '会话已关闭。' });
+        const socket = wsSocket;
+        wsSocket = null;
+        if (socket) {
+          try {
+            socket.close(1000, 'session closed');
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      break;
+    }
+    case 'agent.phase': {
+      const allowed = ['idle', 'planning', 'browsing', 'awaiting_approval', 'human_control', 'done', 'error'];
+      const phase = allowed.includes(message.phase) ? message.phase : 'idle';
+      const labels = {
+        idle: '就绪',
+        planning: '正在回复',
+        browsing: '浏览网页中',
+        awaiting_approval: '等待你的确认',
+        human_control: '你正在接管',
+        done: '已完成',
+        error: '发生错误',
+      };
+      store.setState({
+        agentPhase: phase,
+        phaseLabel: sanitizeInline(message.label, 120) || labels[phase],
+      });
+      if (phase === 'done' || phase === 'error' || message.final === true) {
+        clearPendingUser();
+        void flushPendingPrompt();
+        // v3.2 tool-level sandbox: keep the browser card mounted on task end.
+        // The backend emits `sandbox.idle` with a 10-minute TTL; only
+        // `sandbox.release` (user reclaim) actually unmounts the card.
+      }
+      break;
+    }
+    case 'agent.plan': {
+      // v3.6 Plan Mode: todo_write snapshots are stored per task so the plan
+      // card updates in place as steps complete.
+      const taskId = sanitizeId(message.taskId) || state.activeTaskId || 'agent-task';
+      const rawTodos = Array.isArray(message.todos) ? message.todos : [];
+      const todos = [];
+      for (const item of rawTodos.slice(0, 40)) {
+        if (!item || typeof item !== 'object') continue;
+        const content = sanitizeText(item.content, 300).trim();
+        if (!content) continue;
+        const status = ['pending', 'in_progress', 'completed'].includes(item.status)
+          ? item.status
+          : 'pending';
+        todos.push({ content, status });
+      }
+      if (!todos.length) break;
+      store.setState((current) => ({
+        plans: {
+          ...(current.plans || {}),
+          [taskId]: { taskId, todos, updatedAt: Date.now() },
+        },
+      }));
+      break;
+    }
+    case 'agent.question': {
+      // v3.8 — clarification questions raised mid-task. Stored by taskId so
+      // chat-stream can render an ask-card inside that task's run group.
+      const taskId = sanitizeId(message.taskId) || state.activeTaskId || 'agent-task';
+      const rawQuestions = Array.isArray(message.questions) ? message.questions : [];
+      const questions = [];
+      for (const item of rawQuestions.slice(0, 20)) {
+        if (!item || typeof item !== 'object') continue;
+        const qid = sanitizeId(item.id || item.questionId, 180);
+        const text = sanitizeText(item.question || item.text, 2000).trim();
+        if (!text) continue;
+        const rawOptions = Array.isArray(item.options) ? item.options : [];
+        const options = [];
+        for (const option of rawOptions.slice(0, 12)) {
+          if (option && typeof option === 'object') {
+            const label = sanitizeInline(option.label || option.text || option.value, 300);
+            if (!label) continue;
+            options.push({
+              label,
+              ...(option.description ? { description: sanitizeText(option.description, 600) } : {}),
+            });
+          } else {
+            const label = sanitizeInline(option, 300);
+            if (label) options.push(label);
+          }
+        }
+        questions.push({
+          id: qid,
+          question: text,
+          options,
+          allowFreeText: item.allowFreeText !== false,
+          ...(item.answer != null ? { answer: item.answer } : {}),
+        });
+      }
+      if (!questions.length) break;
+      store.setState((current) => ({
+        questions: {
+          ...(current.questions || {}),
+          [taskId]: { taskId, questions, updatedAt: Date.now() },
+        },
+      }));
+      break;
+    }
+    case 'plan.draft': {
+      // v3.8 — Plan Mode draft awaiting approval. Kept separate from the v3.6
+      // todo snapshot in state.plans so the existing .plan-card stays intact.
+      const id = sanitizeId(message.id, 180);
+      if (!id) break;
+      const rawSteps = Array.isArray(message.steps) ? message.steps : [];
+      const steps = [];
+      for (const item of rawSteps.slice(0, 80)) {
+        if (item && typeof item === 'object') {
+          const text = sanitizeText(item.content !== undefined ? item.content : item.text, 1200).trim();
+          if (text) steps.push({ content: text });
+        } else {
+          const text = sanitizeText(item, 1200).trim();
+          if (text) steps.push({ content: text });
+        }
+      }
+      const plan = {
+        id,
+        taskId: sanitizeId(message.taskId) || state.activeTaskId || '',
+        planText: sanitizeText(message.planText || message.text, 12000),
+        steps,
+        status: ['draft', 'approved', 'rejected'].includes(message.status) ? message.status : 'draft',
+        updatedAt: Date.now(),
+      };
+      store.setState((current) => ({
+        planReviews: { ...(current.planReviews || {}), [id]: plan },
+      }));
+      break;
+    }
+    case 'chat.message': {
+      const role = sanitizeRole(message.role);
+      const text = sanitizeText(message.text, 12000).trim();
+      const delta = sanitizeText(message.delta, 12000);
+      if (!text && !delta) break;
+      if (role === 'agent') {
+        clearPendingUser();
+        applyAgentMessage({
+          messageId: message.messageId || message.id,
+          text,
+          delta,
+          stream: message.stream,
+          ts: message.ts,
+          suggestions: message.suggestions || message.options,
+        });
+        break;
+      }
+      if (
+        role === 'user' &&
+        pendingUserEcho &&
+        pendingUserEcho.text === text &&
+        Date.now() - pendingUserEcho.ts < 15000
+      ) {
+        pendingUserEcho = null;
+        break;
+      }
+      appendMessage({
+        id: uid('m'),
+        role,
+        text: text || delta,
+        ts: normalizeTimestamp(message.ts, Date.now()),
+        seq: nextSeq(),
+      });
+      break;
+    }
+    case 'thinking':
+    case 'reasoning':
+    case 'agent.thinking':
+    case 'thinking.delta':
+    case 'reasoning.delta': {
+      applyThinking({
+        ...message,
+        kind: sanitizeInline(message.kind || message.type, 40) || 'thinking',
+        stream: message.stream || (message.type.endsWith('.delta') || message.delta !== undefined ? 'delta' : 'snapshot'),
+      });
+      break;
+    }
+    case 'task.step': {
+      // v3: taskId/stepId are optional; synthesize stable ids when absent.
+      const taskId = sanitizeId(message.taskId) || state.activeTaskId || 'agent-task';
+      const stepId = sanitizeId(message.stepId) || uid('step');
+      const activeCase = state.cases.find((item) => item.id === state.activeCaseId);
+      ensureTask(taskId, activeCase ? activeCase.displayTitle : (message.taskTitle || 'Agent 任务'));
+      const stepStatus = sanitizeStepStatus(message.status);
+      const stepTitle = sanitizeText(message.title, 300) || '步骤';
+      const detail = sanitizeText(message.detail, 4000);
+      const isToolResult = /^tool (result|error)$/i.test(stepTitle);
+      store.setState((current) => {
+        const index = current.steps.findIndex(
+          (item) => item.taskId === taskId && item.stepId === stepId,
+        );
+        if (index === -1) {
+          const step = {
+            taskId, stepId,
+            title: isToolResult ? '工具结果' : stepTitle,
+            tool: stepTitle,
+            status: stepStatus,
+            inputDetail: isToolResult ? '' : detail,
+            resultDetail: isToolResult ? detail : '',
+            detail,
+            ts: Date.now(),
+            seq: nextSeq(),
+          };
+          return { steps: [...current.steps, step].slice(-600) };
+        }
+        const steps = current.steps.map((item, i) => {
+          if (i !== index) return item;
+          return {
+            ...item,
+            title: isToolResult ? (stepStatus === 'failed' ? '工具失败' : '工具结果') : (item.title === '工具结果' || item.title === '工具失败' ? stepTitle : item.title),
+            tool: isToolResult ? item.tool : stepTitle,
+            status: stepStatus,
+            inputDetail: isToolResult ? item.inputDetail : detail,
+            resultDetail: isToolResult ? detail : item.resultDetail,
+            detail: isToolResult ? (item.inputDetail ? item.inputDetail + '\n结果：' + detail : detail) : detail,
+            finished: isToolResult ? true : item.finished,
+          };
+        });
+        return { steps: steps.slice(-600) };
+      });
+      scheduleHistorySave();
+      break;
+    }
+    case 'approval.required': {
+      const approvalId = sanitizeId(message.approvalId);
+      if (!approvalId || state.approvals.some((item) => item.approvalId === approvalId)) break;
+      let expiresAt = '';
+      if (message.expiresAt) {
+        const ts = normalizeTimestamp(message.expiresAt, 0);
+        if (ts > 0) expiresAt = new Date(ts).toISOString();
+      }
+      const approval = {
+        approvalId,
+        taskId: sanitizeId(message.taskId) || null,
+        risk: message.risk === 'L2' ? 'L2' : 'L1',
+        action: sanitizeInline(message.action, 300) || '敏感操作',
+        summary: sanitizeText(message.summary, 2000) || '需要确认的操作',
+        url: '',
+        expiresAt,
+        status: 'pending',
+        takeover: 'idle',
+        takeoverError: '',
+        error: '',
+        receivedAt: Date.now(),
+        seq: nextSeq(),
+      };
+      if (typeof message.url === 'string') {
+        const check = validateNavigateUrl(message.url);
+        if (check.ok) approval.url = check.url;
+      }
+      store.setState((current) => ({
+        approvals: [...current.approvals, approval],
+        agentPhase: current.owner === 'human' ? current.agentPhase : 'awaiting_approval',
+        phaseLabel: current.owner === 'human' ? current.phaseLabel : '等待你的确认',
+      }));
+      toast(`需要你的确认：${approval.action}`, 'warn');
+      addActivity('warn', `Sentinel 审批（${approval.risk}）：${approval.summary}`, { source: 'server' });
+      break;
+    }
+    case 'activity.log': {
+      const text = sanitizeText(message.message, 12000);
+      const ts = normalizeTimestamp(message.ts, Date.now());
+      const meta = message.meta && typeof message.meta === 'object' ? message.meta : {};
+      const source = sanitizeInline(meta.source || message.source, 80);
+      if (source === 'dsh.thinking' || sanitizeInline(message.kind, 40) === 'thinking') {
+        const givenId = sanitizeId(meta.messageId || message.messageId || meta.thoughtId, 180);
+        const thoughtId = givenId || uid('think');
+        applyThinking({
+          thoughtId,
+          kind: 'thinking',
+          text,
+          stream: message.stream || (message.delta !== undefined ? 'delta' : 'snapshot'),
+          ts,
+        });
+        break;
+      }
+      if (text) {
+        addActivity(sanitizeLevel(message.level), text, {
+          source: source || 'server',
+          meta,
+          ts,
+        });
+      }
+      break;
+    }
+    case 'control.changed': {
+      const owner = sanitizeOwner(message.owner);
+      const session = getLocalSession(state.activeSessionId);
+      if (session) updateLocalSession(session.sessionId, { owner });
+      store.setState({ owner });
+      addActivity('info', `控制权已${owner === 'human' ? '交给人工' : '交回 MioAgent'}`, { source: 'server' });
+      toast(owner === 'human' ? '你已接管浏览器。' : '控制权已交回 MioAgent。', 'success');
+      break;
+    }
+    case 'error': {
+      const code = sanitizeInline(message.code, 80);
+      const text = sanitizeText(message.message, 800) || '实时通道返回错误。';
+      const recoverable = RECOVERABLE_WS_ERROR_CODES.has(code);
+      addActivity(recoverable ? 'warn' : 'error', `实时错误${code ? `（${code}）` : ''}：${text}`, {
+        source: 'server',
+      });
+      if (recoverable) {
+        // Transient gateway back-pressure: keep the user's task running.
+        // No toast, no "任务失败" system message, no agentPhase flip.
+        break;
+      }
+      toast(`实时错误：${text}`, 'error');
+      clearPendingUser();
+      store.setState({ agentPhase: 'error', phaseLabel: text });
+      addSystemMessage('任务失败：' + (code ? code + ' · ' : '') + text, 'error');
+      if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
+      break;
+    }
+    case 'status': {
+      // v4.2: gateway back-pressure notices are informational, never failures.
+      if (message.status === 'input_throttled' || message.code === 'RATE_LIMITED') {
+        addActivity('debug', message.message || '输入频率限流，已丢弃部分输入。', { source: 'server' });
+      }
+      break;
+    }
+    case 'pong':
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session/task lifecycle
+// ---------------------------------------------------------------------------
+async function createMirrorSession() {
+  const state = store.getState();
+  if (state.ui.creatingSession) throw new ApiError('正在建立浏览器，请稍候。', { code: 'BUSY' });
+  if (state.connection !== 'online') throw new ApiError('gateway 不可达，无法建立浏览器。', { code: 'GATEWAY_OFFLINE' });
+  if (state.health && !state.health.browserAvailable) {
+    throw new ApiError(
+      state.health.reason ? `浏览器不可用：${state.health.reason}` : '浏览器不可用（local-fallback）。',
+      { code: 'BROWSER_UNAVAILABLE', status: 503 },
+    );
+  }
+  if (state.health && state.localSessions.length >= state.health.maxSessions) {
+    throw new ApiError(`已达并发上限（${state.health.maxSessions}）。`, { code: 'SESSION_LIMIT' });
+  }
+  updateUi({ creatingSession: true, browserError: '' });
+  try {
+    const body = {
+      viewport: { width: 1280, height: 800 },
+      quality: state.quality.preset,
+    };
+    if (state.quality.preset === 'custom') body.customQuality = state.quality.custom;
+    const payload = await api.createSession(body);
+    const session = sessionFromPayload(payload, `浏览器 ${store.getState().localSessions.length + 1}`);
+    registerSession(session);
+    addActivity('info', `已建立真实 ${session.runtime} 会话 ${shortId(session.sessionId, 8)}`, {
+      source: 'client',
+    });
+    refreshHealth();
+    refreshSessions();
+    return session;
+  } catch (error) {
+    updateUi({ browserError: describeApiError(error) });
+    addActivity('error', `建立浏览器失败：${describeApiError(error)}`, { source: 'client', meta: apiErrorMeta(error) });
+    throw error;
+  } finally {
+    updateUi({ creatingSession: false });
+  }
+}
+
+async function ensureSessionForPrompt() {
+  const state = store.getState();
+  if (state.activeSessionId) {
+    const existing = getLocalSession(state.activeSessionId);
+    if (existing && existing.status !== 'closed') return existing;
+  }
+  return createMirrorSession();
+}
+
+async function destroySessionInternal(sessionId) {
+  const session = getLocalSession(sessionId);
+  if (!session) return false;
+  updateUi({ destroying: true });
+  let cleanupWarning = '';
+  try {
+    try {
+      await runAuthorized(sessionId, (token) => api.destroySession(sessionId, token));
+    } catch (error) {
+      // 404 = already gone. 500 RUNTIME_CLEANUP_FAILED = the gateway already
+      // closed the session but its browser process/profile cleanup reported a
+      // warning. In both cases the session no longer exists, so the UI must
+      // still drop it and unmount the on-demand sandbox card; only the cleanup
+      // warning is surfaced honestly.
+      if (error && error.status === 404) {
+        /* already closed */
+      } else if (error && error.code === 'RUNTIME_CLEANUP_FAILED') {
+        cleanupWarning = describeApiError(error);
+      } else {
+        throw error;
+      }
+    }
+    if (wsSessionId === sessionId) closeWs();
+    store.setState((state) => ({
+      localSessions: state.localSessions.filter((item) => item.sessionId !== sessionId),
+      activeSessionId: state.activeSessionId === sessionId ? null : state.activeSessionId,
+    }));
+    addActivity('info', `已销毁会话 ${shortId(sessionId, 8)}${cleanupWarning ? '（清理告警）' : ''}`, { source: 'client' });
+    if (cleanupWarning) toast(cleanupWarning, 'warn');
+    // v3.2: user reclaimed the sandbox — unmount the on-demand browser card.
+    releaseSandboxUi();
+    store.setState({ sandboxIdle: null });
+    refreshHealth();
+    refreshSessions();
+    return true;
+  } catch (error) {
+    updateUi({ browserError: `销毁失败：${describeApiError(error)}` });
+    toast(`销毁失败：${describeApiError(error)}`, 'error');
+    return false;
+  } finally {
+    updateUi({ destroying: false });
+  }
+}
+
+async function switchSession(sessionId) {
+  const session = getLocalSession(sessionId);
+  if (!session || session.sessionId === store.getState().activeSessionId) return;
+  updateUi({ switching: true });
+  try {
+    store.setState({ activeSessionId: sessionId, owner: 'agent', browserLabel: session.label || '浏览器' });
+    openSocketFor(sessionId);
+    addActivity('info', `已切换到 ${session.label || shortId(sessionId, 8)}`, { source: 'client' });
+  } finally {
+    updateUi({ switching: false });
+  }
+}
+
+function isAgentRunningState(state) {
+  return ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);
+}
+
+function toggleSendMode() {
+  const current = store.getState().ui.sendMode === 'queue' ? 'queue' : 'interject';
+  const next = current === 'queue' ? 'interject' : 'queue';
+  localSet('mioagent.send-mode.v1', next);
+  store.setState((state) => ({ ui: { ...state.ui, sendMode: next } }));
+  toast(next === 'queue' ? '发送模式：排队（当前任务结束后发送）' : '发送模式：插话（中断当前任务并立即发送）', 'info');
+}
+
+async function flushPendingPrompt() {
+  if (flushingPrompt) return;
+  const state = store.getState();
+  if (state.ui.sending || isAgentRunningState(state)) return;
+  let next = null;
+  if (pendingInterject) {
+    next = pendingInterject;
+    pendingInterject = null;
+  } else if (Array.isArray(state.promptQueue) && state.promptQueue.length) {
+    const [first, ...rest] = state.promptQueue;
+    store.setState({ promptQueue: rest });
+    next = first;
+  }
+  if (!next) return;
+  flushingPrompt = true;
+  try {
+    await sendPrompt(next.text, next.caseId ?? null, next.ideaId ?? null, next.opts || {});
+  } finally {
+    flushingPrompt = false;
+  }
+}
+
+async function interjectPrompt(text, caseId, ideaId, opts = {}) {
+  const state = store.getState();
+  const taskId = state.activeTaskId;
+  pendingInterject = { text, caseId, ideaId, opts, at: Date.now() };
+  addActivity('info', '用户插话：将中断当前任务并立即发送。', { source: 'client' });
+  if (taskId) {
+    try {
+      await api.cancelAgent(taskId);
+    } catch {
+      /* task may have finished before the cancel arrived */
+    }
+  }
+  setTimeout(() => {
+    if (pendingInterject && !isAgentRunningState(store.getState())) void flushPendingPrompt();
+  }, 500);
+  setTimeout(() => {
+    if (pendingInterject) {
+      store.setState({ agentPhase: 'idle', phaseLabel: '' });
+      void flushPendingPrompt();
+    }
+  }, 5000);
+  return true;
+}
+
+async function handleRunningPrompt(text, caseId, ideaId, opts = {}) {
+  const state = store.getState();
+  const mode = state.ui.sendMode === 'queue' ? 'queue' : 'interject';
+  if (mode === 'queue') {
+    store.setState((current) => ({
+      promptQueue: [...(current.promptQueue || []), { text, caseId, ideaId, opts, at: Date.now() }],
+    }));
+    toast(`已排队（${(store.getState().promptQueue || []).length} 则），当前任务结束后自动发送。`, 'info');
+    return true;
+  }
+  return interjectPrompt(text, caseId, ideaId, opts);
+}
+
+// v4.2-compact: `/compact` is a gateway command, not an agent task. It writes
+// a real summary checkpoint that is injected into all subsequent task prompts.
+async function compactContext() {
+  const state = store.getState();
+  if (state.ui.compacting) return false;
+  if (state.connection !== 'online') {
+    toast('gateway 不可达，暂时无法压缩上下文。', 'warn');
+    return false;
+  }
+  if (isAgentRunningState(state)) {
+    toast('当前任务运行中，结束后才能压缩上下文。', 'warn');
+    return false;
+  }
+  updateUi({ compacting: true });
+  const messages = (state.messages || []).slice(-100).map((item) => ({
+    role: item.role === 'system' ? 'system' : item.role === 'user' ? 'user' : 'agent',
+    text: typeof item.text === 'string' ? item.text.slice(0, 12_000) : '',
+  })).filter((item) => item.text);
+  try {
+    const result = await api.compactConversation({ messages });
+    if (!result || result.ok === false) {
+      const message = result && result.message ? result.message : '压缩失败。';
+      toast(message, 'error');
+      addSystemMessage(`上下文压缩失败：${message}`, 'error');
+      return false;
+    }
+    if (!result.compacted) {
+      addSystemMessage('暂时没有可压缩的上下文。', 'compact');
+      toast('暂时没有可压缩的上下文。', 'info');
+      return true;
+    }
+    addSystemMessage(
+      `上下文已压缩：整理 ${result.sourceMessages || '多'} 条消息 / 约 ${result.sourceChars || 0} 字，后续任务将从摘要继续。`,
+      'compact',
+    );
+    toast('上下文已压缩，后续对话会从摘要继续。', 'success');
+    return true;
+  } catch (error) {
+    const message = describeApiError(error);
+    addSystemMessage(`上下文压缩失败：${message}`, 'error');
+    toast(`压缩失败：${message}`, 'error');
+    return false;
+  } finally {
+    updateUi({ compacting: false });
+  }
+}
+
+async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
+  const state = store.getState();
+  if (state.ui.sending) return false;
+  const text = sanitizeText(rawText, 2000).trim();
+  if (!text) return false;
+  if (/^\/compact(?:\s|$)/iu.test(text)) return compactContext();
+  if (state.connection !== 'online') {
+    toast(state.connection === 'offline' ? 'gateway 不可达，暂时无法发送。' : '正在连接 gateway，请稍候。', 'warn');
+    return false;
+  }
+  if (isAgentRunningState(state)) {
+    return handleRunningPrompt(text, caseId, ideaId, opts);
+  }
+
+  const sendOpts = opts && typeof opts === 'object' ? opts : {};
+  const selectedModel = typeof sendOpts.model === 'string' && sendOpts.model ? sendOpts.model : '';
+  const attachments = Array.isArray(sendOpts.attachments)
+    ? sendOpts.attachments
+        .filter((item) => item && typeof item === 'object' && typeof item.path === 'string' && item.path)
+        .map((item) => ({ name: sanitizeInline(item.name, 120) || '附件', path: String(item.path).slice(0, 2000) }))
+        .slice(0, 20)
+    : [];
+
+  updateUi({ sending: true, loadingIdeaId: ideaId });
+  const epoch = conversationEpoch;
+  const activeConversation = store.getState().conversations.find(
+    (item) => item.id === store.getState().activeConversationId,
+  );
+  const now = Date.now();
+  const userMsgId = uid('m');
+  pendingUserEcho = { text, ts: now, id: userMsgId };
+  appendMessage({ id: userMsgId, role: 'user', text, ts: now, seq: nextSeq(), pending: true });
+  // Only a still-untitled sub conversation gets an automatic title. The main
+  // conversation keeps its fixed name; user-named sessions keep theirs.
+  if (activeConversation && activeConversation.kind === 'sub' && activeConversation.title === '新会话') {
+    setTimeout(() => {
+      if (epoch !== conversationEpoch) return;
+      const current = store.getState();
+      const active = current.conversations.find(
+        (item) => item.id === current.activeConversationId,
+      );
+      if (!active || active.kind !== 'sub' || active.title !== '新会话') return;
+      const title = makeConversationTitle(text, caseId || current.activeCaseId, current.cases);
+      store.setState({
+        conversationTitle: title,
+        conversations: current.conversations.map((item) =>
+          item.id === active.id ? { ...item, title, updatedAt: Date.now() } : item,
+        ),
+      });
+      scheduleHistorySave();
+    }, 450);
+  }
+
+  try {
+    // v3.0: every natural-language input is an agent task. No template routing,
+    // no pre-created session. The backend creates/reuses the browser sandbox.
+    const body = {
+      prompt: text,
+      quality: state.quality.preset === 'custom' ? 'custom' : state.quality.preset,
+      conversationId: identity.getConversationId(),
+    };
+    if (selectedModel) body.model = selectedModel;
+    if (attachments.length) body.attachments = attachments;
+    const effectiveCaseId = caseId || state.activeCaseId;
+    if (effectiveCaseId) body.caseId = effectiveCaseId;
+    const previousSession = getLocalSession(state.activeSessionId);
+    if (previousSession && previousSession.status !== 'closed') body.sessionId = previousSession.sessionId;
+    if (state.quality.preset === 'custom') body.customQuality = state.quality.custom;
+
+    const payload = await api.createTask(body);
+    if (!payload || typeof payload !== 'object' || payload.ok === false) {
+      throw new ApiError('任务回应无法解析。', { code: 'INVALID_RESPONSE' });
+    }
+    if (epoch !== conversationEpoch) {
+      // The user moved to another conversation while the task was being
+      // prepared. Keep this task out of the newly selected conversation.
+      const staleSessionId = sanitizeId(payload.sessionId);
+      if (staleSessionId && payload.token) {
+        try {
+          api.destroySession(staleSessionId, payload.token).catch(() => {});
+        } catch {
+          /* ignore */
+        }
+      }
+      releaseSandboxUi();
+      return false;
+    }
+    const serverSessionId = sanitizeId(payload.sessionId);
+    if (serverSessionId && payload.token) {
+      const session = sessionFromPayload(
+        payload,
+        text.length > 24 ? `${text.slice(0, 24)}…` : text,
+      );
+      registerSession(session);
+    }
+    const taskId = sanitizeId(payload.taskId) || uid('task');
+    store.setState((current) => ({
+      tasks: [
+        ...current.tasks,
+        {
+          taskId,
+          title: text.length > 32 ? `${text.slice(0, 32)}…` : text,
+          createdAt: now,
+          status: payload.status || 'queued',
+          seq: nextSeq(),
+        },
+      ].slice(-40),
+      activeTaskId: taskId,
+      activeCaseId: effectiveCaseId || current.activeCaseId,
+      agentPhase: 'planning',
+      phaseLabel: 'MioAgent 正在理解你的请求',
+    }));
+    addActivity('info', `Agent 任务已提交 ${shortId(taskId, 8)}`, {
+      source: 'client',
+      meta: { sessionId: serverSessionId ? shortId(serverSessionId, 8) : null },
+    });
+    if (ideaId) {
+      const caseItem = state.cases.find((item) => item.id === effectiveCaseId);
+      if (caseItem) {
+        store.setState((current) => ({
+          unreadCases: { ...current.unreadCases, [caseItem.id]: false },
+        }));
+      }
+    }
+    pendingUserEcho = null;
+    // Desktop: reveal the right-hand browser panel as soon as a task exists.
+    if (serverSessionId && window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
+      updateUi({ browserPanelVisible: true });
+    }
+    refreshSessions();
+    refreshHealth();
+    return true;
+  } catch (error) {
+    if (epoch !== conversationEpoch) return false;
+    clearPendingUser();
+    const message = describeApiError(error);
+    addSystemMessage(`任务未提交：${message}`, 'error');
+    addActivity('error', `提交任务失败：${message}`, { source: 'client', meta: apiErrorMeta(error) });
+    toast(`提交失败：${message}`, 'error');
+    pendingUserEcho = null;
+    return false;
+  } finally {
+    if (epoch === conversationEpoch) updateUi({ sending: false, loadingIdeaId: null });
+  }
+}
+
+async function decideApproval(approvalId, decision, scope) {
+  const approval = store.getState().approvals.find((item) => item.approvalId === approvalId);
+  if (!approval || approval.status !== 'pending') return;
+  const finalDecision = decision === 'deny' ? 'deny' : 'approve';
+  const finalScope = finalDecision === 'approve' && scope === 'task' ? 'task' : 'once';
+  if (approval.expiresAt && Date.parse(approval.expiresAt) <= Date.now()) {
+    patchApproval(approvalId, { status: 'stale', error: '审批已过期，未执行任何操作。' });
+    return;
+  }
+  if (approval.risk === 'L2' && finalDecision === 'approve') {
+    const ok = await ctx.confirm({
+      title: '确认批准 L2 高风险操作？',
+      message: 'Sentinel 对 L2 操作默认拒绝；即使提交批准，也可能被服务端拒绝或要求人工接管。',
+      confirmLabel: '仍要提交批准',
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  patchApproval(approvalId, { status: 'submitting', error: '' });
+  try {
+    const body = { decision: finalDecision };
+    if (finalDecision === 'approve') body.scope = finalScope;
+    const payload = await api.decideApproval(approvalId, body);
+    patchApproval(approvalId, {
+      status: finalDecision === 'approve' ? 'approved' : 'denied',
+      decision: finalDecision,
+      scope: payload && payload.scope === 'task' ? 'task' : finalScope,
+      decidedAt: Date.now(),
+      error: '',
+    });
+    toast(finalDecision === 'approve' ? '已提交批准。' : '已拒绝该操作。', 'success');
+  } catch (error) {
+    if (error && (error.status === 409 || error.status === 404)) {
+      patchApproval(approvalId, { status: 'stale', error: describeApiError(error) });
+    } else {
+      patchApproval(approvalId, { status: 'pending', error: describeApiError(error) });
+    }
+    toast(`审批提交失败：${describeApiError(error)}`, 'error');
+  }
+}
+
+async function setControl(owner) {
+  const state = store.getState();
+  const target = sanitizeOwner(owner);
+  const session = getLocalSession(state.activeSessionId);
+  if (!session || state.ui.controlPending) return;
+  updateUi({ controlPending: true });
+  try {
+    await runAuthorized(session.sessionId, (token) =>
+      api.setControl(session.sessionId, target, 'MioAgent 用户操作', token),
+    );
+    updateLocalSession(session.sessionId, { owner: target });
+    store.setState({ owner: target });
+    toast(target === 'human' ? '你已接管浏览器，可直接操作画面。' : '控制权已交回 MioAgent。', 'success');
+    if (target === 'human') browserCard.focusCapture();
+  } catch (error) {
+    toast(`控制权切换失败：${describeApiError(error)}`, 'error');
+  } finally {
+    updateUi({ controlPending: false });
+  }
+}
+
+async function takeoverFromApproval(approvalId) {
+  const state = store.getState();
+  const approval = state.approvals.find((item) => item.approvalId === approvalId);
+  if (!approval || approval.status !== 'pending') return;
+  if (approval.takeover === 'submitting' || approval.takeover === 'done') return;
+  const session = getLocalSession(state.activeSessionId);
+  if (!session) {
+    patchApproval(approvalId, { takeoverError: '当前没有可接管的浏览器会话。' });
+    return;
+  }
+  patchApproval(approvalId, { takeover: 'submitting', takeoverError: '' });
+  try {
+    await runAuthorized(session.sessionId, (token) =>
+      api.setControl(session.sessionId, 'human', '从 Sentinel 审批卡接管', token),
+    );
+    updateLocalSession(session.sessionId, { owner: 'human' });
+    store.setState({ owner: 'human' });
+    patchApproval(approvalId, { takeover: 'done' });
+    toast('你已接管浏览器。', 'success');
+    browserCard.focusCapture();
+  } catch (error) {
+    patchApproval(approvalId, { takeover: 'error', takeoverError: describeApiError(error) });
+    toast(`接管失败：${describeApiError(error)}`, 'error');
+  }
+}
+
+function setQuality(preset, customValue) {
+  const state = store.getState();
+  const socket = getOpenSocket();
+  if (!socket || !state.activeSessionId) {
+    toast('实时连接尚未建立，画质设置未发送。', 'warn');
+    return;
+  }
+  if (preset === 'custom') {
+    const value = Math.round(Number(customValue));
+    if (!Number.isFinite(value) || value < 10 || value > 100) return;
+    store.setState((current) => ({ quality: { preset: 'custom', custom: value } }));
+    socket.setQuality('custom', value);
+    return;
+  }
+  if (!['low', 'normal', 'high'].includes(preset)) return;
+  store.setState((current) => ({
+    quality: { ...current.quality, preset, custom: QUALITY_VALUE[preset] || 70 },
+  }));
+  socket.setQuality(preset);
+}
+
+const debouncedNavigate = debounce(async (url) => {
+  const state = store.getState();
+  const check = validateNavigateUrl(url);
+  if (!check.ok) {
+    updateUi({ browserError: check.reason });
+    return;
+  }
+  const session = getLocalSession(state.activeSessionId);
+  if (!session || state.connection !== 'online') {
+    updateUi({ browserError: '没有可用的浏览器会话。' });
+    return;
+  }
+  updateUi({ navigatePending: true, browserError: '' });
+  try {
+    await runAuthorized(session.sessionId, (token) => api.navigate(session.sessionId, check.url, token));
+    store.setState({ lastUrl: check.url });
+    addActivity('info', `导航到 ${check.url}`, { source: 'client' });
+  } catch (error) {
+    updateUi({ browserError: `导航失败：${describeApiError(error)}` });
+    toast(`导航失败：${describeApiError(error)}`, 'error');
+  } finally {
+    updateUi({ navigatePending: false });
+  }
+}, 200);
+
+function navigateBrowser(url) {
+  debouncedNavigate(url);
+  debouncedNavigate.flush();
+}
+
+function reportFrame(frame) {
+  store.setState((state) => ({
+    frame: {
+      seq: Number(frame.seq || frame.frameSeq) || state.frame.seq + 1,
+      width: Number(frame.width) || 0,
+      height: Number(frame.height) || 0,
+      fps: state.frame.fps,
+      lastAt: Date.now(),
+      dropped: state.frame.dropped,
+      error: '',
+    },
+  }));
+}
+
+async function captureScreenshot() {
+  if (store.getState().ui.capturePending) return;
+  updateUi({ capturePending: true });
+  try {
+    const blob = await browserCard.captureFrame();
+    if (!blob) {
+      toast('尚无真实画面可截取。', 'warn');
+      return;
+    }
+    // Real screenshot: download the exact frame from the live browser. No
+    // placeholder "library" storage is involved.
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `mioagent-capture-${Date.now()}.jpg`;
+    link.rel = 'noopener';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast('已下载当前画面。', 'success');
+  } catch (error) {
+    toast(`截取失败：${describeApiError(error)}`, 'error');
+  } finally {
+    updateUi({ capturePending: false });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+function toggleRail() {
+  updateUi({ railCollapsed: !store.getState().ui.railCollapsed });
+}
+
+function setView(view) {
+  if (!pages[view]) return;
+  store.setState((state) => ({
+    view,
+    previousView: view,
+    ui: { ...state.ui, drawerOpen: false, browserExpanded: view === 'chat' ? state.ui.browserExpanded : false },
+  }));
+}
+
+function openActivity() {
+  // Desktop already shows the activity list in the right panel — just bring
+  // it to the top instead of stacking a duplicate full-screen page on top.
+  if (isDesktop()) {
+    const page = dom.desktopActivity.querySelector('.activity-page');
+    if (page && typeof page.scrollTo === 'function') {
+      page.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    store.setState({ activityUnread: 0 });
+    return;
+  }
+  store.setState((state) => ({
+    ui: { ...state.ui, activityOpen: true, drawerOpen: false },
+    activityUnread: 0,
+  }));
+}
+
+function closeActivity() {
+  updateUi({ activityOpen: false });
+}
+
+function openDrawer() {
+  updateUi({ drawerOpen: true });
+}
+
+function closeDrawer() {
+  updateUi({ drawerOpen: false });
+}
+
+function openBrowser() {
+  const state = store.getState();
+  if (!state.activeSessionId) {
+    toast('请先建立或选择一个真实浏览器会话。', 'warn');
+    return;
+  }
+  updateUi({ browserExpanded: true });
+}
+
+function closeBrowser() {
+  updateUi({ browserExpanded: false });
+}
+
+function toggleControl() {
+  const state = store.getState();
+  setControl(state.owner === 'human' ? 'agent' : 'human');
+}
+
+/** Prompt for an optional name, then create a sub conversation. */
+function newConversation() {
+  const input = el('input', {
+    type: 'text',
+    maxlength: 60,
+    placeholder: '会话名称（可留空）',
+    attrs: { 'aria-label': '会话名称', autocomplete: 'off' },
+  });
+  sheet.show({
+    title: '新建会话',
+    content: el(
+      'div',
+      { class: 'sheet-field' },
+      el('label', { text: '名称' }),
+      input,
+      el('p', {
+        class: 'sheet-note',
+        text: '新会话拥有独立的记忆、思考与任务，不会继承当前会话的内容；主会话永远保留。',
+      }),
+    ),
+    footer: [
+      { label: '取消', variant: 'btn--secondary', onClick: () => {} },
+      {
+        label: '建立',
+        variant: 'btn--primary',
+        onClick: () => createConversation(input.value),
+      },
+    ],
+  });
+}
+
+/** Switch the active user for multi-user isolation. Loads that user's
+    conversation workspace and resets all live state so nothing leaks. */
+function switchUser(next) {
+  const targetId = sanitizeInline(next, 64);
+  if (!targetId) return false;
+  if (!ACCOUNT_ID_RE.test(targetId)) {
+    toast('用户 ID 只能使用英文字母、数字与 _ . : @ -（最多 64 字）。', 'warn');
+    return false;
+  }
+  const previousId = identity.getUserId();
+  if (targetId === previousId) {
+    toast(`已是用户 ${previousId}。`, 'info');
+    return false;
+  }
+  rememberUser(previousId);
+  flushConversationSave();
+  resetConversationRuntime();
+  conversationEpoch += 1;
+  const userId = identity.switchUser(targetId);
+  if (!userId) return false;
+  // v3.5d: a login session belongs to one account; never carry the old token.
+  identity.setSessionToken('');
+  loginPromptSuppressedFor = '';
+  rememberUser(userId);
+  const workspace = loadWorkspace(userId);
+  const chosen =
+    workspace.conversations.find((item) => item.id === workspace.activeId) ||
+    workspace.conversations.find((item) => item.kind === 'main') ||
+    workspace.conversations[0];
+  if (!chosen) return false;
+  identity.setConversationId(chosen.id);
+  store.setState((current) => ({
+    ...conversationStateFor(chosen),
+    userId: identity.getUserId(),
+    tenantId: identity.getTenantId(),
+    conversations: workspace.conversations,
+    serverSessions: [],
+    unreadCases: {},
+    ui: {
+      ...current.ui,
+      drawerOpen: false,
+      activityOpen: false,
+      browserExpanded: false,
+      browserError: '',
+      sessionError: '',
+      sending: false,
+      loadingIdeaId: null,
+    },
+  }));
+  composer.clear();
+  refreshSessions();
+  refreshHealth();
+  restartControlWs();
+  toast(`已切换到 ${userId}，已载入其会话工作区。`, 'success');
+  return true;
+}
+
+function fillCase(caseId) {
+  const item = store.getState().cases.find((entry) => entry.id === caseId);
+  if (!item) return;
+  // v3: examples are prompt chips only — they fill the input and nothing else.
+  // The user can edit freely; sending always goes through the same agent task.
+  composer.setText(item.prompt);
+  composer.focus();
+  setView('chat');
+}
+
+async function startBrowserOnly() {
+  setView('chat');
+  try {
+    await createMirrorSession();
+    updateUi({ browserExpanded: true });
+  } catch (error) {
+    toast(`建立浏览器失败：${describeApiError(error)}`, 'error');
+  }
+}
+
+function openMoreMenu() {
+  sheet.show({
+    title: '更多',
+    actions: [
+      { label: '活动与任务', icon: 'activity', onClick: () => openActivity() },
+      {
+        label: '连接器',
+        icon: 'plug',
+        onClick: () => {
+          openConnectors();
+          return false;
+        },
+      },
+      {
+        label: '设置',
+        icon: 'settings',
+        onClick: () => {
+          openSettings();
+          return false;
+        },
+      },
+      {
+        label: '切换用户',
+        icon: 'user',
+        onClick: () => {
+          openSwitchUser();
+          return false;
+        },
+      },
+    ],
+  });
+}
+
+function openComposerMenu() {
+  sheet.show({
+    title: '新增',
+    actions: [
+      {
+        label: '新建会话',
+        icon: 'plus',
+        onClick: () => {
+          newConversation();
+          return false;
+        },
+      },
+      { label: '打开真实浏览器', icon: 'globe', onClick: () => startBrowserOnly() },
+      { label: '截取当前画面', icon: 'camera', onClick: () => captureScreenshot() },
+    ],
+  });
+}
+
+function openConnectors() {
+  const status = el('p', { class: 'sheet-note', text: '正在载入连接器…' });
+  const builtinHost = el('div', { class: 'connector-list' });
+  const myHost = el('div', { class: 'connector-list' });
+  const nameInput = el('input', {
+    type: 'text',
+    maxlength: 60,
+    placeholder: '名称（可选）',
+    attrs: { 'aria-label': '连接器名称', autocomplete: 'off' },
+  });
+  const urlInput = el('input', {
+    type: 'url',
+    maxlength: 2000,
+    placeholder: 'https://ext-agent-api.trip.com/mcp',
+    attrs: { 'aria-label': 'MCP 服务器网址', autocomplete: 'off', spellcheck: 'false' },
+  });
+
+  const authSelect = el('select', { attrs: { 'aria-label': '认证方式' } },
+    el('option', { value: 'none', text: '无认证' }),
+    el('option', { value: 'bearer', text: 'Bearer Token' }),
+    el('option', { value: 'oauth', text: 'OAuth 客户端凭据' }),
+  );
+  const tokenInput = el('input', {
+    type: 'password',
+    maxlength: 4000,
+    placeholder: 'Bearer Token',
+    attrs: { 'aria-label': 'Bearer Token', autocomplete: 'off', spellcheck: 'false' },
+  });
+  const clientIdInput = el('input', {
+    type: 'text',
+    maxlength: 500,
+    placeholder: 'OAuth Client ID',
+    attrs: { 'aria-label': 'OAuth Client ID', autocomplete: 'off', spellcheck: 'false' },
+  });
+  const clientSecretInput = el('input', {
+    type: 'password',
+    maxlength: 500,
+    placeholder: 'OAuth Client Secret',
+    attrs: { 'aria-label': 'OAuth Client Secret', autocomplete: 'off', spellcheck: 'false' },
+  });
+  const tokenUrlInput = el('input', {
+    type: 'url',
+    maxlength: 2000,
+    placeholder: 'https://example.com/oauth/token',
+    attrs: { 'aria-label': 'OAuth Token URL', autocomplete: 'off', spellcheck: 'false' },
+  });
+  const bearerRow = el('div', { class: 'auth-form__row' },
+    el('label', { text: 'Bearer Token' }), tokenInput);
+  const oauthRows = el('div', { class: 'auth-form__oauth' },
+    el('div', { class: 'auth-form__row' }, el('label', { text: 'Client ID' }), clientIdInput),
+    el('div', { class: 'auth-form__row' }, el('label', { text: 'Client Secret' }), clientSecretInput),
+    el('div', { class: 'auth-form__row' }, el('label', { text: 'Token URL' }), tokenUrlInput),
+  );
+
+  function syncAuthFields() {
+    const mode = authSelect.value;
+    bearerRow.hidden = mode !== 'bearer';
+    oauthRows.hidden = mode !== 'oauth';
+  }
+  authSelect.addEventListener('change', syncAuthFields);
+  syncAuthFields();
+
+  function authLabel(item) {
+    const mode = item && item.authType ? item.authType : 'none';
+    return mode === 'bearer' ? 'Bearer' : mode === 'oauth' ? 'OAuth' : '无认证';
+  }
+
+  function renderBuiltin(items) {
+    builtinHost.replaceChildren();
+    for (const item of items || []) {
+      builtinHost.append(
+        el('div', { class: 'connector-row' },
+          el('div', { class: 'connector-row__main' },
+            el('span', { class: 'connector-row__name', text: item.name }),
+            el('span', { class: 'connector-row__url', text: item.description || '本机 MCP 服务' }),
+          ),
+          el('span', { class: 'connector-row__badge', text: '内建 · 所有账号' }),
+        ),
+      );
+    }
+  }
+
+  function renderMine(items) {
+    myHost.replaceChildren();
+    if (!items || !items.length) {
+      myHost.append(el('p', { class: 'connector-empty', text: '尚未加入 HTTPS 连接器。' }));
+      return;
+    }
+    for (const item of items) {
+      myHost.append(
+        el('div', { class: 'connector-row' },
+          el('div', { class: 'connector-row__main' },
+            el('span', { class: 'connector-row__name', text: item.name }),
+            el('span', { class: 'connector-row__url', text: item.url }),
+          ),
+          el('span', { class: 'connector-row__badge connector-row__badge--auth', text: authLabel(item) }),
+          el('button', {
+            class: 'connector-row__del',
+            type: 'button',
+            attrs: { 'aria-label': `删除连接器 ${item.name}`, title: '删除连接器' },
+            on: {
+              click: async () => {
+                const ok = await ctx.confirm({
+                  title: '删除连接器？',
+                  message: `「${item.name}」将不会再被此账号的对话使用。`,
+                  confirmLabel: '删除',
+                  danger: true,
+                });
+                if (!ok) return;
+                try {
+                  await api.removeConnector(item.id);
+                  toast('已删除连接器。', 'success');
+                  void load();
+                } catch (error) {
+                  toast(`删除失败：${describeApiError(error)}`, 'error');
+                }
+              },
+            },
+          }, svgIcon('trash', 15)),
+        ),
+      );
+    }
+  }
+
+  async function addConnector() {
+    const name = sanitizeInline(nameInput.value, 60);
+    const url = String(urlInput.value || '').trim();
+    if (!url) {
+      toast('请输入 MCP 服务器网址（https://）。', 'warn');
+      return;
+    }
+    const authType = authSelect.value;
+    const body = { name, url, authType };
+    if (authType === 'bearer') {
+      body.token = tokenInput.value;
+    } else if (authType === 'oauth') {
+      body.oauthClientId = clientIdInput.value;
+      body.oauthClientSecret = clientSecretInput.value;
+      body.tokenUrl = tokenUrlInput.value;
+    }
+    try {
+      await api.addConnector(body);
+      nameInput.value = '';
+      urlInput.value = '';
+      tokenInput.value = '';
+      clientIdInput.value = '';
+      clientSecretInput.value = '';
+      tokenUrlInput.value = '';
+      authSelect.value = 'none';
+      syncAuthFields();
+      toast('已新增连接器，可用于此账号的所有对话。', 'success');
+      void load();
+    } catch (error) {
+      toast(`新增失败：${describeApiError(error)}`, 'error');
+    }
+  }
+
+  async function load() {
+    try {
+      const payload = await api.getConnectors();
+      renderBuiltin(payload && payload.builtin);
+      renderMine(payload && payload.connectors);
+      status.textContent = '连接器设置存放在 gateway（沙箱之外），只对当前账号生效；同一账号的所有对话都可使用，其他账号看不到。';
+    } catch (error) {
+      status.textContent = `载入连接器失败：${describeApiError(error)}`;
+    }
+  }
+
+  const addBtn = el('button', {
+    class: 'btn btn--primary btn--sm',
+    type: 'button',
+    on: { click: () => { void addConnector(); } },
+  }, el('span', { text: '加入连接器' }));
+
+  const authForm = el('div', { class: 'auth-form' },
+    el('div', { class: 'auth-form__row' }, el('label', { text: '认证方式' }), authSelect),
+    bearerRow,
+    oauthRows,
+  );
+
+  const content = el('div', { class: 'connector-block' },
+    el('label', { text: '本机 MCP 服务（通用）' }),
+    builtinHost,
+    el('label', { text: '我的 HTTPS 连接器（此账号）' }),
+    myHost,
+    el('div', { class: 'connector-add' }, nameInput, urlInput, addBtn),
+    authForm,
+    status,
+  );
+  sheet.show({
+    title: '连接器',
+    content,
+    footer: [{ label: '完成', variant: 'btn--primary', onClick: () => true }],
+  });
+  void load();
+}
+
+/** Accounts block: known users (current included) + "添加用户".
+    Shared by the Settings sheet and the account manager sheet. */
+function buildAccountBlock() {
+  const list = el('div', { class: 'account-list', attrs: { role: 'list' } });
+
+  async function deleteAccount(id) {
+    if (id === identity.getUserId()) {
+      toast('当前使用的账号不能删除，请先切换到其他账号。', 'warn');
+      return;
+    }
+    const ok = await ctx.confirm({
+      title: '删除账号？',
+      message: `「${shortAccountName(id)}」的本机会话、记忆与子会话将被移除，且无法复原。`,
+      confirmLabel: '删除此账号',
+      danger: true,
+    });
+    if (!ok) return;
+    // Guard against a pending debounced save re-writing this workspace after
+    // we remove it, then clear every local trace of the account.
+    flushConversationSave();
+    forgetKnownUser(id);
+    let removed = false;
+    try {
+      removed = deleteUserWorkspace(id) === true;
+    } catch (error) {
+      console.error('[accounts] deleteUserWorkspace failed', error);
+    }
+    if (!removed) {
+      toast(`删除账号 ${shortAccountName(id)} 时清理工作区失败，请重试。`, 'error');
+      renderRows();
+      return;
+    }
+    toast(`已删除账号 ${shortAccountName(id)}。`, 'success');
+    renderRows();
+  }
+
+  function renderRows() {
+    const current = identity.getUserId();
+    const users = knownUsersWithCurrent();
+    list.replaceChildren();
+    for (const id of users) {
+      const active = id === current;
+      const rowButton = el(
+        'button',
+        {
+          class: `account-row${active ? ' is-active' : ''}`,
+          type: 'button',
+          attrs: {
+            role: 'listitem',
+            'aria-current': active ? 'true' : 'false',
+            'aria-label': active ? `当前用户 ${id}` : `切换到用户 ${id}`,
+            title: id,
+          },
+          on: {
+            click: () => {
+              if (active) {
+                toast(`已是当前用户 ${id}。`, 'info');
+                return;
+              }
+              if (switchUser(id)) sheet.close();
+            },
+          },
+        },
+        el('span', {
+          class: 'account-row__avatar',
+          text: (id || '?').slice(0, 1).toUpperCase(),
+          attrs: { 'aria-hidden': 'true' },
+        }),
+        el('span', { class: 'account-row__name', text: shortAccountName(id) }),
+        active ? el('span', { class: 'account-row__badge', text: '当前' }) : null,
+      );
+      const delButton = active
+        ? null
+        : el(
+            'button',
+            {
+              class: 'account-row__del',
+              type: 'button',
+              attrs: { 'aria-label': `删除账号 ${id}`, title: '删除账号' },
+              on: {
+                click: (event) => {
+                  event.stopPropagation();
+                  void deleteAccount(id);
+                },
+              },
+            },
+            svgIcon('trash', 15),
+          );
+      list.append(el('div', { class: 'account-row-wrap' }, rowButton, delButton));
+    }
+  }
+  renderRows();
+
+  const addInput = el('input', {
+    type: 'text',
+    maxlength: 64,
+    placeholder: '用户 ID（例：alice）',
+    attrs: { 'aria-label': '新用户 ID', autocomplete: 'off', spellcheck: 'false' },
+  });
+  function addAccount() {
+    const next = sanitizeInline(addInput.value, 64);
+    if (!next) {
+      toast('请输入用户 ID。', 'warn');
+      return;
+    }
+    if (!ACCOUNT_ID_RE.test(next)) {
+      toast('用户 ID 只能使用英文字母、数字与 _ . : @ -（最多 64 字）。', 'warn');
+      return;
+    }
+    if (switchUser(next)) sheet.close();
+  }
+  addInput.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addAccount();
+    }
+  });
+  const addRow = el(
+    'div',
+    { class: 'account-add', hidden: true },
+    addInput,
+    el(
+      'button',
+      {
+        class: 'btn btn--secondary btn--sm',
+        type: 'button',
+        on: { click: () => addAccount() },
+      },
+      el('span', { text: '加入并切换' }),
+    ),
+  );
+  const addBtn = el(
+    'button',
+    {
+      class: 'account-add-btn',
+      type: 'button',
+      on: {
+        click: () => {
+          addRow.hidden = false;
+          addBtn.hidden = true;
+          try {
+            addInput.focus({ preventScroll: true });
+          } catch {
+            /* ignore */
+          }
+        },
+      },
+    },
+    svgIcon('plus', 16),
+    el('span', { text: '添加用户' }),
+  );
+
+  return el(
+    'div',
+    { class: 'sheet-field account-block' },
+    el('label', { text: '账号' }),
+    list,
+    el('p', {
+      class: 'sheet-note',
+      text: '每个账号都有自己的主会话与子会话，记忆互不继承。切换时会关闭当前 WebSocket、重置浏览器会话并载入该账号的工作区。',
+    }),
+    addBtn,
+    addRow,
+  );
+}
+
+/** v3.5 「个人化记忆」block: enabled toggle, custom instructions, item list. */
+function buildMemoryBlock() {
+  const host = el('div', { class: 'memory-panel' });
+  const status = el('p', { class: 'memory-panel__status sheet-note', text: '正在载入记忆…' });
+
+  const enabledInput = el('input', {
+    type: 'checkbox',
+    attrs: { 'aria-label': '启用个人化记忆' },
+  });
+  const enabledRow = el(
+    'label',
+    { class: 'memory-panel__toggle' },
+    enabledInput,
+    el('span', { text: '启用个人化记忆' }),
+  );
+  enabledInput.addEventListener('change', () => {
+    void (async () => {
+      try {
+        await api.saveMemory({ enabled: enabledInput.checked });
+        toast('记忆开关已更新。', 'success');
+      } catch (error) {
+        enabledInput.checked = !enabledInput.checked;
+        toast(`更新失败：${describeApiError(error)}`, 'error');
+      }
+    })();
+  });
+
+  const instructionsInput = el('textarea', {
+    rows: 4,
+    maxlength: 8000,
+    placeholder: '例如：一律用繁体中文回复、回答要简洁…',
+    attrs: { 'aria-label': '自订指令', spellcheck: 'false' },
+  });
+  const saveInstructionsBtn = el(
+    'button',
+    { class: 'btn btn--primary btn--sm', type: 'button' },
+    el('span', { text: '保存指令' }),
+  );
+  saveInstructionsBtn.addEventListener('click', () => {
+    void (async () => {
+      try {
+        await api.saveMemory({ customInstructions: instructionsInput.value });
+        toast('自订指令已保存。', 'success');
+      } catch (error) {
+        toast(`保存失败：${describeApiError(error)}`, 'error');
+      }
+    })();
+  });
+
+  const list = el('div', { class: 'memory-panel__list', attrs: { role: 'list' } });
+  const addInput = el('input', {
+    type: 'text',
+    maxlength: 2000,
+    placeholder: '新增一则记忆…',
+    attrs: { 'aria-label': '新增记忆', autocomplete: 'off' },
+  });
+  const addBtn = el(
+    'button',
+    { class: 'btn btn--secondary btn--sm', type: 'button' },
+    el('span', { text: '新增' }),
+  );
+
+  async function addMemory() {
+    const text = sanitizeText(addInput.value, 2000).trim();
+    if (!text) {
+      toast('请输入记忆内容。', 'warn');
+      return;
+    }
+    try {
+      await api.addMemoryItem(text);
+      addInput.value = '';
+      toast('已新增记忆。', 'success');
+      await load();
+    } catch (error) {
+      toast(`新增失败：${describeApiError(error)}`, 'error');
+    }
+  }
+  addBtn.addEventListener('click', () => { void addMemory(); });
+  addInput.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void addMemory();
+    }
+  });
+
+  function renderMemories(memories) {
+    list.replaceChildren();
+    if (!Array.isArray(memories) || !memories.length) {
+      list.append(el('p', { class: 'connector-empty', text: '尚未记录任何记忆。' }));
+      return;
+    }
+    for (const item of memories) {
+      if (!item || typeof item.text !== 'string') continue;
+      const id = typeof item.id === 'string' ? item.id : '';
+      const delBtn = el(
+        'button',
+        {
+          class: 'memory-panel__del',
+          type: 'button',
+          attrs: { 'aria-label': '删除记忆', title: '删除记忆' },
+          on: {
+            click: () => {
+              void (async () => {
+                if (!id) {
+                  toast('这则记忆没有可删除的 ID。', 'warn');
+                  return;
+                }
+                try {
+                  await api.deleteMemoryItem(id);
+                  toast('已删除记忆。', 'success');
+                  await load();
+                } catch (error) {
+                  toast(`删除失败：${describeApiError(error)}`, 'error');
+                }
+              })();
+            },
+          },
+        },
+        svgIcon('trash', 15),
+      );
+      list.append(
+        el(
+          'div',
+          { class: 'memory-panel__item', attrs: { role: 'listitem' } },
+          el('span', { class: 'memory-panel__item-text', text: item.text }),
+          delBtn,
+        ),
+      );
+    }
+  }
+
+  async function load() {
+    try {
+      const payload = await api.getMemory();
+      const memory = payload && payload.memory ? payload.memory : {};
+      enabledInput.checked = Boolean(memory.enabled);
+      instructionsInput.value = typeof memory.customInstructions === 'string' ? memory.customInstructions : '';
+      renderMemories(memory.memories);
+      status.textContent = '记忆存放在 gateway，只对当前账号生效；每次任务会自动带入。';
+    } catch (error) {
+      status.textContent = `载入记忆失败：${describeApiError(error)}`;
+    }
+  }
+  void load();
+
+  host.append(
+    enabledRow,
+    el(
+      'div',
+      { class: 'sheet-field' },
+      el('label', { text: '自订指令' }),
+      instructionsInput,
+      saveInstructionsBtn,
+    ),
+    el('label', { class: 'memory-panel__label', text: '记忆条目' }),
+    list,
+    el('div', { class: 'memory-panel__add' }, addInput, addBtn),
+    status,
+  );
+  return host;
+}
+
+/**
+ * v3.7 「权限中心」block: master auto-approve switch + remembered sites.
+ * The api-client methods are added by the lead; optional chaining keeps this
+ * sheet safe if this build ships before those helpers exist.
+ */
+function buildApprovalScopesBlock() {
+  const host = el('div', { class: 'v37-perms' });
+  const status = el('p', { class: 'v37-perms__status sheet-note', text: '正在载入权限…' });
+
+  const autoInput = el('input', {
+    type: 'checkbox',
+    attrs: { 'aria-label': '始终自动批准沙盒申请' },
+  });
+  const autoRow = el(
+    'label',
+    { class: 'v37-perms__toggle' },
+    autoInput,
+    el('span', { text: '始终自动批准所有沙盒申请' }),
+  );
+  const list = el('div', { class: 'v37-perms__list', attrs: { role: 'list' } });
+  let available = Boolean(
+    api && typeof api.getApprovalScopes === 'function' && typeof api.setApprovalAuto === 'function',
+  );
+
+  function renderSites(sites) {
+    list.replaceChildren();
+    const rows = Array.isArray(sites) ? sites : [];
+    if (!rows.length) {
+      list.append(el('p', { class: 'v37-perms__empty', text: '尚无记住的站点。' }));
+      return;
+    }
+    for (const item of rows) {
+      const siteHost = String((item && item.host) || '').slice(0, 255) || '*';
+      const mode = item && item.mode === 'never' ? 'never' : 'always';
+      const removeBtn = el(
+        'button',
+        {
+          class: 'v37-perms__remove',
+          type: 'button',
+          attrs: { 'aria-label': `移除 ${siteHost}`, title: '移除' },
+        },
+        svgIcon('trash', 14),
+      );
+      removeBtn.addEventListener('click', () => {
+        void (async () => {
+          try {
+            const payload = await api.removeApprovalSite?.(siteHost);
+            toast('已移除站点授权。', 'success');
+            applyScopes(payload && payload.scopes);
+          } catch (error) {
+            toast(`移除失败：${describeApiError(error)}`, 'error');
+          }
+        })();
+      });
+      list.append(
+        el(
+          'div',
+          { class: 'v37-perms__row', attrs: { role: 'listitem' } },
+          el('span', { class: 'v37-perms__host', text: siteHost }),
+          el('span', {
+            class: `v37-perms__mode v37-perms__mode--${mode}`,
+            text: mode === 'always' ? '始终允许' : '始终拒绝',
+          }),
+          removeBtn,
+        ),
+      );
+    }
+  }
+
+  function applyScopes(scopes) {
+    if (!scopes || typeof scopes !== 'object') return;
+    autoInput.checked = scopes.autoApproveAll === true;
+    renderSites(scopes.sites);
+  }
+
+  autoInput.addEventListener('change', () => {
+    void (async () => {
+      try {
+        const payload = await api.setApprovalAuto?.(autoInput.checked);
+        toast(autoInput.checked ? '已开启自动批准。' : '已关闭自动批准。', 'success');
+        if (payload && payload.scopes) applyScopes(payload.scopes);
+      } catch (error) {
+        autoInput.checked = !autoInput.checked;
+        toast(`更新失败：${describeApiError(error)}`, 'error');
+      }
+    })();
+  });
+
+  async function load() {
+    if (!available || typeof api.getApprovalScopes !== 'function') {
+      status.textContent = '权限中心接口尚未就绪（api-client 需提供 getApprovalScopes 等方法）。';
+      autoInput.disabled = true;
+      return;
+    }
+    try {
+      const payload = await api.getApprovalScopes();
+      applyScopes(payload && payload.scopes);
+      status.textContent = '授权仅对当前账号生效，存放在 gateway 中；站点授权与「始终允许」会让后续沙盒申请自动通过。';
+    } catch (error) {
+      status.textContent = `载入权限失败：${describeApiError(error)}`;
+    }
+  }
+  void load();
+
+  host.append(
+    el('h3', { class: 'v37-perms__title', text: '权限中心' }),
+    autoRow,
+    el('label', { class: 'memory-panel__label', text: '已记住的站点' }),
+    list,
+    status,
+  );
+  return host;
+}
+
+function openSettings() {
+  const nameInput = el('input', {
+    type: 'text',
+    maxlength: 40,
+    value: store.getState().museName || 'MioAgent',
+    attrs: { 'aria-label': 'MioAgent 名称' },
+  });
+  sheet.show({
+    title: '设置',
+    content: [
+      el(
+        'div',
+        { class: 'sheet-field' },
+        el('label', { text: 'MioAgent 名称' }),
+        nameInput,
+      ),
+      buildAccountBlock(),
+      el('button', {
+        class: 'account-add-btn',
+        type: 'button',
+        attrs: { 'aria-label': '设置账号密码' },
+        on: { click: () => openSetPassword() },
+      }, svgIcon('lock', 16), el('span', { text: '设置账号密码' })),
+      ...(identity.getSessionToken()
+        ? []
+        : [
+            el('button', {
+              class: 'account-add-btn',
+              type: 'button',
+              attrs: { 'aria-label': '登录已设密码的账号' },
+              on: { click: () => { void promptLogin({ force: true }); } },
+            }, svgIcon('lock', 16), el('span', { text: '登录已设密码的账号' })),
+          ]),
+      buildMemoryBlock(),
+      buildApprovalScopesBlock(),
+      el('button', {
+        class: 'account-add-btn',
+        type: 'button',
+        attrs: { 'aria-label': '连接器' },
+        on: { click: () => { sheet.close(); openConnectors(); } },
+      }, svgIcon('plug', 16), el('span', { text: '连接器（MCP）' })),
+    ],
+    footer: [
+      { label: '取消', variant: 'btn--secondary', onClick: () => {} },
+      {
+        label: '保存',
+        variant: 'btn--primary',
+        onClick: () => {
+          const name = sanitizeInline(nameInput.value, 40) || 'MioAgent';
+          localSet('muse.mirror.name.v1', name);
+          store.setState({ museName: name });
+          return true;
+        },
+      },
+    ],
+  });
+}
+
+function renameMioAgent() {
+  openSettings();
+}
+
+/** Multi-user demo switcher: the account manager sheet. */
+function openSwitchUser() {
+  sheet.show({
+    title: '账号',
+    content: buildAccountBlock(),
+    footer: [{ label: '完成', variant: 'btn--primary', onClick: () => true }],
+  });
+}
+
+async function cancelTask() {
+  const state = store.getState();
+  const taskId = state.activeTaskId;
+  pendingInterject = null;
+  clearPendingUser();
+  store.setState({ agentPhase: 'idle', phaseLabel: '已停止' });
+  addActivity('info', '用户按下停止，已中断当前任务。', { source: 'client' });
+  if (taskId) {
+    try {
+      await api.cancelAgent(taskId);
+    } catch {
+      /* task may already be finished */
+    }
+  }
+  toast('已停止当前任务。', 'info');
+  setTimeout(() => { void flushPendingPrompt(); }, 300);
+}
+
+function toggleThinking(thoughtId) {
+  store.setState((state) => ({
+    ui: { ...state.ui, expandedThinking: { ...state.ui.expandedThinking, [thoughtId]: !state.ui.expandedThinking[thoughtId] } },
+  }));
+}
+
+function toggleTool(stepId) {
+  store.setState((state) => ({
+    ui: { ...state.ui, collapsedTools: { ...state.ui.collapsedTools, [stepId]: !state.ui.collapsedTools[stepId] } },
+  }));
+}
+
+function toggleRun(runId) {
+  store.setState((state) => ({
+    ui: {
+      ...state.ui,
+      expandedRuns: {
+        ...(state.ui.expandedRuns || {}),
+        [runId]: !(state.ui.expandedRuns || {})[runId],
+      },
+    },
+  }));
+}
+
+function toggleTask(taskId) {
+  store.setState((state) => ({
+    ui: {
+      ...state.ui,
+      collapsedTasks: {
+        ...state.ui.collapsedTasks,
+        [taskId]: !state.ui.collapsedTasks[taskId],
+      },
+    },
+  }));
+}
+
+async function refreshAll() {
+  await Promise.all([refreshHealth(), loadCases(), refreshSessions()]);
+}
+
+ctx.actions = {
+  setView,
+  toggleRail,
+  openDrawer,
+  closeDrawer,
+  openDrawerSearch: () => {
+    updateUi({ drawerOpen: true });
+    setTimeout(() => drawer.focusSearch?.(), 0);
+  },
+  openSwitchUser,
+  switchUser,
+  switchConversation: (conversationId) => {
+    if (switchConversation(conversationId)) updateUi({ drawerOpen: false });
+  },
+  // v3.7: used by inbox items — jump into the conversation that produced a
+  // notification, then reveal the chat view.
+  openConversation: (conversationId) => {
+    if (!conversationId) {
+      setView('chat');
+      return;
+    }
+    const found = store.getState().conversations.find((item) => item && item.id === conversationId);
+    if (found) switchConversation(conversationId);
+    setView('chat');
+  },
+  deleteConversation,
+  openActivity,
+  closeActivity,
+  openMoreMenu,
+  openComposerMenu,
+  openConnectors,
+  openSettings,
+  renameMioAgent,
+  openBrowser,
+  closeBrowser,
+  cloneSession: async () => {
+    try {
+      await createMirrorSession();
+      toast('已建立真实浏览器会话。', 'success');
+    } catch (error) {
+      toast(`建立失败：${describeApiError(error)}`, 'error');
+    }
+  },
+  switchSession,
+  destroyActiveSession: async () => {
+    const id = store.getState().activeSessionId;
+    if (!id) return;
+    const ok = await ctx.confirm({
+      title: '销毁当前浏览器会话？',
+      message: `会话 ${shortId(id, 8)} 将被关闭。`,
+      confirmLabel: '销毁',
+      danger: true,
+    });
+    if (ok) {
+      await destroySessionInternal(id);
+      toast('会话已销毁。', 'success');
+    }
+  },
+  toggleControl,
+  setQuality,
+  navigateBrowser,
+  captureScreenshot,
+  reconnectSocket: () => {
+    const id = store.getState().activeSessionId;
+    if (!id) {
+      toast('没有可重连的会话。', 'warn');
+      return;
+    }
+    authRecoveryCount = 0;
+    reconnectAttempts = 0;
+    openSocketFor(id);
+  },
+  sendPrompt,
+  compactContext,
+  copyMessage: async (message) => {
+    try {
+      const text = typeof (message && message.text) === 'string' ? message.text : '';
+      if (!text) {
+        toast('没有可复制的内容。', 'warn');
+        return false;
+      }
+      await navigator.clipboard.writeText(text);
+      toast('已复制消息。', 'success');
+      return true;
+    } catch (error) {
+      toast(`复制失败：${describeApiError(error)}`, 'error');
+      return false;
+    }
+  },
+  retryMessage: (message) => {
+    try {
+      const messages = store.getState().messages || [];
+      const index = messages.findIndex((item) => item === message || (item && message && item.id === message.id));
+      if (index < 0) {
+        toast('找不到可重试的消息。', 'warn');
+        return false;
+      }
+      let userText = '';
+      for (let i = index - 1; i >= 0; i -= 1) {
+        if (messages[i] && messages[i].role === 'user' && typeof messages[i].text === 'string') {
+          userText = messages[i].text;
+          break;
+        }
+      }
+      if (!userText.trim()) {
+        toast('这则消息之前没有可重试的用户消息。', 'warn');
+        return false;
+      }
+      void sendPrompt(userText);
+      return true;
+    } catch (error) {
+      toast(`重试失败：${describeApiError(error)}`, 'error');
+      return false;
+    }
+  },
+  editMessage: (message) => {
+    try {
+      const text = typeof (message && message.text) === 'string' ? message.text : '';
+      if (!text) {
+        toast('没有可编辑的内容。', 'warn');
+        return false;
+      }
+      if (composer && typeof composer.setText === 'function') {
+        composer.setText(text);
+        if (typeof composer.focus === 'function') composer.focus();
+        toast('已将消息填入输入框。', 'success');
+        return true;
+      }
+      toast('输入框尚未就绪。', 'warn');
+      return false;
+    } catch (error) {
+      toast(`编辑失败：${describeApiError(error)}`, 'error');
+      return false;
+    }
+  },
+  rateMessage: (message, kind) => {
+    try {
+      const key = 'mioagent.message-ratings.v1';
+      let ratings = {};
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') ratings = parsed;
+        }
+      } catch {
+        ratings = {};
+      }
+      const messageId = (message && (message.messageId || message.id)) || '';
+      const ratingId = messageId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      ratings[ratingId] = { kind: kind === 'down' ? 'down' : 'up', at: Date.now() };
+      try {
+        localStorage.setItem(key, JSON.stringify(ratings));
+      } catch {
+        /* storage may be full or blocked; the toast still reports the action */
+      }
+      toast('已反馈', 'success');
+      return true;
+    } catch (error) {
+      toast(`反馈失败：${describeApiError(error)}`, 'error');
+      return false;
+    }
+  },
+  shareMessage: async () => {
+    try {
+      const state = store.getState();
+      const messages = (state.messages || []).slice(-50).map((m) => ({
+        role: m.role === 'agent' ? 'agent' : m.role === 'user' ? 'user' : m.role || 'system',
+        text: typeof m.text === 'string' ? m.text.slice(0, 8000) : '',
+      }));
+      const payload = await api.createShare({
+        title: state.conversationTitle || '主会话',
+        messages,
+      });
+      if (!payload || typeof payload.url !== 'string' || !payload.url) {
+        throw new ApiError('分享回应缺少网址。', { code: 'INVALID_RESPONSE' });
+      }
+      const origin = window.location && window.location.origin ? window.location.origin : '';
+      const link = `${origin}${payload.url}`;
+      await navigator.clipboard.writeText(link);
+      toast('分享链接已复制。', 'success');
+      return link;
+    } catch (error) {
+      toast(`分享失败：${describeApiError(error)}`, 'error');
+      return false;
+    }
+  },
+  uploadAttachment: async (file) => {
+    try {
+      if (!file || typeof file.name !== 'string') {
+        toast('无效的附件。', 'warn');
+        return null;
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        toast('附件不能超过 8MB。', 'warn');
+        return null;
+      }
+      const dataBase64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const comma = result.indexOf(',');
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(new Error('读取文件失败。'));
+        reader.readAsDataURL(file);
+      });
+      const payload = await api.uploadFile({
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        dataBase64,
+      });
+      const uploaded = payload && payload.file;
+      if (!uploaded || typeof uploaded.path !== 'string' || !uploaded.path) {
+        throw new ApiError('上传回应缺少文件路径。', { code: 'INVALID_RESPONSE' });
+      }
+      toast(`已上传附件 ${uploaded.name || file.name}。`, 'success');
+      return {
+        name: uploaded.name || file.name,
+        path: uploaded.path,
+        kind: uploaded.kind || 'file',
+        mime: uploaded.mime || '',
+        displayName: uploaded.displayName || file.name,
+      };
+    } catch (error) {
+      toast(`上传失败：${describeApiError(error)}`, 'error');
+      return null;
+    }
+  },
+  loadModels: async () => {
+    try {
+      const payload = await api.getModels();
+      const models = payload && Array.isArray(payload.models) ? payload.models : [];
+      return {
+        default: typeof (payload && payload.default) === 'string' ? payload.default : '',
+        models: models
+          .filter((item) => item && typeof item.id === 'string' && item.id)
+          .map((item) => ({
+            id: item.id,
+            label: typeof item.label === 'string' && item.label ? item.label : item.id,
+            provider: typeof item.provider === 'string' ? item.provider : '',
+          })),
+      };
+    } catch (error) {
+      toast(`载入模型失败：${describeApiError(error)}`, 'error');
+      return { default: '', models: [] };
+    }
+  },
+  fillCase,
+  retryCases: loadCases,
+  startBrowserOnly,
+  newConversation,
+  toggleTask,
+  cancelTask,
+  toggleSendMode,
+  toggleThinking,
+  toggleTool,
+  toggleRun,
+  decideApproval,
+  takeoverFromApproval,
+  reportFrame,
+  refreshAll,
+};
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+function render(state) {
+  ctx.state = state;
+  // Desktop: activity opens as the full-right-panel overlay page.
+  // <1100px: the right activity panel slides in as a drawer instead, so the
+  // full-screen activity page stays hidden and the chat stays underneath.
+  const overlayActivity = Boolean(state.ui.activityOpen) && isDesktop();
+  dom.app.classList.toggle('is-activity', overlayActivity);
+  const workspace = document.getElementById('workspace');
+  if (workspace) {
+    workspace.classList.remove('browser-panel-hidden');
+    workspace.classList.toggle('rail-collapsed', Boolean(state.ui.railCollapsed));
+    workspace.classList.toggle('activity-open', Boolean(state.ui.activityOpen));
+  }
+
+  for (const [id, node] of Object.entries(pages)) {
+    node.hidden = state.view !== id || overlayActivity;
+  }
+  dom.activity.hidden = !overlayActivity;
+
+  header.update(state);
+  desktopRail.update(state);
+  desktopActivityPage.update(state);
+  welcome.update(state);
+  chatStream.update(state);
+  composer.update(state);
+  browserCard.update(state);
+  activityPage.update(state);
+  skillsPage.update(state);
+  scheduledPage.update(state);
+  libraryPage.update(state);
+  goalsPage.update(state);
+  ideasPage.update(state);
+  // v3.7 page refresh (each page self-throttles and no-ops when inactive).
+  usagePage.update(state);
+  identityPage.update(state);
+  inboxPage.update(state);
+  connectorsPage.update(state);
+  drawer.update(state);
+
+  mountBrowser(Boolean(state.ui.browserExpanded) && !state.ui.activityOpen);
+  if (dom.browserSlot) {
+    // v43: the compact card may stay mounted after the task ends (sandbox idle
+    // TTL) so the user can still review it. Only hide the slot when there is
+    // neither a session nor an open overlay.
+    dom.browserSlot.hidden = Boolean(
+      !state.activeSessionId && !state.ui.browserExpanded,
+    );
+  }
+
+  if (state.booted && dom.boot && !dom.boot.hidden) {
+    dom.boot.hidden = true;
+  }
+}
+
+store.subscribe(render);
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+// Last-resort workspace: the UI must never hang on the boot screen because of
+// a broken or unavailable localStorage. A healthy localStorage always wins.
+function ensureWorkspace() {
+  const userId = identity.getUserId();
+  try {
+    const workspace = loadWorkspace(userId);
+    if (workspace && Array.isArray(workspace.conversations) && workspace.conversations.length > 0) {
+      return workspace;
+    }
+  } catch (error) {
+    console.error('[boot] workspace load failed', error);
+  }
+  const now = Date.now();
+  const main = { id: uid('main'), kind: 'main', title: '主会话', createdAt: now, updatedAt: now };
+  const workspace = { activeId: main.id, conversations: [main] };
+  try {
+    saveWorkspace(userId, workspace);
+  } catch {
+    /* ignore */
+  }
+  return workspace;
+}
+
+async function boot() {
+  try {
+    // The workspace (main + sub conversations) is the single source of truth
+    // for the active conversation; the identity's conversationId is aligned to
+    // it so X-Conversation-Id always matches the conversation shown in the UI.
+    const workspace = ensureWorkspace();
+    const chosen =
+      workspace.conversations.find((item) => item.id === workspace.activeId) ||
+      workspace.conversations.find((item) => item.kind === 'main') ||
+      workspace.conversations[0];
+    identity.setConversationId(chosen.id);
+    rememberUser(identity.getUserId());
+    store.setState({
+      userId: identity.getUserId(),
+      tenantId: identity.getTenantId(),
+      conversations: workspace.conversations,
+      ...conversationStateFor(chosen),
+    });
+    store.setState({ booted: true });
+  } catch (error) {
+    // Never leave the boot splash spinning forever: hide it and report the
+    // failure instead of an infinite "正在准备…" state.
+    console.error('[boot] bootstrap failed', error);
+    store.setState({ booted: true });
+    throw error;
+  }
+
+  render(store.getState());
+  await refreshAll();
+  // v3.2: listen for tool-level sandbox events from the moment the app boots.
+  connectControlWs();
+  void syncConversationTasks();
+
+  setInterval(() => {
+    const state = store.getState();
+    if (state.connection !== 'online' || !document.visibilityState || document.visibilityState === 'hidden') return;
+    refreshHealth();
+    refreshSessions();
+    const now = Date.now();
+    for (const session of state.localSessions) {
+      if (!session.tokenExpiresAt) continue;
+      const expiry = Date.parse(session.tokenExpiresAt);
+      if (Number.isFinite(expiry) && expiry - now < 60000) renewSessionToken(session.sessionId).catch(() => {});
+    }
+  }, 30000);
+
+}
+
+boot().catch((error) => {
+  toast(`启动失败：${describeApiError(error)}`, 'error');
+  if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
+    dom.boot.querySelector('.boot-screen__text').textContent = '启动失败，请检查 gateway 连接。';
+  }
+});
+
+// Watchdog: if boot never completes, say so instead of spinning forever.
+setTimeout(() => {
+  if (store.getState().booted) return;
+  if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
+    dom.boot.querySelector('.boot-screen__text').textContent =
+      '启动时间过长，请重新整理页面或检查 gateway。';
+  }
+}, 8000);
+
+window.addEventListener('beforeunload', () => {
+  flushConversationSave();
+  if (wsSocket) {
+    try {
+      wsSocket.close(1000, 'page unload');
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+window.addEventListener('resize', () => render(store.getState()));
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    const state = store.getState();
+    if (state.ui.browserExpanded) updateUi({ browserExpanded: false });
+    // v43: Esc now collapses the overlay back to the compact chat card.
+    else if (state.ui.activityOpen) updateUi({ activityOpen: false });
+    else if (state.ui.drawerOpen) updateUi({ drawerOpen: false });
+  }
+});
+
+// Expose a tiny, read-only debug surface for smoke tests. No tokens are exposed.
+window.__MUSE_MIRROR__ = {
+  version: 'v2.0',
+  getState: () => {
+    const state = store.getState();
+    return {
+      view: state.view,
+      connection: state.connection,
+      mode: state.health ? state.health.mode : null,
+      browserAvailable: state.health ? state.health.browserAvailable : false,
+      ws: state.ws.state,
+      activeSessionId: state.activeSessionId,
+      frame: state.frame,
+      demo: state.demo,
+      userId: state.userId,
+      conversationId: state.conversationId,
+      conversationTitle: state.conversationTitle,
+      conversationCount: state.conversations.length,
+      conversations: state.conversations.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        title: item.title,
+      })),
+    };
+  },
+};

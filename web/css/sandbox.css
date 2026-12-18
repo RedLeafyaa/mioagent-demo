@@ -1,0 +1,151 @@
+/* ==========================================================================
+   MioAgent v3.2 — on-demand sandbox card + ready browser shell
+   Restrained, token-driven, rounded surfaces. No resident browser card.
+   ========================================================================== */
+
+:where(.sandbox-card) {
+  --sandbox-accent: var(--accent, #0064e0);
+  --sandbox-ink: var(--text, #1a1d21);
+  --sandbox-muted: var(--muted, #6b7280);
+  --sandbox-line: var(--border, #e8e7e3);
+  --sandbox-surface: var(--surface, #ffffff);
+  position: relative;
+  max-width: 760px;
+  margin: 14px auto;
+  padding: 18px 20px 16px;
+  border: 1px solid var(--sandbox-line);
+  border-radius: 18px;
+  background: var(--sandbox-surface);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px -12px rgba(16, 24, 40, 0.18);
+  color: var(--sandbox-ink);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+@keyframes sandbox-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.sandbox-card__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+.sandbox-card__kicker {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sandbox-muted);
+}
+.sandbox-card__title {
+  font-size: 16px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+}
+.sandbox-card__reason {
+  margin: 0 0 10px;
+  color: var(--sandbox-ink);
+  opacity: 0.9;
+}
+.sandbox-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  color: var(--sandbox-muted);
+}
+.sandbox-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sandbox-card__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+.sandbox-card__btn:hover:not(:disabled) { transform: translateY(-1px); }
+.sandbox-card__btn:disabled { opacity: 0.55; cursor: default; }
+.sandbox-card__btn--primary {
+  color: #fff;
+  background: var(--sandbox-accent);
+}
+.sandbox-card__btn--primary:hover:not(:disabled) { background: #0057c8; }
+.sandbox-card__btn--ghost {
+  color: var(--sandbox-accent);
+  background: transparent;
+  border-color: var(--sandbox-line);
+}
+.sandbox-card__btn--ghost:hover:not(:disabled) { border-color: var(--sandbox-accent); }
+.sandbox-card__btn--danger {
+  color: #b42318;
+  background: transparent;
+  border-color: var(--sandbox-line);
+}
+.sandbox-card__btn--danger:hover:not(:disabled) { border-color: #b42318; }
+.sandbox-card__status {
+  margin: 12px 0 0;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--sandbox-muted);
+}
+.sandbox-card.is-approved .sandbox-card__status { color: var(--sandbox-accent); }
+.sandbox-card.is-denied .sandbox-card__status { color: #b42318; }
+
+/* The browser is mounted only after sandbox.ready; this shell keeps it calm
+   and inline in the chat stream, inheriting the existing canvas controls. */
+.sandbox-browser[hidden] { display: none !important; }
+.sandbox-browser {
+  max-width: 760px;
+  margin: 14px auto;
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px -12px rgba(16, 24, 40, 0.16);
+}
+.sandbox-browser .browser-card__head { border-bottom: 1px solid var(--sandbox-line, #e8e7e3); }
+
+/* v3.2 tool-level sandbox: warm 10-minute idle hint on the live browser card. */
+.sandbox-idle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--sandbox-line, #e8e7e3);
+  background: var(--sandbox-surface, #fff);
+  color: var(--sandbox-muted, #6b7280);
+  font-size: 12px;
+}
+.sandbox-idle[hidden] { display: none; }
+.sandbox-idle__text { flex: 1 1 auto; }
+.sandbox-idle__reclaim {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--sandbox-line, #e8e7e3);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sandbox-ink, #1a1d21);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease;
+}
+.sandbox-idle__reclaim:hover { border-color: #b42318; color: #b42318; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sandbox-card { animation: none; }
+  .sandbox-card__btn { transition: none; }
+}

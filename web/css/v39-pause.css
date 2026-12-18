@@ -1,0 +1,103 @@
+/* ==========================================================================
+   MioAgent v3.9 — promote pause/resume into the run-group header row.
+   Quiet, icon-only control: 12px glyph, no border, no shadow, revealed on
+   hover. Colors/radii reuse the v35-skin token layer with literal fallbacks.
+   Loaded after v38-profiler/v38-plan styles.
+   ========================================================================== */
+
+.run-group__header {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.run-group__header > .run-group__head {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+/* Keep the row's hover wash continuous while the pointer is over the icon. */
+.run-group__header:hover > .run-group__head {
+  background: var(--color-surface-2, #f4f2ef);
+}
+
+.run-group__pause {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  align-self: center;
+  width: 22px;
+  height: 22px;
+  margin: 0 6px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm, 8px);
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-text-3, #6b675f);
+  opacity: 0.28;
+  cursor: pointer;
+  transition:
+    opacity var(--motion-fast, 120ms) var(--ease-standard, ease),
+    color var(--motion-fast, 120ms) var(--ease-standard, ease),
+    background var(--motion-fast, 120ms) var(--ease-standard, ease);
+}
+
+.run-group__pause-icon {
+  display: block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+}
+
+/* Reveal on the whole header row, never as a permanent full-size button. */
+.run-group__header:hover > .run-group__pause,
+.run-group__pause:focus-visible {
+  opacity: 1;
+}
+
+/* A paused task keeps a slightly stronger hint so its state stays readable. */
+.run-group__pause.is-paused {
+  opacity: 0.72;
+}
+
+.run-group__pause:hover {
+  opacity: 1;
+  background: var(--color-surface-3, #ebe9e4);
+  color: var(--color-text-1, #1a1a18);
+}
+
+.run-group__pause:focus-visible {
+  outline: 2px solid var(--color-accent, #0064e0);
+  outline-offset: 0;
+}
+
+/* Touch devices have no hover: keep the affordance faintly visible. */
+@media (hover: none) {
+  .run-group__pause {
+    opacity: 0.55;
+  }
+}
+
+/* v3.8 ask-card / plan-review slots already live inside .run-group; pull
+   their standalone host margins in so they read as part of the group rather
+   than as detached cards. Visibility/behavior is unchanged. */
+.run-group__v38 {
+  padding: 0 8px 0 12px;
+}
+
+.run-group__v38 > .ask-card-slot,
+.run-group__v38 > .plan-review-slot {
+  display: block;
+}
+
+.run-group__v38 .ask-card-host {
+  max-width: none;
+  margin: 0 0 8px;
+}
+
+.run-group__v38 .plan-review-host {
+  margin: 0 0 8px;
+}

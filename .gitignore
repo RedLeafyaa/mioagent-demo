@@ -1,0 +1,80 @@
+# ============================================================
+# MioAgent demo — git ignore
+# 只提交源码/文档/配置示例；排除密钥、缓存、运行时数据、大二进制。
+# ============================================================
+
+# ---- 密钥 / 凭证（绝不提交）----
+.env
+*.env
+!*.env.example
+!.env.example
+**/model.env
+!**/model.env.example
+**/config/.gitignore
+.lead-model-test.env
+.lead-dsh-home/
+**/credentials*
+**/*secret*
+!**/*secret*.example
+
+# ---- 运行时数据 / 会话 ----
+.agent-workspaces/
+.dsh-home/
+.dsh-runtime/
+.mirror-home/
+**/.data/
+mirror-gateway/.data/
+mirror-gateway/.tmp/
+.tmp/
+.lead-chrome-test/
+.vision-test/
+.local-docker/
+*.log
+*.pid
+screencast-*.png
+
+# ---- 依赖 / 缓存 ----
+node_modules/
+.npm-cache/
+**/.npm-cache/
+dist/
+build/
+*.tsbuildinfo
+.pnpm-store/
+
+# ---- 大二进制 ----
+*.tgz
+*.tar
+*.tar.gz
+*.zip
+docker-cli
+docker
+dockerd
+containerd
+runc
+chrome
+chromium
+chromium-headless-shell
+*.bin
+
+# ---- 系统/编辑器 ----
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# ---- Python ----
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ---- 测试截图产物（保留报告 md，不保留截图）----
+海报/
+*.png
+*.jpg
+*.jpeg
+*.webp
+!web/assets/*.svg
+!web/favicon.svg

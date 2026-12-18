@@ -1,0 +1,4445 @@
+// mirror-gateway entry point.
+// Serves ../web/ statically, exposes /api/mirror/* and /api/cases, and hosts
+// /ws/mirror/:sessionId. Zero npm dependencies; runs with `node server.js`.
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { CASE_IDS, casesResponse } from './cases.js';
+import { startDockerProbe, stopDockerProbe } from './docker-probe.js';
+import {
+  SessionCreateError,
+  SessionLimitError,
+  SessionNotFoundError,
+} from './container-manager.js';
+import { RuntimeManager, BrowserUnavailableError } from './runtime-manager.js';
+import { issueToken, parseBearerToken, verifyToken } from './auth.js';
+import { validateUrl, UrlValidationError } from './input-validator.js';
+import { validateQuality, validateViewport } from './quality.js';
+import { createWsGateway } from './ws-server.js';
+import { ScreencastSession } from './screencast-session.js';
+import { BridgeClient } from './bridge-client.js';
+import { ApprovalStore } from './approval-store.js';
+import {
+  CdpClient,
+  getCdpTarget,
+  listCdpPageTargets,
+  cdpTargetWsUrl,
+  setPreferredCdpTarget,
+  clearPreferredCdpTarget,
+  getPreferredCdpTarget,
+  activateCdpTarget,
+  createCdpTarget,
+  closeCdpTarget,
+  summarizeTab,
+} from './cdp-client.js';
+import {
+  extractUserContext,
+  normalizeConversationId,
+  normalizeTenantId,
+  normalizeUserId,
+  UserContextError,
+} from './tenant/user-context.js';
+import { TenantRegistry } from './tenant/registry.js';
+// v3.2: task-level browser sandbox gate. The browser is created only after a
+// human approves (sandboxMode:'ask'); the default mode stays fully compatible.
+import { SandboxStore } from './sandbox/index.js';
+import { ConnectorStore, builtinConnectors } from './connectors/store.js';
+// v3.5 personalization / data stores (each isolated by tenant+user).
+import { MemoryStore } from './memory/store.js';
+import { SkillStore } from './skills/store.js';
+import { LibraryStore } from './library/store.js';
+import { UploadStore } from './uploads/store.js';
+import { SchedulerStore } from './scheduler/store.js';
+import { ShareStore } from './share/store.js';
+import { GoalStore } from './goals/store.js';
+// v3.7 usage / identity / inbox / artifacts stores (all isolated by tenant+user).
+import { UsageStore } from './usage/store.js';
+import { IdentityStore } from './identity/store.js';
+import { InboxStore } from './inbox/store.js';
+import { ArtifactStore } from './artifacts/store.js';
+// v3.8 task control / plan mode / login profiles (all isolated by tenant+user).
+import { TaskControlStore } from './task-control/store.js';
+import { PlanStore } from './plan/store.js';
+import { ProfileStore } from './profiles/store.js';
+// v4.2-compact: gateway-side conversation checkpoints (DSH headless cannot
+// dispatch its interactive /compact command from stdin).
+import { CompactionStore } from './compaction/store.js';
+// v3.7 approval scopes (permission center): site/always grants for sandboxes.
+import { ApprovalScopeStore } from './approval-scopes.js';
+// v3.5d: optional account passwords (scrypt) and in-memory login sessions.
+import { AccountStore, AccountError } from './accounts/store.js';
+import { logger, errorText } from './logger.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const NODE_MAJOR = Number(process.versions.node.split('.')[0]);
+if (!Number.isFinite(NODE_MAJOR) || NODE_MAJOR < 24) {
+  logger.warn(`[gateway] Node.js >= 24 is required by the contract; current is ${process.versions.node}`);
+}
+
+const PORT = Number(process.env.MIRROR_PORT || process.env.PORT || 8790);
+const HOST = process.env.MIRROR_HOST || process.env.HOST || '127.0.0.1';
+const WEB_ROOT = path.resolve(process.env.WEB_ROOT || path.join(__dirname, '..', 'web'));
+const BRIDGE_TOKEN = process.env.MIRROR_BRIDGE_TOKEN || '';
+const JSON_BODY_LIMIT = 64 * 1024;
+const INTERNAL_TOKEN = process.env.MIRROR_INTERNAL_TOKEN || BRIDGE_TOKEN || '';
+const INTERNAL_MAX_BODY = 256 * 1024;
+const EVAL_MAX_CHARS = 8000;
+const SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024;
+const INTERNAL_LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+// v3.5: uploads carry up to 8MB of base64 data; share threads up to ~1.6MB.
+const UPLOAD_BODY_LIMIT = 12 * 1024 * 1024;
+const SHARE_BODY_LIMIT = 2 * 1024 * 1024;
+const PROMPT_PREFIX_MAX_CHARS = 6000;
+const SCHEDULER_TICK_MS = 30_000;
+
+// v3.5 fixed model catalog. Every model is served by the deepseek-official
+// provider; the ids must exist in dsh-standalone/.dsh-home/cordis.patch.yml.
+const MODEL_CATALOG = Object.freeze([
+  { id: 'deepseek-v4.1-flash', label: 'DeepSeek-V4.1-Flash', provider: 'deepseek-official', vision: true },
+  { id: 'hy4flash-free', label: 'HY4 Flash Free', provider: 'deepseek-official', vision: false },
+  { id: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro', provider: 'deepseek-official', vision: false },
+  { id: 'glm-5.4', label: 'GLM-5.4', provider: 'deepseek-official', vision: false },
+  { id: 'minimax-m4', label: 'MiniMax M4', provider: 'deepseek-official', vision: false },
+  { id: 'deepseek-v4.1-pro', label: 'DeepSeek-V4.1-Pro', provider: 'deepseek-official', vision: true },
+]);
+// v3.6: image attachments are read through DSH's read_image tool; only the
+// models whose llm-deepseek entry declares inputModalities [text, image] can
+// consume them (v36-vision verified: the other four fail MODEL_DOES_NOT_SUPPORT_IMAGES).
+const IMAGE_ATTACHMENT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const DEFAULT_MODEL_ID = 'deepseek-v4.1-flash';
+
+const BROWSER_UNAVAILABLE_MESSAGE =
+  '当前环境既未检测到 Docker，也未检测到可用的本地 Chromium，无法启动隔离浏览器。请安装 Docker 或本地 Chromium 后重试。';
+
+const MIME_TYPES = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.pdf': 'application/pdf',
+});
+
+class HttpError extends Error {
+  constructor(status, body, headers = {}) {
+    super(body?.message || body?.error || `HTTP ${status}`);
+    this.name = 'HttpError';
+    this.status = status;
+    this.body = body;
+    this.headers = headers;
+  }
+}
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  if (res.writableEnded) return;
+  const data = Buffer.from(JSON.stringify(body), 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(data);
+}
+
+function methodNotAllowed(res, allowed) {
+  sendJson(
+    res,
+    405,
+    { ok: false, error: 'METHOD_NOT_ALLOWED', message: `不支持的请求方法，允许：${allowed.join(', ')}` },
+    { Allow: allowed.join(', ') },
+  );
+}
+
+function notFoundApi(res) {
+  sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '未知 API' });
+}
+
+function readJsonBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let failed = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > limit) {
+        failed = true;
+        reject(new HttpError(413, { ok: false, error: 'PAYLOAD_TOO_LARGE', message: `请求体超过 ${limit} 字节` }));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (failed) return;
+      if (size === 0) {
+        resolve({});
+        return;
+      }
+      const text = Buffer.concat(chunks).toString('utf8');
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        reject(new HttpError(400, { ok: false, error: 'INVALID_JSON', message: '请求体不是合法 JSON' }));
+        return;
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        reject(new HttpError(400, { ok: false, error: 'INVALID_JSON', message: '请求体必须是 JSON 对象' }));
+        return;
+      }
+      resolve(parsed);
+    });
+    req.on('error', () => {
+      if (!failed) {
+        failed = true;
+        reject(new HttpError(400, { ok: false, error: 'BAD_REQUEST', message: '读取请求体失败' }));
+      }
+    });
+  });
+}
+
+function decodeParam(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HttpError(400, { ok: false, error: 'BAD_REQUEST', message: '路径参数编码非法' });
+  }
+}
+
+function timingSafeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+// ----- state -----
+
+startDockerProbe();
+const manager = new RuntimeManager();
+const bridge = new BridgeClient();
+const approvals = new ApprovalStore();
+const tenantRegistry = new TenantRegistry();
+const sandboxStore = new SandboxStore();
+const connectorStore = new ConnectorStore();
+// v3.5 stores. Each keeps its own JSON file under mirror-gateway/.data/.
+const memoryStore = new MemoryStore();
+const skillStore = new SkillStore();
+const libraryStore = new LibraryStore();
+const uploadStore = new UploadStore();
+const schedulerStore = new SchedulerStore();
+const shareStore = new ShareStore();
+const goalStore = new GoalStore();
+// v3.7: remembered approval scopes, keyed by tenant+user.
+const approvalScopes = new ApprovalScopeStore();
+// v3.7: usage metering, identity/soul, notification inbox and artifact listing.
+// IdentityStore reuses the gateway's memory/skill instances so export/import
+// operates on the exact same data the memory/skills routes do.
+const usageStore = new UsageStore();
+const identityStore = new IdentityStore({ memoryStore, skillStore });
+const inboxStore = new InboxStore();
+const artifactStore = new ArtifactStore();
+// v3.8: task control, plan drafts and site login profiles.
+const taskControlStore = new TaskControlStore();
+const planStore = new PlanStore();
+const profileStore = new ProfileStore();
+const compactionStore = new CompactionStore();
+
+// v3.7: best-effort task-finished effects. Every store call is wrapped so a
+// notification/metering failure can never change the task outcome.
+function notifyTaskFinished(ctx, task, result, finalRecord, usage = {}) {
+  const ok = Boolean(result && result.ok) && finalRecord?.status !== 'cancelled';
+  const type = ok ? 'task_done' : 'task_failed';
+  const title = ok ? '任务已完成' : '任务失败';
+  const body = ok
+    ? String((task && task.prompt) || '').slice(0, 300)
+    : String((result && result.error) || 'agent 任务失败').slice(0, 300);
+  try {
+    inboxStore.add(ctx, {
+      type,
+      title,
+      body,
+      conversationId: ctx && ctx.conversationId,
+      taskId: task && task.taskId,
+    });
+    // Broadcast so an open inbox page refreshes immediately.
+    if (wsGateway && ctx && ctx.conversationId) {
+      wsGateway.broadcastControl(ctx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+    }
+  } catch (error) {
+    logger.warn('[inbox] task-finished notification failed', { error: errorText(error) });
+  }
+  try {
+    const usageDelta = { ...usage };
+    const baseErrors = Number(usageDelta.errors) || 0;
+    usageDelta.errors = ok ? baseErrors : baseErrors + 1;
+    usageStore.record(ctx, usageDelta);
+  } catch (error) {
+    logger.warn('[usage] task-finished metering failed', { error: errorText(error) });
+  }
+}
+// v3.8 task-control write points. Every call is wrapped so a store failure
+// can never change the task outcome.
+function trackTaskCreate(ctx, taskId, prompt) {
+  try {
+    taskControlStore.create(ctx, { taskId, prompt: String(prompt || '') });
+  } catch (error) {
+    logger.warn('[task-control] create failed', { error: errorText(error) });
+  }
+}
+
+function trackTaskFinish(ctx, task, result, finalRecord) {
+  try {
+    if (finalRecord && finalRecord.status === 'cancelled') {
+      taskControlStore.cancel(ctx, task.taskId);
+    } else {
+      taskControlStore.update(ctx, task.taskId, {
+        status: 'done',
+        ...(typeof result?.finalText === 'string' ? { summary: result.finalText } : {}),
+      });
+    }
+  } catch (error) {
+    logger.warn('[task-control] finish failed', { error: errorText(error) });
+  }
+}
+
+// v3.5d: account passwords are opt-in. Accounts without a password keep the
+// original X-User-Id demo behaviour; protected accounts require a session.
+const accountStore = new AccountStore();
+// Session tokens live ONLY in memory (never written to disk): token -> identity.
+const authSessions = new Map();
+const AUTH_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+// requestId -> deferred task descriptor (ask mode only, removed once decided)
+const pendingSandboxTasks = new Map();
+// requestId -> {resolve,reject,timer,ctx} for MCP-driven sandbox.acquire calls.
+// A tool-level acquire parks until a human approves/denies (or TTL expires).
+const pendingAcquires = new Map();
+const agentControllers = new Map(); // taskId -> AbortController
+// controlToken -> identity for conversation-scoped control WS connections.
+// Tokens are HMAC-signed (sid = conversationId); this map ties them to the
+// tenant/user that requested them so no cross-user event delivery is possible.
+const controlTokens = new Map();
+const CONTROL_TOKEN_TTL_SEC = 1800;
+const taskRoutes = new Map(); // bridge taskId/sessionId -> gateway sessionId
+let wsGateway = null;
+let realWebRootCache = null;
+let shuttingDown = false;
+
+// agent-core (DSH brain). Loaded lazily so the gateway still boots while the
+// CORE agent is still writing its files. All calls degrade to a clear error
+// event instead of crashing the gateway.
+let agentCoreCache;
+async function loadAgentCore() {
+  if (agentCoreCache !== undefined) return agentCoreCache;
+  try {
+    const mod = await import('./agent-core/index.js');
+    // v3.6: normalizePlanEvent may not be re-exported by index.js yet, so load
+    // it from the concrete event-stream module when the barrel lags behind.
+    let normalizePlanEvent = mod.normalizePlanEvent || null;
+    let normalizeQuestionEvent = mod.normalizeQuestionEvent || null;
+    if (!normalizePlanEvent || !normalizeQuestionEvent) {
+      try {
+        const events = await import('./agent-core/event-stream.js');
+        normalizePlanEvent = normalizePlanEvent || events.normalizePlanEvent || null;
+        normalizeQuestionEvent = normalizeQuestionEvent || events.normalizeQuestionEvent || null;
+      } catch (planError) {
+        logger.warn('[agent-core] plan/question normalizers unavailable', planError?.message || String(planError));
+      }
+    }
+    agentCoreCache = {
+      runAgentTask: mod.runAgentTask || mod.default || null,
+      normalizeEvent: mod.normalizeEvent || null,
+      normalizePlanEvent,
+      normalizeQuestionEvent,
+    };
+  } catch (error) {
+    // Fall back to the concrete modules CORE exports while index.js is pending.
+    try {
+      const [runner, events] = await Promise.all([
+        import('./agent-core/agent-runner.js'),
+        import('./agent-core/event-stream.js'),
+      ]);
+      agentCoreCache = {
+        runAgentTask: runner.runAgentTask || runner.default || null,
+        normalizeEvent: events.normalizeEvent || null,
+        normalizePlanEvent: events.normalizePlanEvent || null,
+        normalizeQuestionEvent: events.normalizeQuestionEvent || null,
+      };
+      logger.warn('[agent-core] using direct module fallback (index.js unavailable)', error?.message || String(error));
+    } catch (fallbackError) {
+      agentCoreCache = { runAgentTask: null, normalizeEvent: null, normalizePlanEvent: null, normalizeQuestionEvent: null };
+      logger.warn('[agent-core] unavailable; agent tasks will report an error', fallbackError?.message || String(fallbackError));
+    }
+  }
+  return agentCoreCache;
+}
+
+function authorizeSession(req, sessionId, { allowExpired = false } = {}) {
+  const token = parseBearerToken(req.headers.authorization);
+  if (!token) {
+    throw new HttpError(401, {
+      ok: false,
+      error: 'UNAUTHORIZED',
+      message: '缺少 Authorization: Bearer <token>',
+    });
+  }
+  const verified = verifyToken(token, sessionId, { allowExpired });
+  if (!verified.ok) {
+    throw new HttpError(401, { ok: false, error: verified.code, message: verified.message });
+  }
+  const session = manager.getSession(sessionId);
+  if (!session || session.closing) {
+    throw new HttpError(404, { ok: false, error: 'SESSION_NOT_FOUND', message: '会话不存在或已关闭' });
+  }
+  return { session, payload: verified.payload, token };
+}
+
+// ----- static files -----
+
+async function realWebRoot() {
+  if (realWebRootCache) return realWebRootCache;
+  try {
+    realWebRootCache = await fsp.realpath(WEB_ROOT);
+  } catch {
+    realWebRootCache = null;
+  }
+  return realWebRootCache;
+}
+
+async function serveStatic(req, res, pathname) {
+  const method = req.method || 'GET';
+  if (method !== 'GET' && method !== 'HEAD') {
+    methodNotAllowed(res, ['GET', 'HEAD']);
+    return;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'BAD_REQUEST', message: 'URL 编码非法' });
+    return;
+  }
+  if (decoded.includes('\0')) {
+    sendJson(res, 400, { ok: false, error: 'BAD_REQUEST', message: 'URL 含非法字符' });
+    return;
+  }
+  let relative = decoded.replace(/^\/+/, '');
+  if (relative === '' || relative.endsWith('/')) relative += 'index.html';
+  const resolved = path.resolve(WEB_ROOT, relative);
+  const rootWithSep = WEB_ROOT.endsWith(path.sep) ? WEB_ROOT : WEB_ROOT + path.sep;
+  if (resolved !== WEB_ROOT && !resolved.startsWith(rootWithSep)) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '资源不存在' });
+    return;
+  }
+
+  const root = await realWebRoot();
+  if (!root) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'NOT_FOUND',
+      message: 'web/ 尚未提供（前端由 D 负责），静态资源不可用',
+    });
+    return;
+  }
+
+  let target = resolved;
+  let stat;
+  try {
+    stat = await fsp.stat(target);
+    if (stat.isDirectory()) {
+      target = path.join(target, 'index.html');
+      stat = await fsp.stat(target);
+    }
+  } catch {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '资源不存在' });
+    return;
+  }
+  if (!stat.isFile()) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '资源不存在' });
+    return;
+  }
+  let real;
+  try {
+    real = await fsp.realpath(target);
+  } catch {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '资源不存在' });
+    return;
+  }
+  const rootWithSepReal = root.endsWith(path.sep) ? root : root + path.sep;
+  if (real !== root && !real.startsWith(rootWithSepReal)) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '资源不存在' });
+    return;
+  }
+
+  const ext = path.extname(real).toLowerCase();
+  const type = MIME_TYPES[ext] || 'application/octet-stream';
+  res.writeHead(200, {
+    'Content-Type': type,
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(real);
+  stream.on('error', (error) => {
+    logger.warn('[static] read stream failed', error?.message || String(error));
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: 'STATIC_READ_FAILED', message: '读取静态资源失败' });
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+// ----- API handlers -----
+
+async function handleHealth(req, res) {
+  const info = await manager.getRuntimeInfo();
+  let dshReady = false;
+  if (info.dockerAvailable) {
+    const health = await bridge.health();
+    dshReady = health.ready === true;
+  }
+  sendJson(res, 200, {
+    ok: true,
+    dockerAvailable: info.dockerAvailable === true,
+    mode: info.mode,
+    browserAvailable: info.browserAvailable === true,
+    chromePath: info.chromePath || null,
+    reason: info.reason || null,
+    activeSessions: manager.listSessions().length,
+    maxSessions: manager.maxSessions,
+    dshReady,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function createErrorToHttp(error) {
+  if (error instanceof BrowserUnavailableError || error?.code === 'BROWSER_UNAVAILABLE') {
+    return new HttpError(503, {
+      ok: false,
+      error: 'BROWSER_UNAVAILABLE',
+      mode: 'local-fallback',
+      reason: error.reason || error.message || 'browser runtime unavailable',
+      message: BROWSER_UNAVAILABLE_MESSAGE,
+    });
+  }
+  if (error instanceof SessionLimitError || error?.code === 'MAX_SESSIONS') {
+    return new HttpError(429, { ok: false, error: 'MAX_SESSIONS', message: error.message });
+  }
+  if (error instanceof UrlValidationError || error?.code === 'INVALID_URL') {
+    return new HttpError(400, { ok: false, error: 'INVALID_URL', message: error.message });
+  }
+  if (error instanceof SessionCreateError || error?.code === 'SESSION_CREATE_FAILED') {
+    return new HttpError(500, { ok: false, error: 'SESSION_CREATE_FAILED', message: error.message });
+  }
+  return null;
+}
+
+function registerDockerSessionWithBridge(session) {
+  if (session.runtime !== 'docker') return;
+  // Best-effort: the bridge learns about gateway-managed Docker sessions as
+  // external leases. Local-chrome sessions never depend on the bridge.
+  bridge
+    .registerSession(session, manager.idleTtlSec)
+    .then((result) => {
+      if (result?.unavailable) {
+        logger.warn('[bridge] registerSession unavailable', result.reason || 'unknown');
+      } else if (result && result.ok === false) {
+        logger.warn('[bridge] registerSession rejected', {
+          status: result.status,
+          error: result.data?.error || 'unknown',
+        });
+      }
+    })
+    .catch((error) => logger.warn('[bridge] registerSession failed', error?.message || String(error)));
+}
+
+async function handleSessionsCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const viewportResult = validateViewport(body.viewport);
+  if (!viewportResult.ok) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_VIEWPORT', message: viewportResult.message });
+  }
+  const qualityResult = validateQuality(body.quality, body.customQuality);
+  if (!qualityResult.ok) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_QUALITY', message: qualityResult.message });
+  }
+  if (body.initialUrl !== undefined && typeof body.initialUrl !== 'string') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_URL', message: 'initialUrl 必须是字符串' });
+  }
+
+  const info = await manager.getRuntimeInfo();
+  if (!info.browserAvailable) {
+    throw new HttpError(503, {
+      ok: false,
+      error: 'BROWSER_UNAVAILABLE',
+      mode: 'local-fallback',
+      reason: info.reason || 'browser runtime unavailable',
+      message: BROWSER_UNAVAILABLE_MESSAGE,
+    });
+  }
+
+  let initialUrl = null;
+  if (body.initialUrl !== undefined) {
+    if (body.initialUrl.trim() === '') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_URL', message: 'initialUrl 不能为空' });
+    }
+    try {
+      initialUrl = (await validateUrl(body.initialUrl)).url;
+    } catch (error) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_URL',
+        message: error instanceof UrlValidationError ? error.message : 'initialUrl 校验失败',
+      });
+    }
+  }
+
+  let session;
+  try {
+    session = await manager.createSession({
+      initialUrl,
+      viewport: viewportResult.viewport,
+      quality: qualityResult.quality,
+      customQuality: qualityResult.customQuality,
+    });
+  } catch (error) {
+    const mapped = createErrorToHttp(error);
+    if (mapped) throw mapped;
+    logger.error('[gateway] session create failed', error);
+    throw new HttpError(500, { ok: false, error: 'SESSION_CREATE_FAILED', message: errorText(error) });
+  }
+
+  registerDockerSessionWithBridge(session);
+
+  const token = issueToken(session.sessionId);
+  sendJson(res, 201, {
+    ok: true,
+    sessionId: session.sessionId,
+    status: 'starting',
+    runtime: session.runtime,
+    browserAvailable: true,
+    viewport: session.viewport,
+    quality: session.quality,
+    wsPath: `/ws/mirror/${session.sessionId}`,
+    token: token.token,
+    tokenExpiresAt: token.tokenExpiresAt,
+    idleTtlSec: manager.idleTtlSec,
+    expiresAt: session.expiresAt,
+  });
+}
+
+async function handleSessionDelete(req, res, sessionId) {
+  authorizeSession(req, sessionId);
+  const result = await manager.destroySession(sessionId, { reason: 'user' });
+  if (!result.found) {
+    throw new HttpError(404, { ok: false, error: 'SESSION_NOT_FOUND', message: '会话不存在或已关闭' });
+  }
+  if (result.cleanupOk === false) {
+    throw new HttpError(500, {
+      ok: false,
+      error: 'RUNTIME_CLEANUP_FAILED',
+      message: '会话已关闭，但浏览器进程/临时 Profile 清理失败，请检查网关日志',
+    });
+  }
+  sendJson(res, 200, { ok: true, sessionId, status: 'closed' });
+}
+
+async function handleSessionNavigate(req, res, sessionId) {
+  authorizeSession(req, sessionId);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  let validated;
+  try {
+    validated = await validateUrl(body.url);
+  } catch (error) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_URL',
+      message: error instanceof UrlValidationError ? error.message : 'url 校验失败',
+    });
+  }
+  try {
+    await manager.navigateSession(sessionId, validated.url);
+  } catch (error) {
+    if (error instanceof SessionNotFoundError) {
+      throw new HttpError(404, { ok: false, error: 'SESSION_NOT_FOUND', message: '会话不存在或已关闭' });
+    }
+    logger.warn('[gateway] navigate failed', { sessionId, error: error?.message || String(error) });
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法向隔离浏览器发送导航：${error?.message || 'unknown error'}`,
+    });
+  }
+  sendJson(res, 200, { ok: true, url: validated.url });
+}
+
+// ----- v42-tabs: whole-browser tab management over CDP ---------------------
+// The browser viewport is a live screencast of ONE CDP target (one tab). To
+// give the user the whole browser we manage the target set here: list every
+// page target, activate/switch, create and close. The active target is stored
+// host/port-wide in cdp-client.js so a fresh screencast/WS reconnect binds to
+// the SAME tab instead of silently snapping back to the first page.
+
+function sessionCdpEndpoint(sessionId) {
+  const session = manager.getSession(sessionId);
+  if (!session || session.closing) {
+    throw new HttpError(404, {
+      ok: false,
+      error: 'SESSION_NOT_FOUND',
+      message: '浏览器会话不存在或已关闭',
+    });
+  }
+  session.lastActivityAt = Date.now();
+  return { session, host: session.cdpHost, port: session.cdpPort };
+}
+
+function tabIdFrom(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
+}
+
+async function readTabList(host, port) {
+  const targets = await listCdpPageTargets(host, port, { timeoutMs: 5000 });
+  let activeId = getPreferredCdpTarget(host, port);
+  // A page may close itself (window.close / navigation to a download); if the
+  // remembered tab vanished, forget it and fall back to the first real page.
+  if (activeId && !targets.some((t) => String(t.id) === String(activeId))) {
+    clearPreferredCdpTarget(host, port);
+    activeId = null;
+  }
+  if (!activeId && targets.length) {
+    activeId = String(targets[0].id);
+    setPreferredCdpTarget(host, port, activeId);
+  }
+  return {
+    activeId,
+    tabs: targets.map((target) => summarizeTab(target, activeId)).filter(Boolean),
+  };
+}
+
+async function handleSessionTabsList(req, res, sessionId) {
+  authorizeSession(req, sessionId);
+  const { host, port } = sessionCdpEndpoint(sessionId);
+  try {
+    const { activeId, tabs } = await readTabList(host, port);
+    sendJson(res, 200, { ok: true, tabs, activeId });
+  } catch (error) {
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法读取标签页列表：${errorText(error)}`,
+    });
+  }
+}
+
+async function handleSessionTabsActivate(req, res, sessionId) {
+  authorizeSession(req, sessionId);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const targetId = tabIdFrom(body.targetId);
+  if (!targetId) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_TARGET',
+      message: 'targetId 无效',
+    });
+  }
+  const { host, port } = sessionCdpEndpoint(sessionId);
+  try {
+    const targets = await listCdpPageTargets(host, port, { timeoutMs: 5000 });
+    if (!targets.some((t) => String(t.id) === targetId)) {
+      throw new HttpError(404, {
+        ok: false,
+        error: 'TARGET_NOT_FOUND',
+        message: '标签页不存在或已关闭',
+      });
+    }
+    setPreferredCdpTarget(host, port, targetId);
+    // Best effort: bring the native window/tab forward too. The screencast
+    // follows the preference on the next WS connect, so a failure here is not
+    // fatal.
+    try { await activateCdpTarget(host, port, targetId); } catch { /* ignore */ }
+    const { tabs } = await readTabList(host, port);
+    sendJson(res, 200, { ok: true, activeId: targetId, tabs });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法切换标签页：${errorText(error)}`,
+    });
+  }
+}
+
+async function handleSessionTabsNew(req, res, sessionId) {
+  authorizeSession(req, sessionId);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  let url = 'about:blank';
+  if (body && typeof body.url === 'string' && body.url.trim()) {
+    try {
+      url = (await validateUrl(body.url)).url;
+    } catch (error) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_URL',
+        message: error instanceof UrlValidationError ? error.message : 'url 校验失败',
+      });
+    }
+  }
+  const { host, port } = sessionCdpEndpoint(sessionId);
+  try {
+    const target = await createCdpTarget(host, port, url, { timeoutMs: 6000 });
+    const targetId = String(target.id || '');
+    if (targetId) {
+      setPreferredCdpTarget(host, port, targetId);
+      try { await activateCdpTarget(host, port, targetId); } catch { /* ignore */ }
+    }
+    const { tabs } = await readTabList(host, port);
+    sendJson(res, 200, { ok: true, activeId: targetId || null, tabs });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法新建标签页：${errorText(error)}`,
+    });
+  }
+}
+
+async function handleSessionTabsClose(req, res, sessionId, targetIdRaw) {
+  authorizeSession(req, sessionId);
+  const targetId = tabIdFrom(targetIdRaw);
+  if (!targetId) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_TARGET',
+      message: 'targetId 无效',
+    });
+  }
+  const { host, port } = sessionCdpEndpoint(sessionId);
+  try {
+    const targets = await listCdpPageTargets(host, port, { timeoutMs: 5000 });
+    if (targets.length <= 1) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'LAST_TAB',
+        message: '不能关闭最后一个标签页',
+      });
+    }
+    if (!targets.some((t) => String(t.id) === targetId)) {
+      throw new HttpError(404, {
+        ok: false,
+        error: 'TARGET_NOT_FOUND',
+        message: '标签页不存在或已关闭',
+      });
+    }
+    await closeCdpTarget(host, port, targetId, { timeoutMs: 5000 });
+    if (getPreferredCdpTarget(host, port) === targetId) {
+      clearPreferredCdpTarget(host, port);
+    }
+    const { activeId, tabs } = await readTabList(host, port);
+    sendJson(res, 200, { ok: true, activeId, tabs });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法关闭标签页：${errorText(error)}`,
+    });
+  }
+}
+
+async function handleSessionToken(req, res, sessionId) {
+  // Renewal must accept an HMAC-valid but expired token: a 10-minute idle
+  // sandbox outlives the 300s token TTL, and DELETE/socket reconnects call
+  // this endpoint before retrying. Only the signature/sid matter here.
+  authorizeSession(req, sessionId, { allowExpired: true });
+  const token = issueToken(sessionId);
+  sendJson(res, 200, { ok: true, token: token.token, tokenExpiresAt: token.tokenExpiresAt });
+}
+
+async function handleSessionControl(req, res, sessionId) {
+  const { session } = authorizeSession(req, sessionId);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  if (body.owner !== 'agent' && body.owner !== 'human') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_CONTROL', message: 'owner 只能是 agent 或 human' });
+  }
+  let note;
+  if (body.note !== undefined) {
+    if (typeof body.note !== 'string' || Array.from(body.note).length > 512) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_CONTROL', message: 'note 必须是不超过 512 字符的字符串' });
+    }
+    note = body.note;
+  }
+
+  // v2.0: takeover/release is always local and authoritative. The bridge is
+  // optional; an unreachable bridge must never make control fail.
+  const controlChangedAt = new Date().toISOString();
+  manager.setOwner(sessionId, body.owner, controlChangedAt);
+  const event = { type: 'control.changed', owner: body.owner, at: controlChangedAt };
+  if (note !== undefined) event.note = note;
+  wsGateway.broadcast(sessionId, event);
+
+  if (bridge.configured && session.runtime === 'docker') {
+    bridge
+      .forwardControl({ sessionId, owner: body.owner, note })
+      .then((result) => {
+        if (result.unavailable) {
+          logger.debug('[bridge] control forward unavailable (local control still applied)', {
+            sessionId,
+            reason: result.reason || 'unknown',
+          });
+        } else if (!result.ok) {
+          logger.warn('[bridge] control forward rejected (local control still applied)', {
+            sessionId,
+            status: result.status,
+            error: result.data?.error || 'unknown',
+          });
+        }
+      })
+      .catch((error) => {
+        logger.warn('[bridge] control forward failed (local control still applied)', {
+          sessionId,
+          error: error?.message || String(error),
+        });
+      });
+  }
+
+  sendJson(res, 200, { ok: true, owner: body.owner, controlChangedAt });
+}
+
+async function handleApproval(req, res, approvalId) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  if (body.decision !== 'approve' && body.decision !== 'deny') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_APPROVAL', message: 'decision 只能是 approve 或 deny' });
+  }
+  let scope = body.scope === undefined ? 'once' : body.scope;
+  if (scope !== 'once' && scope !== 'task') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_APPROVAL', message: 'scope 只能是 once 或 task' });
+  }
+  if (body.decision === 'deny') scope = 'once';
+  let reason;
+  if (body.reason !== undefined) {
+    if (typeof body.reason !== 'string' || Array.from(body.reason).length > 500) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_APPROVAL', message: 'reason 必须是不超过 500 字符的字符串' });
+    }
+    reason = body.reason;
+  }
+  const forward = bridge.configured
+    ? () => bridge.decideApproval(approvalId, { decision: body.decision, scope, reason })
+    : null;
+  const result = await approvals.decide(
+    approvalId,
+    { decision: body.decision, scope, reason },
+    forward,
+  );
+  sendJson(res, result.status, result.body);
+}
+
+function userContextFrom(req, body) {
+  try {
+    return extractUserContext(req, body);
+  } catch (error) {
+    if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
+    throw error;
+  }
+}
+
+// ----- v3.5d optional account password auth -----
+
+function authContextFrom(req, body) {
+  try {
+    const header = req?.headers?.['x-tenant-id'];
+    const tenantRaw = Array.isArray(header) ? header[0] : header;
+    const tenantId = normalizeTenantId(tenantRaw);
+    const user = normalizeUserId(body?.userId, { required: true, source: 'body' });
+    return { tenantId, userId: user.id };
+  } catch (error) {
+    if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
+    throw error;
+  }
+}
+
+function sessionTokenFromRequest(req, body = null) {
+  const header = req?.headers?.['x-session-token'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  let token = typeof raw === 'string' ? raw.trim() : '';
+  if (!token && body && typeof body.token === 'string') token = body.token.trim();
+  if (!token || token.length > 256) return '';
+  return token;
+}
+
+function pruneAuthSessions() {
+  const now = Date.now();
+  for (const [token, record] of authSessions) {
+    if (!record || !(record.expiresAt > now)) authSessions.delete(token);
+  }
+}
+
+function createAuthSession(ctx) {
+  pruneAuthSessions();
+  const token = crypto.randomBytes(32).toString('hex');
+  authSessions.set(token, {
+    tenantId: ctx.tenantId,
+    userId: ctx.userId,
+    expiresAt: Date.now() + AUTH_SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function authSessionFromToken(token) {
+  if (!token) return null;
+  const record = authSessions.get(token);
+  if (!record) return null;
+  if (!(record.expiresAt > Date.now())) {
+    authSessions.delete(token);
+    return null;
+  }
+  return record;
+}
+
+function authSessionFor(req, ctx) {
+  const record = authSessionFromToken(sessionTokenFromRequest(req));
+  if (!record) return null;
+  if (record.tenantId !== ctx.tenantId || record.userId !== ctx.userId) return null;
+  return record;
+}
+
+function revokeAuthSessionsFor(ctx) {
+  for (const [token, record] of authSessions) {
+    if (record && record.tenantId === ctx.tenantId && record.userId === ctx.userId) {
+      authSessions.delete(token);
+    }
+  }
+}
+
+// A (tenant, user) that has set a password must present a valid session token
+// for every /api/mirror/* call. Accounts without a password are untouched.
+function enforceMirrorLogin(req) {
+  let ctx;
+  try {
+    ctx = extractUserContext(req, {});
+  } catch (error) {
+    if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
+    throw error;
+  }
+  if (!accountStore.has(ctx)) return;
+  if (authSessionFor(req, ctx)) return;
+  throw new HttpError(401, {
+    ok: false,
+    error: 'LOGIN_REQUIRED',
+    message: '此帳號需要登入',
+  });
+}
+
+async function handleAuthApi(req, res, pathname, method) {
+  if (pathname === '/api/auth/register') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJsonBody(req, JSON_BODY_LIMIT);
+    const ctx = authContextFrom(req, body);
+    try {
+      await accountStore.set(ctx, body.password);
+    } catch (error) {
+      if (error instanceof AccountError) {
+        throw new HttpError(error.status || 400, {
+          ok: false,
+          error: error.code,
+          message: error.message,
+        });
+      }
+      throw error;
+    }
+    // Changing the password invalidates every older session for this account.
+    revokeAuthSessionsFor(ctx);
+    const token = createAuthSession(ctx);
+    logger.info('[auth] account password set', { tenantId: ctx.tenantId, userId: ctx.userId });
+    sendJson(res, 200, { ok: true, token });
+    return true;
+  }
+
+  if (pathname === '/api/auth/login') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJsonBody(req, JSON_BODY_LIMIT);
+    let ctx = null;
+    try {
+      ctx = authContextFrom(req, body);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+    }
+    let ok = false;
+    if (ctx && typeof body.password === 'string' && body.password.length > 0) {
+      try {
+        ok = await accountStore.verify(ctx, body.password);
+      } catch (error) {
+        logger.warn('[auth] password verify failed', { error: errorText(error) });
+        ok = false;
+      }
+    }
+    if (!ok) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'INVALID_CREDENTIALS',
+        message: '使用者 ID 或密碼錯誤',
+      });
+      return true;
+    }
+    const token = createAuthSession(ctx);
+    sendJson(res, 200, { ok: true, token, userId: ctx.userId });
+    return true;
+  }
+
+  if (pathname === '/api/auth/logout') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJsonBody(req, JSON_BODY_LIMIT);
+    const token = sessionTokenFromRequest(req, body);
+    if (token) authSessions.delete(token);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  if (pathname === '/api/auth/me') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    const record = authSessionFromToken(sessionTokenFromRequest(req));
+    if (!record) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'UNAUTHORIZED',
+        message: '未登入或登入已過期',
+      });
+      return true;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      userId: record.userId,
+      hasAccount: accountStore.has(record),
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function parseConversationFilter(value) {
+  if (value === null || value === undefined || value === '') return null;
+  try {
+    return normalizeConversationId(value);
+  } catch (error) {
+    if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
+    throw error;
+  }
+}
+
+// Event normalization is delegated to CORE. If CORE is unavailable we use a
+// tiny local fallback so the UI still sees a coherent terminal error.
+function fallbackNormalize(raw, ctx) {
+  if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return null;
+  const base = {
+    ...raw,
+    ...(ctx.taskId ? { taskId: ctx.taskId } : {}),
+    ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+  };
+  if (raw.type === 'text') {
+    return { type: 'chat.message', role: 'agent', text: String(raw.text || '').slice(0, 4000), ts: new Date().toISOString(), ...base };
+  }
+  if (raw.type === 'final') {
+    const ok = raw.reason?.kind === 'completed';
+    return { type: 'agent.phase', phase: ok ? 'done' : 'error', final: true, ...base };
+  }
+  if (raw.type === 'error') {
+    return { type: 'error', code: raw.code || 'DSH_ERROR', message: String(raw.message || '').slice(0, 1000), ...base };
+  }
+  return null;
+}
+
+function isTerminalPhase(event) {
+  // Only the explicit final event is terminal. CORE also emits intermediate
+  // `agent.phase` messages with phase:'done' for `turn_end`, which must not
+  // suppress our final fallback.
+  return Boolean(
+    event &&
+      event.type === 'agent.phase' &&
+      (event.final === true || event.phase === 'error'),
+  );
+}
+
+// v3.5: assemble the extra context prepended to the user's prompt. Sections are
+// emitted only when non-empty; the whole prefix is capped at 6000 chars while
+// keeping the final [提示] section intact.
+// v4.2-compact: a compaction-only turn writes no normal task, so it must be
+// excluded from auto-compaction pressure and from the task-control UI.
+function isCompactPrompt(text) {
+  return typeof text === 'string' && /^\s*\/compact(?:\s|$)/iu.test(text);
+}
+
+/** Register a zero-task compaction run in a throwaway namespace so the main
+ *  conversation's task list and DSH session are left untouched. */
+function compactContextFor(ctx) {
+  return {
+    ...ctx,
+    conversationId: `compact-${crypto.randomBytes(6).toString('hex')}`,
+  };
+}
+
+const AUTO_COMPACT_MESSAGES = 50;
+const AUTO_COMPACT_CHARS = 100_000;
+
+/** Decide whether a conversation needs a gateway-side checkpoint before its next task. */
+function shouldAutoCompact(ctx) {
+  const tasks = tenantRegistry.list(ctx, { conversationId: ctx.conversationId, includeLog: false })
+    .filter((task) => !isCompactPrompt(task.prompt));
+  let chars = 0;
+  for (const task of tasks) {
+    chars += String(task.prompt || '').length;
+    chars += String(task.finalText || '').length;
+  }
+  const latest = compactionStore.latest(ctx);
+  if (latest && latest.method === 'auto') {
+    const committed = tasks.filter((task) => Date.parse(task.createdAt) > Date.parse(latest.createdAt));
+    if (committed.length < AUTO_COMPACT_MESSAGES && committed.reduce(
+      (sum, task) => sum + String(task.prompt || '').length + String(task.finalText || '').length, 0,
+    ) < AUTO_COMPACT_CHARS) return false;
+  }
+  return tasks.length >= AUTO_COMPACT_MESSAGES || chars >= AUTO_COMPACT_CHARS;
+}
+
+async function buildPromptPrefix(ctx, task) {
+  const sections = [];
+  // v4.2-compact: the gateway checkpoint precedes every subsequent task.
+  try {
+    const checkpoint = compactionStore.prefix(ctx);
+    if (checkpoint) sections.push(checkpoint);
+  } catch (error) {
+    logger.warn('[compaction] prefix build failed', { error: errorText(error) });
+  }
+  // v3.6 Plan Mode: ask for a short todo_write plan before multi-step work.
+  // Pure chat / knowledge questions must not produce a plan card.
+  sections.push(
+    '[计划]\n如果任务需要多步操作（查资料、开浏览器、写文件等），动手前先用 todo_write 写下 3–8 步计划，并在每完成一步时更新 todo_write；纯聊天/知识问答不要用。',
+  );
+  // v3.8 Plan Mode draft: plan-only run. Never touch browser or write files;
+  // just emit the 3–8 step plan as the final text so it can be approved later.
+  if (task && task.planMode === 'draft') {
+    sections.push(
+      '[计划模式：草稿]\n本次只输出一份 3–8 步的执行计划（每步一行，用中文），不要调用浏览器、文件或任何写入类工具，也不要真正执行计划；把计划作为最终回答输出即可。',
+    );
+  }
+  // v3.8: surface the user's saved site login profiles by name + sites so the
+  // agent knows which logins are available. Metadata only — never credentials.
+  try {
+    const profiles = await profileStore.list(ctx);
+    if (Array.isArray(profiles) && profiles.length) {
+      const lines = ['[登录态]'];
+      for (const profile of profiles) {
+        const name = typeof profile?.name === 'string' ? profile.name.trim() : '';
+        if (!name) continue;
+        const sites = Array.isArray(profile.sites) ? profile.sites.filter((s) => typeof s === 'string') : [];
+        lines.push(`- ${name}${sites.length ? `：${sites.join(', ')}` : ''}`);
+      }
+      if (lines.length > 1) sections.push(lines.join('\n'));
+    }
+  } catch (error) {
+    logger.warn('[profiles] prompt prefix failed', { error: errorText(error) });
+  }
+  try {
+    const memory = memoryStore.get(ctx) || {};
+    if (memory.enabled) {
+      const memories = Array.isArray(memory.memories) ? memory.memories : [];
+      const lines = memories
+        .map((item) => (item && typeof item.text === 'string' ? item.text.trim() : ''))
+        .filter(Boolean);
+      if (lines.length) sections.push(['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n'));
+      const custom = typeof memory.customInstructions === 'string' ? memory.customInstructions.trim() : '';
+      if (custom) sections.push(`[自訂指令]\n${custom}`);
+    }
+  } catch (error) {
+    logger.warn('[memory] prompt prefix failed', { error: errorText(error) });
+  }
+  try {
+    const skills = skillStore.list(ctx) || [];
+    if (Array.isArray(skills) && skills.length) {
+      const lines = ['[技能]'];
+      for (const skill of skills) {
+        const name = typeof skill?.name === 'string' ? skill.name : '';
+        if (!name) continue;
+        const description = typeof skill?.description === 'string' ? skill.description : '';
+        const instructions = typeof skill?.instructions === 'string' ? skill.instructions : '';
+        lines.push(`- ${name}：${description}`);
+        if (instructions) lines.push(`  指令：${instructions}`);
+      }
+      if (lines.length > 1) sections.push(lines.join('\n'));
+    }
+  } catch (error) {
+    logger.warn('[skills] prompt prefix failed', { error: errorText(error) });
+  }
+  const attachments = Array.isArray(task?.attachments) ? task.attachments : [];
+  if (attachments.length) {
+    const lines = ['[附件]'];
+    let hasImage = false;
+    for (const attachment of attachments) {
+      if (!attachment || typeof attachment.path !== 'string' || !attachment.path) continue;
+      const name = typeof attachment.name === 'string' && attachment.name
+        ? attachment.name
+        : path.basename(attachment.path);
+      if (IMAGE_ATTACHMENT_RE.test(attachment.path)) {
+        hasImage = true;
+        lines.push(`- ${attachment.path} ${name}（图片：请用 read_image 工具读取图像内容后再回答，不要只根据文件名猜测）`);
+      } else {
+        lines.push(`- ${attachment.path} ${name}`);
+      }
+    }
+    if (hasImage) {
+      lines.push('（如果 read_image 提示当前模型不支持图片，请如实告诉用户：当前模型无法查看图片，请切换到 DeepSeek-V4.1-Flash 或 DeepSeek-V4.1-Pro。）');
+    }
+    if (lines.length > 1) sections.push(lines.join('\n'));
+  }
+  const imageHint =
+    '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
+  const hint =
+    '[提示]\n你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。\n' +
+    imageHint;
+  const body = sections.join('\n');
+  const room = Math.max(0, PROMPT_PREFIX_MAX_CHARS - hint.length - 1);
+  const head = body.length > room ? body.slice(0, room) : body;
+  return head ? `${head}\n${hint}` : hint;
+}
+
+// v3.5: reusable task launcher. Shared by the HTTP task endpoint and the
+// scheduler ticker so scheduled runs go through the exact same pipeline.
+function startAgentTask(ctx, { prompt, model = null, attachments = [], mode = null, planMode = null } = {}) {
+  const taskId = crypto.randomUUID();
+  const controller = new AbortController();
+  const dshSessionId = tenantRegistry.dshSessionFor(ctx);
+  const task = tenantRegistry.create(ctx, {
+    taskId,
+    prompt,
+    browserSessionId: null,
+    dshSessionId,
+    controller,
+    mode,
+  });
+  // Extra per-run inputs consumed by runTaskInBackground. The registry record
+  // is the same object reference, so attaching here stays private to the run.
+  task.model = model || null;
+  task.attachments = Array.isArray(attachments) ? attachments : [];
+  task.planMode = planMode === 'draft' ? 'draft' : null;
+  agentControllers.set(taskId, controller);
+  trackTaskCreate(ctx, taskId, prompt);
+  void loadAgentCore().then((core) => {
+    if (!core || typeof core.runAgentTask !== 'function') {
+      tenantRegistry.finish(ctx, taskId, {
+        ok: false,
+        sessionId: dshSessionId || '',
+        error: 'AGENT_CORE_UNAVAILABLE',
+      });
+      trackTaskFinish(ctx, task, { ok: false }, { status: 'error' });
+      wsGateway.broadcastControl(ctx.conversationId, {
+        type: 'agent.phase',
+        phase: 'error',
+        final: true,
+        taskId,
+        conversationId: ctx.conversationId,
+        code: 'AGENT_CORE_UNAVAILABLE',
+        message: 'agent-core 尚未就绪，任务无法执行',
+        ts: new Date().toISOString(),
+      });
+      return;
+    }
+    return runTaskInBackground({ task, ctx, core, browserSessionId: null });
+  }).catch((error) => {
+    logger.error('[tenant] background task failed unexpectedly', { taskId, error: errorText(error) });
+  });
+  return { task, taskId, dshSessionId };
+}
+
+// v3.5 scheduler: every 30s run any due scheduled task through the same task
+// pipeline, then advance its nextRunAt. Schedule times are Asia/Shanghai.
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function parseScheduleTime(time) {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(String(time || ''));
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return { hour, minute };
+}
+
+function computeNextRunAt(schedule, fromMs) {
+  if (!schedule || typeof schedule !== 'object') return null;
+  const time = parseScheduleTime(schedule.time);
+  if (!time) return null;
+  if (schedule.type === 'once') return null;
+  const local = new Date(fromMs + SHANGHAI_OFFSET_MS);
+  const midnightLocal =
+    Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - SHANGHAI_OFFSET_MS;
+  if (schedule.type === 'daily') {
+    let candidate = midnightLocal + (time.hour * 60 + time.minute) * 60000;
+    if (candidate <= fromMs) candidate += 24 * 60 * 60 * 1000;
+    return new Date(candidate).toISOString();
+  }
+  if (schedule.type === 'weekly') {
+    const weekday = Number(schedule.weekday);
+    if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) return null;
+    const delta = (weekday - local.getUTCDay() + 7) % 7;
+    let candidate = midnightLocal + delta * 24 * 60 * 60 * 1000 + (time.hour * 60 + time.minute) * 60000;
+    if (candidate <= fromMs) candidate += 7 * 24 * 60 * 60 * 1000;
+    return new Date(candidate).toISOString();
+  }
+  return null;
+}
+
+let schedulerTickRunning = false;
+
+async function runSchedulerTick() {
+  if (schedulerTickRunning || shuttingDown) return;
+  schedulerTickRunning = true;
+  try {
+    const due = await schedulerStore.due(Date.now());
+    if (!Array.isArray(due) || due.length === 0) return;
+    for (const entry of due) {
+      try {
+        const item = entry?.item;
+        const rawCtx = entry?.ctx || {};
+        if (!item || !item.id) continue;
+        const ctx = {
+          tenantId: rawCtx.tenantId || 'default',
+          userId: rawCtx.userId || 'default',
+          conversationId: rawCtx.conversationId || item.conversationId || 'default',
+        };
+        startAgentTask(ctx, { prompt: `[排定任務] ${String(item.prompt || '')}` });
+        // v3.7: notify that a scheduled task has fired.
+        try {
+          const scheduled = inboxStore.add(ctx, {
+            type: 'scheduled',
+            title: '排定任务已触发',
+            body: String(item.prompt || '').slice(0, 300),
+            conversationId: ctx.conversationId,
+          });
+          if (scheduled && scheduled.ok && wsGateway) {
+            wsGateway.broadcastControl(ctx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+          }
+        } catch (error) {
+          logger.warn('[inbox] scheduled notification failed', { error: errorText(error) });
+        }
+        const nextRunAt = computeNextRunAt(item.schedule, Date.now());
+        await schedulerStore.markRun(ctx, item.id, nextRunAt);
+        if (item.schedule && item.schedule.type === 'once') {
+          try {
+            await schedulerStore.setEnabled(ctx, item.id, false);
+          } catch {
+            // best effort: nextRunAt is already null
+          }
+        }
+      } catch (error) {
+        logger.warn('[scheduler] tick item failed', { error: errorText(error) });
+      }
+    }
+  } catch (error) {
+    logger.warn('[scheduler] tick failed', { error: errorText(error) });
+  } finally {
+    schedulerTickRunning = false;
+  }
+}
+
+// Run the agent brain in the background. Never throws to the HTTP handler.
+// `browserSessionId` may be null in auto mode (no browser created up front);
+// in that case all agent events flow through the conversation control channel.
+async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
+  const broadcastTaskEvent = (event) => {
+    if (!event) return;
+    if (browserSessionId) wsGateway.broadcast(browserSessionId, event);
+    // Always mirror agent events onto the conversation control channel so a
+    // browser-less auto task can still render chat/thinking/tool steps. When a
+    // MirrorSocket also exists the UI de-dupes by messageId/sequence.
+    wsGateway.broadcastControl(ctx.conversationId, event);
+  };
+  const started = new Date().toISOString();
+  // Short-lived token for the MCP child to drive an already-created browser
+  // session directly (legacy ask path). In auto mode there is no pre-created
+  // session, so no token/session id is injected and openSession() acquires one
+  // on demand through sandbox.acquire.
+  const browserToken = browserSessionId ? issueToken(browserSessionId).token : '';
+  tenantRegistry.markRunning(ctx, task.taskId);
+  broadcastTaskEvent({
+    type: 'agent.phase',
+    phase: 'running',
+    taskId: task.taskId,
+    conversationId: ctx.conversationId,
+    ts: started,
+  });
+
+  let sawTerminal = false;
+  let messageIndex = 0;
+  let toolCalls = 0;
+  let toolErrors = 0;
+  const onEvent = (raw) => {
+    let event = null;
+    try {
+      event = core.normalizeEvent
+        ? core.normalizeEvent(raw, {
+            taskId: task.taskId,
+            sessionId: browserSessionId,
+            conversationId: ctx.conversationId,
+            userId: ctx.userId,
+            messageIndex,
+          })
+        : fallbackNormalize(raw, { taskId: task.taskId, sessionId: browserSessionId });
+    } catch (error) {
+      logger.warn('[tenant] normalizeEvent failed', error?.message || String(error));
+      event = fallbackNormalize(raw, { taskId: task.taskId, sessionId: browserSessionId });
+    }
+    // v3.6 Plan Mode: todo_write calls also yield an agent.plan snapshot. The
+    // plan event is derived alongside the normal event (normalizeEvent keeps
+    // its single-event contract) and broadcast on the same task channels.
+    try {
+      const planEvent = core.normalizePlanEvent
+        ? core.normalizePlanEvent(raw, {
+            taskId: task.taskId,
+            sessionId: browserSessionId,
+            conversationId: ctx.conversationId,
+            userId: ctx.userId,
+          })
+        : null;
+      if (planEvent) broadcastTaskEvent(planEvent);
+    } catch (error) {
+      logger.warn('[tenant] normalizePlanEvent failed', error?.message || String(error));
+    }
+    // v3.8: ask_user_question calls also yield an agent.question card.
+    try {
+      const questionEvent = core.normalizeQuestionEvent
+        ? core.normalizeQuestionEvent(raw, {
+            taskId: task.taskId,
+            sessionId: browserSessionId,
+            conversationId: ctx.conversationId,
+            userId: ctx.userId,
+          })
+        : null;
+      if (questionEvent) broadcastTaskEvent({ ...questionEvent, conversationId: ctx.conversationId });
+    } catch (error) {
+      logger.warn('[tenant] normalizeQuestionEvent failed', error?.message || String(error));
+    }
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'chat.message') messageIndex += 1;
+    // v3.7: count tool invocations / failures for usage metering. CORE maps
+    // tool_call -> task.step{status:'active'} and failed results -> 'failed'.
+    if (event.type === 'task.step') {
+      if (event.status === 'active') toolCalls += 1;
+      else if (event.status === 'failed') toolErrors += 1;
+    }
+    if (isTerminalPhase(event)) sawTerminal = true;
+    if (event.type === 'session') return;
+    // CORE may tag events with a DSH session id; always route to the browser
+    // session the HTTP client connected to, never to a DSH id.
+    // Copy rather than mutate: CORE may freeze/return shared event objects.
+    event = { ...event, sessionId: browserSessionId };
+    broadcastTaskEvent(event);
+    tenantRegistry._appendToRecord(task, {
+      type: 'event',
+      eventType: event.type,
+      phase: event.phase || null,
+    });
+  };
+
+  let result;
+  try {
+    let connectorPatchPath = null;
+    try {
+      connectorPatchPath = await connectorStore.buildPatchFor(ctx);
+    } catch (error) {
+      logger.warn('[connectors] patch build failed', { error: errorText(error) });
+    }
+    // v3.5: memory / custom instructions / skills / attachments / subagent hint.
+    let promptPrefix = '';
+    try {
+      promptPrefix = await buildPromptPrefix(ctx, task);
+    } catch (error) {
+      logger.warn('[v35] prompt prefix build failed', { error: errorText(error) });
+    }
+    const modelOverride = task.model
+      ? { provider: 'deepseek-official', model: task.model }
+      : null;
+    result = await core.runAgentTask({
+      prompt: task.prompt,
+      userId: ctx.userId,
+      tenantId: ctx.tenantId,
+      conversationId: ctx.conversationId,
+      ...(promptPrefix ? { promptPrefix } : {}),
+      ...(modelOverride ? { model: modelOverride } : {}),
+      ...(connectorPatchPath ? { connectorPatchPath } : {}),
+      // First turn of a conversation has no real DSH session id yet; CORE
+      // rejects unknown ids, so only pass a previously persisted one.
+      ...(task.dshSessionId ? { sessionId: task.dshSessionId } : {}),
+      browserSessionId,
+      onEvent,
+      signal: task.controller?.signal,
+      // Inject the already-created browser session into the DSH/MCP child only
+      // on the legacy ask path. In auto mode no session exists here: the agent
+      // calls browser_session_open itself, which triggers sandbox.acquire.
+      // Identity is ALWAYS forwarded so sandbox.acquire can scope the request.
+      env: {
+        MUSE_USER_ID: ctx.userId,
+        MUSE_TENANT_ID: ctx.tenantId,
+        MUSE_CONVERSATION_ID: ctx.conversationId || 'default',
+        ...(browserSessionId ? { MUSE_BROWSER_SESSION_ID: browserSessionId } : {}),
+        ...(typeof browserToken === 'string' && browserToken ? { MUSE_BROWSER_SESSION_TOKEN: browserToken } : {}),
+      },
+    });
+  } catch (error) {
+    result = {
+      ok: false,
+      sessionId: task.dshSessionId || '',
+      finalText: '',
+      error: `AGENT_CORE_EXCEPTION: ${errorText(error)}`,
+      events: [],
+    };
+  }
+
+  if (result && Array.isArray(result.events) && !sawTerminal) {
+    for (const raw of result.events) {
+      if (raw?.type === 'final' || raw?.type === 'error') {
+        onEvent(raw);
+        if (sawTerminal) break;
+      }
+    }
+  }
+
+  const finalRecord = tenantRegistry.finish(ctx, task.taskId, {
+    ok: Boolean(result?.ok),
+    sessionId: result?.sessionId,
+    finalText: result?.finalText,
+    error: result?.error,
+  });
+
+  // v3.8 task-control finish and plan draft persistence (best effort).
+  trackTaskFinish(ctx, task, result, finalRecord);
+  if (task.planMode === 'draft' && typeof result?.finalText === 'string' && result.finalText.trim()) {
+    try {
+      const created = planStore.create(ctx, { taskId: task.taskId, planText: result.finalText });
+      if (created && created.id && wsGateway) {
+        wsGateway.broadcastControl(ctx.conversationId, {
+          type: 'plan.draft', id: created.id,
+          taskId: created.taskId || task.taskId,
+          planText: created.planText, steps: created.steps || [],
+          status: created.status, conversationId: ctx.conversationId,
+          ts: new Date().toISOString(),
+        });
+      }
+    } catch (error) {
+      logger.warn('[plans] draft save failed', { error: errorText(error) });
+    }
+  }
+
+  // v3.7: notification inbox + usage metering (best effort, never affects outcome).
+  notifyTaskFinished(ctx, task, result, finalRecord, {
+    toolCalls,
+    errors: toolErrors,
+  });
+
+  // v3.5: keep the final answer in the user's library (kind:'document').
+  // Failures here must never affect the task outcome.
+  if (typeof result?.finalText === 'string' && result.finalText.trim()) {
+    try {
+      const added = await libraryStore.add(ctx, {
+        kind: 'document',
+        title: String(task.prompt || '').slice(0, 60),
+        text: result.finalText,
+        conversationId: ctx.conversationId,
+      });
+      if (added && added.ok === false) {
+        logger.warn('[library] final text rejected', { error: added.error, message: added.message });
+      }
+    } catch (error) {
+      logger.warn('[library] final text save failed', { error: errorText(error) });
+    }
+  }
+
+  if (!sawTerminal) {
+    const phase = finalRecord?.status === 'cancelled'
+      ? 'error'
+      : result?.ok
+        ? 'done'
+        : 'error';
+    const payload = {
+      type: 'agent.phase',
+      phase,
+      final: true,
+      taskId: task.taskId,
+      conversationId: ctx.conversationId,
+      sessionId: browserSessionId,
+      ts: new Date().toISOString(),
+    };
+    if (phase === 'error') {
+      payload.code = result?.error || 'AGENT_FAILED';
+      payload.message = result?.error || 'agent 任务失败';
+    }
+    broadcastTaskEvent(payload);
+  }
+
+  logger.info('[tenant] task finished', {
+    taskId: task.taskId,
+    userId: ctx.userId,
+    tenantId: ctx.tenantId,
+    status: finalRecord?.status,
+    dshSessionId: finalRecord?.dshSessionId,
+  });
+
+  // v3.2: a browser sandbox is retained for 10 minutes after the LAST agent or
+  // user operation. Task completion does NOT destroy it and does NOT send
+  // sandbox.release: the reaper collects it at lastActivityAt + idle_ttl, or
+  // the user can DELETE it immediately. Broadcast a lightweight sandbox.idle.
+  try {
+    const sandboxRequest = sandboxStore.findByTask(task.taskId);
+    const owner = sandboxStore.findSessionForOwner(ctx);
+    const targetSession = owner?.sessionId || browserSessionId || sandboxRequest?.sessionId;
+    const liveSession = targetSession ? manager.getSession(targetSession) : null;
+    if (sandboxRequest) {
+      sandboxStore.setTaskResult(sandboxRequest.requestId, {
+        ok: Boolean(result?.ok),
+        status: 'finished',
+        error: result?.error || null,
+      });
+    }
+    if (liveSession) {
+      manager.touch(liveSession.sessionId);
+      markSandboxSession(liveSession.sessionId, true);
+      const event = {
+        type: 'sandbox.idle',
+        status: 'idle',
+        sessionId: liveSession.sessionId,
+        ttlSec: SANDBOX_IDLE_TTL_SEC,
+        taskId: task.taskId,
+      };
+      if (sandboxRequest) {
+        sandboxBroadcastEvent(event, sandboxRequest.requestId);
+      } else {
+        // Tool-level sandbox (no pre-created task request): deliver on the
+        // conversation control channel and the live MirrorSocket.
+        wsGateway.broadcastControl(ctx.conversationId, {
+          ...event,
+          ...sandboxStore.publicView(sandboxRequest || {}),
+        });
+        wsGateway.broadcast(liveSession.sessionId, event);
+      }
+    }
+  } catch (error) {
+    logger.warn('[sandbox] idle broadcast failed', { taskId: task.taskId, error: errorText(error) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v3.2 task-level sandbox gate
+// ---------------------------------------------------------------------------
+
+function sandboxBroadcastEvent(event, requestId) {
+  const record = sandboxStore.getUnsafe(requestId);
+  if (!record) return;
+  const payload = sandboxStore.publicView(record);
+  const wire = { ...event, ...payload };
+  // v3.7: auto-approved requests are annotated so the UI can skip the card and
+  // show why no human decision was needed. `reason:'scope'` is the wire
+  // contract; the human-readable request reason is kept as `requestReason`.
+  if (payload.autoApproved) {
+    wire.autoApproved = true;
+    wire.autoApproveReason = payload.autoApproveReason || 'scope';
+    wire.reason = wire.autoApproveReason;
+    wire.requestReason = payload.reason;
+  }
+  // Conversation-scoped control channel: this is the primary delivery path for
+  // tool-level sandbox requests, which happen before any MirrorSocket exists.
+  wsGateway.broadcastControl(record.conversationId, wire);
+  if (payload.sessionId) {
+    wsGateway.broadcast(payload.sessionId, wire);
+  } else if (payload.controlSessionId) {
+    wsGateway.broadcast(payload.controlSessionId, wire);
+  }
+  // Tenant-scoped best-effort fan-out: deliver to every active WS connection
+  // owned by this tenant/user/conversation so a pending request is observable
+  // before a browser session is created. Identity is enforced by ws auth.
+  for (const [wsSessionId] of wsGateway.connectionsBySession) {
+    if (wsSessionId === payload.sessionId || wsSessionId === payload.controlSessionId) continue;
+    const local = getLocalStateForSession(wsSessionId);
+    if (
+      local &&
+      local.tenantId === record.tenantId &&
+      local.userId === record.userId &&
+      local.conversationId === record.conversationId
+    ) {
+      wsGateway.broadcast(wsSessionId, wire);
+    }
+  }
+}
+
+/**
+ * v3.7: the site a sandbox request is about. Accepts a URL in url/target/
+ * initialUrl (the MCP acquire body uses initialUrl); no URL -> '*' wildcard.
+ */
+function sandboxRequestHost(body) {
+  if (!body || typeof body !== 'object') return '*';
+  const candidates = [body.url, body.target, body.initialUrl];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    const raw = candidate.trim();
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      return parsed.host.toLowerCase() || '*';
+    } catch {
+      // Bare host (no scheme) is accepted by the scope API; mirror that here.
+      const host = raw.toLowerCase().split('/')[0];
+      if (/^[a-z0-9*_.:\-\[\]]{1,255}$/.test(host) && !host.includes('..')) return host;
+    }
+  }
+  return '*';
+}
+
+/**
+ * v3.7: the part of a manual approval that happens after the HTTP response:
+ * resolve a parked MCP acquire and/or start a legacy ask-mode task. Auto
+ * approvals reuse this so both paths stay identical.
+ */
+function applySandboxApproval(requestId, decision) {
+  const acquire = pendingAcquires.get(requestId);
+  if (acquire) {
+    clearTimeout(acquire.timer);
+    pendingAcquires.delete(requestId);
+    acquire.resolve({ kind: decision === 'approve' ? 'approved' : 'denied' });
+  }
+  if (decision === 'approve' && pendingSandboxTasks.has(requestId)) {
+    void startApprovedSandboxTask(requestId).catch((error) => {
+      logger.error('[sandbox] approve start failed', { requestId, error: errorText(error) });
+    });
+  }
+}
+
+/**
+ * v3.7: auto-approve a freshly created request that matched a remembered
+ * scope. Uses the same store.decide path as a manual approval so listeners,
+ * pending acquires and the task gate all behave identically.
+ */
+function autoApproveSandboxRequest(ctx, requestId) {
+  const decided = sandboxStore.decide(ctx, requestId, 'approve', { scope: 'once' });
+  if (!decided) return null;
+  applySandboxApproval(requestId, 'approve');
+  return decided;
+}
+
+function resolveControlIdentity(token, conversationId) {
+  if (!token || !conversationId) return { ok: false, code: 'UNAUTHORIZED', message: '控制通道缺少 token' };
+  const verified = verifyToken(token, conversationId);
+  if (!verified.ok) return verified;
+  const stored = controlTokens.get(token);
+  if (!stored) {
+    return { ok: false, code: 'UNAUTHORIZED', message: '控制通道 token 未在网关注册' };
+  }
+  if (stored.expiresAtMs <= Date.now()) {
+    controlTokens.delete(token);
+    return { ok: false, code: 'TOKEN_EXPIRED', message: '控制通道 token 已过期' };
+  }
+  if (stored.conversationId !== conversationId) {
+    return { ok: false, code: 'UNAUTHORIZED', message: '控制通道会话不匹配' };
+  }
+  return {
+    ok: true,
+    token,
+    conversationId,
+    tenantId: stored.tenantId,
+    userId: stored.userId,
+  };
+}
+
+function getLocalStateForSession(sessionId) {
+  // Find the most recent task bound to this browser session and reuse its
+  // tenant/user/conversation identity for owner-scoped event fan-out.
+  let match = null;
+  for (const list of tenantRegistry.byKey.values()) {
+    for (const record of list) {
+      if (record.browserSessionId === sessionId) {
+        if (!match || Date.parse(record.createdAt) >= Date.parse(match.createdAt)) match = record;
+      }
+    }
+  }
+  return match
+    ? {
+        tenantId: match.tenantId,
+        userId: match.userId,
+        conversationId: match.conversationId,
+      }
+    : null;
+}
+
+// Store -> WS bridge. All sandbox events are emitted here so every API path
+// (create/decide/expire/deny) produces the same wire event.
+sandboxStore.onChange((request, eventType) => {
+  const { requestId } = request;
+  if (eventType === 'sandbox.request') {
+    sandboxBroadcastEvent({ type: 'sandbox.request', status: 'pending' }, requestId);
+  } else if (eventType === 'sandbox.ready') {
+    // For tool-level acquires the browser does not exist yet when approve is
+    // recorded; the acquire handler emits a single ready event after creating
+    // it. Suppress the premature null-session event here.
+    if (!pendingAcquires.has(requestId)) {
+      sandboxBroadcastEvent({ type: 'sandbox.ready', status: 'approved' }, requestId);
+    }
+  } else if (eventType === 'sandbox.denied') {
+    sandboxBroadcastEvent({ type: 'sandbox.denied', status: 'denied' }, requestId);
+    finishDeniedSandboxTask(requestId);
+  } else if (eventType === 'sandbox.expired') {
+    sandboxBroadcastEvent({ type: 'sandbox.denied', status: 'expired', reason: 'sandbox request expired' }, requestId);
+    finishDeniedSandboxTask(requestId);
+  }
+});
+
+function finishDeniedSandboxTask(requestId) {
+  const descriptor = pendingSandboxTasks.get(requestId);
+  pendingSandboxTasks.delete(requestId);
+  if (!descriptor) return;
+  const { ctx, task } = descriptor;
+  const result = { ok: false, status: 'denied', error: 'USER_DENIED_SANDBOX' };
+  sandboxStore.setTaskResult(requestId, result);
+  tenantRegistry.finish(ctx, task.taskId, {
+    ok: false,
+    sessionId: task.dshSessionId || '',
+    finalText: '',
+    error: 'USER_DENIED_SANDBOX：用戶拒絕了瀏覽器沙盒，未啟動瀏覽器，也未產生任何結果。',
+  });
+  // v3.7: a denied task is still a finished (failed) task.
+  notifyTaskFinished(ctx, task, result, { status: 'denied' }, {});
+}
+
+/**
+ * Spawn the real browser session and start the agent for an approved task.
+ * Called once, after the human approves.
+ */
+async function startApprovedSandboxTask(requestId) {
+  const descriptor = pendingSandboxTasks.get(requestId);
+  if (!descriptor || descriptor.started) return null;
+  descriptor.started = true;
+  const { ctx, task, viewportResult, qualityResult, requestedSessionId } = descriptor;
+  const control = sandboxStore.getUnsafe(requestId);
+  if (!control || control.status !== 'approved') return null;
+
+  let session = null;
+  try {
+    if (requestedSessionId) {
+      const existing = manager.getSession(requestedSessionId);
+      if (existing && !existing.closing) session = existing;
+    }
+    if (!session) {
+      session = await manager.createSession({
+        viewport: viewportResult.viewport,
+        quality: qualityResult.quality,
+        customQuality: qualityResult.customQuality,
+      });
+      registerDockerSessionWithBridge(session);
+    } else {
+      manager.touch(session.sessionId);
+    }
+  } catch (error) {
+    const mapped = createErrorToHttp(error);
+    const message = mapped ? mapped.body.message : errorText(error);
+    const result = { ok: false, status: 'failed', error: 'SANDBOX_SESSION_FAILED', message };
+    sandboxStore.setTaskResult(requestId, result);
+    tenantRegistry.finish(ctx, task.taskId, {
+      ok: false,
+      sessionId: task.dshSessionId || '',
+      finalText: '',
+      error: `SANDBOX_SESSION_FAILED: ${message}`,
+    });
+    wsGateway.broadcast(control.controlSessionId || '', {
+      type: 'agent.phase',
+      phase: 'error',
+      final: true,
+      taskId: task.taskId,
+      conversationId: ctx.conversationId,
+      code: 'SANDBOX_SESSION_FAILED',
+      message,
+      ts: new Date().toISOString(),
+    });
+    return null;
+  }
+
+  const token = issueToken(session.sessionId);
+  const granted = {
+    sessionId: session.sessionId,
+    wsPath: `/ws/mirror/${session.sessionId}`,
+    token: token.token,
+    runtime: session.runtime,
+    viewport: session.viewport,
+    quality: session.quality,
+  };
+  sandboxStore.attachSession(requestId, granted);
+  pendingSandboxTasks.delete(requestId);
+
+  const dshSessionId = task.dshSessionId;
+  const payload = {
+    ok: true,
+    mode: session.runtime,
+    taskId: task.taskId,
+    sessionId: session.sessionId,
+    status: 'queued',
+    taskStatus: 'queued',
+    wsPath: granted.wsPath,
+    token: granted.token,
+    tokenExpiresAt: token.tokenExpiresAt,
+    viewport: session.viewport,
+    quality: session.quality,
+    userId: ctx.userId,
+    tenantId: ctx.tenantId,
+    conversationId: ctx.conversationId,
+    ...(dshSessionId ? { dshSessionId } : {}),
+    sandboxRequestId: requestId,
+  };
+  sandboxStore.setTaskPayload(requestId, payload);
+  // The store emits sandbox.ready on approval (before a session exists).
+  // Re-emit now that the real session exists so the UI can mount it.
+  sandboxBroadcastEvent({ type: 'sandbox.ready', status: 'approved' }, requestId);
+
+  void loadAgentCore().then((core) => {
+    if (!core || typeof core.runAgentTask !== 'function') {
+      tenantRegistry.finish(ctx, task.taskId, {
+        ok: false,
+        sessionId: dshSessionId || '',
+        error: 'AGENT_CORE_UNAVAILABLE',
+      });
+      wsGateway.broadcast(session.sessionId, {
+        type: 'agent.phase',
+        phase: 'error',
+        final: true,
+        taskId: task.taskId,
+        conversationId: ctx.conversationId,
+        sessionId: session.sessionId,
+        code: 'AGENT_CORE_UNAVAILABLE',
+        message: 'agent-core 尚未就绪，任务无法执行',
+        ts: new Date().toISOString(),
+      });
+      return;
+    }
+    return runTaskInBackground({ task, ctx, core, browserSessionId: session.sessionId });
+  }).catch((error) => {
+    logger.error('[tenant] sandbox task failed unexpectedly', { taskId: task.taskId, error: errorText(error) });
+  });
+  return payload;
+}
+
+// v4.2-compact: DSH headless feeds stdin straight into agent.followup() and
+// never dispatches its interactive /compact command. This handler performs a
+// real one-shot model summarization of the gateway-side conversation and
+// stores the result as a checkpoint that is injected into later task prefixes.
+const COMPACTION_INSTRUCTION = [
+  '你在执行一次上下文压缩（CONTEXT CHECKPOINT COMPACTION）。为另一个将接续任务的智能体写一份交接摘要。',
+  '必须包含：当前进展与关键决定、重要上下文/约束/用户偏好、剩余待办与下一步、继续工作必需的资料或引用。',
+  '简洁、结构化，只输出摘要正文；不要调用任何工具，不要解释你在做什么。',
+  '如果输入里已有 <compacted-summary> 块，请合并其中仍然有效的事实，不要原样重复。',
+].join('\n');
+
+function sanitizeCompactionMessages(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 300)) {
+    if (!item || typeof item !== 'object') continue;
+    const role = item.role === 'assistant' || item.role === 'agent' ? 'agent'
+      : item.role === 'system' ? 'system' : 'user';
+    const text = typeof item.text === 'string' ? item.text.trim().slice(0, 12_000) : '';
+    if (text) out.push({ role, text });
+  }
+  return out;
+}
+
+function conversationHistoryText(ctx, messages) {
+  const lines = [];
+  const supplied = Array.isArray(messages) && messages.length ? messages : null;
+  if (supplied) {
+    for (const item of supplied) lines.push(`${item.role === 'user' ? '用户' : item.role === 'agent' ? '智能体' : '系统'}：${item.text}`);
+  } else {
+    const tasks = tenantRegistry.list(ctx, { conversationId: ctx.conversationId, includeLog: false })
+      .filter((task) => !isCompactPrompt(task.prompt));
+    for (const task of tasks) {
+      lines.push(`用户：${String(task.prompt || '').slice(0, 12_000)}`);
+      if (typeof task.finalText === 'string' && task.finalText.trim()) {
+        lines.push(`智能体：${task.finalText.trim().slice(0, 12_000)}`);
+      }
+    }
+  }
+  return lines.join('\n').slice(0, 120_000);
+}
+
+function hasActiveTask(ctx) {
+  return tenantRegistry.list(ctx, { conversationId: ctx.conversationId, includeLog: false })
+    .some((task) => !['done', 'error', 'cancelled', 'failed'].includes(task.status));
+}
+
+/**
+ * Run one real model summarization and persist the checkpoint. Returns null
+ * when there is nothing useful to compact or a task is active.
+ */
+async function performCompaction(ctx, { method = 'manual', messages = null } = {}) {
+  if (hasActiveTask(ctx)) return { skipped: 'busy' };
+  const history = conversationHistoryText(ctx, messages);
+  if (history.trim().length < 200) return { skipped: 'empty' };
+  const core = await loadAgentCore();
+  if (!core || typeof core.runAgentTask !== 'function') return { skipped: 'unavailable' };
+  const runCtx = compactContextFor(ctx);
+
+  const prompt = [
+    COMPACTION_INSTRUCTION,
+    '',
+    '[对话历史]',
+    history,
+    '',
+    '[交接摘要]',
+  ].join('\n').slice(0, 130_000);
+
+  let result;
+  try {
+    result = await core.runAgentTask({
+      prompt,
+      userId: runCtx.userId,
+      conversationId: runCtx.conversationId,
+      permissionMode: 'read-only',
+      approvalPolicy: 'never',
+      // A compaction turn must not create a browser session or mutate files.
+      extraPatchPath: '',
+      env: { MUSE_COMPACT_RUN: '1' },
+      timeout: 180_000,
+    });
+  } catch (error) {
+    logger.warn('[compaction] model call failed', { error: errorText(error) });
+    return { skipped: 'error', error: errorText(error) };
+  }
+  if (!result || !result.ok) {
+    logger.warn('[compaction] model call did not complete', { error: result?.error || 'UNKNOWN' });
+    return { skipped: 'error', error: result?.error || 'UNKNOWN' };
+  }
+  let summary = String(result.finalText || '').trim();
+  summary = summary.replace(/^```(?:markdown|md)?\s*/i, '').replace(/```$/, '').trim();
+  summary = summary.slice(0, 8_000);
+  if (!summary) return { skipped: 'empty' };
+
+  const entry = compactionStore.save(ctx, {
+    summary,
+    method,
+    sourceMessages: Array.isArray(messages) ? messages.length : 0,
+    sourceChars: history.length,
+  });
+  if (!entry) return { skipped: 'empty' };
+  return { entry };
+}
+
+async function handleCompact(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const outcome = await performCompaction(ctx, {
+    method: 'manual',
+    messages: sanitizeCompactionMessages(body.messages),
+  });
+  if (outcome.skipped === 'busy') {
+    return sendJson(res, 409, { ok: false, error: 'COMPACTION_BUSY', message: '当前任务仍在运行，结束后才能压缩上下文。' });
+  }
+  if (outcome.skipped === 'empty') {
+    return sendJson(res, 200, { ok: true, compacted: false, message: '暂时没有可压缩的历史。' });
+  }
+  if (outcome.skipped === 'unavailable') {
+    return sendJson(res, 503, { ok: false, error: 'AGENT_CORE_UNAVAILABLE', message: '压缩服务暂不可用。' });
+  }
+  if (outcome.skipped === 'error') {
+    return sendJson(res, 502, { ok: false, error: 'COMPACTION_FAILED', message: `压缩失败：${outcome.error || '未知错误'}` });
+  }
+  return sendJson(res, 200, {
+    ok: true,
+    compacted: true,
+    id: outcome.entry.id,
+    method: outcome.entry.method,
+    sourceChars: outcome.entry.sourceChars,
+    sourceMessages: outcome.entry.sourceMessages,
+    summaryLength: outcome.entry.summary.length,
+  });
+}
+
+async function handleTaskCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.prompt !== 'string' || body.prompt.trim() === '') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_PROMPT', message: 'prompt 不能为空' });
+  }
+  const prompt = body.prompt.trim();
+  if (Array.from(prompt).length > 2000) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_PROMPT', message: 'prompt 不能超过 2000 字符' });
+  }
+  // v3.7: daily task quota gate + usage metering. Store failures never block
+  // the main flow; a genuine quota exhaustion returns 429 QUOTA_EXCEEDED.
+  try {
+    const quotaCheck = usageStore.checkQuota(ctx);
+    if (quotaCheck && quotaCheck.ok === false) {
+      throw new HttpError(429, {
+        ok: false,
+        error: 'QUOTA_EXCEEDED',
+        message: quotaCheck.message || '今日任务配额已用完，请明天再试。',
+        remaining: 0,
+      });
+    }
+    usageStore.record(ctx, { tasks: 1, prompts: 1, promptChars: prompt.length });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    logger.warn('[usage] task-create metering failed', { error: errorText(error) });
+  }
+  // v3.5: optional model id (string) and attachments ([{name,path}]).
+  let model = null;
+  if (body.model !== undefined && body.model !== null && body.model !== '') {
+    if (typeof body.model !== 'string' || body.model.trim() === '') {
+      throw new HttpError(400, { ok: false, error: 'INVALID_MODEL', message: 'model 必须是非空字符串' });
+    }
+    model = body.model.trim().slice(0, 100);
+  }
+  let attachments = [];
+  if (body.attachments !== undefined && body.attachments !== null) {
+    if (!Array.isArray(body.attachments)) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_ATTACHMENTS', message: 'attachments 必须是数组' });
+    }
+    attachments = body.attachments
+      .filter((item) => item && typeof item.path === 'string' && item.path.trim() !== '')
+      .slice(0, 20)
+      .map((item) => ({
+        name: typeof item.name === 'string' ? item.name.slice(0, 200) : path.basename(item.path),
+        path: item.path.slice(0, 1000),
+      }));
+  }
+  const imageAttachments = attachments.filter((item) => IMAGE_ATTACHMENT_RE.test(item.path));
+  if (imageAttachments.length) {
+    const selected = MODEL_CATALOG.find((item) => item.id === (model || DEFAULT_MODEL_ID));
+    if (selected && selected.vision === false) {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'MODEL_NO_VISION',
+        message: '当前模型不支持图片输入，请切换到 DeepSeek-V4.1-Flash 或 DeepSeek-V4.1-Pro 后再发送图片。',
+      });
+    }
+  }
+  if (body.caseId !== undefined) {
+    if (typeof body.caseId !== 'string' || !CASE_IDS.includes(body.caseId)) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_CASE_ID', message: 'caseId 必须是三个内置案例之一' });
+    }
+  }
+  let requestedSessionId = null;
+  if (body.sessionId !== undefined) {
+    if (typeof body.sessionId !== 'string' || body.sessionId.length === 0) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_SESSION_ID', message: 'sessionId 必须是非空字符串' });
+    }
+    requestedSessionId = body.sessionId;
+  }
+  const viewportResult = validateViewport(body.viewport);
+  if (!viewportResult.ok) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_VIEWPORT', message: viewportResult.message });
+  }
+  const qualityResult = validateQuality(body.quality, body.customQuality);
+  if (!qualityResult.ok) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_QUALITY', message: qualityResult.message });
+  }
+
+  // v4.2-compact: trigger a gateway-side checkpoint before the next task once
+  // the conversation crosses a message/character threshold. Failures are
+  // advisory: the user's task must still proceed.
+  if (!isCompactPrompt(prompt) && shouldAutoCompact(ctx)) {
+    try {
+      void performCompaction(ctx, { method: 'auto' });
+      if (wsGateway) {
+        wsGateway.broadcastControl(ctx.conversationId, {
+          type: 'compaction.started', method: 'auto', ts: new Date().toISOString(),
+        });
+      }
+    } catch (error) {
+      logger.warn('[compaction] auto trigger failed', { error: errorText(error) });
+    }
+  }
+
+  const info = await manager.getRuntimeInfo();
+  if (!info.browserAvailable) {
+    throw new HttpError(503, {
+      ok: false,
+      error: 'BROWSER_UNAVAILABLE',
+      mode: 'local-fallback',
+      reason: info.reason || 'browser runtime unavailable',
+      message: BROWSER_UNAVAILABLE_MESSAGE,
+    });
+  }
+
+  // v3.2: task-level sandbox gate. `ask` parks the task before ANY browser
+  // session is created; only approval spawns the real Chromium and starts the
+  // agent. Default (missing/auto) preserves the classic direct-run behaviour
+  // so smoke/e2e scripts need no changes.
+  const planMode = body.planMode === 'draft' ? 'draft' : null;
+  const sandboxMode = body.sandboxMode === 'ask' ? 'ask' : 'auto';
+  if (sandboxMode === 'ask') {
+    const taskId = crypto.randomUUID();
+    const controller = new AbortController();
+    const dshSessionId = tenantRegistry.dshSessionFor(ctx);
+    const reason =
+      typeof body.sandboxReason === 'string' && body.sandboxReason.trim()
+        ? body.sandboxReason.trim().slice(0, 500)
+        : String(prompt).slice(0, 160);
+    const task = tenantRegistry.create(ctx, {
+      taskId,
+      prompt,
+      browserSessionId: null,
+      dshSessionId,
+      controller,
+      mode: null,
+    });
+    task.model = model;
+    task.attachments = attachments;
+    agentControllers.set(taskId, controller);
+    trackTaskCreate(ctx, taskId, prompt);
+    const host = sandboxRequestHost(body);
+    const autoApproved = approvalScopes.matches(ctx, { host });
+    const request = sandboxStore.create(ctx, {
+      taskId,
+      reason,
+      scope: 'ask',
+      host,
+      autoApproved,
+      autoApproveReason: autoApproved ? 'scope' : null,
+      // An existing browser session is reused as the pre-approval control
+      // channel only for event delivery; we do not touch it.
+      sessionId: null,
+    });
+    pendingSandboxTasks.set(request.requestId, {
+      ctx,
+      task,
+      viewportResult,
+      qualityResult,
+      requestedSessionId,
+      started: false,
+    });
+    // v3.7: a remembered scope (site/always) approves immediately through the
+    // same path a manual decision would take.
+    if (autoApproved) autoApproveSandboxRequest(ctx, request.requestId);
+    sendJson(res, 202, {
+      ok: true,
+      taskId,
+      status: autoApproved ? 'queued' : 'sandbox_pending',
+      taskStatus: autoApproved ? 'queued' : 'sandbox_pending',
+      sandboxRequestId: request.requestId,
+      sandboxMode: 'ask',
+      reason: request.reason,
+      ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
+      userId: ctx.userId,
+      tenantId: ctx.tenantId,
+      conversationId: ctx.conversationId,
+      mode: info.mode || null,
+    });
+    return;
+  }
+
+  // v3.2 architecture correction (auto mode): start the agent directly with
+  // NO browser session, NO pre-created browser and NO sandbox approval up
+  // front. The agent decides after thinking whether it needs a web page; only
+  // then does browser_session_open -> sandbox.acquire create/reuse a sandbox
+  // and raise the approval card. A plain "hi" therefore never touches a
+  // browser. Direct HTTP callers that pass sandboxMode:'ask' still use the
+  // legacy task-level gate above (kept for compatibility).
+  // v3.5: shared task launcher (also used by the scheduler ticker).
+  const { taskId, dshSessionId } = startAgentTask(ctx, {
+    prompt,
+    model,
+    attachments,
+    mode: info.mode || null,
+    planMode,
+  });
+
+  // 202 immediately; the DSH brain runs fully in the background. No
+  // sessionId/token here by design — the UI receives them later on
+  // `sandbox.ready` if and when the agent actually opens a sandbox.
+  sendJson(res, 202, {
+    ok: true,
+    mode: info.mode || null,
+    taskId,
+    status: 'queued',
+    taskStatus: 'queued',
+    sandboxMode: 'auto',
+    userId: ctx.userId,
+    tenantId: ctx.tenantId,
+    conversationId: ctx.conversationId,
+    ...(dshSessionId ? { dshSessionId } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// v3.2 sandbox HTTP endpoints
+// ---------------------------------------------------------------------------
+
+const SANDBOX_ACQUIRE_TTL_MS = 5 * 60 * 1000;
+const SANDBOX_IDLE_TTL_SEC = 600;
+
+/**
+ * Mark a session as a sandbox so the reaper skips detached_ttl and reclaims it
+ * only after idle_ttl (lastActivityAt + 600s). Sessions live in the runtime
+ * managers; a plain property flag is the least invasive shared contract.
+ */
+function markSandboxSession(sessionId, keep = true) {
+  const session = manager.getSession(sessionId);
+  if (!session) return;
+  session.sandboxKeep = keep;
+  if (keep) session.lastActivityAt = Date.now();
+}
+
+function sandboxLiveSessionFor(ctx) {
+  const owner = sandboxStore.findSessionForOwner(ctx);
+  if (!owner) return null;
+  const session = manager.getSession(owner.sessionId);
+  if (!session || session.closing) {
+    sandboxStore.forgetSession(owner.sessionId);
+    return null;
+  }
+  const sessionIdleMs = Date.now() - Number(session.lastActivityAt || 0);
+  if (sessionIdleMs > SANDBOX_IDLE_TTL_SEC * 1000) {
+    // Past the idle TTL: the reaper will reclaim it; do not reuse.
+    return null;
+  }
+  return session;
+}
+
+function sandboxGrantPayload(session, { reused = false, requestId = null } = {}) {
+  const token = issueToken(session.sessionId);
+  return {
+    ok: true,
+    sessionId: session.sessionId,
+    wsPath: `/ws/mirror/${session.sessionId}`,
+    token: token.token,
+    tokenExpiresAt: token.tokenExpiresAt,
+    runtime: session.runtime,
+    mode: session.runtime,
+    viewport: session.viewport,
+    quality: session.quality,
+    status: reused ? 'reused' : 'starting',
+    reused,
+    ...(requestId ? { sandboxRequestId: requestId } : {}),
+  };
+}
+
+/**
+ * Tool-level sandbox acquisition, called by the MCP browser server exactly
+ * when the agent decides it needs a browser (browser_session_open). Reuses a
+ * live session for this owner if one exists inside the idle TTL; otherwise
+ * raises a sandbox.request and waits for the user's approve/deny on the
+ * control WS. Denial/expiry is returned as a normal HTTP error so the MCP tool
+ * reports it honestly to the model.
+ */
+async function handleConnectorsList(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, {
+    ok: true,
+    userId: ctx.userId,
+    connectors: connectorStore.list(ctx),
+    builtin: builtinConnectors(),
+  });
+}
+
+async function handleConnectorsCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  // v3.5: pass the new auth/header fields through unchanged (A7).
+  const result = await connectorStore.add(ctx, {
+    name: body.name,
+    url: body.url,
+    headers: body.headers,
+    authType: body.authType,
+    token: body.token,
+    oauthClientId: body.oauthClientId,
+    oauthClientSecret: body.oauthClientSecret,
+    tokenUrl: body.tokenUrl,
+  });
+  if (!result.ok) {
+    throw new HttpError(result.error === 'DUPLICATE_CONNECTOR' || result.error === 'TOO_MANY_CONNECTORS' ? 409 : 400, {
+      ok: false,
+      error: result.error,
+      message: result.message,
+    });
+  }
+  sendJson(res, 201, { ok: true, connector: result.connector });
+}
+
+async function handleConnectorsDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = connectorStore.remove(ctx, id);
+  if (!result.ok) {
+    throw new HttpError(404, { ok: false, error: 'CONNECTOR_NOT_FOUND', message: '連接器不存在或屬於其他使用者' });
+  }
+  sendJson(res, 200, { ok: true, id });
+}
+
+// ---------------------------------------------------------------------------
+// v3.5 personalization / data APIs (memory, skills, scheduled, library,
+// uploads, share, models)
+// ---------------------------------------------------------------------------
+
+function throwStoreError(result, { status = 400, code = 'BAD_REQUEST', message = '操作失败' } = {}) {
+  throw new HttpError(status, {
+    ok: false,
+    error: (result && typeof result.error === 'string' && result.error) || code,
+    message: (result && typeof result.message === 'string' && result.message) || message,
+  });
+}
+
+function sendHtml(res, status, html) {
+  if (res.writableEnded) return;
+  const data = Buffer.from(html, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+  });
+  res.end(data);
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// ----- v3.7 usage / identity / inbox / artifacts handlers -----
+
+async function handleUsageGet(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const rawDays = url.searchParams.get('days');
+  const data = usageStore.get(ctx, rawDays === null ? undefined : rawDays);
+  // `get()` already includes quota; keep the spread + explicit quota for the
+  // route contract `{ok,...usageStore.get(ctx,days)} + quota`.
+  sendJson(res, 200, { ok: true, ...data, quota: data.quota });
+}
+
+async function handleIdentityGet(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, identity: identityStore.get(ctx) });
+}
+
+async function handleIdentitySet(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const patch = {
+    name: body.name,
+    soul: body.soul,
+    tone: body.tone,
+    language: body.language,
+  };
+  const result = identityStore.set(ctx, patch);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_IDENTITY', message: '身份数据不合法' });
+  }
+  sendJson(res, 200, { ok: true, identity: result.identity });
+}
+
+async function handleIdentityReset(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = identityStore.reset(ctx);
+  sendJson(res, 200, { ok: true, identity: result.identity });
+}
+
+async function handleExport(req, res) {
+  const ctx = userContextFrom(req, {});
+  const payload = identityStore.export(ctx);
+  sendJson(res, 200, { ok: true, payload });
+}
+
+async function handleImport(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  // Accept both `{payload}` and a bare exported JSON object. The identity page
+  // downloads the whole gateway response, so a pasted export can itself be an
+  // `{ok:true,payload:{...}}` envelope nested one more level deep.
+  let payload = Object.prototype.hasOwnProperty.call(body, 'payload') ? body.payload : body;
+  for (let i = 0; i < 3 && payload && typeof payload === 'object' && !Array.isArray(payload)
+    && Object.prototype.hasOwnProperty.call(payload, 'payload')
+    && !('identity' in payload) && !('memory' in payload) && !('skills' in payload); i += 1) {
+    payload = payload.payload;
+  }
+  const result = identityStore.import(ctx, payload);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'IMPORT_FAILED', message: '导入失败' });
+  }
+  sendJson(res, 200, { ok: true, imported: result.imported });
+}
+
+async function handleInboxList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const unread = url.searchParams.get('unread');
+  const unreadOnly = unread === '1' || unread === 'true' || unread === 'yes';
+  sendJson(res, 200, {
+    ok: true,
+    items: inboxStore.list(ctx, { unreadOnly }),
+    unreadCount: inboxStore.unreadCount(ctx),
+  });
+}
+
+async function handleInboxReadAll(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = inboxStore.markAllRead(ctx);
+  sendJson(res, 200, { ok: true, count: result.count, unreadCount: inboxStore.unreadCount(ctx) });
+}
+
+async function handleInboxRead(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = inboxStore.markRead(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'INBOX_NOT_FOUND', message: '通知不存在' });
+  }
+  sendJson(res, 200, { ok: true, item: result.item });
+}
+
+async function handleInboxRemove(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = inboxStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'INBOX_NOT_FOUND', message: '通知不存在' });
+  }
+  sendJson(res, 200, { ok: true, unreadCount: inboxStore.unreadCount(ctx) });
+}
+
+async function handleArtifactsList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const requested = url.searchParams.get('conversationId');
+  if (requested) ctx.conversationId = requested;
+  sendJson(res, 200, { ok: true, items: artifactStore.list(ctx) });
+}
+
+async function handleArtifactsDownload(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const relPath = url.searchParams.get('path') || '';
+  const result = artifactStore.read(ctx, relPath);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'ARTIFACT_NOT_FOUND', message: '交付物不存在' });
+  }
+  const safeName = path.basename(result.name).replace(/["\r\n]/g, '_') || 'artifact';
+  const disposition = `attachment; filename="${safeName.replace(/[^\x20-\x7E]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(result.name)}`;
+  res.writeHead(200, {
+    'Content-Type': result.mime || 'application/octet-stream',
+    'Content-Length': result.buffer.length,
+    'Content-Disposition': disposition,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(result.buffer);
+}
+
+async function handleArtifactsRemove(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const relPath = url.searchParams.get('path') || '';
+  const result = artifactStore.remove(ctx, relPath);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'ARTIFACT_NOT_FOUND', message: '交付物不存在' });
+  }
+  sendJson(res, 200, { ok: true, relPath: result.relPath });
+}
+
+async function handleMemoryGet(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, memory: await memoryStore.get(ctx) });
+}
+
+async function handleMemorySet(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const patch = {};
+  if (body.enabled !== undefined) patch.enabled = body.enabled;
+  if (body.customInstructions !== undefined) patch.customInstructions = body.customInstructions;
+  if (body.memories !== undefined) patch.memories = body.memories;
+  sendJson(res, 200, { ok: true, memory: await memoryStore.set(ctx, patch) });
+}
+
+async function handleMemoryItemAdd(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await memoryStore.addItem(ctx, body.text);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_MEMORY', message: '無法新增記憶' });
+  }
+  sendJson(res, 200, { ok: true, memory: result.memory });
+}
+
+async function handleMemoryItemDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = await memoryStore.removeItem(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'MEMORY_NOT_FOUND', message: '記憶不存在' });
+  }
+  sendJson(res, 200, { ok: true, memory: result.memory });
+}
+
+async function handleSkillsList(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, skills: await skillStore.list(ctx) });
+}
+
+async function handleSkillsCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await skillStore.add(ctx, {
+    name: body.name,
+    description: body.description,
+    instructions: body.instructions,
+  });
+  if (!result || result.ok === false) {
+    const status = result?.error === 'DUPLICATE_SKILL' || result?.error === 'TOO_MANY_SKILLS' ? 409 : 400;
+    throwStoreError(result, { status, code: 'INVALID_SKILL', message: '無法新增技能' });
+  }
+  sendJson(res, 201, { ok: true, skill: result.skill });
+}
+
+async function handleSkillsDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = await skillStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'SKILL_NOT_FOUND', message: '技能不存在' });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+// v3.6: goals (长期目标)
+async function handleGoalsList(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, goals: await goalStore.list(ctx) });
+}
+
+async function handleGoalsCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await goalStore.add(ctx, {
+    title: body.title,
+    description: body.description,
+    metric: body.metric,
+    current: body.current,
+    target: body.target,
+    targetDate: body.targetDate,
+  });
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_GOAL', message: '无法新增目标' });
+  }
+  sendJson(res, 201, { ok: true, goal: result.item });
+}
+
+async function handleGoalsUpdate(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await goalStore.update(ctx, id, {
+    title: body.title,
+    description: body.description,
+    status: body.status,
+    progress: body.progress,
+    metric: body.metric,
+    current: body.current,
+    target: body.target,
+    targetDate: body.targetDate,
+  });
+  if (!result || result.ok === false) {
+    const status = result?.error === 'NOT_FOUND' ? 404 : 400;
+    throwStoreError(result, { status, code: 'INVALID_GOAL', message: '无法更新目标' });
+  }
+  sendJson(res, 200, { ok: true, goal: result.item });
+}
+
+async function handleGoalsDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = await goalStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'GOAL_NOT_FOUND', message: '目标不存在' });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleScheduledList(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, items: await schedulerStore.list(ctx) });
+}
+
+async function handleScheduledCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await schedulerStore.add(ctx, {
+    prompt: body.prompt,
+    schedule: body.schedule,
+    conversationId: ctx.conversationId,
+  });
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_SCHEDULE', message: '無法新增排程' });
+  }
+  sendJson(res, 201, { ok: true, item: result.item });
+}
+
+async function handleScheduledDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = await schedulerStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'SCHEDULE_NOT_FOUND', message: '排程不存在' });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleScheduledToggle(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.enabled !== 'boolean') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_ENABLED', message: 'enabled 必须是布尔值' });
+  }
+  const result = await schedulerStore.setEnabled(ctx, id, body.enabled);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'SCHEDULE_NOT_FOUND', message: '排程不存在' });
+  }
+  sendJson(res, 200, { ok: true, item: result.item });
+}
+
+async function handleLibraryList(req, res) {
+  const ctx = userContextFrom(req, {});
+  const kind = new URL(req.url || '/', 'http://localhost').searchParams.get('kind');
+  sendJson(res, 200, { ok: true, items: await libraryStore.list(ctx, kind ? { kind } : {}) });
+}
+
+async function handleLibraryCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const item = { conversationId: ctx.conversationId };
+  for (const key of ['kind', 'title', 'text', 'name', 'mime', 'size', 'url']) {
+    if (body[key] !== undefined) item[key] = body[key];
+  }
+  const result = await libraryStore.add(ctx, item);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_LIBRARY_ITEM', message: '無法新增媒體庫項目' });
+  }
+  sendJson(res, 201, { ok: true, item: result.item });
+}
+
+async function handleLibraryDelete(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = await libraryStore.remove(ctx, id);
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 404, code: 'LIBRARY_ITEM_NOT_FOUND', message: '媒體庫項目不存在' });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleUploadCreate(req, res) {
+  const body = await readJsonBody(req, UPLOAD_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await uploadStore.save(ctx, {
+    name: body.name,
+    mime: body.mime,
+    dataBase64: body.dataBase64,
+  });
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_UPLOAD', message: '上傳失敗' });
+  }
+  sendJson(res, 201, { ok: true, file: result.file });
+}
+
+async function handleShareCreate(req, res) {
+  const body = await readJsonBody(req, SHARE_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await shareStore.create(ctx, { title: body.title, messages: body.messages });
+  if (!result || result.ok === false) {
+    throwStoreError(result, { status: 400, code: 'INVALID_SHARE', message: '無法建立分享' });
+  }
+  sendJson(res, 200, { ok: true, id: result.id, url: `/share/${result.id}` });
+}
+
+async function handleModelsList(req, res) {
+  userContextFrom(req, {});
+  sendJson(res, 200, {
+    ok: true,
+    default: DEFAULT_MODEL_ID,
+    models: MODEL_CATALOG.map((item) => ({ ...item })),
+  });
+}
+
+function renderSharePage(share) {
+  const messages = Array.isArray(share?.messages) ? share.messages : [];
+  const rows = messages
+    .map((message) => {
+      const isUser = message?.role === 'user';
+      return `<article class="msg ${isUser ? 'user' : 'agent'}"><div class="role">${isUser ? '使用者' : '助理'}</div><pre>${escapeHtml(message?.text ?? '')}</pre></article>`;
+    })
+    .join('\n');
+  return `<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(share?.title || '分享對話')}</title>
+<style>
+body{margin:0;padding:24px;background:#f5f6f8;color:#1f2328;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;}
+main{max-width:820px;margin:0 auto;}
+h1{font-size:20px;margin:0 0 4px;}
+.meta{color:#6b7280;font-size:12px;margin-bottom:20px;}
+.msg{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px 14px;margin-bottom:12px;}
+.msg.user{background:#eef4ff;}
+.role{font-size:12px;color:#6b7280;margin-bottom:6px;}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;line-height:1.6;}
+</style>
+</head>
+<body>
+<main>
+<h1>${escapeHtml(share?.title || '分享對話')}</h1>
+<div class="meta">${escapeHtml(share?.createdAt || '')}</div>
+${rows || '<p class="meta">沒有訊息</p>'}
+</main>
+</body>
+</html>`;
+}
+
+async function handleSharePage(req, res, id) {
+  let share = null;
+  try {
+    share = await shareStore.get(id);
+  } catch {
+    share = null;
+  }
+  if (!share) {
+    sendHtml(
+      res,
+      404,
+      '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>分享不存在</title></head><body><h1>分享不存在</h1></body></html>',
+    );
+    return;
+  }
+  sendHtml(res, 200, renderSharePage(share));
+}
+
+async function handleSandboxAcquire(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+
+  // 1) Reuse an existing live sandbox for this (tenant,user,conversation).
+  const existing = sandboxLiveSessionFor(ctx);
+  if (existing) {
+    manager.touch(existing.sessionId);
+    markSandboxSession(existing.sessionId, true);
+    const granted = sandboxGrantPayload(existing, { reused: true });
+    sandboxStore.rememberSession(ctx, existing.sessionId);
+    sendJson(res, 200, granted);
+    return;
+  }
+
+  // 2) Create a pending request and broadcast it to every control WS of this
+  //    conversation (and any legacy MirrorSocket bound to an older session).
+  const reason =
+    typeof body.reason === 'string' && body.reason.trim()
+      ? body.reason.trim().slice(0, 500)
+      : 'agent 需要访问网页来完成这个任务';
+  const host = sandboxRequestHost(body);
+  const autoApproved = approvalScopes.matches(ctx, { host });
+  const request = sandboxStore.create(ctx, {
+    taskId: typeof body.taskId === 'string' ? body.taskId : null,
+    reason,
+    scope: 'ask',
+    host,
+    autoApproved,
+    autoApproveReason: autoApproved ? 'scope' : null,
+  });
+  // sandboxStore.create() emits `sandbox.request` via its onChange listener,
+  // which sandboxBroadcastEvent delivers to the control channel. No manual
+  // re-broadcast here (that would duplicate the approval card).
+  let decision;
+  if (autoApproved) {
+    // v3.7: remembered scope hit -> approve through the same path a manual
+    // decision uses, without parking the acquire. The temporary pendingAcquires
+    // entry keeps the store's premature ready event suppressed.
+    pendingAcquires.set(request.requestId, { resolve: () => {}, timer: null, ctx });
+    autoApproveSandboxRequest(ctx, request.requestId);
+    decision = { kind: 'approved', autoApproved: true };
+  } else {
+    decision = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = pendingAcquires.get(request.requestId);
+        if (pending) {
+          pendingAcquires.delete(request.requestId);
+          // Expire the store record so WS watchers see sandbox.denied/expired.
+          sandboxStore.expire(request.requestId);
+          resolve({ kind: 'expired' });
+        }
+      }, SANDBOX_ACQUIRE_TTL_MS);
+      timer.unref?.();
+      pendingAcquires.set(request.requestId, { resolve, timer, ctx });
+    });
+  }
+
+  if (decision.kind === 'denied') {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'SANDBOX_DENIED',
+      message: '用户拒绝了浏览器沙盒申请；请改用非浏览器能力回答，不要编造结果。',
+      requestId: request.requestId,
+    });
+  }
+  if (decision.kind === 'expired') {
+    throw new HttpError(408, {
+      ok: false,
+      error: 'SANDBOX_REQUEST_EXPIRED',
+      message: '浏览器沙盒申请超时（5 分钟未获批准）；请改用非浏览器能力回答。',
+      requestId: request.requestId,
+    });
+  }
+
+  // 3) Approved: create (or reuse) a real browser session now, only at this
+  //    moment. Mark it sandboxKeep so the detached_ttl does not kill it.
+  let session = null;
+  try {
+    session = sandboxLiveSessionFor(ctx);
+    if (!session) {
+      session = await manager.createSession({
+        viewport: { width: 1280, height: 800 },
+        quality: 'normal',
+      });
+      registerDockerSessionWithBridge(session);
+    }
+  } catch (error) {
+    const mapped = createErrorToHttp(error);
+    const message = mapped ? mapped.body.message : errorText(error);
+    throw new HttpError(500, {
+      ok: false,
+      error: 'SANDBOX_SESSION_FAILED',
+      message: `获批后创建浏览器会话失败：${message}`,
+      requestId: request.requestId,
+    });
+  }
+  markSandboxSession(session.sessionId, true);
+  manager.touch(session.sessionId);
+  sandboxStore.rememberSession(ctx, session.sessionId);
+  const granted = sandboxGrantPayload(session, { requestId: request.requestId });
+  const record = sandboxStore.getUnsafe(request.requestId);
+  if (record) {
+    if (record.status === 'pending') {
+      // Decide with the real session attached so the store's single
+      // `sandbox.ready` event carries sessionId/wsPath/token to the UI.
+      sandboxStore.decide(ctx, request.requestId, 'approve', { scope: 'once', granted });
+    } else {
+      // Already approved by the REST endpoint; just attach the session and
+      // emit one ready event now that the browser actually exists.
+      sandboxStore.attachSession(request.requestId, granted);
+    }
+  }
+  sandboxBroadcastEvent({ type: 'sandbox.ready', status: 'approved' }, request.requestId);
+  sendJson(res, 200, {
+    ...granted,
+    ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
+  });
+}
+
+/**
+ * v3.2 control channel: issue a short-lived token for a conversation-scoped
+ * WebSocket that carries browser-less agent events and sandbox approval cards.
+ * The WS path is /ws/mirror/control/<conversationId>; the token authenticates
+ * the same identity via Sec-WebSocket-Protocol: bearer.<token>.
+ */
+async function handleSandboxControl(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  // userContextFrom already normalizes conversationId from body/header. When
+  // absent (e.g. a plain client), fall back to a stable 'default' namespace so
+  // every control connection is still owner-scoped.
+  const conversationId = ctx.conversationId || 'default';
+  const effectiveCtx = { ...ctx, conversationId };
+  const issued = issueToken(conversationId, CONTROL_TOKEN_TTL_SEC);
+  controlTokens.set(issued.token, {
+    tenantId: effectiveCtx.tenantId,
+    userId: effectiveCtx.userId,
+    conversationId,
+    expiresAtMs: issued.expiresAtMs,
+  });
+  // Opportunistic cleanup of expired tokens.
+  for (const [token, entry] of controlTokens) {
+    if (entry.expiresAtMs <= Date.now()) controlTokens.delete(token);
+  }
+  sendJson(res, 200, {
+    ok: true,
+    token: issued.token,
+    tokenExpiresAt: issued.tokenExpiresAt,
+    expiresAt: issued.tokenExpiresAt,
+    wsPath: `/ws/mirror/control/${encodeURIComponent(conversationId)}`,
+    conversationId,
+    userId: effectiveCtx.userId,
+    tenantId: effectiveCtx.tenantId,
+  });
+}
+
+async function handleSandboxRequest(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.taskId !== 'string' || !body.taskId.trim()) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_TASK_ID', message: 'taskId 必须非空' });
+  }
+  const host = sandboxRequestHost(body);
+  const autoApproved = approvalScopes.matches(ctx, { host });
+  const request = sandboxStore.create(ctx, {
+    taskId: body.taskId.trim(),
+    reason: body.reason,
+    scope: 'ask',
+    host,
+    autoApproved,
+    autoApproveReason: autoApproved ? 'scope' : null,
+  });
+  // v3.7: no acquire is parked for this endpoint; a scope hit is still
+  // recorded through the same store.decide path so status is consistent.
+  if (autoApproved) autoApproveSandboxRequest(ctx, request.requestId);
+  const current = sandboxStore.get(ctx, request.requestId) || request;
+  sendJson(res, 201, {
+    ok: true,
+    ...current,
+    ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
+  });
+}
+
+async function handleSandboxGet(req, res, requestId) {
+  const ctx = userContextFrom(req, {});
+  const request = sandboxStore.get(ctx, requestId);
+  if (!request) {
+    throw new HttpError(404, { ok: false, error: 'SANDBOX_REQUEST_NOT_FOUND', message: '沙盒请求不存在或不属于当前用户' });
+  }
+  sendJson(res, 200, { ok: true, ...request });
+}
+
+const SANDBOX_DECISION_SCOPES = new Set(['once', 'task', 'site', 'always']);
+
+async function handleSandboxDecide(req, res, requestId, decision) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  let scope = body.scope === undefined ? 'once' : body.scope;
+  if (typeof scope !== 'string' || !SANDBOX_DECISION_SCOPES.has(scope)) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_SCOPE', message: 'scope 只能是 once、task、site 或 always' });
+  }
+  if (decision === 'deny') scope = 'once';
+  const existing = sandboxStore.get(ctx, requestId);
+  if (!existing) {
+    throw new HttpError(404, { ok: false, error: 'SANDBOX_REQUEST_NOT_FOUND', message: '沙盒请求不存在或不属于当前用户' });
+  }
+  if (existing.status !== 'pending') {
+    sendJson(res, 409, { ok: false, error: 'SANDBOX_ALREADY_DECIDED', ...existing });
+    return;
+  }
+  const decided = sandboxStore.decide(ctx, requestId, decision, { scope });
+  if (!decided) {
+    sendJson(res, 409, { ok: false, error: 'SANDBOX_ALREADY_DECIDED' });
+    return;
+  }
+  // v3.7: remember long-lived grants. A deny is forced to once above, so it
+  // can never create a site/always grant.
+  let grant = null;
+  if (decision === 'approve' && scope === 'site') {
+    const result = approvalScopes.setSite(ctx, existing.host || '*', 'always');
+    if (result.ok) grant = { site: result.host, mode: 'always' };
+  } else if (decision === 'approve' && scope === 'always') {
+    approvalScopes.setAutoApproveAll(ctx, true);
+    grant = { autoApproveAll: true };
+  }
+  sendJson(res, 200, { ok: true, ...decided, ...(grant ? { grant } : {}) });
+  // Tool-level sandbox.acquire parks an HTTP request awaiting this decision.
+  // Resolve it so openSession() can proceed (approve) or report denial to the
+  // model honestly (deny). Legacy ask-mode tasks have a pendingSandboxTasks
+  // descriptor instead and are started separately below. Shared with the
+  // auto-approval path so both behave identically.
+  applySandboxApproval(requestId, decision);
+}
+
+// ----- v3.7 approval scopes (permission center) -----
+
+async function handleApprovalScopesList(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, scopes: approvalScopes.list(ctx) });
+}
+
+async function handleApprovalScopeSetSite(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.host !== 'string' || !body.host.trim()) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_HOST', message: 'host 必须是非空字符串' });
+  }
+  if (body.mode !== 'always' && body.mode !== 'never') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_MODE', message: 'mode 只能是 always 或 never' });
+  }
+  const result = approvalScopes.setSite(ctx, body.host, body.mode);
+  if (!result.ok) {
+    const message = result.error === 'TOO_MANY_SITES' ? '已记住的站点过多' : '站点或模式无效';
+    throw new HttpError(400, { ok: false, error: result.error || 'INVALID_HOST', message });
+  }
+  sendJson(res, 200, { ok: true, host: result.host, mode: result.mode, scopes: result.scopes });
+}
+
+async function handleApprovalScopeAuto(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.on !== 'boolean') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_ON', message: 'on 必须是布尔值' });
+  }
+  const result = approvalScopes.setAutoApproveAll(ctx, body.on);
+  sendJson(res, 200, { ok: true, autoApproveAll: result.autoApproveAll, scopes: result.scopes });
+}
+
+async function handleApprovalScopeRemoveSite(req, res, host) {
+  const ctx = userContextFrom(req, {});
+  const result = approvalScopes.removeSite(ctx, host);
+  if (!result.ok) {
+    throw new HttpError(400, { ok: false, error: result.error || 'INVALID_HOST', message: '站点无效' });
+  }
+  sendJson(res, 200, { ok: true, removed: result.removed, host: result.host, scopes: result.scopes });
+}
+
+async function handleTaskList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const conversationId = parseConversationFilter(
+    url.searchParams.get('conversationId') || req.headers['x-conversation-id'] || null,
+  );
+  const tasks = tenantRegistry.list(ctx, { conversationId, includeLog: false });
+  sendJson(res, 200, {
+    ok: true,
+    userId: ctx.userId,
+    tenantId: ctx.tenantId,
+    conversationId,
+    tasks,
+  });
+}
+
+async function handleAgentCancel(req, res) {
+  const ctx = userContextFrom(req, {});
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_TASK_ID', message: 'taskId 必须是非空字符串' });
+  }
+  const taskId = body.taskId.trim();
+  const result = tenantRegistry.cancel(ctx, taskId);
+  if (!result.ok) {
+    const status = result.reason === 'NOT_FOUND' ? 404 : 409;
+    sendJson(res, status, {
+      ok: false,
+      error: result.reason,
+      message: result.reason === 'NOT_FOUND'
+        ? '任务不存在或不属于当前用户'
+        : `任务已结束，无法取消（${result.status}）`,
+    });
+    return;
+  }
+  // v3.8 task-control best-effort cancel mirror.
+  try { taskControlStore.cancel(ctx, taskId); } catch (error) {
+    logger.warn('[task-control] cancel failed', { error: errorText(error) });
+  }
+  const record = tenantRegistry.getOwned(ctx, taskId);
+  if (record) {
+    wsGateway.broadcast(record.browserSessionId, {
+      type: 'agent.phase',
+      phase: 'cancelling',
+      taskId,
+      conversationId: ctx.conversationId,
+      sessionId: record.browserSessionId,
+      ts: new Date().toISOString(),
+    });
+  }
+  sendJson(res, 200, { ok: true, taskId, status: result.status });
+}
+
+// ---------------------------------------------------------------------------
+// v3.8 task control / plan mode / login profile HTTP handlers
+// ---------------------------------------------------------------------------
+
+function taskContextFrom(req, source = {}) {
+  const body = source && typeof source === 'object' ? source : {};
+  if (!body.conversationId) {
+    const header = req && req.headers ? req.headers['x-conversation-id'] : null;
+    if (header) body.conversationId = Array.isArray(header) ? header[0] : header;
+  }
+  return userContextFrom(req, body);
+}
+
+function taskControlNotFound(res) {
+  return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '受控任务不存在' });
+}
+
+async function handleTaskControlGet(req, res, url) {
+  const ctx = taskContextFrom(req, { conversationId: url.searchParams.get('conversationId') });
+  const taskId = url.searchParams.get('taskId');
+  if (taskId) {
+    const item = taskControlStore.get(ctx, taskId);
+    if (!item) return taskControlNotFound(res);
+    return sendJson(res, 200, { ok: true, item });
+  }
+  return sendJson(res, 200, { ok: true, items: taskControlStore.list(ctx) });
+}
+
+async function handleTaskControlAction(req, res, taskId, action) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  let result;
+  if (action === 'pause') result = taskControlStore.pause(ctx, taskId);
+  else if (action === 'resume') result = taskControlStore.resume(ctx, taskId);
+  else result = taskControlStore.cancel(ctx, taskId);
+  if (!result || !result.ok) return taskControlNotFound(res);
+  // Cancel also aborts a live agent run (best effort).
+  if (action === 'cancel') {
+    const controller = agentControllers.get(taskId);
+    if (controller) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+  }
+  return sendJson(res, 200, { ok: true, item: result.item });
+}
+
+async function handleTaskControlAsk(req, res, taskId) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const questionId = taskControlStore.ask(ctx, taskId, {
+    question: body.question,
+    options: body.options,
+    allowFreeText: body.allowFreeText,
+  });
+  if (!questionId) {
+    return sendJson(res, 400, { ok: false, error: 'ASK_FAILED', message: '问题无效或任务不存在' });
+  }
+  const item = taskControlStore.get(ctx, taskId);
+  const question = item && Array.isArray(item.questions)
+    ? item.questions.find((q) => q && q.id === questionId)
+    : null;
+  if (question && wsGateway) {
+    wsGateway.broadcastControl(ctx.conversationId, {
+      type: 'agent.question',
+      taskId,
+      conversationId: ctx.conversationId,
+      questions: [question],
+      ts: new Date().toISOString(),
+    });
+  }
+  return sendJson(res, 200, { ok: true, questionId });
+}
+
+async function handleTaskControlAnswer(req, res, taskId) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const result = taskControlStore.answer(ctx, taskId, body.questionId, body.answer);
+  if (!result || !result.ok) {
+    return sendJson(res, 404, {
+      ok: false,
+      error: result ? result.error : 'NOT_FOUND',
+      message: '问题不存在',
+    });
+  }
+  return sendJson(res, 200, { ok: true, question: result.question });
+}
+
+async function handlePlansList(req, res, url) {
+  const ctx = taskContextFrom(req, { conversationId: url.searchParams.get('conversationId') });
+  const items = planStore.list(ctx);
+  return sendJson(res, 200, { ok: true, items });
+}
+
+async function handlePlanApprove(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const plan = planStore.approve(ctx, id, { editedPlanText: body.editedPlanText });
+  if (!plan) return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '计划不存在' });
+  const prompt = `[已批准计划]\n${plan.planText}`;
+  const { taskId } = startAgentTask(ctx, {
+    prompt,
+    model: null,
+    attachments: [],
+    mode: null,
+  });
+  return sendJson(res, 200, { ok: true, taskId });
+}
+
+async function handlePlanReject(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = taskContextFrom(req, body);
+  const plan = planStore.reject(ctx, id);
+  if (!plan) return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '计划不存在' });
+  return sendJson(res, 200, { ok: true });
+}
+
+async function handleProfilesList(req, res) {
+  const ctx = userContextFrom(req, {});
+  const profiles = await profileStore.list(ctx);
+  return sendJson(res, 200, { ok: true, profiles });
+}
+
+async function handleProfilesCreate(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await profileStore.create(ctx, body);
+  if (!result || !result.ok) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: result ? result.error : 'CREATE_FAILED',
+      message: result ? result.message : '创建登录配置失败',
+    });
+  }
+  return sendJson(res, 200, { ok: true, profile: result.profile });
+}
+
+async function handleProfilesUpdate(req, res, id, allowPut) {
+  if (req.method !== 'PATCH' && !(allowPut && req.method === 'PUT')) {
+    return methodNotAllowed(res, allowPut ? ['PATCH', 'PUT'] : ['PATCH']);
+  }
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await profileStore.update(ctx, id, body);
+  if (!result || !result.ok) {
+    return sendJson(res, result && result.status === 404 ? 404 : 400, {
+      ok: false,
+      error: result ? result.error : 'UPDATE_FAILED',
+      message: result ? result.message : '更新登录配置失败',
+    });
+  }
+  return sendJson(res, 200, { ok: true, profile: result.profile });
+}
+
+async function handleProfilesRemove(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await profileStore.remove(ctx, id);
+  if (!result || !result.ok) {
+    return sendJson(res, result && result.status === 404 ? 404 : 400, {
+      ok: false,
+      error: result ? result.error : 'REMOVE_FAILED',
+      message: result ? result.message : '删除登录配置失败',
+    });
+  }
+  return sendJson(res, 200, { ok: true, id: result.id || id });
+}
+
+async function handleProfilesUse(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  try {
+    const touched = await profileStore.touch(ctx, id);
+    if (!touched || !touched.ok) {
+      return sendJson(res, 404, { ok: false, error: 'PROFILE_NOT_FOUND', message: '登录配置不存在' });
+    }
+    const profileDir = await profileStore.profileDir(ctx, id);
+    return sendJson(res, 200, { ok: true, profileDir });
+  } catch (error) {
+    const status = error && error.status === 404 ? 404 : 400;
+    return sendJson(res, status, {
+      ok: false,
+      error: error && error.code ? error.code : 'PROFILE_UNAVAILABLE',
+      message: error && error.message ? error.message : '无法使用该登录配置',
+    });
+  }
+}
+
+async function handleProfilesTouch(req, res, id) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await profileStore.touch(ctx, id);
+  if (!result || !result.ok) {
+    return sendJson(res, result && result.status === 404 ? 404 : 400, {
+      ok: false,
+      error: result ? result.error : 'TOUCH_FAILED',
+      message: result ? result.message : '标记使用失败',
+    });
+  }
+  return sendJson(res, 200, { ok: true, profile: result.profile });
+}
+
+function clientIp(req) {
+  const raw = req.socket?.remoteAddress || req.ip || '';
+  return raw.replace(/^::ffff:/, '');
+}
+
+function isLoopback(req) {
+  return INTERNAL_LOOPBACK.has(clientIp(req));
+}
+
+// Internal tools are consumed by the MCP browser server. Auth policy:
+//   - if MIRROR_INTERNAL_TOKEN (or MIRROR_BRIDGE_TOKEN) is configured, require
+//     that exact token via Bearer / X-Internal-Token;
+//   - otherwise only loopback callers are allowed, and a valid session token
+//     bound to the requested sessionId is also accepted.
+function authorizeInternal(req, sessionId) {
+  if (INTERNAL_TOKEN) {
+    const bearer = parseBearerToken(req.headers.authorization);
+    const header = typeof req.headers['x-internal-token'] === 'string'
+      ? req.headers['x-internal-token'].trim()
+      : '';
+    const provided = bearer || header;
+    if (!provided || !timingSafeStringEqual(provided, INTERNAL_TOKEN)) {
+      throw new HttpError(401, {
+        ok: false,
+        error: 'UNAUTHORIZED',
+        message: '内部工具接口鉴权失败',
+      });
+    }
+    return;
+  }
+  if (!isLoopback(req)) {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'FORBIDDEN',
+      message: '内部工具接口仅允许本机回环访问',
+    });
+  }
+  const bearer = parseBearerToken(req.headers.authorization);
+  if (bearer && sessionId) {
+    const verified = verifyToken(bearer, sessionId);
+    if (verified.ok) return;
+  }
+  // Loopback without a configured token is allowed (documented contract) but
+  // is logged for auditing.
+  logger.debug('[internal] loopback call without internal token', { sessionId });
+}
+
+// Case-sensitive: lowercase `function(){}` is normal in MCP; uppercase `Function(` is dynamic.
+const DANGEROUS_EVAL_RE = /\b(?:fetch|XMLHttpRequest|import|Function|eval)\s*\(|\b(?:WebSocket|EventSource|Worker|SharedWorker|ServiceWorker)\s*\(|\b(?:document|window|globalThis)\s*\.\s*(?:location|href)\s*=/;
+
+function validateExpression(expression) {
+  if (typeof expression !== 'string' || expression.trim() === '') {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_EXPRESSION',
+      message: 'expression 必须是非空字符串',
+    });
+  }
+  if (expression.length > EVAL_MAX_CHARS) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'EXPRESSION_TOO_LONG',
+      message: `expression 不能超过 ${EVAL_MAX_CHARS} 字符`,
+    });
+  }
+  if (DANGEROUS_EVAL_RE.test(expression)) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'FORBIDDEN_EXPRESSION',
+      message: 'expression 含被禁止的网络/动态执行/跳转调用',
+    });
+  }
+  return expression;
+}
+
+// One short-lived CDP connection per internal tool call. Screencast sessions
+// own their own CDP connection, so we never reuse or disturb theirs.
+async function withSessionCdp(sessionId, fn) {
+  const session = manager.getSession(sessionId);
+  if (!session || session.closing) {
+    throw new HttpError(404, {
+      ok: false,
+      error: 'SESSION_NOT_FOUND',
+      message: '浏览器会话不存在或已关闭',
+    });
+  }
+  // v3.2: every real browser operation (navigate/extract/click/fill/scroll/key/
+  // screenshot) refreshes the sandbox idle TTL — retention is measured from
+  // the LAST action, not from task completion.
+  session.lastActivityAt = Date.now();
+  let cdp;
+  try {
+    const { wsUrl } = await getCdpTarget(session.cdpHost, session.cdpPort, { timeoutMs: 5000 });
+    cdp = await CdpClient.connect(wsUrl, { timeoutMs: 8000 });
+    return await fn(cdp, session);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, {
+      ok: false,
+      error: 'CDP_UNAVAILABLE',
+      message: `无法连接隔离浏览器 CDP：${errorText(error)}`,
+    });
+  } finally {
+    if (cdp) {
+      try {
+        cdp.close(1000, 'internal tool done');
+      } catch {
+        try {
+          cdp.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function coerceEvalValue(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value.slice(0, EVAL_MAX_CHARS * 4);
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value).slice(0, EVAL_MAX_CHARS * 4);
+  } catch {
+    return String(value).slice(0, EVAL_MAX_CHARS * 4);
+  }
+}
+
+async function handleInternalEvaluate(req, res, sessionId) {
+  authorizeInternal(req, sessionId);
+  const body = await readJsonBody(req, INTERNAL_MAX_BODY);
+  const expression = validateExpression(body.expression);
+  const result = await withSessionCdp(sessionId, async (cdp) => {
+    const response = await cdp.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: false,
+    }, { timeoutMs: 15000 });
+    if (response?.exceptionDetails) {
+      const detail = response.exceptionDetails.exception?.description
+        || response.exceptionDetails.text
+        || 'evaluation exception';
+      throw new HttpError(400, {
+        ok: false,
+        error: 'EVALUATION_FAILED',
+        message: String(detail).slice(0, 1000),
+      });
+    }
+    return coerceEvalValue(response?.result?.value);
+  });
+  sendJson(res, 200, { ok: true, value: result });
+}
+
+function validateAction(body) {
+  const allowed = new Set(['click', 'fill', 'scroll', 'key', 'screenshot', 'snapshot']);
+  if (!body || typeof body.type !== 'string' || !allowed.has(body.type)) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_ACTION',
+      message: 'type 必须是 click/fill/scroll/key/screenshot/snapshot 之一',
+    });
+  }
+  const type = body.type;
+  if ((type === 'click' || type === 'fill') && (typeof body.selector !== 'string' || body.selector.trim() === '')) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_SELECTOR',
+      message: 'click/fill 需要非空 selector',
+    });
+  }
+  if (typeof body.selector === 'string' && body.selector.length > 2000) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_SELECTOR', message: 'selector 过长' });
+  }
+  if (type === 'fill' && typeof body.text !== 'string') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_TEXT', message: 'fill 需要 text 字符串' });
+  }
+  if (typeof body.text === 'string' && body.text.length > 20000) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_TEXT', message: 'text 过长' });
+  }
+  if (type === 'key' && (typeof body.key !== 'string' || body.key.trim() === '')) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_KEY', message: 'key 需要非空字符串' });
+  }
+  if (type === 'scroll' && !Number.isFinite(Number(body.deltaY))) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_DELTA', message: 'scroll 需要数值 deltaY' });
+  }
+  return type;
+}
+
+// CDP Input.dispatchKeyEvent parameters for the short forms MCP uses.
+function keyEvents(key) {
+  const raw = String(key).trim();
+  const combos = /^(Ctrl|Control|Alt|Shift|Meta)\+([A-Za-z0-9]|Enter|Escape|Backspace)$/i.exec(raw);
+  const base = { key: raw, code: '', windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0 };
+  const single = {
+    Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' },
+    Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 },
+    Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 },
+    Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 },
+  };
+  if (combos) {
+    const token = combos[1].toLowerCase() === 'control' ? 'ctrl' : combos[1].toLowerCase();
+    const modifiers = { ctrl: 2, alt: 1, shift: 8, meta: 4 }[token] || 0;
+    const k = combos[2];
+    const upper = k.toUpperCase();
+    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : '';
+    const vk = /^[A-Z]$/.test(upper) ? upper.charCodeAt(0) : /^[0-9]$/.test(k) ? 48 + Number(k) : 0;
+    return [{ key: k, code, modifiers, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }];
+  }
+  if (single[raw]) return [single[raw]];
+  if (raw.length === 1) {
+    const upper = raw.toUpperCase();
+    const vk = /^[A-Z]$/.test(upper) ? upper.charCodeAt(0) : /^[0-9]$/.test(raw) ? 48 + Number(raw) : raw.charCodeAt(0) || 0;
+    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(raw) ? `Digit${raw}` : '';
+    return [{ key: raw, code, text: raw, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }];
+  }
+  return [base];
+}
+
+async function internalBrowserAction(req, res, sessionId, body) {
+  const type = validateAction(body);
+  return withSessionCdp(sessionId, async (cdp) => {
+    if (type === 'screenshot') {
+      const shot = await cdp.send('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: 70,
+      }, { timeoutMs: 15000 });
+      let data = typeof shot?.data === 'string' ? shot.data : '';
+      const raw = Buffer.from(data, 'base64');
+      if (raw.length > SCREENSHOT_MAX_BYTES) {
+        const resized = await cdp.send('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 40,
+          clip: { x: 0, y: 0, width: 1024, height: 768, scale: 1 },
+        }, { timeoutMs: 15000 });
+        data = typeof resized?.data === 'string' ? resized.data : data;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        data,
+        mimeType: 'image/jpeg',
+        bytes: Buffer.from(data, 'base64').length,
+      });
+      return;
+    }
+    if (type === 'snapshot' || type === 'click' || type === 'fill') {
+      const selector = type === 'snapshot'
+        ? (typeof body.selector === 'string' && body.selector.trim() ? body.selector : 'body')
+        : body.selector.trim();
+      let expression;
+      if (type === 'click') {
+        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};e.click();return {ok:true,tag:e.tagName}})()`;
+      } else if (type === 'fill') {
+        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};if(!('value' in e))return {ok:false,error:'element has no value'};e.focus();e.value=${JSON.stringify(body.text)};e.dispatchEvent(new Event('input',{bubbles:true}));return {ok:true,tag:e.tagName}})()`;
+      } else {
+        expression = `(function(){var e=document.querySelector(${JSON.stringify(selector)});if(!e)return {ok:false,error:'selector not found'};return {ok:true,tag:e.tagName,text:(e.innerText||e.textContent||'').slice(0,20000)}})()`;
+      }
+      const response = await cdp.send('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+      }, { timeoutMs: 15000 });
+      if (response?.exceptionDetails) {
+        sendJson(res, 200, {
+          ok: false,
+          error: 'EVALUATION_FAILED',
+          message: String(response.exceptionDetails.text || 'action failed').slice(0, 500),
+        });
+        return;
+      }
+      sendJson(res, 200, response?.result?.value || { ok: true });
+      return;
+    }
+    if (type === 'scroll') {
+      const deltaY = Number(body.deltaY);
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: 640,
+        y: 480,
+        deltaX: 0,
+        deltaY: Math.max(-10000, Math.min(10000, deltaY)),
+      });
+      sendJson(res, 200, { ok: true, deltaY });
+      return;
+    }
+    // key
+    for (const params of keyEvents(body.key)) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...params });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...params });
+    }
+    sendJson(res, 200, { ok: true, key: body.key });
+  });
+}
+
+async function handleInternalAction(req, res, sessionId) {
+  authorizeInternal(req, sessionId);
+  const body = await readJsonBody(req, INTERNAL_MAX_BODY);
+  await internalBrowserAction(req, res, sessionId, body);
+}
+
+async function handleInternalEvents(req, res) {
+  if (BRIDGE_TOKEN) {
+    const bearer = parseBearerToken(req.headers.authorization);
+    const headerToken = typeof req.headers['x-mirror-bridge-token'] === 'string'
+      ? req.headers['x-mirror-bridge-token']
+      : '';
+    const provided = bearer || headerToken;
+    if (!provided || !timingSafeStringEqual(provided, BRIDGE_TOKEN)) {
+      sendJson(res, 401, { ok: false, error: 'UNAUTHORIZED', message: 'bridge 事件入口鉴权失败' });
+      return;
+    }
+  }
+  const body = await readJsonBody(req, INTERNAL_MAX_BODY);
+  const events = normalizeIncomingEvents(body);
+  if (!events) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_EVENT', message: '无法识别 bridge 事件信封' });
+  }
+
+  let accepted = 0;
+  let delivered = 0;
+  let skipped = 0;
+  for (const item of events) {
+    const type = item.type;
+    const data = item.data && typeof item.data === 'object' && !Array.isArray(item.data) ? item.data : {};
+    const envelope = item.envelope || {};
+
+    if (type === 'approval.required') {
+      approvals.onApprovalRequired({
+        ...data,
+        sessionId: data.sessionId || envelope.sessionId,
+        taskId: data.taskId || envelope.taskId,
+      });
+      // v3.7: leave a notification in the owner's inbox. The bridge event
+      // carries tenant/user identity via the wrapper; fall back to the route's
+      // session mapping so the item still lands for the right account.
+      try {
+        const inboxCtx = {
+          tenantId: data.tenantId || envelope.tenantId || 'default',
+          userId: data.userId || envelope.userId || 'default',
+          conversationId: data.conversationId || envelope.conversationId || 'default',
+        };
+        const added = inboxStore.add(inboxCtx, {
+          type: 'approval',
+          title: '需要审批',
+          body: String(data.summary || data.action || data.reason || '有一个操作需要你的确认').slice(0, 500),
+          conversationId: inboxCtx.conversationId,
+          taskId: data.taskId || envelope.taskId || '',
+        });
+        if (added && added.ok && wsGateway) {
+          wsGateway.broadcastControl(inboxCtx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+        }
+      } catch (error) {
+        logger.warn('[inbox] approval notification failed', { error: errorText(error) });
+      }
+    } else if (type === 'approval.decided') {
+      approvals.onApprovalDecided(data);
+    }
+
+    const gatewaySessionId = resolveGatewaySessionId(data, envelope);
+    if (gatewaySessionId) {
+      if (type === 'control.changed' && (data.owner === 'agent' || data.owner === 'human')) {
+        manager.setOwner(gatewaySessionId, data.owner, data.at);
+      }
+      const wsEvent = toWsEvent(type, data);
+      delivered += wsGateway.broadcast(gatewaySessionId, wsEvent);
+      accepted += 1;
+    } else {
+      skipped += 1;
+      logger.debug('[bridge] event without gateway session', {
+        type,
+        taskId: data.taskId || envelope.taskId || null,
+        sessionId: data.sessionId || envelope.sessionId || null,
+      });
+    }
+  }
+  sendJson(res, 202, { ok: true, accepted, delivered, skipped });
+}
+
+function normalizeIncomingEvents(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  if (typeof body.type === 'string') {
+    const data = body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data : body;
+    return [{ type: body.type, data, envelope: body }];
+  }
+  if (Array.isArray(body.events)) {
+    return body.events
+      .filter((event) => event && typeof event === 'object' && typeof event.type === 'string')
+      .map((event) => ({
+        type: event.type,
+        data: event.data && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : event,
+        envelope: body,
+      }));
+  }
+  if (body.event && typeof body.event === 'object' && typeof body.event.type === 'string') {
+    const event = body.event;
+    const data = event.data && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : event;
+    return [{ type: event.type, data, envelope: body }];
+  }
+  return null;
+}
+
+function resolveGatewaySessionId(data, envelope) {
+  const candidates = [
+    data?.sessionId,
+    data?.taskId,
+    envelope?.sessionId,
+    envelope?.taskId,
+  ].filter((value) => typeof value === 'string' && value.length > 0);
+  for (const candidate of candidates) {
+    const mapped = taskRoutes.get(candidate);
+    if (mapped && manager.getSession(mapped)) return mapped;
+    if (manager.getSession(candidate)) return candidate;
+  }
+  return null;
+}
+
+const DIRECT_WS_TYPES = new Set([
+  'approval.required',
+  'approval.decided',
+  'agent.phase',
+  'chat.message',
+  'task.step',
+  'activity.log',
+  'control.changed',
+  'inbox.item',
+  'agent.question',
+  'plan.draft',
+]);
+
+function toWsEvent(type, data) {
+  if (DIRECT_WS_TYPES.has(type)) {
+    return { ...data, type };
+  }
+  // Non-contract bridge lifecycle events are surfaced through the contract's
+  // generic status message rather than inventing new S->C types.
+  return { type: 'status', status: type, detail: data };
+}
+
+async function handleApi(req, res, pathname, method) {
+  if (pathname === '/api/mirror/health') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleHealth(req, res);
+  }
+  // v3.5d: optional account password login endpoints (never gated themselves).
+  if (pathname === '/api/auth' || pathname.startsWith('/api/auth/')) {
+    if (await handleAuthApi(req, res, pathname, method)) return;
+    return notFoundApi(res);
+  }
+  // v3.5d: a password-protected (tenant, user) must present a valid session
+  // token for /api/mirror/*. /api/mirror/health was handled above anonymously,
+  // and accounts without a password keep the original X-User-Id behaviour.
+  if (pathname.startsWith('/api/mirror/')) {
+    enforceMirrorLogin(req);
+  }
+  if (pathname === '/api/cases') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return sendJson(res, 200, casesResponse());
+  }
+  if (pathname === '/api/mirror/sessions') {
+    if (method === 'GET') return sendJson(res, 200, { sessions: manager.listSessions() });
+    if (method === 'POST') return handleSessionsCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  if (pathname === '/api/mirror/compaction') {
+    if (method === 'POST') return handleCompact(req, res);
+    return methodNotAllowed(res, ['POST']);
+  }
+  if (pathname === '/api/mirror/tasks') {
+    if (method === 'POST') return handleTaskCreate(req, res);
+    if (method === 'GET') return handleTaskList(req, res, new URL(req.url || '/', 'http://localhost'));
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  // v3.8 task control / plan mode / login profiles
+  if (pathname === '/api/mirror/task-control') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTaskControlGet(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  let v38Match = /^\/api\/mirror\/task-control\/([^/]+)\/(pause|resume|cancel|ask|answer)$/.exec(pathname);
+  if (v38Match) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const taskId = decodeParam(v38Match[1]);
+    const action = v38Match[2];
+    if (action === 'ask') return handleTaskControlAsk(req, res, taskId);
+    if (action === 'answer') return handleTaskControlAnswer(req, res, taskId);
+    return handleTaskControlAction(req, res, taskId, action);
+  }
+  if (pathname === '/api/mirror/plans') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handlePlansList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  v38Match = /^\/api\/mirror\/plans\/([^/]+)\/(approve|reject)$/.exec(pathname);
+  if (v38Match) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const planId = decodeParam(v38Match[1]);
+    return v38Match[2] === 'approve'
+      ? handlePlanApprove(req, res, planId)
+      : handlePlanReject(req, res, planId);
+  }
+  if (pathname === '/api/mirror/profiles') {
+    if (method === 'GET') return handleProfilesList(req, res);
+    if (method === 'POST') return handleProfilesCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  v38Match = /^\/api\/mirror\/profiles\/([^/]+)\/(use|useProfile|touch)$/.exec(pathname);
+  if (v38Match) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const profileId = decodeParam(v38Match[1]);
+    return v38Match[2] === 'touch'
+      ? handleProfilesTouch(req, res, profileId)
+      : handleProfilesUse(req, res, profileId);
+  }
+  v38Match = /^\/api\/mirror\/profiles\/([^/]+)$/.exec(pathname);
+  if (v38Match) {
+    const profileId = decodeParam(v38Match[1]);
+    if (method === 'PATCH' || method === 'PUT') return handleProfilesUpdate(req, res, profileId, true);
+    if (method === 'DELETE') return handleProfilesRemove(req, res, profileId);
+    return methodNotAllowed(res, ['PATCH', 'PUT', 'DELETE']);
+  }
+
+  // v3.2 sandbox endpoints: tool-level on-demand acquire + control channel
+  if (pathname === '/api/mirror/sandbox/acquire') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSandboxAcquire(req, res);
+  }
+  if (pathname === '/api/mirror/sandbox/control') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSandboxControl(req, res);
+  }
+  // v3.7 approval scopes (permission center)
+  if (pathname === '/api/mirror/approval-scopes') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleApprovalScopesList(req, res);
+  }
+  if (pathname === '/api/mirror/approval-scopes/site') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleApprovalScopeSetSite(req, res);
+  }
+  if (pathname === '/api/mirror/approval-scopes/auto') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleApprovalScopeAuto(req, res);
+  }
+  let approvalScopeMatch = /^\/api\/mirror\/approval-scopes\/site\/([^/]+)$/.exec(pathname);
+  if (approvalScopeMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleApprovalScopeRemoveSite(req, res, decodeParam(approvalScopeMatch[1]));
+  }
+  if (pathname === '/api/mirror/connectors') {
+    if (method === 'GET') return handleConnectorsList(req, res);
+    if (method === 'POST') return handleConnectorsCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  let connectorMatch = /^\/api\/mirror\/connectors\/([^/]+)$/.exec(pathname);
+  if (connectorMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleConnectorsDelete(req, res, decodeParam(connectorMatch[1]));
+  }
+  // v3.5: memory / skills / scheduled / library / uploads / share / models.
+  if (pathname === '/api/mirror/memory') {
+    if (method === 'GET') return handleMemoryGet(req, res);
+    if (method === 'PUT') return handleMemorySet(req, res);
+    return methodNotAllowed(res, ['GET', 'PUT']);
+  }
+  if (pathname === '/api/mirror/memory/items') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleMemoryItemAdd(req, res);
+  }
+  let v35Match = /^\/api\/mirror\/memory\/items\/([^/]+)$/.exec(pathname);
+  if (v35Match) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleMemoryItemDelete(req, res, decodeParam(v35Match[1]));
+  }
+  if (pathname === '/api/mirror/skills') {
+    if (method === 'GET') return handleSkillsList(req, res);
+    if (method === 'POST') return handleSkillsCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  v35Match = /^\/api\/mirror\/skills\/([^/]+)$/.exec(pathname);
+  if (v35Match) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleSkillsDelete(req, res, decodeParam(v35Match[1]));
+  }
+  if (pathname === '/api/mirror/goals') {
+    if (method === 'GET') return handleGoalsList(req, res);
+    if (method === 'POST') return handleGoalsCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  v35Match = /^\/api\/mirror\/goals\/([^/]+)$/.exec(pathname);
+  if (v35Match) {
+    if (method === 'PATCH') return handleGoalsUpdate(req, res, decodeParam(v35Match[1]));
+    if (method === 'DELETE') return handleGoalsDelete(req, res, decodeParam(v35Match[1]));
+    return methodNotAllowed(res, ['PATCH', 'DELETE']);
+  }
+
+  // v3.7 — usage / identity / export-import / inbox / artifacts
+  if (pathname === '/api/mirror/usage') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleUsageGet(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/identity') {
+    if (method === 'GET') return handleIdentityGet(req, res);
+    if (method === 'PUT') return handleIdentitySet(req, res);
+    return methodNotAllowed(res, ['GET', 'PUT']);
+  }
+  if (pathname === '/api/mirror/identity/reset') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleIdentityReset(req, res);
+  }
+  if (pathname === '/api/mirror/export') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleExport(req, res);
+  }
+  if (pathname === '/api/mirror/import') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleImport(req, res);
+  }
+  if (pathname === '/api/mirror/inbox') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleInboxList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  // IMPORTANT: read-all must be registered before /:id/read.
+  if (pathname === '/api/mirror/inbox/read-all') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleInboxReadAll(req, res);
+  }
+  let inboxMatch = /^\/api\/mirror\/inbox\/([^/]+)\/read$/.exec(pathname);
+  if (inboxMatch) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleInboxRead(req, res, decodeParam(inboxMatch[1]));
+  }
+  inboxMatch = /^\/api\/mirror\/inbox\/([^/]+)$/.exec(pathname);
+  if (inboxMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleInboxRemove(req, res, decodeParam(inboxMatch[1]));
+  }
+  if (pathname === '/api/mirror/artifacts') {
+    if (method === 'GET') return handleArtifactsList(req, res, new URL(req.url || '/', 'http://localhost'));
+    if (method === 'DELETE') return handleArtifactsRemove(req, res, new URL(req.url || '/', 'http://localhost'));
+    return methodNotAllowed(res, ['GET', 'DELETE']);
+  }
+  if (pathname === '/api/mirror/artifacts/download') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleArtifactsDownload(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+
+  if (pathname === '/api/mirror/scheduled') {
+    if (method === 'GET') return handleScheduledList(req, res);
+    if (method === 'POST') return handleScheduledCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  v35Match = /^\/api\/mirror\/scheduled\/([^/]+)\/toggle$/.exec(pathname);
+  if (v35Match) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleScheduledToggle(req, res, decodeParam(v35Match[1]));
+  }
+  v35Match = /^\/api\/mirror\/scheduled\/([^/]+)$/.exec(pathname);
+  if (v35Match) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleScheduledDelete(req, res, decodeParam(v35Match[1]));
+  }
+  if (pathname === '/api/mirror/library') {
+    if (method === 'GET') return handleLibraryList(req, res);
+    if (method === 'POST') return handleLibraryCreate(req, res);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  v35Match = /^\/api\/mirror\/library\/([^/]+)$/.exec(pathname);
+  if (v35Match) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleLibraryDelete(req, res, decodeParam(v35Match[1]));
+  }
+  if (pathname === '/api/mirror/uploads') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleUploadCreate(req, res);
+  }
+  if (pathname === '/api/mirror/share') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleShareCreate(req, res);
+  }
+  if (pathname === '/api/mirror/models') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleModelsList(req, res);
+  }
+  if (pathname === '/api/mirror/sandbox/acquire') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSandboxAcquire(req, res);
+  }
+  if (pathname === '/api/mirror/sandbox/request') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSandboxRequest(req, res);
+  }
+  let sandboxMatch = /^\/api\/mirror\/sandbox\/([^/]+)\/(approve|deny)$/.exec(pathname);
+  if (sandboxMatch) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSandboxDecide(req, res, decodeParam(sandboxMatch[1]), sandboxMatch[2]);
+  }
+  sandboxMatch = /^\/api\/mirror\/sandbox\/([^/]+)$/.exec(pathname);
+  if (sandboxMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleSandboxGet(req, res, decodeParam(sandboxMatch[1]));
+  }
+
+  if (pathname === '/api/mirror/agent/cancel') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleAgentCancel(req, res);
+  }
+
+  // v42-tabs: whole-browser tab management (list/switch/new/close).
+  let tabMatch = /^\/api\/mirror\/sessions\/([^/]+)\/tabs$/.exec(pathname);
+  if (tabMatch) {
+    const sessionId = decodeParam(tabMatch[1]);
+    if (method === 'GET') return handleSessionTabsList(req, res, sessionId);
+    if (method === 'POST') return handleSessionTabsNew(req, res, sessionId);
+    return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  tabMatch = /^\/api\/mirror\/sessions\/([^/]+)\/tabs\/activate$/.exec(pathname);
+  if (tabMatch) {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleSessionTabsActivate(req, res, decodeParam(tabMatch[1]));
+  }
+  tabMatch = /^\/api\/mirror\/sessions\/([^/]+)\/tabs\/([^/]+)$/.exec(pathname);
+  if (tabMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleSessionTabsClose(req, res, decodeParam(tabMatch[1]), decodeParam(tabMatch[2]));
+  }
+
+  let match = /^\/api\/mirror\/sessions\/([^/]+)\/(navigate|token|control)$/.exec(pathname);
+  if (match) {
+    const sessionId = decodeParam(match[1]);
+    const action = match[2];
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    if (action === 'navigate') return handleSessionNavigate(req, res, sessionId);
+    if (action === 'token') return handleSessionToken(req, res, sessionId);
+    return handleSessionControl(req, res, sessionId);
+  }
+
+  match = /^\/api\/mirror\/sessions\/([^/]+)$/.exec(pathname);
+  if (match) {
+    const sessionId = decodeParam(match[1]);
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleSessionDelete(req, res, sessionId);
+  }
+
+  match = /^\/api\/mirror\/approvals\/([^/]+)$/.exec(pathname);
+  if (match) {
+    const approvalId = decodeParam(match[1]);
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleApproval(req, res, approvalId);
+  }
+
+  return notFoundApi(res);
+}
+
+// ----- HTTP server -----
+
+const server = http.createServer((req, res) => {
+  void handleRequest(req, res);
+});
+
+async function handleRequest(req, res) {
+  const method = req.method || 'GET';
+  let pathname = '/';
+  try {
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'BAD_REQUEST', message: 'URL 非法' });
+      return;
+    }
+    pathname = url.pathname;
+
+    if (pathname === '/internal/bridge/events') {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST']);
+        return;
+      }
+      await handleInternalEvents(req, res);
+      return;
+    }
+    // TENANT: internal browser tools consumed by the MCP browser server.
+    let internalMatch = /^\/internal\/browser\/([^/]+)\/(evaluate|action)$/.exec(pathname);
+    if (internalMatch) {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST']);
+        return;
+      }
+      const sessionId = decodeParam(internalMatch[1]);
+      if (internalMatch[2] === 'evaluate') {
+        await handleInternalEvaluate(req, res, sessionId);
+      } else {
+        await handleInternalAction(req, res, sessionId);
+      }
+      return;
+    }
+    if (pathname === '/internal' || pathname.startsWith('/internal/')) {
+      sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '未知内部接口' });
+      return;
+    }
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      await handleApi(req, res, pathname, method);
+      return;
+    }
+    // v3.5: public share page (no auth). Must be handled before static files.
+    const shareMatch = /^\/share\/([A-Za-z0-9]+)$/.exec(pathname);
+    if (shareMatch) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        methodNotAllowed(res, ['GET', 'HEAD']);
+        return;
+      }
+      await handleSharePage(req, res, shareMatch[1]);
+      return;
+    }
+    await serveStatic(req, res, pathname);
+  } catch (error) {
+    if (res.writableEnded) return;
+    if (error instanceof HttpError) {
+      sendJson(res, error.status, error.body, error.headers);
+      return;
+    }
+    logger.error('[gateway] request failed', {
+      method,
+      path: pathname,
+      error: errorText(error),
+    });
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: 'INTERNAL_ERROR', message: '服务器内部错误' });
+    } else {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+server.on('clientError', (error, socket) => {
+  logger.debug('[gateway] clientError', error?.message || String(error));
+  if (socket.writable) {
+    try {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    } catch {
+      socket.destroy();
+    }
+  }
+});
+
+server.on('error', (error) => {
+  logger.error('[gateway] server error', error);
+  process.exitCode = 1;
+});
+
+// ----- WebSocket -----
+
+wsGateway = createWsGateway({
+  server,
+  manager,
+  log: logger,
+  resolveControlIdentity,
+  onAuthenticated: async (conn, session) => {
+    const screencast = await ScreencastSession.create({ conn, session });
+    return screencast;
+  },
+});
+
+// v3.5 scheduler ticker: start due scheduled tasks every 30s.
+const schedulerTimer = setInterval(() => {
+  void runSchedulerTick();
+}, SCHEDULER_TICK_MS);
+schedulerTimer.unref?.();
+
+manager.on('sessionClosed', ({ sessionId }) => {
+  wsGateway.closeSession(sessionId, 1000, 'session closed');
+  for (const [key, value] of taskRoutes) {
+    if (value === sessionId) taskRoutes.delete(key);
+  }
+  tenantRegistry.onBrowserSessionClosed(sessionId, 'browser session closed');
+  for (const [taskId, controller] of agentControllers) {
+    const record = tenantRegistry.getByIdUnsafe(taskId);
+    if (record && record.browserSessionId === sessionId) {
+      try { controller.abort(); } catch { /* ignore */ }
+      agentControllers.delete(taskId);
+    }
+  }
+});
+
+// ----- process lifecycle -----
+
+process.on('unhandledRejection', (reason) => {
+  logger.error('[gateway] unhandledRejection', reason instanceof Error ? reason : String(reason));
+});
+process.on('uncaughtException', (error) => {
+  logger.error('[gateway] uncaughtException', error);
+});
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info(`[gateway] ${signal} received, shutting down`);
+  try {
+    clearInterval(schedulerTimer);
+  } catch {
+    // ticker not started
+  }
+  // v3.2: close out any task parked at the sandbox gate so it is never left
+  // dangling across a gateway restart.
+  for (const requestId of [...pendingSandboxTasks.keys()]) {
+    const record = sandboxStore.getUnsafe(requestId);
+    if (record && record.status === 'pending') {
+      sandboxStore.decide(
+        { tenantId: record.tenantId, userId: record.userId, conversationId: record.conversationId },
+        requestId,
+        'deny',
+        { scope: 'once' },
+      );
+    }
+  }
+  try {
+    wsGateway.closeAll(1001, 'gateway shutting down');
+  } catch {
+    // ignore
+  }
+  try {
+    server.close();
+    server.closeIdleConnections?.();
+  } catch {
+    // ignore
+  }
+  const forceTimer = setTimeout(() => {
+    try {
+      server.closeAllConnections?.();
+    } catch {
+      // ignore
+    }
+  }, 800);
+  forceTimer.unref?.();
+  try {
+    await manager.shutdown();
+  } catch (error) {
+    logger.error('[gateway] manager shutdown failed', error);
+  }
+  stopDockerProbe();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+// ----- start -----
+
+manager
+  .init()
+  .catch((error) => logger.error('[gateway] manager init failed', error));
+
+if (!fs.existsSync(WEB_ROOT)) {
+  logger.warn('[gateway] web root not found; static requests will 404 until web/ exists', { webRoot: WEB_ROOT });
+}
+
+server.listen(PORT, HOST, () => {
+  logger.info('[gateway] listening', {
+    url: `http://${HOST}:${PORT}`,
+    webRoot: WEB_ROOT,
+    bridge: bridge.configured ? bridge.baseUrl : 'disabled',
+    node: process.versions.node,
+  });
+});
+
+export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes };

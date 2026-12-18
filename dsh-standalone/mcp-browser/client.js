@@ -1,0 +1,504 @@
+// client.js — gateway transport for the MCP browser server.
+//
+// Responsibilities:
+//   * wrap every HTTP call to mirror-gateway (fetch, zero dependencies);
+//   * keep session tokens ONLY in this process's memory (never logged, never
+//     returned to the model); one process serves one DSH user/session, so the
+//     map is naturally isolated from other processes;
+//   * validate navigation URLs with the same rules as the gateway's
+//     input-validator.js (http(s) only; reject loopback / RFC1918 / link-local
+//     / CGNAT / cloud-metadata / IPv6-private, including DNS rebinding).
+//
+// This file never writes a token to stdout/stderr and never includes one in a
+// returned value. The model only ever sees sessionId / wsPath / status.
+
+import net from 'node:net';
+import dns from 'node:dns/promises';
+
+const GATEWAY_URL = (process.env.MIRROR_GATEWAY_URL || 'http://127.0.0.1:8790').replace(/\/+$/, '');
+// Optional override Bearer token for the internal /internal/browser/* endpoints.
+// When absent, the per-session token captured at session creation is used.
+const INTERNAL_TOKEN = typeof process.env.MIRROR_TOKEN === 'string' && process.env.MIRROR_TOKEN
+  ? process.env.MIRROR_TOKEN
+  : '';
+
+const REQUEST_TIMEOUT_MS = clampEnvInt(process.env.MCP_GATEWAY_TIMEOUT_MS, 30_000, 1_000, 120_000);
+const MAX_URL_LENGTH = 4096;
+const DNS_TIMEOUT_MS = 3000;
+
+function clampEnvInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+export class GatewayError extends Error {
+  constructor(message, { code = 'GATEWAY_ERROR', status = 0, details } = {}) {
+    super(message);
+    this.name = 'GatewayError';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// In-process session token store (sessionId -> token). Never serialized.
+// ---------------------------------------------------------------------------
+
+const sessionTokens = new Map();
+let lastSessionId = '';
+
+// The gateway may hand its already-created browser session to this MCP child
+// via process env (token is process-local only, never logged or returned to
+// the model). This lets the agent reuse the session it is already streaming
+// instead of burning the MAX_SESSIONS limit by opening duplicates.
+const INJECTED_SESSION_ID = process.env.MUSE_BROWSER_SESSION_ID || '';
+const INJECTED_SESSION_TOKEN = process.env.MUSE_BROWSER_SESSION_TOKEN || '';
+if (INJECTED_SESSION_ID) {
+  rememberSession(INJECTED_SESSION_ID, INJECTED_SESSION_TOKEN);
+}
+
+// v3.2 tool-level sandbox: the acting identity (forwarded from agent-core via
+// mcp-browser.patch.yml env) is sent as X-User-Id / X-Tenant-Id /
+// X-Conversation-Id so the gateway can scope the approval request and reuse a
+// live sandbox. These are identity headers, never credentials.
+const IDENTITY_HEADERS = Object.freeze({
+  ...(process.env.MUSE_USER_ID ? { 'X-User-Id': process.env.MUSE_USER_ID } : {}),
+  ...(process.env.MUSE_TENANT_ID ? { 'X-Tenant-Id': process.env.MUSE_TENANT_ID } : {}),
+  ...(process.env.MUSE_CONVERSATION_ID ? { 'X-Conversation-Id': process.env.MUSE_CONVERSATION_ID } : {}),
+});
+
+export function rememberSession(sessionId, token) {
+  if (typeof sessionId === 'string' && sessionId) {
+    sessionTokens.set(sessionId, typeof token === 'string' ? token : '');
+    lastSessionId = sessionId;
+  }
+}
+
+export function forgetSession(sessionId) {
+  if (typeof sessionId === 'string' && sessionId) {
+    sessionTokens.delete(sessionId);
+    if (lastSessionId === sessionId) {
+      lastSessionId = [...sessionTokens.keys()].pop() || '';
+    }
+  }
+}
+
+export function hasSession(sessionId) {
+  return typeof sessionId === 'string' && sessionId && sessionTokens.has(sessionId);
+}
+
+// Resolve the session a tool should act on: explicit id, else this process's
+// most recently opened session. A single MCP process is bound to one DSH
+// user/session, so this is safe and keeps the tools ergonomic for the model.
+export function resolveSessionId(explicit) {
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+  if (lastSessionId) return lastSessionId;
+  throw new GatewayError('没有可用的浏览器会话，请先调用 browser_session_open', {
+    code: 'NO_SESSION',
+  });
+}
+
+function tokenFor(sessionId) {
+  return sessionTokens.get(sessionId) || '';
+}
+
+function authHeaders(sessionId, { internal = false, identity = false } = {}) {
+  const headers = {};
+  // For internal endpoints prefer the configured shared internal token; fall
+  // back to the session token. Both stay in memory only.
+  const token = internal && INTERNAL_TOKEN ? INTERNAL_TOKEN : tokenFor(sessionId);
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (identity) Object.assign(headers, IDENTITY_HEADERS);
+  return headers;
+}
+
+// ---------------------------------------------------------------------------
+// Low-level fetch
+// ---------------------------------------------------------------------------
+
+// v4.2: a browser task can outlive the 300s session token TTL. The gateway
+// exposes a renewal endpoint that accepts an HMAC-valid but EXPIRED token, so
+// renew transparently and retry once. Without this, long agent runs drown in
+// TOKEN_EXPIRED tool errors (exactly what the Macau ticket task hit).
+async function renewSessionToken(sessionId) {
+  if (!sessionId || !sessionTokens.has(sessionId)) return false;
+  const expired = tokenFor(sessionId);
+  if (!expired) return false;
+  try {
+    const response = await fetch(
+      `${GATEWAY_URL}/api/mirror/sessions/${encodeURIComponent(sessionId)}/token`,
+      {
+        method: 'POST',
+        headers: { Accept: 'application/json', Authorization: `Bearer ${expired}` },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+    );
+    const text = await response.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
+    if (!response.ok || data?.ok !== true || typeof data.token !== 'string') return false;
+    rememberSession(sessionId, data.token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isTokenExpired(response, data) {
+  if (response.status === 401 && data?.error === 'UNAUTHORIZED') {
+    // Some proxies normalize the code; still treat 401 as expiry when the
+    // message names it, otherwise let the normal error path handle it.
+    return /token/i.test(String(data?.message || ''));
+  }
+  return response.status === 401 && data?.error === 'TOKEN_EXPIRED';
+}
+
+async function request(method, path, { body, sessionId, internal = false, identity = false, timeoutMs } = {}) {
+  const url = GATEWAY_URL + path;
+  let renewed = false;
+  // Two attempts at most: the original request and one after token renewal.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const headers = { Accept: 'application/json', ...authHeaders(sessionId || '', { internal, identity }) };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        // sandbox/acquire waits for a human decision (up to 5 min); allow a
+        // per-call timeout override instead of the default 30s tool timeout.
+        signal: AbortSignal.timeout(timeoutMs || REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      const detail = error?.name === 'TimeoutError'
+        ? '请求超时'
+        : error?.message || '网络错误';
+      throw new GatewayError(`无法连接 mirror-gateway（${GATEWAY_URL}）：${detail}`, {
+        code: 'GATEWAY_UNREACHABLE',
+      });
+    }
+
+    let data;
+    try {
+      const text = await response.text();
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+    if (!response.ok) {
+      if (!renewed && sessionId && isTokenExpired(response, data)) {
+        renewed = true;
+        if (await renewSessionToken(sessionId)) continue;
+      }
+      const code = data?.error || `HTTP_${response.status}`;
+      const message = data?.message || `网关返回 HTTP ${response.status}`;
+      throw new GatewayError(`网关错误 ${code}：${message}`, { code, status: response.status });
+    }
+    return data;
+  }
+  throw new GatewayError('网关请求重试失败', { code: 'GATEWAY_ERROR' });
+}
+
+function expectOk(data, fallbackMessage) {
+  if (!data || data.ok !== true) {
+    const code = data?.error || 'GATEWAY_ERROR';
+    const message = data?.message || fallbackMessage;
+    throw new GatewayError(message, { code, details: data });
+  }
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Public gateway operations
+// ---------------------------------------------------------------------------
+
+// v3.2 tool-level sandbox: when the agent decides it needs a browser, acquire a
+// sandbox. The gateway reuses a live/within-TTL session (no approval) or raises
+// a sandbox.request and waits for the user's approve/deny. The error is
+// propagated faithfully to the model (it can answer with non-browser means).
+const SANDBOX_ACQUIRE_TIMEOUT_MS = clampEnvInt(process.env.MCP_SANDBOX_ACQUIRE_TIMEOUT_MS, 320_000, 30_000, 600_000);
+
+export async function openSession({ initialUrl, viewport, quality } = {}) {
+  const body = {};
+  if (initialUrl !== undefined) body.initialUrl = initialUrl;
+  if (viewport !== undefined) body.viewport = viewport;
+  if (quality !== undefined) body.quality = quality;
+
+  const data = await request('POST', '/api/mirror/sandbox/acquire', {
+    body,
+    identity: true,
+    timeoutMs: SANDBOX_ACQUIRE_TIMEOUT_MS,
+  });
+  expectOk(data, '沙盒申请未成功');
+  if (!data || typeof data.sessionId !== 'string') {
+    throw new GatewayError('沙盒申请未返回 sessionId', { code: 'BAD_RESPONSE' });
+  }
+  rememberSession(data.sessionId, data.token);
+  // Strip token / tokenExpiresAt from what the model sees. Token stays in map.
+  return {
+    ok: true,
+    sessionId: data.sessionId,
+    wsPath: data.wsPath || `/ws/mirror/${data.sessionId}`,
+    status: data.status || 'starting',
+    runtime: data.runtime || data.mode || null,
+    mode: data.mode || data.runtime || null,
+    viewport: data.viewport || null,
+    quality: quality || data.quality || 'normal',
+    ...(data.reused ? { reused: true } : {}),
+    ...(data.sandboxRequestId ? { sandboxRequestId: data.sandboxRequestId } : {}),
+  };
+}
+
+export async function navigate(sessionId, url) {
+  const validatedUrl = await validateNavigationUrl(url);
+  const data = await request('POST', `/api/mirror/sessions/${encodeURIComponent(sessionId)}/navigate`, {
+    body: { url: validatedUrl },
+    sessionId,
+  });
+  return { ok: true, url: data?.url || validatedUrl };
+}
+
+export async function closeSession(sessionId) {
+  let data;
+  try {
+    data = await request('DELETE', `/api/mirror/sessions/${encodeURIComponent(sessionId)}`, { sessionId });
+  } finally {
+    forgetSession(sessionId);
+  }
+  return { ok: true, sessionId, status: data?.status || 'closed' };
+}
+
+export async function evaluate(sessionId, expression) {
+  if (typeof expression !== 'string' || !expression) {
+    throw new GatewayError('expression 必须是非空字符串', { code: 'INVALID_EXPRESSION' });
+  }
+  if (Array.from(expression).length > 8000) {
+    throw new GatewayError('expression 过长（上限 8000 字符）', { code: 'INVALID_EXPRESSION' });
+  }
+  const data = await request(
+    'POST',
+    `/internal/browser/${encodeURIComponent(sessionId)}/evaluate`,
+    { body: { expression }, sessionId, internal: true },
+  );
+  if (data && data.ok === false) {
+    throw new GatewayError(String(data.message || data.error || 'evaluate failed'), {
+      code: 'EVALUATE_FAILED',
+    });
+  }
+  return data;
+}
+
+export async function action(sessionId, payload) {
+  const data = await request('POST', `/internal/browser/${encodeURIComponent(sessionId)}/action`, {
+    body: payload,
+    sessionId,
+    internal: true,
+  });
+  if (data && data.ok === false) {
+    throw new GatewayError(data.message || data.error || '浏览器动作执行失败', {
+      code: 'ACTION_FAILED',
+    });
+  }
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// URL validation (mirrors mirror-gateway/input-validator.js)
+// ---------------------------------------------------------------------------
+
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'metadata',
+  'metadata.google.internal',
+  'instance-data',
+  'instance-data.ec2.internal',
+]);
+const BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa'];
+
+function isBlockedHostname(hostname) {
+  if (typeof hostname !== 'string') return true;
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  while (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host) return true;
+  if (BLOCKED_HOSTNAMES.has(host)) return true;
+  if (BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
+  return false;
+}
+
+function isBlockedIPv4(address) {
+  const parts = String(address).split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0) return true;                                   // 0.0.0.0/8
+  if (a === 10) return true;                                  // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true;          // CGNAT (Alibaba metadata)
+  if (a === 127) return true;                                 // loopback
+  if (a === 169 && b === 254) return true;                    // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;           // RFC1918
+  if (a === 192 && b === 0 && c === 0) return true;           // 192.0.0.0/24 (Oracle metadata)
+  if (a === 192 && b === 0 && c === 2) return true;           // TEST-NET-1
+  if (a === 192 && b === 168) return true;                    // RFC1918
+  if (a === 192 && b === 88 && c === 99) return true;         // 6to4 relay anycast
+  if (a === 198 && (b === 18 || b === 19)) return true;       // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true;        // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true;         // TEST-NET-3
+  if (a === 168 && b === 63 && c === 129 && parts[3] === 16) return true; // Azure wire server
+  if (a >= 224) return true;                                  // multicast / reserved
+  return false;
+}
+
+function ipv6Bytes(address) {
+  let text = String(address).trim().toLowerCase();
+  if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1);
+  if (text.includes('%')) text = text.slice(0, text.indexOf('%'));
+  if (!text.includes(':')) return null;
+  if (text.includes('.')) {
+    const lastColon = text.lastIndexOf(':');
+    if (lastColon < 0) return null;
+    const v4 = text.slice(lastColon + 1).split('.').map(Number);
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  let groups;
+  if (halves.length === 2) {
+    const fill = 8 - head.length - tail.length;
+    if (fill < 0) return null;
+    groups = [...head, ...Array(fill).fill('0'), ...tail];
+  } else {
+    groups = head;
+  }
+  if (groups.length !== 8) return null;
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    if (!/^[0-9a-f]{1,4}$/.test(groups[i])) return null;
+    const value = parseInt(groups[i], 16);
+    bytes[i * 2] = value >> 8;
+    bytes[i * 2 + 1] = value & 0xff;
+  }
+  return bytes;
+}
+
+function isBlockedIPv6(address) {
+  const b = ipv6Bytes(address);
+  if (!b) return true;
+  // ::1 loopback, :: unspecified
+  if (b.every((x) => x === 0) || (b.slice(0, 15).every((x) => x === 0) && b[15] === 1)) return true;
+  // IPv4-mapped (::ffff:a.b.c.d)
+  if (b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0 && b[4] === 0 && b[5] === 0 && b[6] === 0xff && b[7] === 0xff) {
+    return isBlockedIPv4(`${b[8]}.${b[9]}.${b[10]}.${b[11]}`);
+  }
+  // Unique-local fc00::/7
+  if ((b[0] & 0xfe) === 0xfc) return true;
+  // Link-local fe80::/10
+  if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true;
+  // Multicast ff00::/8
+  if (b[0] === 0xff) return true;
+  // 6to4 2002::/16 -> check embedded IPv4
+  if (b[0] === 0x20 && b[1] === 0x02) {
+    return isBlockedIPv4(`${b[2]}.${b[3]}.${b[4]}.${b[5]}`);
+  }
+  return false;
+}
+
+function isBlockedIp(address) {
+  const kind = net.isIP(address);
+  if (kind === 4) return isBlockedIPv4(address);
+  if (kind === 6) return isBlockedIPv6(address);
+  return true;
+}
+
+async function resolveHost(hostname, timeoutMs = DNS_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      dns.lookup(hostname, { all: true, verbatim: true }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS 解析超时')), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export class UrlValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UrlValidationError';
+    this.code = 'INVALID_URL';
+  }
+}
+
+// Returns the normalized URL string, or throws UrlValidationError.
+export async function validateNavigationUrl(input) {
+  if (typeof input !== 'string') throw new UrlValidationError('url 必须是字符串');
+  const raw = input.trim();
+  if (!raw) throw new UrlValidationError('url 不能为空');
+  if (raw.length > MAX_URL_LENGTH) throw new UrlValidationError('url 过长');
+
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new UrlValidationError('url 不是合法 URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new UrlValidationError('仅允许 http:// 或 https:// 地址');
+  }
+  if (!url.hostname) throw new UrlValidationError('url 缺少主机名');
+
+  let hostname = url.hostname;
+  if (hostname.startsWith('[') && hostname.endsWith(']')) hostname = hostname.slice(1, -1);
+  hostname = hostname.replace(/\.$/, '').toLowerCase();
+
+  if (isBlockedHostname(hostname)) {
+    throw new UrlValidationError('禁止访问本机、内网或云元数据主机');
+  }
+  if (net.isIP(hostname) !== 0) {
+    if (isBlockedIp(hostname)) {
+      throw new UrlValidationError('禁止访问回环、私网、链路本地或云元数据 IP');
+    }
+    return url.toString();
+  }
+
+  let addresses;
+  try {
+    addresses = await resolveHost(hostname);
+  } catch (error) {
+    throw new UrlValidationError(`域名解析失败：${error?.message || 'unknown error'}`);
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new UrlValidationError('域名未解析到任何地址');
+  }
+  // Some resolvers in this environment return synthetic/placeholder IPv6
+  // records (e.g. google.com -> 2001::1 Teredo) alongside a real public IPv4
+  // address. Chromium connects over the public IPv4, so accept the hostname
+  // when at least one resolved address is a safe public address. Still refuse
+  // when EVERY address is private/loopback/metadata (classic SSRF).
+  const safe = addresses
+    .map((entry) => (typeof entry === 'string' ? entry : entry?.address))
+    .filter((address) => address && !isBlockedIp(address));
+  if (safe.length === 0) {
+    throw new UrlValidationError('域名解析结果全部指向回环、私网、链路本地或云元数据地址，已拦截');
+  }
+  return url.toString();
+}
+
+export const gatewayInfo = Object.freeze({
+  gatewayUrl: GATEWAY_URL,
+  hasInternalTokenOverride: Boolean(INTERNAL_TOKEN),
+});

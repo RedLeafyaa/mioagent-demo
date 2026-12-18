@@ -1,0 +1,26 @@
+- insert:
+    - id: mcp-browser
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: mcp-browser
+        transport: stdio
+        command: /opt/node-v24.23.0-linux-x64/bin/node
+        args:
+          - /home/aoi/bishe/dockerdemo/dsh-standalone/mcp-browser/server.js
+        env:
+          # MUSE_* survives DSH's subprocess env scrubbing (only DSH_* is dropped).
+          # These carry the gateway's already-created browser session so the
+          # agent reuses it instead of opening duplicates.
+          MUSE_BROWSER_SESSION_ID: !!js 'process.env.MUSE_BROWSER_SESSION_ID || ""'
+          MUSE_BROWSER_SESSION_TOKEN: !!js 'process.env.MUSE_BROWSER_SESSION_TOKEN || ""'
+          # v3.2 tool-level sandbox: openSession() needs the acting identity to
+          # call POST /api/mirror/sandbox/acquire. DSH's scrubbedParentEnv keeps
+          # non-DSH_ MUSE_* vars, so forward them here into the MCP child.
+          MUSE_USER_ID: !!js 'process.env.MUSE_USER_ID || ""'
+          MUSE_TENANT_ID: !!js 'process.env.MUSE_TENANT_ID || ""'
+          MUSE_CONVERSATION_ID: !!js 'process.env.MUSE_CONVERSATION_ID || ""'
+        # sandbox.acquire waits up to 5 min for a human decision; the tool call
+        # timeout must exceed that or DSH aborts the browser_session_open call.
+        toolCallTimeoutMs: 330000
+        startupTimeoutMs: 20000
+        failOnStartupError: false

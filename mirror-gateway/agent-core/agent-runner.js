@@ -1,0 +1,458 @@
+/**
+ * agent-core/agent-runner.js
+ *
+ * Spawn DSH headless as the "brain" for the mirror gateway and stream its
+ * `--json` NDJSON events back through onEvent(). Zero third-party dependencies.
+ *
+ * Isolation model:
+ *   - env: forced DSH_HOME / npm_config_cache / DSH_TELEMETRY_MODE + key/baseURL
+ *          loaded from dsh-standalone/config/model.env (never printed)
+ *   - cwd: one workspace directory per (userId, conversationId); created on disk
+ *   - session: DSH `--session-id` is only passed when the given id is known to
+ *              exist (persisted under $DSH_HOME/sessions). Otherwise a fresh
+ *              `session-<uuid>` is created and returned to the caller, who must
+ *              pass it back on the next turn to resume memory.
+ *   - timeout / AbortSignal: kills the child and resolves ok:false.
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PROJECT_ROOT = '/home/aoi/bishe/dockerdemo';
+const DSH_BIN = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-runtime/node_modules/.bin/dsh');
+const DSH_HOME = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-home');
+const NPM_CACHE = path.join(PROJECT_ROOT, 'dsh-standalone/.npm-cache');
+const MODEL_ENV = path.join(PROJECT_ROOT, 'dsh-standalone/config/model.env');
+const WORKSPACES_ROOT = path.join(PROJECT_ROOT, '.agent-workspaces');
+const SESSIONS_ROOT = path.join(DSH_HOME, 'sessions');
+const PROJ_CACHE_SESSIONS = path.join(DSH_HOME, 'storages/session_projcache/sessions');
+const DEFAULT_PATCH = path.join(__dirname, 'mcp-browser.patch.yml');
+// v4.2-compact: mark DSH runs that only produce a context checkpoint.
+const COMPACT_RUN_ENV = 'MUSE_COMPACT_RUN';
+// v3.5: temporary per-run model patch files live inside the isolated DSH home
+// (never in the web tree); fall back to the OS temp dir if that is unwritable.
+const DSH_TMP_DIR = path.join(DSH_HOME, 'tmp');
+
+// Real browser tasks (multi-step search/navigate/read/click) routinely take
+// more than 3 minutes. A too-short hard timeout kills the DSH child mid-flush
+// and surfaces as "flush on a closed handle". 10 minutes is the new default.
+const DEFAULT_TIMEOUT_MS = 600_000;
+const MAX_PROMPT_CHARS = 20_000;
+// v3.5: prefix (memory / instructions / skills / attachments / hint) is capped
+// by the gateway at 6000 chars; the prompt itself keeps its 20000-char limit.
+const MAX_PROMPT_PREFIX_CHARS = 6_000;
+const MAX_STDERR_CHARS = 8_000;
+const MAX_EVENTS = 5_000;
+// Model ids / provider ids are plain identifiers; refuse anything else so the
+// generated YAML can never be broken out of.
+const SAFE_MODEL_TOKEN = /^[A-Za-z0-9._-]{1,120}$/;
+
+// v4.2 — recoverable error events must not fail a task that DSH completed.
+const RECOVERABLE_EVENT_ERROR_CODES = new Set([
+  'RATE_LIMITED', 'NOT_READY', 'TASK_NOT_READY', 'TOKEN_EXPIRED', 'TIMEOUT', 'NETWORK',
+]);
+function isRecoverableEventError(event) {
+  if (!event || typeof event !== 'object') return false;
+  const code = String(event.code || '').toUpperCase();
+  if (RECOVERABLE_EVENT_ERROR_CODES.has(code)) return true;
+  if (event.recoverable === true) return true;
+  // Fallback for error events without a code: a recoverable marker in message.
+  const message = String(event.message || '');
+  return /rate.?limit|token.?expired|browser.?not.?ready|temporarily|retry/i.test(message);
+}
+
+/** Parse `KEY=value` lines (with optional quotes / inline comments). Never logs values. */
+function parseEnvFile(file) {
+  const out = Object.create(null);
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return out;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq < 1) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    } else {
+      const hash = value.indexOf(' #');
+      if (hash >= 0) value = value.slice(0, hash).trim();
+    }
+    if (key && value) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Build the isolated environment for a DSH headless child.
+ * Exported so the gateway/tests can inspect it without spawning. The API key is
+ * injected but never printed by this module.
+ *
+ * @param {object} [overrides] extra env vars (opts.env)
+ * @returns {object} child env
+ */
+export function buildDshEnv(overrides = {}) {
+  const model = parseEnvFile(MODEL_ENV);
+  const env = { ...process.env, ...overrides };
+  // Hard isolation: these cannot be overridden by callers.
+  env.DSH_HOME = DSH_HOME;
+  env.DSH_TELEMETRY_MODE = 'DISABLED';
+  // A compaction-only run carries a provider hint; the gateway sanitizes output.
+  if (typeof overrides[COMPACT_RUN_ENV] !== 'undefined') env[COMPACT_RUN_ENV] = '1';
+  env.npm_config_cache = NPM_CACHE;
+  // Force the model route from model.env; never fall back to host ~/.dsh creds.
+  if (model.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = model.DEEPSEEK_API_KEY;
+  if (model.DEEPSEEK_BASE_URL) env.DEEPSEEK_BASE_URL = model.DEEPSEEK_BASE_URL;
+  return env;
+}
+
+/** Restrict a path segment to [A-Za-z0-9._-], bounded length (prevents traversal). */
+function safeSegment(value, fallback) {
+  const s = typeof value === 'string' ? value : '';
+  const cleaned = s.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+  return cleaned || fallback;
+}
+
+/**
+ * Check whether a DSH session id exists on disk.
+ * DSH stores sessions in `$DSH_HOME/sessions/<cwd-slug>/<sessionId>` and records
+ * them in `$DSH_HOME/storages/session_projcache/sessions/<id>.json`.
+ */
+function dshSessionExists(sessionId) {
+  if (typeof sessionId !== 'string' || !/^session-[A-Za-z0-9_-]+$/.test(sessionId)) return false;
+  try {
+    if (existsSync(path.join(PROJ_CACHE_SESSIONS, `${sessionId}.json`))) return true;
+    if (!existsSync(SESSIONS_ROOT)) return false;
+    for (const entry of readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(path.join(SESSIONS_ROOT, entry.name, sessionId))) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Stable per-(user, conversation) workspace directory. Exported for other
+ * gateway modules (e.g. uploads) that must write inside the same sandbox dir.
+ *
+ * @param {string} userId
+ * @param {string} conversationId
+ * @returns {string} absolute directory path
+ */
+export function stableWorkspace(userId, conversationId) {
+  return path.join(WORKSPACES_ROOT, safeSegment(userId, 'default'), safeSegment(conversationId, 'default'));
+}
+
+/**
+ * Write a throwaway overlay patch that overrides `agent-default-model`.
+ * Returns `{ok:true, path}` or `{ok:false, error}`. Callers must delete the
+ * file once the DSH child has exited.
+ *
+ * @param {{provider?:string, model?:string}} model
+ */
+function writeModelPatch(model) {
+  if (!model || typeof model !== 'object') return { ok: false, error: 'INVALID_MODEL' };
+  const provider = typeof model.provider === 'string' ? model.provider.trim() : '';
+  const modelId = typeof model.model === 'string' ? model.model.trim() : '';
+  if (!SAFE_MODEL_TOKEN.test(provider) || !SAFE_MODEL_TOKEN.test(modelId)) {
+    return { ok: false, error: 'INVALID_MODEL' };
+  }
+  const yaml = [
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${provider}`,
+    `    model: ${modelId}`,
+    '',
+  ].join('\n');
+  const filename = `model-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, yaml, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `MODEL_PATCH_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
+ * Run one DSH headless task and stream its events.
+ *
+ * @param {object} opts
+ * @param {string} opts.prompt                 task text (sent on stdin)
+ * @param {string} [opts.userId='default']
+ * @param {string} [opts.conversationId]       conversation namespace; defaults to a fresh id
+ * @param {string} [opts.sessionId]            DSH session id to RESUME (pass the id from a prior call)
+ * @param {string} [opts.browserSessionId]     gateway browser session (metadata only)
+ * @param {string} [opts.permissionMode='workspace-write']
+ * @param {'ask'|'never'} [opts.approvalPolicy='ask']
+ * @param {string} [opts.promptPrefix]        prepended to prompt on stdin (memory/instructions/...)
+ * @param {{provider:string,model:string}} [opts.model]  override agent-default-model for this run
+ * @param {string} [opts.extraPatchPath]       path to a --patch overlay (MCP browser config)
+ * @param {AbortSignal} [opts.signal]          cancellation
+ * @param {number} [opts.timeout=600000]       hard timeout in ms
+ * @param {function(object):void} [opts.onEvent] called once per raw NDJSON event
+ * @param {object} [opts.env]                  extra child env vars
+ * @returns {Promise<{ok:boolean,sessionId:string,finalText:string,reason:object|null,events:object[],error?:string,stderr?:string,durationMs:number}>}
+ */
+export async function runAgentTask(opts = {}) {
+  const startedAt = Date.now();
+  const {
+    prompt,
+    promptPrefix,
+    model,
+    userId = 'default',
+    conversationId = `conv-${Date.now().toString(36)}`,
+    permissionMode = 'workspace-write',
+    approvalPolicy = 'ask',
+    extraPatchPath,
+    connectorPatchPath,
+    onEvent,
+    signal,
+    env: extraEnv,
+  } = opts;
+
+  const emptyResult = (error) => ({
+    ok: false,
+    sessionId: typeof opts.sessionId === 'string' ? opts.sessionId : '',
+    finalText: '',
+    reason: null,
+    events: [],
+    error,
+    durationMs: Date.now() - startedAt,
+  });
+
+  if (typeof prompt !== 'string' || !prompt.trim()) return emptyResult('EMPTY_PROMPT');
+  if (prompt.length > MAX_PROMPT_CHARS) return emptyResult('PROMPT_TOO_LONG');
+
+  // v3.5: optional prefix (memory / instructions / skills / attachments / hint)
+  // is prepended to the stdin prompt; it never replaces the user's prompt.
+  const rawPrefix = typeof promptPrefix === 'string' ? promptPrefix : '';
+  const prefix = rawPrefix.slice(0, MAX_PROMPT_PREFIX_CHARS);
+  const fullPrompt = prefix + prompt;
+
+  const timeout = Number.isFinite(opts.timeout) && opts.timeout > 0 ? opts.timeout : DEFAULT_TIMEOUT_MS;
+  const workspace = stableWorkspace(userId, conversationId);
+
+  let mkdirError = null;
+  try {
+    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+  } catch (e) {
+    mkdirError = e;
+  }
+
+  // v3.5: optional model override -> throwaway patch layered last so it wins
+  // over the agent-default-model entry in cordis.patch.yml.
+  let modelPatchPath = null;
+  if (model) {
+    const built = writeModelPatch(model);
+    if (!built.ok) return emptyResult(built.error);
+    modelPatchPath = built.path;
+  }
+  const cleanupModelPatch = () => {
+    if (!modelPatchPath) return;
+    try { rmSync(modelPatchPath, { force: true }); } catch { /* best effort */ }
+    modelPatchPath = null;
+  };
+
+  // Default: inject the MCP browser patch so DSH can drive the real browser.
+  // Callers may override by passing extraPatchPath explicitly ('' disables).
+  const resolvedPatchPath = extraPatchPath === undefined ? DEFAULT_PATCH : extraPatchPath;
+
+  const requestedSessionId = typeof opts.sessionId === 'string' && opts.sessionId
+    ? opts.sessionId
+    : null;
+  const namespaceId = `muse-${safeSegment(userId, 'default')}-${safeSegment(conversationId, 'default')}`;
+  // Only pass --session-id for a real persisted DSH session; a fresh conversation
+  // starts without the flag and returns its real id for the caller to reuse.
+  const resumeId = dshSessionExists(requestedSessionId)
+    ? requestedSessionId
+    : (dshSessionExists(namespaceId) ? namespaceId : null);
+
+  // --patch is a launcher-level flag: commander must see it before --profile,
+  // otherwise the headless app parser rejects it as "unknown option".
+  const patchArgs = [];
+  if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
+    if (!existsSync(resolvedPatchPath)) {
+      cleanupModelPatch();
+      return { ...emptyResult(`PATCH_NOT_FOUND: ${path.basename(resolvedPatchPath)}`), sessionId: resumeId || namespaceId };
+    }
+    patchArgs.push('--patch', resolvedPatchPath);
+  }
+  // v3.4: per-user HTTPS MCP connectors are layered as an extra patch. The
+  // file is generated by the gateway (outside the sandbox) from that user's
+  // stored connectors only.
+  if (typeof connectorPatchPath === 'string' && connectorPatchPath) {
+    if (existsSync(connectorPatchPath)) {
+      patchArgs.push('--patch', connectorPatchPath);
+    } else {
+      cleanupModelPatch();
+      return { ...emptyResult(`CONNECTOR_PATCH_NOT_FOUND: ${path.basename(connectorPatchPath)}`), sessionId: resumeId || namespaceId };
+    }
+  }
+  if (modelPatchPath) patchArgs.push('--patch', modelPatchPath);
+  const args = [...patchArgs, '--profile', 'headless', '--json'];
+  if (permissionMode) args.push('--permission-mode', String(permissionMode));
+  if (approvalPolicy === 'ask' || approvalPolicy === 'never') args.push('--approval-policy', approvalPolicy);
+  if (resumeId) args.push('--session-id', resumeId);
+  // Grant only this conversation's workspace; never the whole project.
+  args.push('--add-dir', workspace);
+  args.push('-'); // read task from stdin
+
+  const env = buildDshEnv(extraEnv || {});
+  const events = [];
+  let stderr = '';
+  let finalText = '';
+  let sessionId = resumeId || namespaceId;
+  let reason = null;
+  let timedOut = false;
+  let aborted = false;
+  let settled = false;
+
+  const onAbort = () => { aborted = true; };
+  if (signal) {
+    if (signal.aborted) aborted = true;
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  return await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(DSH_BIN, args, {
+        cwd: workspace,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (e) {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve({ ...emptyResult(`SPAWN_FAILED: ${e.message}`), sessionId });
+      return;
+    }
+
+    try {
+      child.stdin.write(fullPrompt.slice(0, MAX_PROMPT_CHARS + MAX_PROMPT_PREFIX_CHARS), 'utf8');
+      child.stdin.end();
+    } catch {
+      // Child may have exited early; exit handling reports it.
+    }
+
+    const timer = setTimeout(() => { timedOut = true; killChild(child); }, timeout);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (aborted) killChild(child);
+
+    const ingest = (event) => {
+      if (!event || typeof event !== 'object') return;
+      if ((event.type === 'session' || event.type === 'final') && event.sessionId) {
+        sessionId = event.sessionId;
+      }
+      const enriched = { ...event, sessionId: event.sessionId || sessionId };
+      if (events.length < MAX_EVENTS) events.push(enriched);
+      if (enriched.type === 'text' && typeof enriched.text === 'string') {
+        finalText += enriched.text;
+      }
+      if (enriched.type === 'final') {
+        reason = enriched.reason ?? null;
+        if (typeof enriched.text === 'string' && enriched.text) finalText = enriched.text;
+      }
+      if (typeof onEvent === 'function') {
+        try { onEvent(enriched); } catch { /* broken consumer must not kill the run */ }
+      }
+    };
+
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (!line.trim()) continue;
+        try { ingest(JSON.parse(line)); } catch { /* ignore malformed NDJSON line */ }
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < MAX_STDERR_CHARS) stderr = (stderr + chunk).slice(0, MAX_STDERR_CHARS);
+    });
+    child.on('error', (e) => {
+      stderr = (stderr + `\nspawn error: ${e.message}`).slice(0, MAX_STDERR_CHARS);
+    });
+
+    const abortTimer = setInterval(() => { if (aborted && !settled) killChild(child); }, 200);
+    if (typeof abortTimer.unref === 'function') abortTimer.unref();
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      clearInterval(abortTimer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
+
+      if (buffer.trim()) {
+        try { ingest(JSON.parse(buffer)); } catch { /* ignore malformed tail */ }
+      }
+
+      const errorEvent = events.find((e) => e.type === 'error');
+      const finalEvent = events.find((e) => e.type === 'final');
+      const completed = reason && typeof reason === 'object' && reason.kind === 'completed';
+      // v4.2: a transient error event (recoverable browser/tool error) must not
+      // fail a run that DSH otherwise completed. The error is still surfaced
+      // through onEvent(); only a non-completed final reason is authoritative.
+      const fatalErrorEvent = errorEvent && !isRecoverableEventError(errorEvent) ? errorEvent : null;
+      const ok = code === 0 && Boolean(finalEvent) && Boolean(completed) && !timedOut && !aborted;
+      let error;
+      if (timedOut) error = `TIMEOUT after ${timeout}ms`;
+      else if (aborted) error = 'ABORTED';
+      else if (fatalErrorEvent) error = String(fatalErrorEvent.message || 'DSH_ERROR');
+      else if (!ok) error = code === 0 ? 'NO_COMPLETED_FINAL' : `DSH_EXIT_${code}`;
+
+      resolve({
+        ok,
+        sessionId,
+        finalText,
+        reason: reason ?? null,
+        events,
+        ...(error ? { error } : {}),
+        ...(stderr && !ok ? { stderr } : {}),
+        durationMs: Date.now() - startedAt,
+        ...(mkdirError ? { workspaceError: mkdirError.message } : {}),
+      });
+    });
+  }).finally(() => cleanupModelPatch());
+}
+
+function killChild(child) {
+  try {
+    if (!child.killed) child.kill('SIGTERM');
+  } catch { /* already gone */ }
+  const t = setTimeout(() => {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }, 1000);
+  if (typeof t.unref === 'function') t.unref();
+}
+
+export default runAgentTask;

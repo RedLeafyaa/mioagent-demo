@@ -1,0 +1,124 @@
+# Sentinel risk policy for the dsh-standalone bridge (safe to commit; no secrets).
+#
+# L0: read-only browsing, navigation, scrolling, queries -> auto allow
+# L1: forms, booking info, login, cart, submit query -> approval required
+# L2: payment, credit card, sensitive credentials, OTP transfer, delete -> deny
+#
+# The bridge parses this file with a small dependency-free YAML subset parser
+# (block mappings, scalar lists, comments). PyYAML is used only by the
+# self-check to prove this file is valid YAML.
+
+version: 1
+policyId: dsh-sentinel-v1
+
+defaults:
+  unknownRisk: L1
+  approvalTtlSec: 600
+  l2Decision: deny
+  l2RequiresHumanTakeover: true
+  taskScopeGrant: true
+  approvalIdPattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+  maxApprovalReasonLength: 500
+
+levels:
+  L0:
+    label: "read-only and navigation"
+    description: "只读浏览、导航、滚动、查询、截图；自动放行"
+    decision: allow
+    actions:
+      - navigate
+      - read
+      - scroll
+      - query
+      - search
+      - screenshot
+      - observe
+      - inspect
+      - wait
+      - back
+      - forward
+      - reload
+      - view
+  L1:
+    label: "form, booking, login and submit"
+    description: "表单填写、预订信息、登录、加入购物车、提交查询；需要审批"
+    decision: require_approval
+    actions:
+      - form.fill
+      - form.submit
+      - booking.info
+      - booking.submit
+      - login
+      - account.login
+      - cart.add
+      - query.submit
+      - search.submit
+      - submit
+  L2:
+    label: "payment, credentials and destructive actions"
+    description: "支付、信用卡、敏感凭据、验证码转账、删除数据；默认拒绝"
+    decision: deny
+    requiresHumanTakeover: true
+    actions:
+      - payment
+      - payment.submit
+      - purchase.confirm
+      - checkout.pay
+      - credit_card
+      - card.enter
+      - credentials
+      - password.enter
+      - otp.transfer
+      - transfer.otp
+      - data.delete
+      - account.delete
+
+keywords:
+  L2:
+    - payment
+    - credit card
+    - credit_card
+    - cvv
+    - checkout.pay
+    - purchase
+    - 支付
+    - 付款
+    - 信用卡
+    - 卡号
+    - 安全码
+    - 输入密码
+    - 填写密码
+    - 敏感凭据
+    - 验证码转账
+    - 转账
+    - 删除数据
+    - 删除账号
+    - delete data
+  L1:
+    - form
+    - 表单
+    - booking
+    - 预订
+    - 预定
+    - reserve
+    - login
+    - sign in
+    - 登录
+    - cart
+    - 购物车
+    - 加入购物车
+    - submit
+    - 提交查询
+    - 提交
+  L0:
+    - read
+    - 查看
+    - 浏览
+    - 查询
+    - 搜索
+    - look
+    - view
+    - navigate
+    - 打开
+
+allowlist: []
