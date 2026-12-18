@@ -15,7 +15,7 @@
 | # | 新点子 | 解决的真实痛点 | 复用的现有基础设施 | 工作量 | 优先级 |
 |---|---|---|---|---|---|
 | 1 | **语义 / 视觉双通道定位**（`browser_locate` + 按文字/角色/坐标点击） | SPA 没有稳定选择器，agent 只能猜 CSS，点不到就空转（澳门电影票 10 分钟超时的核心场景） | 11 个 browser_* 工具、CDP internal action、截图 image block、多标签活动页 | M（可先做 S 的 MVP） | **P0** |
-| 2 | **任务回执：浏览轨迹 + 引用核验** | 回复末尾的"来源"只有链接文字，不知道 agent 是否真的打开、什么时候打开；搜索摘要与官网混在一起 | 任务事件流、`来源` chip、returns/taskId、artifacts | M | P1 |
+| 2 | **任务回执：浏览轨迹 + 引用核验** | 回复末尾的"来源"只有链接文字，不知道 agent 是否真的打开、什么时候打开；搜索摘要与官网混在一起 | 任务事件流、`来源` chip、tasks/taskId、artifacts | M | P1 |
 | 3 | **上下文透视**（本次发送注入清单 + 一键开关） | 记忆/技能/压缩/附件被静默拼进 prompt，又在 6000 字处**从尾部截断**；用户不知道 agent 这次到底看到了什么，也没法按任务关掉 | `buildPromptPrefix`、memory/skills/compaction 等 store、composer "+" 菜单、sheet | M | P1 |
 | 4 | **个人资料索引**（跨会话文档检索） | 上传文件只在当前会话；200 条媒体库/历史答案无法搜索；换会话就"失忆"，用户只能说"我之前上传过……" | `uploads/`、`library`、`artifacts`、`stableWorkspace`、prompt prefix | M | P1 |
 | 5 | **失败回执**（部分成果 + 失败诊断 + 按建议重试） | 超时/失败只剩一行 error，10 分钟后一无所有；下一次仍可能重复同一错误策略 | 事件流、`task.step` 失败态、暂停/取消、plan/todo、inbox | M | P1 |
@@ -199,7 +199,7 @@
 - **回归风险最大的是 prefix 重构**：必须保证无 overrides、未超限时与旧输出逐字一致（写一个纯函数测试，对同一组 ctx/task 比较旧输出/新输出）；超限时的输出才走新分配算法。
 - 预览与实际必须走同一函数；preview 失败不能阻塞发送（前端显示错误、可重试）。
 - overrides 只影响本次 prompt，不修改 memory/skills 设置，也不清空数据；用户误以为"删除了记忆"要在 UI 写明"仅本次不注入"。
-- 输入711/字符计数口径：现有预算用 `.length`（UTF-16），预览显示建议统一用同一口径并标注"字符"；不要一个用 code points 一个用 length。
+- 字符计数口径：现有预算用 `.length`（UTF-16），预览显示建议统一用同一口径并标注"字符"；不要一个用 code points 一个用 length。
 - 异步 store 失败（memory 读取抛错）时：preview 要显示 warning 段，而不是假装 0 条；实际 prefix 也要保持"失败不影响任务"。
 - 并发：用户在预览期间改设置，任务开始后按**发送瞬间**的快照执行；`context.applied` 是事实来源。
 - 安全：preview 返回用户自己的记忆/技能文本，必须走现有租户鉴权；不要写日志、不要进 share 页。
@@ -332,7 +332,7 @@
    - 将归一化坐标换算为 CSS px（`Math.round(x * session.viewport.width)` 等，注意实际视口/画面 letterbox 一致）；
    - `Runtime.evaluate` 取 `document.elementFromPoint`，向上找最近的 `a,button,input,textarea,select,[role],[onclick],label` 或 `cursor:pointer` 的元素；
    - 返回 `{ok:true, element:{tag,role,text,selector,href?,rect}, page:{url,title,viewport}, point:{x,y}}`；空白/画布则 `element:null` 但返回坐标。**不点击页面**，只是取信息。
-2. 前端（`web/js/components/browser-viewport.js` + `input-bridge.js` + `music`…不，是 `app.js`/`composer.js`）：
+2. 前端（`web/js/components/browser-viewport.js` + `input-bridge.js` + `app.js` / `composer.js`）：
    - 全屏浏览器工具栏加「指认」按钮（图标可用现有 `target`/`crosshair` 类；无该图标就内联简单 SVG）。开启后 canvas 显示 crosshair 光标，`input-bridge` 的 `pickMode` 拦截 pointerdown/up，不把这次点击发给页面；Esc 或再点按钮退出。
    - 点击后调用 `ctx.actions.pointAtSession({x,y})`（`api-client` 新增 `pointSession(sessionId, token, body)`；session token 沿用现有 navigate 等接口的携带方式），在画面点击位置附近弹出小 chip：`已指认：<button>「立即购票」`；画布/无文本元素显示 `已指认：坐标区域 (x,y)`。
    - chip 里给一个 `"引用给 MioAgent"` 按钮：把 `{pageUrl, pageTitle, elementText, selector, point, at}` 作为 pointer context 加到 composer 上方（可用现有 attachments 行样式）；用户输入要求后正常 `sendPrompt`。消息正文前缀由前端生成（或由 `context` 结构化字段注入）：
@@ -516,19 +516,22 @@ DSH 模型
   }
 }
 ```
-`browser_fill` 同理：保留 `selector`，新增 `by:'label'|'placeholder'|'text'|'name'` 与 `nth`；`text` 仍为必填。未给 `by` 时按 selector；`by` 与 `selector` 同时给优先 `by`（或校验二选一由实现定，必须写进说明）。
+`browser_fill` 的约定必须和 click 分开，避免让 `text` 既表示定位文字又表示填入值：
+- `text` **始终是填入值**（沿用现有字段与"只回长度、不回显值"的隐私约定）；
+- 定位方式：`selector` 或 `by` + 对应字段。`by:'label'|'placeholder'|'name'` 分别读 `label`/`placeholder`/`name`；`by:'text'` 用 `locatorText`（如"邮箱"），`nth` 选第几个；
+- `selector` 与 `by` 同时给时以 `by` 为准；二者都缺 → 400 `INVALID_LOCATOR`。
 
 **网关内部 action（兼容旧 payload）**
 ```json
 { "type": "locate", "query": "购票", "limit": 30 }
 { "type": "click", "by": "text", "text": "立即购票", "nth": 0 }
 { "type": "click", "by": "point", "point": { "x": 1040, "y": 632 } }
-{ "type": "fill", "by": "label", "text": "邮箱", "value": "a@b.com" }   // 或沿用字段名 text 作为值，实现时二选一后统一
-{ "type": "click", "selector": "#buy" }                               // 旧调用
+{ "type": "click", "selector": "#buy" }
+{ "type": "fill", "by": "placeholder", "placeholder": "请输入邮箱", "text": "a@b.com" }
+{ "type": "fill", "by": "label", "label": "邮箱", "text": "a@b.com" }
+{ "type": "fill", "by": "text", "locatorText": "邮箱", "text": "a@b.com" }
+{ "type": "fill", "selector": "#email", "text": "a@b.com" }            // 旧调用
 ```
-> 注：当前 fill 的输入值是 `body.text`；新增 `by` 时不要让 `text` 既表示定位又表示值，建议：
-> - `click`：`text` 是定位文字；
-> - `fill`：`text` 仍是填入值，定位用 `by` + `label`/`placeholder`/`name` 字段，`by:'text'` 时用 `locateText` 或直接 `selector`。落地时在 `validateAction` 里把字段定死，避免混淆。
 
 **响应**
 - `locate` → `{ok:true, page:{url,title}, viewport:{width,height}, elements:[{index, tag, role, text, ariaLabel, name, placeholder, href, selector, rect, disabled, inViewport}], truncated:boolean}`。
@@ -682,7 +685,7 @@ POST /api/mirror/tasks
    （图标用现有可用 SVG；没有就用 `file`/`list` 等已有图标。`sheet.show` 的 `content` 传自定义节点。）
 3. `openContextSheet()`：
    - 标题「本次上下文」；顶部说明："这里只列出 gateway 注入给 Agent 的用户上下文；DSH 系统提示与工具说明由 DSH 管理。"；
-   - 调用 `api.previewContext({conversationId, prompt: composer.getText?.(), planMode, overrides: ui.contextOverrides})`；loading 状态；
+   - 调用 `api.previewContext({conversationId, prompt: composer.getText?.(), overrides: ui.contextOverrides})`；loading 状态；（`planMode` 字段由接口预留，等前端有草稿开关时再传。）
    - 每个 section 一行：标题、`chars/limit`、状态徽标（已注入 / 已关闭 / 无内容 / 已截断 / 未接线）、开关（`togglable` 才显示）、"查看"展开 `<pre>` 文本（用 `textContent`，最多显示 2000 字，注明完整长度）；
    - footer：`已用 {used}/{max} 字`；若 `overBudget` 显示警告与 `omitted` 列表；
    - 每次切换：更新 `ui.contextOverrides`（true 则删除键，false 则写入）；刷新预览；不关闭 sheet。
