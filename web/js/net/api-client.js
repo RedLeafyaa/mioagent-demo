@@ -409,6 +409,25 @@ export function createApiClient({
       return request(`/api/mirror/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
 
+    // v4.8 — personal knowledge index (cross-conversation search / read)
+    searchKnowledge(q, limit = 10) {
+      const body = { q: String(q ?? '') };
+      if (limit !== undefined && limit !== null) body.limit = limit;
+      return request('/api/mirror/knowledge/search', { method: 'POST', body });
+    },
+
+    readKnowledge(sourceId, { maxChars = 4000, offset = 0 } = {}) {
+      const params = new URLSearchParams();
+      params.set('sourceId', String(sourceId ?? ''));
+      if (maxChars !== undefined && maxChars !== null) params.set('maxChars', String(maxChars));
+      if (offset !== undefined && offset !== null) params.set('offset', String(offset));
+      return request(`/api/mirror/knowledge/read?${params.toString()}`);
+    },
+
+    knowledgeStats() {
+      return request('/api/mirror/knowledge/stats');
+    },
+
     // v3.5 — uploads, models, share
     uploadFile(body) {
       return request('/api/mirror/uploads', { method: 'POST', body });

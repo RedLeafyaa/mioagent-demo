@@ -326,6 +326,39 @@ export async function action(sessionId, payload) {
 }
 
 // ---------------------------------------------------------------------------
+// v4.8 personal knowledge tools (internal routes; identity from MUSE_* env)
+// ---------------------------------------------------------------------------
+
+export async function knowledgeSearch(query, limit) {
+  if (typeof query !== 'string' || !query.trim()) {
+    throw new GatewayError('query 必须是非空字符串', { code: 'INVALID_QUERY' });
+  }
+  const body = { query: query.trim() };
+  if (limit !== undefined && limit !== null) body.limit = limit;
+  const data = await request('POST', '/internal/knowledge/search', {
+    body,
+    internal: true,
+    identity: true,
+  });
+  return expectOk(data, '资料检索失败');
+}
+
+export async function knowledgeRead(sourceId, { offset, maxChars } = {}) {
+  if (typeof sourceId !== 'string' || !sourceId.trim()) {
+    throw new GatewayError('sourceId 必须是非空字符串', { code: 'INVALID_SOURCE' });
+  }
+  const body = { sourceId: sourceId.trim() };
+  if (offset !== undefined) body.offset = offset;
+  if (maxChars !== undefined) body.maxChars = maxChars;
+  const data = await request('POST', '/internal/knowledge/read', {
+    body,
+    internal: true,
+    identity: true,
+  });
+  return expectOk(data, '资料原文读取失败');
+}
+
+// ---------------------------------------------------------------------------
 // URL validation (mirrors mirror-gateway/input-validator.js)
 // ---------------------------------------------------------------------------
 
