@@ -574,8 +574,12 @@ export function createGraderCard(ctx) {
         }
         scheduleRetry(key);
       },
-      () => {
+      (error) => {
         if (seq !== reqSeq) return;
+        // 404 means this task simply has no grade yet; retrying history
+        // entries would only spam the gateway.
+        const status = error && typeof error === 'object' ? Number(error.status) : 0;
+        if (status === 404) return;
         scheduleRetry(key);
       },
     );

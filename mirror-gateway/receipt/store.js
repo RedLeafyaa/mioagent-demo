@@ -26,7 +26,14 @@ const RECEIPT_LIMITS = Object.freeze({
   sources: 30,
   sourceUrl: 2048,
   sourceTitle: 200,
+  error: 1000,
+  diagnosisHints: 12,
+  diagnosisHint: 400,
 });
+
+// v57-failreceipt: failure diagnosis kinds (INNOVATION-v47 §2.5). Kept as a
+// fixed vocabulary so the store and the receipt card agree on labels.
+const DIAGNOSIS_KINDS = Object.freeze(['timeout', 'no_sources', 'tool_errors', 'stale_ref', 'blocked']);
 
 function nowIso() { return new Date().toISOString(); }
 
@@ -111,13 +118,148 @@ function normalizeSources(raw) {
   return out;
 }
 
+const STEP_SUCCESS_STATUSES = new Set([
+  'ok', 'success', 'succeeded', 'done', 'completed', 'complete', 'finished', 'passed',
+]);
+const STEP_FAILURE_STATUSES = new Set([
+  'error', 'failed', 'failure', 'fail', 'timeout', 'timedout', 'errored', 'killed', 'aborted',
+]);
+const FAILURE_STATUSES = new Set(['error', 'failed', 'failure', 'timeout', 'errored', 'killed']);
+
+function stepStatusKey(step) {
+  if (!step || step.status === undefined || step.status === null) return '';
+  return String(step.status).trim().toLowerCase();
+}
+
+function isSuccessfulStep(step) {
+  return STEP_SUCCESS_STATUSES.has(stepStatusKey(step));
+}
+
+function isFailedStep(step) {
+  return STEP_FAILURE_STATUSES.has(stepStatusKey(step));
+}
+
+/** Chinese, neutral (never asserting a single root cause) hints per kind. */
+function hintsForKind(kind, failedStepCount) {
+  switch (kind) {
+    case 'timeout':
+      return [
+        '任务执行超时，可能是目标网站响应慢或步骤过多。',
+        '可以缩小目标范围、减少重复操作，或换一个更直接的来源后重试。',
+      ];
+    case 'no_sources':
+      return [
+        '本次任务没有拿到可核验的来源。',
+        '可以放宽搜索条件、换一个信息源，或直接提供目标链接后重试。',
+      ];
+    case 'tool_errors':
+      return [
+        failedStepCount > 0
+          ? `有 ${failedStepCount} 个工具步骤失败，最后一步可能已无效。`
+          : '部分工具调用失败。',
+        '可以查看失败步骤的错误摘要，避免重复同一操作；页面元素定位失败时改用按文字定位或重新扫描页面。',
+      ];
+    case 'stale_ref':
+      return [
+        '引用的页面、元素或链接可能已失效或过期。',
+        '可以重新打开页面或重新搜索最新来源后再试。',
+      ];
+    case 'blocked':
+      return [
+        '当前操作被权限、审批或访问限制阻断。',
+        '可以查看审批/权限中心，或由用户接管后重试。',
+      ];
+    default:
+      return [
+        '任务失败，但现有步骤中没有归纳出明确的失败类别。',
+        '请查看步骤与错误信息，调整任务描述后重试。',
+      ];
+  }
+}
+
+function normalizeDiagnosisKind(value) {
+  const key = clipTrim(value, 32).toLowerCase();
+  return DIAGNOSIS_KINDS.includes(key) ? key : null;
+}
+
+/** Normalize a caller-supplied diagnosis, filling hints/partial when absent. */
+function normalizeDiagnosis(raw, fallbackPartial, failedStepCount) {
+  if (!isObject(raw)) return null;
+  const kind = normalizeDiagnosisKind(raw.kind);
+  const rawHints = Array.isArray(raw.hints) ? raw.hints : Array.isArray(raw.tips) ? raw.tips : [];
+  const hints = [];
+  for (const entry of rawHints) {
+    if (hints.length >= RECEIPT_LIMITS.diagnosisHints) break;
+    const text = textField(entry, RECEIPT_LIMITS.diagnosisHint);
+    if (text && !hints.includes(text)) hints.push(text);
+  }
+  if (!hints.length) hints.push(...hintsForKind(kind, failedStepCount));
+  return {
+    kind,
+    hints,
+    partial: typeof raw.partial === 'boolean' ? raw.partial : fallbackPartial,
+  };
+}
+
+/**
+ * Derive a failure diagnosis from evidence we already have: step
+ * success/failure, error details, sources and the optional result flags.
+ * Pure and deterministic (no LLM call). Returns `{ kind, hints, partial }`,
+ * where kind is one of timeout / no_sources / tool_errors / stale_ref /
+ * blocked or null when the evidence does not fit a category.
+ */
+export function deriveFailureDiagnosis({ steps, sources, error, timedOut, partial } = {}) {
+  const safeSteps = Array.isArray(steps) ? steps : [];
+  const safeSources = Array.isArray(sources) ? sources : [];
+  const failedSteps = safeSteps.filter(isFailedStep);
+  const successCount = safeSteps.filter(isSuccessfulStep).length;
+  const computedPartial = successCount > 0 || safeSources.length > 0;
+  const effectivePartial = typeof partial === 'boolean' ? partial : computedPartial;
+  const errorText = typeof error === 'string' ? error : '';
+  const failedText = failedSteps
+    .map((step) => `${step.tool || ''} ${step.status || ''} ${step.detail || ''}`)
+    .join(' ');
+  const evidence = `${errorText} ${failedText}`.toLowerCase();
+  let kind = null;
+  if (
+    timedOut === true ||
+    /timeout|timed ?out|deadline exceeded|超时|超時/.test(evidence)
+  ) {
+    kind = 'timeout';
+  } else if (
+    /blocked|permission denied|forbidden|unauthorized|approval required|access denied|not allowed|\b401\b|\b403\b|权限|拒絕|拒绝|审批|審批|拦截|禁止/.test(evidence)
+  ) {
+    kind = 'blocked';
+  } else if (
+    /stale|detached|expired|outdated|no longer (?:exists|attached)|not found|\b404\b|失效|过期|過期|陈旧|不存在/.test(evidence)
+  ) {
+    kind = 'stale_ref';
+  } else if (failedSteps.length > 0) {
+    kind = 'tool_errors';
+  } else if (safeSources.length === 0) {
+    kind = 'no_sources';
+  }
+  return {
+    kind,
+    hints: hintsForKind(kind, failedSteps.length),
+    partial: effectivePartial,
+  };
+}
+
 /** Deep-enough copy so callers cannot mutate the in-memory record shape. */
 function cloneItem(item) {
-  return {
+  const copy = {
     ...item,
     steps: Array.isArray(item.steps) ? item.steps.map((step) => ({ ...step })) : [],
     sources: Array.isArray(item.sources) ? item.sources.map((source) => ({ ...source })) : [],
   };
+  if (isObject(item.diagnosis)) {
+    copy.diagnosis = {
+      ...item.diagnosis,
+      hints: Array.isArray(item.diagnosis.hints) ? [...item.diagnosis.hints] : [],
+    };
+  }
+  return copy;
 }
 
 export class ReceiptStore {
@@ -134,6 +276,10 @@ export class ReceiptStore {
     steps,
     sources,
     finalText,
+    diagnosis,
+    error,
+    timedOut,
+    partial,
   } = {}) {
     const task = clipTrim(taskId, RECEIPT_LIMITS.taskId);
     if (!task) {
@@ -146,15 +292,45 @@ export class ReceiptStore {
     while (list.some((item) => item && item.id === id)) {
       id = crypto.randomBytes(6).toString('hex');
     }
+    const normalizedSteps = normalizeSteps(steps);
+    const normalizedSources = normalizeSources(sources);
+    const statusValue = clipTrim(status, RECEIPT_LIMITS.status) || 'done';
+    const failedStatus = FAILURE_STATUSES.has(statusValue.toLowerCase());
+    const errorText = textField(error, RECEIPT_LIMITS.error);
+    const successCount = normalizedSteps.filter(isSuccessfulStep).length;
+    const failedCount = normalizedSteps.filter(isFailedStep).length;
+    const computedPartial = successCount > 0 || normalizedSources.length > 0;
+    const effectivePartial = typeof partial === 'boolean' ? partial : computedPartial;
+    let diagnosisOut = null;
+    if (failedStatus) {
+      // v57-failreceipt: failures always carry a diagnosis. Caller-provided
+      // diagnoses are normalized; otherwise derive from steps/sources/error.
+      if (isObject(diagnosis)) {
+        diagnosisOut = normalizeDiagnosis(diagnosis, effectivePartial, failedCount);
+      } else {
+        diagnosisOut = deriveFailureDiagnosis({
+          steps: normalizedSteps,
+          sources: normalizedSources,
+          error: errorText,
+          timedOut: timedOut === true,
+          partial: effectivePartial,
+        });
+      }
+    } else if (isObject(diagnosis)) {
+      diagnosisOut = normalizeDiagnosis(diagnosis, effectivePartial, failedCount);
+    }
     const item = {
       id,
       taskId: task,
       conversationId: clipTrim(conversationId, RECEIPT_LIMITS.conversationId),
       prompt: textField(prompt, RECEIPT_LIMITS.prompt),
-      status: clipTrim(status, RECEIPT_LIMITS.status) || 'done',
-      steps: normalizeSteps(steps),
-      sources: normalizeSources(sources),
+      status: statusValue,
+      steps: normalizedSteps,
+      sources: normalizedSources,
+      diagnosis: diagnosisOut,
+      partial: effectivePartial,
       finalText: textField(finalText, RECEIPT_LIMITS.finalText),
+      ...(errorText ? { error: errorText } : {}),
       createdAt: nowIso(),
     };
     // Keep insertion order (oldest first); list() reverses for display.

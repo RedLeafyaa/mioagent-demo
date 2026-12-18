@@ -43,6 +43,33 @@ const CITATION_STATUS = {
   unverified: { key: 'unverified', label: '未核验' },
 };
 
+// v57-failreceipt: failure diagnosis vocabulary (INNOVATION-v47 §2.5).
+const DIAGNOSIS_KINDS = {
+  timeout: { key: 'timeout', label: '任务超时' },
+  no_sources: { key: 'no_sources', label: '未取得来源' },
+  tool_errors: { key: 'tool_errors', label: '工具调用失败' },
+  stale_ref: { key: 'stale_ref', label: '引用已失效' },
+  blocked: { key: 'blocked', label: '操作被阻断' },
+};
+
+const RETRY_SUGGESTIONS = {
+  timeout: '可缩小目标范围或换用更直接的来源后重试。',
+  no_sources: '可调整搜索关键词或补充一个来源链接后重试。',
+  tool_errors: '可按以上建议调整操作方式后重试，避免重复同一失败路径。',
+  stale_ref: '可重新打开页面或重新搜索最新来源后重试。',
+  blocked: '可到审批/权限中心处理，或由你接管后重试。',
+};
+
+const DEFAULT_RETRY_SUGGESTION = '可修改任务描述或补充信息后重试。';
+const DEFAULT_FAILURE_HINTS = [
+  '任务失败，但现有步骤中没有归纳出明确的失败类别。',
+  '请查看步骤与错误信息，调整任务描述后重试。',
+];
+
+const MAX_DIAGNOSIS_HINTS = 8;
+const MAX_HINT = 200;
+const MAX_ERROR = 240;
+
 const TOOL_LABELS = {
   browser_navigate: '打开网页',
   browser_search: '搜索网页',
@@ -259,6 +286,31 @@ function viaLabel(via) {
   const text = clampInline(via, 40);
   if (!text) return '';
   return VIA_LABELS[text.toLowerCase()] || text;
+}
+
+/** Normalize the diagnosis payload the store writes for failed receipts. */
+function resolveDiagnosis(raw) {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const kindKey = String(obj.kind ?? '').trim().toLowerCase();
+  const kindInfo = DIAGNOSIS_KINDS[kindKey] || null;
+  const rawHints = firstArray(obj.hints, obj.tips);
+  const hints = [];
+  for (const entry of rawHints) {
+    if (hints.length >= MAX_DIAGNOSIS_HINTS) break;
+    const text = cleanText(entry, MAX_HINT);
+    if (text && !hints.includes(text)) hints.push(text);
+  }
+  return {
+    kind: kindInfo ? kindInfo.key : null,
+    kindLabel: kindInfo ? kindInfo.label : '',
+    hints,
+    partial: typeof obj.partial === 'boolean' ? obj.partial : null,
+  };
+}
+
+function retrySuggestion(kind) {
+  return (kind && RETRY_SUGGESTIONS[kind]) || DEFAULT_RETRY_SUGGESTION;
 }
 
 /* ---------- status resolution ---------- */
@@ -569,7 +621,18 @@ function normalizeReceipt(raw) {
   }
 
   const steps = normalizeSteps(source);
-  const hasContent = visited.length || seen.length || citations.length || steps.length || summaryText;
+  const status = resolveReceiptStatus(source);
+  const rawDiagnosis = resolveDiagnosis(source.diagnosis);
+  const errorText = cleanText(firstString(source.error), MAX_ERROR);
+  // Failed receipts must render even when no steps/sources made it into the
+  // record (e.g. a timeout right after start): the card itself is the result.
+  const hasContent =
+    visited.length ||
+    seen.length ||
+    citations.length ||
+    steps.length ||
+    summaryText ||
+    status.key === 'failed';
   if (!hasContent) return null;
 
   const task = asObject(source.task) || {};
@@ -578,8 +641,18 @@ function normalizeReceipt(raw) {
       firstString(source.title, source.taskTitle, source.prompt, source.question, task.title),
       MAX_TITLE,
     ) || '任务回执';
-  const status = resolveReceiptStatus(source);
   const durationText = formatDuration(durationMsOf(source));
+
+  const diagnosis = rawDiagnosis
+    ? {
+        kind: rawDiagnosis.kind,
+        kindLabel: rawDiagnosis.kindLabel,
+        hints: rawDiagnosis.hints.length ? rawDiagnosis.hints : DEFAULT_FAILURE_HINTS,
+        partial: rawDiagnosis.partial,
+      }
+    : status.key === 'failed'
+      ? { kind: null, kindLabel: '', hints: DEFAULT_FAILURE_HINTS, partial: null }
+      : null;
 
   const rawCounts = asObject(source.counts) || {};
   const countOf = (value) => {
@@ -603,6 +676,8 @@ function normalizeReceipt(raw) {
     visited,
     seen,
     summaryText,
+    diagnosis,
+    errorText,
     counts: {
       visited: visitedCount,
       citations: citationCount,
@@ -669,10 +744,10 @@ function linkNode({ url, safe, label, item, onOpen, className = 'receipt-card__l
   );
 }
 
-function sectionNode(title, iconName, count, content) {
+function sectionNode(title, iconName, count, content, extraClass = '') {
   return el(
     'section',
-    { class: 'receipt-card__section' },
+    { class: `receipt-card__section${extraClass ? ` ${extraClass}` : ''}` },
     el(
       'div',
       { class: 'receipt-card__section-head' },
@@ -855,6 +930,160 @@ function summarySection(model) {
   );
 }
 
+/** Deduplicated sources/citations/visits that survived a failed task. */
+function partialSourcesOf(model) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [model.citations, model.visited, model.seen]) {
+    for (const entry of list) {
+      const key = urlKey(entry.url);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        url: entry.url,
+        safe: entry.safe,
+        label: entry.label || (entry.safe ? hostOf(entry.url) : displayUrl(entry.url)),
+        item: entry,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * v57-failreceipt: failure receipts show what was already collected (successful
+ * steps + obtained sources) and the automated diagnosis hints. Only called for
+ * failed receipts; successful receipts render exactly as before.
+ */
+function failureSections(model, { onOpen } = {}) {
+  const successfulSteps = model.steps.filter((step) => step.status.key === 'success');
+  const sources = partialSourcesOf(model);
+  const partialCount = successfulSteps.length + sources.length;
+
+  const partialBody = el('div', { class: 'receipt-card__partial-body' });
+  if (successfulSteps.length) {
+    const stepList = el('ul', { class: 'receipt-card__partial-list' });
+    for (const step of successfulSteps) {
+      stepList.append(
+        el(
+          'li',
+          { class: 'receipt-card__partial-item receipt-card__partial-step' },
+          el('span', { class: 'receipt-card__partial-step-label', text: step.label }),
+          step.tool ? el('code', { class: 'receipt-card__step-tool', text: step.tool }) : null,
+        ),
+      );
+    }
+    partialBody.append(
+      el(
+        'div',
+        { class: 'receipt-card__partial-group' },
+        el('div', {
+          class: 'receipt-card__partial-group-title',
+          text: `成功的步骤（${successfulSteps.length}）`,
+        }),
+        stepList,
+      ),
+    );
+  }
+  if (sources.length) {
+    const sourceList = el('ul', { class: 'receipt-card__partial-list' });
+    for (const source of sources) {
+      sourceList.append(
+        el(
+          'li',
+          { class: 'receipt-card__partial-item receipt-card__partial-source' },
+          linkNode({
+            url: source.url,
+            safe: source.safe,
+            label: source.label,
+            item: source.item,
+            onOpen,
+            className: 'receipt-card__partial-link',
+          }),
+        ),
+      );
+    }
+    partialBody.append(
+      el(
+        'div',
+        { class: 'receipt-card__partial-group' },
+        el('div', {
+          class: 'receipt-card__partial-group-title',
+          text: `已拿到的来源（${sources.length}）`,
+        }),
+        sourceList,
+      ),
+    );
+  }
+  if (!successfulSteps.length && !sources.length) {
+    partialBody.append(
+      el('p', {
+        class: 'receipt-card__partial-empty',
+        text: '暂无已拿到的部分成果（没有成功的步骤或来源）。',
+      }),
+    );
+  }
+
+  const diagnosis = model.diagnosis || {
+    kind: null,
+    kindLabel: '',
+    hints: DEFAULT_FAILURE_HINTS,
+    partial: null,
+  };
+  const hints = diagnosis.hints.length ? diagnosis.hints : DEFAULT_FAILURE_HINTS;
+  const diagnosisBody = el('div', { class: 'receipt-card__diagnosis-body' });
+  if (diagnosis.kindLabel) {
+    diagnosisBody.append(
+      el('div', {
+        class: 'receipt-card__diagnosis-kind',
+        text: `可能的原因：${diagnosis.kindLabel}`,
+      }),
+    );
+  }
+  if (model.errorText) {
+    diagnosisBody.append(
+      el('div', {
+        class: 'receipt-card__diagnosis-error',
+        text: `错误信息：${model.errorText}`,
+        attrs: { title: model.errorText },
+      }),
+    );
+  }
+  const hintList = el('ul', { class: 'receipt-card__diagnosis-hints' });
+  for (const hint of hints) {
+    hintList.append(el('li', { class: 'receipt-card__diagnosis-hint', text: hint }));
+  }
+  diagnosisBody.append(
+    el(
+      'div',
+      { class: 'receipt-card__diagnosis-hints-wrap' },
+      el('div', { class: 'receipt-card__diagnosis-subtitle', text: '建议' }),
+      hintList,
+    ),
+    el('div', {
+      class: 'receipt-card__diagnosis-retry',
+      text: `重试建议：${retrySuggestion(diagnosis.kind)}`,
+    }),
+  );
+
+  return [
+    sectionNode(
+      '部分成果',
+      'layers',
+      partialCount || undefined,
+      partialBody,
+      'receipt-card__section--partial',
+    ),
+    sectionNode(
+      '失败诊断',
+      'alert-triangle',
+      undefined,
+      diagnosisBody,
+      'receipt-card__section--diagnosis',
+    ),
+  ];
+}
+
 /**
  * Pure renderer: build a receipt card node (collapsed by default).
  * @param {object|null} receipt
@@ -915,6 +1144,9 @@ export function renderReceipt(receipt, options = {}) {
   );
 
   const body = el('div', { class: 'receipt-card__body' });
+  if (model.status.key === 'failed') {
+    for (const node of failureSections(model, { onOpen })) body.append(node);
+  }
   if (model.steps.length) body.append(stepsSection(model));
   if (model.citations.length) body.append(citationsSection(model, { onOpen, onVerify }));
   if (model.visited.length) body.append(visitedSection(model, { onOpen }));

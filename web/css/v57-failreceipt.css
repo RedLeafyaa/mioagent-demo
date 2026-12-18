@@ -1,0 +1,160 @@
+/* ==========================================================================
+   MioAgent v5.7 — 失败回执增强（部分成果 + 自动诊断 + 重试建议）
+   Styles for the failure-only sections rendered by receipt-card.js
+   (.receipt-card__section--partial / --diagnosis). Uses v35-skin semantic
+   tokens with safe fallbacks so the card also renders before v35-skin.css.
+   Success receipts never use these classes.
+   ========================================================================== */
+
+.receipt-card__section--partial,
+.receipt-card__section--diagnosis {
+  min-width: 0;
+}
+
+.receipt-card__section--partial {
+  border-color: var(--color-border, #e7e4de);
+  background: var(--color-surface-2, #f4f2ef);
+}
+
+.receipt-card__section--diagnosis {
+  border-color: rgba(196, 86, 20, 0.28);
+  background: rgba(255, 246, 237, 0.92);
+}
+
+.receipt-card__section--diagnosis .receipt-card__section-icon {
+  color: var(--color-warning, #b45309);
+}
+
+/* ---------- 部分成果 ---------- */
+
+.receipt-card__partial-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.receipt-card__partial-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.receipt-card__partial-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-2, #55524c);
+}
+
+.receipt-card__partial-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.receipt-card__partial-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--color-text-1, #1a1a18);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__partial-step-label {
+  min-width: 0;
+}
+
+.receipt-card__partial-link {
+  min-width: 0;
+}
+
+.receipt-card__partial-empty {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-text-2, #6b675f);
+}
+
+/* ---------- 失败诊断 ---------- */
+
+.receipt-card__diagnosis-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.receipt-card__diagnosis-kind {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text-1, #1a1a18);
+}
+
+.receipt-card__diagnosis-error {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-2, #55524c);
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__diagnosis-subtitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-2, #55524c);
+  margin-bottom: 2px;
+}
+
+.receipt-card__diagnosis-hints {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-text-1, #1a1a18);
+}
+
+.receipt-card__diagnosis-hint {
+  overflow-wrap: anywhere;
+}
+
+.receipt-card__diagnosis-retry {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-text-2, #55524c);
+  padding-top: 5px;
+  border-top: 1px dashed var(--color-border, #e7e4de);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- narrow screens ---------- */
+
+@media (max-width: 480px) {
+  .receipt-card__section--partial,
+  .receipt-card__section--diagnosis {
+    padding: 8px;
+  }
+
+  .receipt-card__partial-item,
+  .receipt-card__diagnosis-hints,
+  .receipt-card__diagnosis-retry {
+    font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .receipt-card__section--partial,
+  .receipt-card__section--diagnosis {
+    transition: none;
+  }
+}

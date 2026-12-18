@@ -309,11 +309,21 @@ const graderStore = new GraderStore();
 const autoGradeAttempted = new Set();
 const AUTO_GRADE_ATTEMPTED_MAX = 500;
 
+// v56: automatic grading is on by default, but tests that drive the gateway
+// with a fake DSH set MIRROR_AUTO_GRADE=0. Otherwise every completed task
+// launches an extra grader DSH run, which races with the test's capture and
+// timing assertions. On-demand grading (/api/mirror/grader/run) is unaffected.
+function autoGradeEnabled() {
+  const raw = String(process.env.MIRROR_AUTO_GRADE ?? '').trim().toLowerCase();
+  return !['0', 'false', 'off', 'no'].includes(raw);
+}
+
 // v55: after a task finishes NORMALLY, grade it once in the background. The
 // grader is independent of the task run: never await it, never let it change
 // the final answer, and never grade failed / timed-out / cancelled tasks.
 function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId }) {
   try {
+    if (!autoGradeEnabled()) return;
     if (!result || result.ok !== true) return;
     if (!finalRecord || finalRecord.status !== 'done') return;
     const taskId = typeof task?.taskId === 'string' ? task.taskId : '';
