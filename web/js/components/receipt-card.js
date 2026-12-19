@@ -955,7 +955,7 @@ function partialSourcesOf(model) {
  * steps + obtained sources) and the automated diagnosis hints. Only called for
  * failed receipts; successful receipts render exactly as before.
  */
-function failureSections(model, { onOpen } = {}) {
+function failureSections(model, { onOpen, onRetry } = {}) {
   const successfulSteps = model.steps.filter((step) => step.status.key === 'success');
   const sources = partialSourcesOf(model);
   const partialCount = successfulSteps.length + sources.length;
@@ -1065,6 +1065,37 @@ function failureSections(model, { onOpen } = {}) {
       text: `重试建议：${retrySuggestion(diagnosis.kind)}`,
     }),
   );
+  // v6.4 (P0-3): turn the diagnosis advice into an actionable retry. The
+  // handler is injected by createReceiptCard (ctx.actions.retryRun) or by a
+  // direct renderReceipt({ onRetryRun }) caller; no handler => no dead button.
+  if (typeof onRetry === 'function') {
+    diagnosisBody.append(
+      el(
+        'div',
+        { class: 'receipt-card__diagnosis-actions' },
+        el(
+          'button',
+          {
+            class: 'receipt-card__run-retry',
+            type: 'button',
+            attrs: { title: '重试本次任务', 'aria-label': '重试本次任务' },
+            on: {
+              click: () => {
+                try {
+                  const result = onRetry(model.taskId);
+                  if (result && typeof result.catch === 'function') result.catch(() => {});
+                } catch {
+                  /* retry errors are surfaced by the action / card */
+                }
+              },
+            },
+          },
+          svgIcon('refresh', 12),
+          el('span', { text: '重试' }),
+        ),
+      ),
+    );
+  }
 
   return [
     sectionNode(
@@ -1087,17 +1118,20 @@ function failureSections(model, { onOpen } = {}) {
 /**
  * Pure renderer: build a receipt card node (collapsed by default).
  * @param {object|null} receipt
- * @param {{onOpen?:Function,onVerify?:Function,open?:boolean,onToggle?:Function}} [options]
+ * @param {{onOpen?:Function,onVerify?:Function,onRetryRun?:Function,open?:boolean,onToggle?:Function}} [options]
  *   onOpen(url, item) fires when a citation/visited link is clicked (if omitted
  *   the anchor opens natively); onVerify(url, citation) fires from the 核验
- *   button (button is only rendered when the handler exists); open/onToggle
- *   are optional extras used by the stateful factory to preserve expansion.
+ *   button (button is only rendered when the handler exists); onRetryRun(taskId)
+ *   renders the v6.4 retry button in a failed receipt's diagnosis section;
+ *   open/onToggle are optional extras used by the stateful factory to preserve
+ *   expansion.
  * @returns {HTMLElement}
  */
 export function renderReceipt(receipt, options = {}) {
   const opts = asObject(options) || {};
   const onOpen = typeof opts.onOpen === 'function' ? opts.onOpen : null;
   const onVerify = typeof opts.onVerify === 'function' ? opts.onVerify : null;
+  const onRetryRun = typeof opts.onRetryRun === 'function' ? opts.onRetryRun : null;
   const model = normalizeReceipt(receipt);
   if (!model) {
     return stateCard({
@@ -1145,7 +1179,7 @@ export function renderReceipt(receipt, options = {}) {
 
   const body = el('div', { class: 'receipt-card__body' });
   if (model.status.key === 'failed') {
-    for (const node of failureSections(model, { onOpen })) body.append(node);
+    for (const node of failureSections(model, { onOpen, onRetry: onRetryRun })) body.append(node);
   }
   if (model.steps.length) body.append(stepsSection(model));
   if (model.citations.length) body.append(citationsSection(model, { onOpen, onVerify }));
@@ -1341,6 +1375,47 @@ export function createReceiptCard(ctx) {
   const onOpenHandler = wrapHandler('onOpen');
   const onVerifyHandler = wrapHandler('onVerify');
 
+  // v6.4 (P0-3): the failure diagnosis retry button delegates to the app's
+  // ctx.actions.retryRun(taskId) (retryTask is accepted as an alias). The
+  // action is read at click/render time because ctx.actions is assigned after
+  // the component is created in app.js.
+  function retryRunAction() {
+    const actions = asObject(apiCtx.actions);
+    if (actions && typeof actions.retryRun === 'function') return actions.retryRun;
+    if (actions && typeof actions.retryTask === 'function') return actions.retryTask;
+    if (typeof apiCtx.onRetry === 'function') return apiCtx.onRetry;
+    return null;
+  }
+
+  function receiptTaskId() {
+    const raw = asObject(receipt) || {};
+    const task = asObject(raw.task) || {};
+    return cleanId(raw.taskId ?? task.taskId ?? '') || '';
+  }
+
+  function handleRetryRun(taskId) {
+    const handler = retryRunAction();
+    const id = cleanId(taskId) || currentTaskId || receiptTaskId();
+    if (!handler || !id) {
+      notify('暂时无法重试该任务。', 'warn');
+      return false;
+    }
+    try {
+      const result = handler(id);
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) => {
+          const detail = error && error.message ? String(error.message) : '操作失败';
+          notify(`重试失败：${detail}`, 'error');
+        });
+      }
+      return true;
+    } catch (error) {
+      const detail = error && error.message ? String(error.message) : '操作失败';
+      notify(`重试失败：${detail}`, 'error');
+      return false;
+    }
+  }
+
   function handleToggle(event) {
     const target = event && event.target;
     if (target && typeof target.open === 'boolean') expanded = target.open;
@@ -1353,6 +1428,7 @@ export function createReceiptCard(ctx) {
       const options = { open: expanded, onToggle: handleToggle };
       if (onOpenHandler) options.onOpen = onOpenHandler;
       if (onVerifyHandler) options.onVerify = onVerifyHandler;
+      if (retryRunAction()) options.onRetryRun = handleRetryRun;
       host.append(renderReceipt(receipt, options));
       return;
     }

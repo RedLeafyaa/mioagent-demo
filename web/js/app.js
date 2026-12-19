@@ -16,7 +16,11 @@ import { createIdentity } from './state/identity.js';
 import { createDesktopRail } from './components/desktop-rail.js';
 import { createMuseHeader } from './components/muse-header.js';
 import { createWelcomeView } from './components/welcome-view.js';
-import { createChatStream } from './components/chat-stream.js';
+import {
+  createChatStream,
+  performRetryRun,
+  resolveRetryTarget,
+} from './components/chat-stream.js';
 import { createComposer } from './components/composer.js';
 import { createContextLens } from './components/context-lens.js';
 import { createBrowserCard } from './components/browser-viewport.js';
@@ -2872,9 +2876,46 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     toast(state.connection === 'offline' ? 'gateway 不可达，暂时无法发送。' : '正在连接 gateway，请稍候。', 'warn');
     return false;
   }
+  const retryOf = sanitizeId(sendOpts.retryOf) || '';
   if (isAgentRunningState(state)) {
+    if (retryOf) {
+      // v6.4 (P0-3): a retry must never cancel the running task. Queue it
+      // (flushed when the current task ends), never interject/cancel.
+      const queue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
+      if (queue.some((item) => item && item.opts && item.opts.retryOf === retryOf)) {
+        toast('该任务的重试已在排队中。', 'info');
+        return false;
+      }
+      store.setState({
+        promptQueue: [
+          ...queue,
+          { text, caseId: null, ideaId: null, opts: sendOpts, at: Date.now() },
+        ],
+      });
+      toast('当前任务运行中，重试已排队，不会中断当前任务。', 'info');
+      return true;
+    }
     return handleRunningPrompt(text, caseId, ideaId, sendOpts);
   }
+
+  // v6.4 (P0-3): a retry is a NEW attempt for the SAME user turn. Reuse the
+  // existing user bubble (no duplicate question) and tag the attempt with
+  // retryOf; the turn/attempt UI derives "第 N 次尝试" from the shared
+  // userMessageId that registerRun records in taskTurns.
+  let retryReuse = null;
+  let retryAttempt = 0;
+  if (retryOf) {
+    const target = resolveRetryTarget(state, retryOf);
+    if (target && target.text === text) {
+      retryReuse =
+        (state.messages || []).find(
+          (message) =>
+            message && message.role === 'user' && String(message.id) === target.userMessageId,
+        ) || null;
+      if (retryReuse) retryAttempt = target.attempt;
+    }
+  }
+  const retryMarker = retryOf && retryReuse ? retryOf : '';
 
   const selectedModel = typeof sendOpts.model === 'string' && sendOpts.model ? sendOpts.model : '';
   const attachments = Array.isArray(sendOpts.attachments)
@@ -2890,9 +2931,12 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     (item) => item.id === store.getState().activeConversationId,
   );
   const now = Date.now();
-  const userMsgId = uid('m');
+  // v6.4: retries reuse the original user bubble; only a fresh prompt adds one.
+  const userMsgId = retryReuse ? String(retryReuse.id) : uid('m');
   pendingUserEcho = { text, ts: now, id: userMsgId };
-  appendMessage({ id: userMsgId, role: 'user', text, ts: now, seq: nextSeq(), pending: true });
+  if (!retryReuse) {
+    appendMessage({ id: userMsgId, role: 'user', text, ts: now, seq: nextSeq(), pending: true });
+  }
   // Only a still-untitled sub conversation gets an automatic title. The main
   // conversation keeps its fixed name; user-named sessions keep theirs.
   if (activeConversation && activeConversation.kind === 'sub' && activeConversation.title === '新会话') {
@@ -2930,6 +2974,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     if (previousSession && previousSession.status !== 'closed') body.sessionId = previousSession.sessionId;
     if (state.quality.preset === 'custom') body.customQuality = state.quality.custom;
     if (sendOpts.planMode === 'draft') body.planMode = 'draft';
+    if (retryMarker) body.retryOf = retryMarker;
 
     const payload = await api.createTask(body);
     if (!payload || typeof payload !== 'object' || payload.ok === false) {
@@ -2966,6 +3011,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
         label: '',
         startedAt: now,
         lastEventAt: now,
+        ...(retryMarker ? { retryOf: retryMarker, retryAttempt } : {}),
       });
       const seededRun = (runPatch.taskRuns || current.taskRuns || {})[taskId];
       // v63 (P1-1): WS events can beat the POST response. If the run is
@@ -2982,6 +3028,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
             createdAt: now,
             status: payload.status || 'queued',
             seq: nextSeq(),
+            ...(retryMarker ? { retryOf: retryMarker, retryAttempt } : {}),
           },
         ].slice(-40),
         activeTaskId: taskId,
@@ -3038,6 +3085,28 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
   } finally {
     if (epoch === conversationEpoch) updateUi({ sending: false, loadingIdeaId: null });
   }
+}
+
+/**
+ * v6.4 (P0-3): retry a failed/timed-out/cancelled task as a NEW attempt of the
+ * same user turn. performRetryRun resolves the original prompt, reuses the
+ * user bubble via { retryOf, retryUserMessageId }, never cancels a running
+ * task (it queues instead), and guards against double sends. Cancelled tasks
+ * get an explicit notice; missing prompts fail with a toast instead of sending
+ * an empty task.
+ */
+async function retryRun(taskId) {
+  return performRetryRun({
+    taskId,
+    getState: () => store.getState(),
+    sendPrompt,
+    toast,
+    isRunning: (state) => isAgentRunningState(state),
+    queuePrompt: (entry) =>
+      store.setState((current) => ({
+        promptQueue: [...(current.promptQueue || []), entry],
+      })),
+  });
 }
 
 async function decideApproval(approvalId, decision, scope) {
@@ -4483,6 +4552,9 @@ ctx.actions = {
     openSocketFor(id);
   },
   sendPrompt,
+  retryRun,
+  // v6.4: alias accepted by the turn footer / receipt card (ctx.actions).
+  retryTask: retryRun,
   compactContext,
   copyMessage: async (message) => {
     try {
@@ -4501,6 +4573,14 @@ ctx.actions = {
   },
   retryMessage: (message) => {
     try {
+      // v6.4 (P0-3): an answer bubble that belongs to a task retries that
+      // turn as a new attempt (same user bubble) instead of asking the same
+      // question again as a brand-new user message.
+      const taskId = sanitizeId(message && message.taskId) || '';
+      if (taskId) {
+        void retryRun(taskId);
+        return true;
+      }
       const messages = store.getState().messages || [];
       const index = messages.findIndex((item) => item === message || (item && message && item.id === message.id));
       if (index < 0) {

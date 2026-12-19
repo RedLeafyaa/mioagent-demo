@@ -433,6 +433,218 @@ export function turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser
   return false;
 }
 
+/* --------------------------------------------------------------------------
+   v6.4 (P0-3) — retry closure.
+
+   A retry is a NEW task attempt for the SAME user turn: the user bubble is
+   reused (no duplicate question) and every attempt is linked through
+   taskRuns[taskId].userMessageId, so the existing "第 N 次尝试" group/attempt
+   UI works without another data model. These helpers are pure/injected and
+   shared by app.js (retryRun) and the offline retry test.
+   -------------------------------------------------------------------------- */
+
+/** Resolve the existing user message a retry attempt should reuse. */
+export function resolveRetryReuse(state, retryOf, turnKeyHint = '') {
+  const s = state && typeof state === 'object' ? state : {};
+  const targetId = String(retryOf == null ? '' : retryOf).trim();
+  if (!targetId) return null;
+  const runs = s.taskRuns && typeof s.taskRuns === 'object' ? s.taskRuns : {};
+  const turns = s.taskTurns && typeof s.taskTurns === 'object' ? s.taskTurns : {};
+  const run = runs[targetId] || null;
+  const turnKey = String(
+    turnKeyHint || turns[targetId] || (run && run.userMessageId) || '',
+  ).trim();
+  if (!turnKey) return null;
+  const messages = Array.isArray(s.messages) ? s.messages : [];
+  const message = messages.find(
+    (item) => item && item.role === 'user' && String(item.id) === turnKey,
+  );
+  return message ? { userMessageId: turnKey, message } : null;
+}
+
+/**
+ * Resolve everything retryRun needs for one taskId: the original prompt, the
+ * turn to reuse, the next attempt number, and the sendPrompt options carrying
+ * the retryOf marker. Returns null when no prompt can be found.
+ */
+export function resolveRetryTarget(state, taskId) {
+  const s = state && typeof state === 'object' ? state : {};
+  const targetId = String(taskId == null ? '' : taskId).trim();
+  if (!targetId) return null;
+  const runs = s.taskRuns && typeof s.taskRuns === 'object' ? s.taskRuns : {};
+  const turns = s.taskTurns && typeof s.taskTurns === 'object' ? s.taskTurns : {};
+  const targetRun = runs[targetId] || null;
+  const reuse = resolveRetryReuse(s, targetId);
+  let userMessageId = reuse ? reuse.userMessageId : '';
+  let prompt =
+    reuse && reuse.message && typeof reuse.message.text === 'string'
+      ? reuse.message.text.trim()
+      : '';
+
+  if (!prompt) {
+    // Legacy fallback: no turn link survived (old snapshot / pruned taskTurns).
+    // Use the last user message before the task's first known event.
+    const messages = Array.isArray(s.messages) ? s.messages : [];
+    const lists = [
+      messages,
+      Array.isArray(s.steps) ? s.steps : [],
+      Array.isArray(s.thinking) ? s.thinking : [],
+      Array.isArray(s.approvals) ? s.approvals : [],
+    ];
+    let firstSeq = Infinity;
+    for (const list of lists) {
+      for (const item of list) {
+        if (!item || String(item.taskId || '') !== targetId) continue;
+        const seq = Number(item.seq);
+        if (Number.isFinite(seq) && seq < firstSeq) firstSeq = seq;
+      }
+    }
+    let best = null;
+    if (Number.isFinite(firstSeq)) {
+      for (const message of messages) {
+        if (!message || message.role !== 'user') continue;
+        const seq = Number(message.seq);
+        if (!Number.isFinite(seq) || seq >= firstSeq) continue;
+        if (!best || seq >= Number(best.seq)) best = message;
+      }
+    }
+    if (best && typeof best.text === 'string' && best.text.trim()) {
+      prompt = best.text.trim();
+      userMessageId = String(best.id || '');
+    }
+  }
+  if (!prompt) return null;
+
+  // Attempt count for this turn (includes the failed attempt being retried):
+  // the next attempt is count + 1. Run-group titles and the footer use it.
+  let attemptCount = 0;
+  for (const [id, run] of Object.entries(runs)) {
+    if (!run) continue;
+    const key = String(run.userMessageId || turns[id] || '');
+    if (key && key === userMessageId) attemptCount += 1;
+  }
+  const attempt = attemptCount + 1;
+  const opts = {
+    retryOf: targetId,
+    retryUserMessageId: userMessageId,
+    retryAttempt: attempt,
+  };
+  return { taskId: targetId, userMessageId, text: prompt, attempt, opts, run: targetRun };
+}
+
+// Single-flight guard: a double click / two surfaces cannot send twice.
+const retryInFlight = new Set();
+
+function retryToast(toast, message, kind) {
+  try {
+    if (typeof toast === 'function') toast(message, kind || 'info');
+  } catch {
+    /* a toast must never break the retry flow */
+  }
+}
+
+/**
+ * v6.4 — shared retry runner. Resolves the original prompt, never cancels the
+ * currently running task (retry queues instead), and calls sendPrompt once
+ * with the same prompt plus { retryOf, retryUserMessageId, retryAttempt }.
+ * Dependencies are injected so app.js owns the state/toast/send wiring and
+ * the offline test can exercise the exact control flow.
+ */
+export async function performRetryRun({
+  taskId,
+  getState,
+  sendPrompt,
+  toast,
+  queuePrompt,
+  isRunning,
+} = {}) {
+  const targetId = String(taskId == null ? '' : taskId).trim();
+  if (!targetId) {
+    retryToast(toast, '找不到要重试的任务。', 'warn');
+    return false;
+  }
+  if (retryInFlight.has(targetId)) return false;
+  retryInFlight.add(targetId);
+  try {
+    const state = typeof getState === 'function' ? getState() : null;
+    if (!state || typeof state !== 'object') {
+      retryToast(toast, '当前无法读取任务状态。', 'warn');
+      return false;
+    }
+    if (state.connection && state.connection !== 'online') {
+      retryToast(
+        toast,
+        state.connection === 'offline' ? 'gateway 不可达，暂时无法重试。' : '正在连接 gateway，请稍候再重试。',
+        'warn',
+      );
+      return false;
+    }
+    const target = resolveRetryTarget(state, targetId);
+    if (!target) {
+      retryToast(toast, '找不到该轮的用户提问，无法重试。', 'warn');
+      return false;
+    }
+    const targetRun = (state.taskRuns || {})[targetId] || null;
+    if (targetRun && !targetRun.terminal) {
+      retryToast(toast, '该任务仍在运行，无法重试。', 'info');
+      return false;
+    }
+    // Never start a second live attempt for the same turn.
+    const turns = state.taskTurns && typeof state.taskTurns === 'object' ? state.taskTurns : {};
+    for (const [id, run] of Object.entries(state.taskRuns || {})) {
+      if (id === targetId || !run || run.terminal) continue;
+      const key = String(run.userMessageId || turns[id] || '');
+      if (key && target.userMessageId && key === target.userMessageId) {
+        retryToast(toast, '该轮已有任务在运行，请稍候再重试。', 'info');
+        return false;
+      }
+    }
+    if (
+      targetRun &&
+      (targetRun.outcome === 'cancelled' || targetRun.status === 'cancelled') &&
+      typeof toast === 'function'
+    ) {
+      retryToast(toast, '该任务已取消，将重新发起同一问题。', 'info');
+    }
+    const busy = typeof isRunning === 'function' ? Boolean(isRunning(state)) : false;
+    if (busy) {
+      const queue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
+      if (queue.some((item) => item && item.opts && item.opts.retryOf === targetId)) {
+        retryToast(toast, '该任务的重试已在排队中。', 'info');
+        return false;
+      }
+      if (typeof queuePrompt === 'function') {
+        queuePrompt({
+          text: target.text,
+          caseId: null,
+          ideaId: null,
+          opts: target.opts,
+          at: Date.now(),
+        });
+        retryToast(toast, '当前任务运行中，重试已排队，不会中断当前任务。', 'info');
+        return true;
+      }
+      retryToast(toast, '当前任务运行中，请稍候再重试。', 'info');
+      return false;
+    }
+    if (state.ui && state.ui.sending) {
+      retryToast(toast, '正在发送中，请稍候再重试。', 'info');
+      return false;
+    }
+    if (typeof sendPrompt !== 'function') {
+      retryToast(toast, '发送接口尚未就绪。', 'error');
+      return false;
+    }
+    const sent = await sendPrompt(target.text, null, null, target.opts);
+    return Boolean(sent);
+  } catch (error) {
+    retryToast(toast, `重试失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+    return false;
+  } finally {
+    retryInFlight.delete(targetId);
+  }
+}
+
 /** Normalize a taskRun from state.taskRuns (tolerates legacy status-only rows). */
 function normalizeRunState(run) {
   if (!run || typeof run !== 'object') return null;
@@ -1825,21 +2037,31 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         const parts = [label];
         if (duration) parts.push(`用时 ${duration}`);
         // v63 (P1-7): taskId-based evidence first; the seq rule is a legacy fallback.
-        if (
+        const noAnswer =
           outcome === 'done' &&
-          !turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser })
-        ) {
-          parts.push('本轮未生成回答');
-        }
+          !turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser });
+        if (noAnswer) parts.push('本轮未生成回答');
         if (outcome === 'failed' || outcome === 'timeout') {
           const reason = describeRunErrorText(latest.run.errorCode, latest.run);
           if (reason) parts.push(reason);
         }
+        // v6.4 (P0-3): show the attempt count in the turn footer as well.
+        let attemptCount = 0;
+        for (const [tid, run] of Object.entries(runs)) {
+          const key = String(run.userMessageId || taskTurns[tid] || '');
+          if (key && key === turnId) attemptCount += 1;
+        }
+        if (attemptCount > 1) parts.push(`第 ${attemptCount} 次尝试`);
         const kind = outcome === 'failed' || outcome === 'timeout' ? 'failed' : outcome;
+        const retryable =
+          outcome === 'failed' ||
+          outcome === 'timeout' ||
+          outcome === 'cancelled' ||
+          noAnswer;
         items.push({
           seq: Number.MAX_SAFE_INTEGER - 1,
-          create: () =>
-            el(
+          create: () => {
+            const footer = el(
               'div',
               {
                 class: `turn-footer is-${kind}`,
@@ -1847,7 +2069,40 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
                 dataset: { turnFooter: kind, taskId: latest.taskId },
               },
               el('span', { class: 'turn-footer__text', text: parts.join(' · ') }),
-            ),
+            );
+            if (retryable) {
+              footer.append(
+                el(
+                  'button',
+                  {
+                    class: 'turn-footer__retry',
+                    type: 'button',
+                    dataset: {
+                      focusKey: `turn-retry:${latest.taskId}`,
+                      action: 'retry-run',
+                      taskId: latest.taskId,
+                    },
+                    attrs: { title: '重试本轮任务', 'aria-label': '重试本轮任务' },
+                    on: {
+                      click: () => {
+                        const retry = ctxActions?.retryRun || ctxActions?.retryTask;
+                        if (typeof retry !== 'function') return;
+                        try {
+                          const result = retry(latest.taskId);
+                          if (result && typeof result.catch === 'function') result.catch(() => {});
+                        } catch {
+                          /* the retry action reports its own errors */
+                        }
+                      },
+                    },
+                  },
+                  svgIcon('refresh', 12),
+                  el('span', { class: 'turn-footer__retry-label', text: '重试' }),
+                ),
+              );
+            }
+            return footer;
+          },
         });
         footerAdded = true;
       } else if (!turnId || !latest) {
