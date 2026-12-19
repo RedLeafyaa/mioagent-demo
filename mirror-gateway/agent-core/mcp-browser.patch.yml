@@ -25,6 +25,6 @@
           MUSE_CONVERSATION_ID: !!js 'process.env.MUSE_CONVERSATION_ID || ""'
         # sandbox.acquire waits up to 5 min for a human decision; the tool call
         # timeout must exceed that or DSH aborts the browser_session_open call.
-        toolCallTimeoutMs: 330000
+        toolCallTimeoutMs: 500000
         startupTimeoutMs: 20000
         failOnStartupError: false

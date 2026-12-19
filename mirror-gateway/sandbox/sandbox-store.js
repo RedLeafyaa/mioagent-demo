@@ -11,9 +11,32 @@ import crypto from 'node:crypto';
 
 const TERMINAL = new Set(['approved', 'denied', 'expired', 'cancelled']);
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
+// v79: script approval kinds share this store with the browser sandbox gate.
+// Browser records stay the default so existing callers are unchanged.
+const REQUEST_KINDS = new Set(['browser', 'script', 'script.network']);
 
 function nowMs() {
   return Date.now();
+}
+
+function nullableInt(value, max = 1_000_000) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.min(Math.trunc(n), max);
+}
+
+/** Normalise a script run's network argument for card display/audit. */
+function normalizeRequestNetwork(value) {
+  if (value === true) return 'full';
+  if (value === false) return 'none';
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'full' || text === 'true') return 'full';
+    if (text === 'allowlist' || text === 'allowlisted') return 'allowlist';
+    if (text === 'none' || text === 'false' || text === '') return 'none';
+  }
+  return null;
 }
 
 function ownerKey(record) {
@@ -95,14 +118,45 @@ export class SandboxStore {
     host = '*',
     autoApproved = false,
     autoApproveReason = null,
+    // v79: script sandbox requests reuse this store. kind distinguishes
+    // browser sandbox / script sandbox / script network requests and the
+    // metadata below is rendered on the approval card (null for browser).
+    kind = 'browser',
+    language = null,
+    codePreview = null,
+    codeSha256 = null,
+    timeoutMs = null,
+    memoryMb = null,
+    network = null,
+    port = null,
+    scheme = null,
+    subagentId = null,
   } = {}) {
     const requestId = crypto.randomUUID();
     const createdAtMs = nowMs();
+    const requestKind = REQUEST_KINDS.has(kind) ? kind : 'browser';
+    const isScript = requestKind !== 'browser';
+    const defaultReason = requestKind === 'script'
+      ? 'agent 需要运行脚本'
+      : requestKind === 'script.network'
+        ? '脚本需要访问网络'
+        : 'MioAgent 需要一個隔離瀏覽器來完成這個任務';
     const record = {
       requestId,
       taskId,
-      reason: String(reason || '').slice(0, 500) || 'MioAgent 需要一個隔離瀏覽器來完成這個任務',
+      kind: requestKind,
+      reason: String(reason || '').slice(0, 500) || defaultReason,
       host: typeof host === 'string' && host ? host.slice(0, 255) : '*',
+      // v79: script metadata for the card / audit. Never set for browser.
+      language: isScript && typeof language === 'string' && language ? language.slice(0, 32) : null,
+      codePreview: isScript && typeof codePreview === 'string' && codePreview ? codePreview.slice(0, 500) : null,
+      codeSha256: isScript && typeof codeSha256 === 'string' && codeSha256 ? codeSha256.slice(0, 128) : null,
+      timeoutMs: isScript ? nullableInt(timeoutMs) : null,
+      memoryMb: isScript ? nullableInt(memoryMb) : null,
+      network: isScript ? normalizeRequestNetwork(network) : null,
+      port: isScript ? nullableInt(port, 65535) : null,
+      scheme: isScript && typeof scheme === 'string' && scheme ? scheme.slice(0, 16) : null,
+      subagentId: isScript && typeof subagentId === 'string' && subagentId ? subagentId.slice(0, 120) : null,
       autoApproved: autoApproved === true,
       autoApproveReason: autoApproved === true ? String(autoApproveReason || 'scope').slice(0, 40) : null,
       status: 'pending',
@@ -218,14 +272,18 @@ export class SandboxStore {
     return changed;
   }
 
-  /** Find the most recent approved request for a task (for release events). */
-  findByTask(taskId) {
+  /**
+   * Find the most recent approved request for a task (for release events).
+   * v79: optional kind filter lets the browser idle broadcast ignore the
+   * script approval records that now share this store.
+   */
+  findByTask(taskId, { kind = null } = {}) {
     if (typeof taskId !== 'string' || !taskId) return null;
     let found = null;
     for (const record of this.byId.values()) {
-      if (record.taskId === taskId && record.status === 'approved') {
-        if (!found || record.createdAtMs > found.createdAtMs) found = record;
-      }
+      if (record.taskId !== taskId || record.status !== 'approved') continue;
+      if (kind && record.kind !== kind) continue;
+      if (!found || record.createdAtMs > found.createdAtMs) found = record;
     }
     return found ? this.publicView(found) : null;
   }
@@ -367,11 +425,25 @@ export class SandboxStore {
   }
 
   publicView(record) {
+    const kind = REQUEST_KINDS.has(record.kind) ? record.kind : 'browser';
     return {
       requestId: record.requestId,
       taskId: record.taskId,
+      // v79: browser records keep kind:'browser'; script cards are script /
+      // script.network. Script metadata is null for browser requests.
+      kind,
       reason: record.reason,
       host: record.host || '*',
+      language: record.language || null,
+      codePreview: record.codePreview || null,
+      codeSha256: record.codeSha256 || null,
+      timeoutMs: Number.isFinite(record.timeoutMs) ? record.timeoutMs : null,
+      memoryMb: Number.isFinite(record.memoryMb) ? record.memoryMb : null,
+      network: record.network || null,
+      networkMode: record.network || null,
+      port: Number.isFinite(record.port) ? record.port : null,
+      scheme: record.scheme || null,
+      subagentId: record.subagentId || null,
       autoApproved: record.autoApproved === true,
       autoApproveReason: record.autoApproveReason || null,
       status: record.status,

@@ -11,6 +11,9 @@
 | `agent-runner.js` | spawn DSH headless（`--profile headless --json`），stdin 传任务，收集 NDJSON 事件，`onEvent` 逐条回传，cwd/env/session 隔离，超时与 `AbortSignal` 取消 |
 | `event-stream.js` | 把 DSH 事件规范化成 gateway WS 协议事件（CONTRACTS §5.3），字段截断/清洗 |
 | `mcp-browser.patch.yml` | MCP browser 的 `--patch` **模板**；`@@MIRROR_NODE_BIN@@` / `@@MIRROR_MCP_BROWSER_SERVER@@` 在运行时由 `agent-runner.js` 用 `config.js` 的值渲染到临时文件（运行结束删除） |
+| `subagent-policy.patch.yml` | v79 一层子代理策略模板：`tool-subagent` / `tool-subagent-fork` 显式 `maxDepth: 1`，并插入深度守卫插件；`@@MIRROR_SUBAGENT_GUARD@@` 渲染为守卫文件的绝对路径。每次运行**始终**传给 `--patch`，不依赖 MCP browser patch 是否启用 |
+| `subagent-guard.js` | v79 DSH Host 插件：depth ≥ 1 的代理用 `agent.ctx.tools.restrict({deny})` 移除 `subagent` / `subagent_fork` / `workflow` / `ralph`，并用 `tools.guard` 在调用时兜底拒绝（含 workflow 绕过 tool maxDepth 的路径）；根代理不受影响 |
+| `subagent-guard.test.mjs` | 守卫与策略模板的独立验证（`node mirror-gateway/agent-core/subagent-guard.test.mjs`），不纳入 `tests/run-all.mjs` 的 21 个文件 |
 | `index.js` | 统一导出 |
 
 ## 接口

@@ -28,6 +28,10 @@ import {
   GatewayError,
   UrlValidationError,
   isNetworkErrorPage,
+  scriptSandboxOpen,
+  scriptRun,
+  scriptSandboxClose,
+  scriptSandboxStatus,
 } from './client.js';
 
 const SERVER_INFO = Object.freeze({ name: 'personal-agent-mcp-browser', version: '1.0.0' });
@@ -73,8 +77,17 @@ const DEFAULT_SCREENSHOT_MAX_BYTES = clampEnvInt(process.env.MCP_SCREENSHOT_MAX_
 // Canonical RFC 4648 base64: dsh-mcp-client rejects whitespace/URL-safe forms.
 const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
+// v79 script sandbox: a run's stdout/stderr can be far larger than a browser
+// text result. The gateway already caps each stream (default 64KB); we trim
+// each stream again before serializing so the JSON metadata (exitCode, timedOut,
+// failureKind, network, runId, ...) is what the model sees, and only the tail
+// of an oversized stream is dropped.
+const SCRIPT_RESULT_MAX_CHARS = clampEnvInt(process.env.MCP_SCRIPT_RESULT_MAX_CHARS, 24_000, 2_000, 100_000);
+const SCRIPT_STREAM_MAX_CHARS = clampEnvInt(process.env.MCP_SCRIPT_STREAM_MAX_CHARS, 8_000, 200, 50_000);
+
 const INSTRUCTIONS = [
   '你正在通过 MCP 控制一个真实的隔离浏览器（非模拟）。',
+  '脚本沙盒（运行代码）：需要运行代码（python/node/bash）时用 script_run（先调用 script_sandbox_open 申请沙盒），不要把代码直接交给 bash 在 host 上跑。用户上传 .py 要求“改代码/解释代码”时只需回答（可读取文件内容后直接给出修改），不需要运行；用户明确要求“运行/执行”时才用脚本沙盒。脚本沙盒与浏览器沙盒相互独立；网络默认关闭，network:true 会触发额外人工审批，network:"allowlist" 白名单内免审批、其他域名需审批；被拒绝时不要换个说法重试，要如实告知用户。',
   '重要：只有当你确实需要访问网页（搜索/查资料/打开网站）时，才调用 browser_session_open；普通问候/闲聊/纯知识问答不要调用浏览器工具。',
   'browser_session_open 会申请浏览器沙盒：若被拒绝或超时，工具会返回错误——请如实告知用户，改用非浏览器能力回答，绝不编造网页/价格/结果。',
   '整个任务只调用一次 browser_session_open；打开后所有后续工具(navigate/search/extract/click/fill/scroll/key/screenshot)都省略 sessionId，会自动复用该会话。绝对不要重复打开会话。',
@@ -382,6 +395,80 @@ const TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'script_sandbox_open',
+    description:
+      '这是“运行脚本的沙盒”工具（python/node/bash），不是浏览器工具。只有用户确实需要运行代码时才调用；普通问候、闲聊、纯知识问答，以及用户只是让你“修改/讲解代码”而不需要执行的场景不要调用。脚本沙盒按当前对话创建：已有可用沙盒会直接复用；没有时会向用户弹出人工审批卡并阻塞等待（最长约 5 分钟），批准后才创建。拒绝返回 SANDBOX_DENIED，审批超时返回 SANDBOX_REQUEST_EXPIRED，任务取消返回 SANDBOX_TASK_FINISHED；被拒绝时不要换个说法重试，也不要改调 script_run 或别的工具绕过，要如实告诉用户。沙盒有内存/CPU/超时/输出上限，默认断网（联网方式见 script_run）。子代理会复用父对话的同一个沙盒。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          description: '向用户说明为什么需要运行脚本（会显示在审批卡上）；可选，建议写清楚任务目的。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'script_run',
+    description:
+      '在受限脚本沙盒中运行一段代码（language: python|node|bash）。这是“运行脚本的沙盒”工具，不是浏览器工具；纯聊天、或只需修改/讲解代码而不需要执行时不要调用。请先调用 script_sandbox_open 申请/复用当前对话的脚本沙盒（没有沙盒时网关也会在 script_run 内按需走同一套审批）。代码通过 stdin 传给解释器，不落临时文件；沙盒有内存/CPU/墙钟超时/输出上限（默认约 256MB、单核、10s、64KB/流，具体以沙盒返回的 limits 为准），只挂载当前对话 workspace。默认断网（network:false）；network:true 是完整出网（含本机/私网），会触发额外的人工联网审批；network:"allowlist" 只允许 GitHub/PyPI/npm 等白名单域名（免审批），其他公网域名按 host 逐个触发审批，IP/私网/localhost 一律直接拒绝。allowlist 下某个 host 被拒只影响该 host（脚本看到连接失败，结果 network.requests[] 中该 host allowed:false），脚本仍会运行完并返回结果，不是整次运行被拒，不要因此反复重试整个脚本。若返回 SANDBOX_DENIED 或 NETWORK_DENIED（network:true 的完整出网审批被拒）：不要换个说法重试、不要换域名或换网络模式绕过，要如实告诉用户申请被拒绝。返回 stdout/stderr（已截断）、exitCode、signal、timedOut、failureKind、network、durationMs、runId 等。用户上传的 .py 等文件在 workspace 中，可用相对路径访问。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        language: {
+          type: 'string',
+          enum: ['python', 'node', 'bash'],
+          description: '解释器：python、node 或 bash。',
+        },
+        code: {
+          type: 'string',
+          description: '要运行的源代码（UTF-8，通过 stdin 传给解释器）。',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 1,
+          description: '墙钟超时毫秒（可选）；默认约 10000，超过沙盒上限会被网关按上限处理。',
+        },
+        memoryMb: {
+          type: 'integer',
+          minimum: 1,
+          description: '内存上限 MB（可选）；默认约 256，超过沙盒上限会被网关按上限处理。',
+        },
+        network: {
+          description:
+            '联网模式：false（默认，断网）| "allowlist"（白名单域名免审批，其他公网域名逐 host 审批，IP/私网拒绝）| true（完整出网，含本机/私网，需额外人工审批）。',
+          oneOf: [
+            { type: 'boolean' },
+            { type: 'string', enum: ['allowlist'] },
+          ],
+        },
+      },
+      required: ['language', 'code'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'script_sandbox_close',
+    description:
+      '立即销毁当前对话的脚本沙盒（不删除 workspace 中的文件）。通常不需要调用：沙盒会在最后一次使用后约 10 分钟由系统自动回收，下次 script_run 会重新申请。只有用户明确要求立即关闭，或需要释放沙盒资源时才调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'script_sandbox_status',
+    description:
+      '只读查询当前对话的脚本沙盒状态：是否已创建、workspace、语言/资源限制、networkGrant/已授权的白名单 host、运行次数与最近使用时间。不会创建沙盒，也不会触发审批；只是查看状态，不需要运行代码时不要调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
 ]);
 
 // ---------------------------------------------------------------------------
@@ -567,6 +654,125 @@ function errorResult(message) {
     isError: true,
   };
 }
+
+// ---------------------------------------------------------------------------
+// v79 script sandbox helpers
+// ---------------------------------------------------------------------------
+
+// Gateway refusals that the agent must not "work around": surface a machine
+// readable code plus a short, explicit instruction instead of a bare string.
+function scriptErrorPayload(error) {
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'GATEWAY_ERROR';
+  const details = isPlainObject(error?.details) ? error.details : {};
+  const payload = {
+    ok: false,
+    code,
+    message: typeof details.message === 'string' && details.message
+      ? details.message
+      : safeMessage(error),
+  };
+  let hint = '';
+  switch (code) {
+    case 'SANDBOX_DENIED':
+      hint = '用户拒绝了脚本沙盒申请。不要换个说法重试，也不要改调 script_run 或别的工具绕过；请如实告诉用户脚本沙盒未获批准，并询问是否改用其他方式。';
+      break;
+    case 'SANDBOX_REQUEST_EXPIRED':
+      hint = '脚本沙盒审批在约 5 分钟内没有决定（已超时），沙盒未创建。不要反复自动重试弹卡；请如实告诉用户审批超时，用户要求时可稍后再试一次。';
+      break;
+    case 'SANDBOX_TASK_FINISHED':
+      hint = '任务已结束或被取消，脚本沙盒审批已撤销，沙盒未创建；不要继续重试。请如实告知用户。';
+      break;
+    case 'SCRIPT_SANDBOX_CLOSED':
+      hint = '脚本沙盒已关闭；请重新调用 script_sandbox_open（或直接 script_run，网关会按需重新申请/审批），不要重试同一次运行。';
+      break;
+    case 'SCRIPT_SANDBOX_CREATE_FAILED':
+      hint = '网关创建脚本沙盒失败（可能缺少 bwrap/systemd-run 或 workspace 不可用）；这是环境问题，请如实告知用户，不要反复重试。';
+      break;
+    case 'SCRIPT_TASK_NOT_OWNED':
+      hint = 'taskId 不属于当前用户/对话；这是身份/任务绑定不匹配，请如实告知用户，不要重试。';
+      break;
+    case 'INVALID_TASK_ID':
+      hint = '任务标识（taskId）无效；这是部署/任务绑定问题，请如实告知用户。';
+      break;
+    case 'NETWORK_DENIED':
+      hint = '用户拒绝了脚本联网申请（network:true 的完整出网审批）。不要换个说法重试、不要换域名或换网络模式绕过；请如实告诉用户联网未获批准，可以改为不联网（network:false）或询问用户。';
+      break;
+    case 'NETWORK_REQUEST_EXPIRED':
+      hint = '联网审批在约 5 分钟内没有决定（已超时），脚本未运行。不要反复自动重试弹卡；请如实告诉用户审批超时。';
+      break;
+    case 'NETWORK_REQUEST_CANCELLED':
+      hint = '联网审批因任务取消而撤销，脚本未运行；不要继续重试，请如实告知用户。';
+      break;
+    case 'INVALID_LIMIT':
+      hint = 'timeoutMs / memoryMb 超出沙盒允许的范围；请按工具描述与网关返回的限制调整后再试，不要用其他参数绕过限制。';
+      break;
+    case 'INVALID_LANGUAGE':
+    case 'UNSUPPORTED_LANGUAGE':
+      hint = 'language 只能是 python、node 或 bash。';
+      break;
+    case 'INVALID_CODE':
+    case 'EMPTY_CODE':
+      hint = 'code 不能为空；请传入要运行的源代码。';
+      break;
+    case 'CODE_TOO_LARGE':
+      hint = '代码超过沙盒允许的大小上限；请精简代码或拆分后重试一次。';
+      break;
+    case 'INVALID_NETWORK_MODE':
+      hint = 'network 只能是 false（默认）、"allowlist" 或 true。';
+      break;
+    case 'CONVERSATION_REQUIRED':
+      hint = '网关没有收到会话身份（X-Conversation-Id）；这是部署/环境配置问题。请如实告知用户脚本沙盒暂不可用，不要重试。';
+      break;
+    case 'INVALID_SCOPE':
+      hint = '审批 scope 只能是 once 或 always；这是网关/审批链路的问题，请如实告知用户。';
+      break;
+    case 'NO_SANDBOX':
+    case 'SANDBOX_NOT_FOUND':
+      hint = '当前对话还没有可用的脚本沙盒；请先调用 script_sandbox_open 申请（会等待用户审批）。';
+      break;
+    case 'SANDBOX_DESTROYED':
+      hint = '脚本沙盒已销毁；如需继续运行请重新调用 script_sandbox_open。';
+      break;
+    case 'GATEWAY_UNREACHABLE':
+      hint = '无法连接 mirror-gateway；脚本沙盒暂不可用。请如实告知用户，不要反复重试。';
+      break;
+    case 'TIME_UP':
+      hint = '时间预算已用尽，不要再调用任何工具。';
+      break;
+    default:
+      hint = '';
+  }
+  if (hint) payload.hint = hint;
+  return payload;
+}
+
+function scriptGatewayErrorResult(error) {
+  return errorResult(JSON.stringify(scriptErrorPayload(error), null, 2));
+}
+
+function scriptInputErrorResult(code, message, hint = '') {
+  return errorResult(JSON.stringify({
+    ok: false,
+    code,
+    message,
+    ...(hint ? { hint } : {}),
+  }, null, 2));
+}
+
+// Trim one already-gateway-capped stream for the model result; metadata stays
+// intact even when stdout is huge.
+function trimScriptStream(text, label, maxChars) {
+  const value = typeof text === 'string' ? text : '';
+  if (!value) return { text: '', truncated: false };
+  const chars = Array.from(value);
+  if (chars.length <= maxChars) return { text: value, truncated: false };
+  return {
+    text: `${chars.slice(0, maxChars).join('')}\n… [${label} 已截断：仅显示前 ${maxChars} 个字符，原始约 ${chars.length} 字符；完整输出见网关审计]`,
+    truncated: true,
+  };
+}
+
+const SCRIPT_LANGUAGES = Object.freeze(['python', 'node', 'bash']);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1020,6 +1226,14 @@ function deliveryTimeUpResult() {
   }));
 }
 
+function scriptDeliveryTimeUpResult() {
+  return errorResult(JSON.stringify({
+    ok: false,
+    code: 'TIME_UP',
+    message: '时间预算已用尽。不要再运行脚本或操作浏览器；立即用已确认证据输出最终答复，并如实列出未确认项。',
+  }));
+}
+
 async function callTool(params) {
   const name = params?.name;
   const args = isPlainObject(params?.arguments) ? params.arguments : {};
@@ -1029,6 +1243,12 @@ async function callTool(params) {
   // headless offers once stdin is closed). No gateway/browser call is made.
   if (typeof name === 'string' && name.startsWith('browser_') && deliveryFinalizing()) {
     return deliveryTimeUpResult();
+  }
+
+  // v79: running scripts is also forbidden once the run is in delivery-only
+  // mode (a long script could blow the hard deadline after the answer is due).
+  if (typeof name === 'string' && name.startsWith('script_') && deliveryFinalizing()) {
+    return scriptDeliveryTimeUpResult();
   }
 
   try {
@@ -1488,6 +1708,106 @@ async function callTool(params) {
         const sessionId = resolveSessionId(args.sessionId);
         await closeSession(sessionId);
         return textResult(`浏览器会话已关闭：${sessionId}`);
+      }
+
+      case 'script_sandbox_open': {
+        if (args.reason !== undefined && typeof args.reason !== 'string') {
+          return scriptInputErrorResult('INVALID_ARGUMENT', 'reason 必须是字符串');
+        }
+        try {
+          const result = await scriptSandboxOpen({
+            ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason } : {}),
+          });
+          return textResult(JSON.stringify({
+            ...result,
+            note: '脚本沙盒已就绪。需要运行代码时调用 script_run；普通聊天或只需修改代码时不要运行。',
+          }, null, 2), 4000);
+        } catch (error) {
+          return scriptGatewayErrorResult(error);
+        }
+      }
+
+      case 'script_run': {
+        if (!SCRIPT_LANGUAGES.includes(args.language)) {
+          return scriptInputErrorResult('INVALID_LANGUAGE', 'language 只能是 python、node 或 bash');
+        }
+        if (typeof args.code !== 'string' || args.code.length === 0) {
+          return scriptInputErrorResult('EMPTY_CODE', 'code 必须是非空字符串');
+        }
+        if (args.timeoutMs !== undefined && (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 1)) {
+          return scriptInputErrorResult('INVALID_LIMIT', 'timeoutMs 必须是正整数（毫秒）');
+        }
+        if (args.memoryMb !== undefined && (!Number.isInteger(args.memoryMb) || args.memoryMb < 1)) {
+          return scriptInputErrorResult('INVALID_LIMIT', 'memoryMb 必须是正整数（MB）');
+        }
+        let network;
+        if (args.network === undefined) {
+          network = false;
+        } else if (args.network === false || args.network === true || args.network === 'allowlist') {
+          network = args.network;
+        } else {
+          return scriptInputErrorResult(
+            'INVALID_NETWORK_MODE',
+            'network 只能是 false、true 或 "allowlist"',
+            'network:true 是完整出网并触发额外人工审批；network:"allowlist" 仅白名单域名免审批、其他公网域名逐 host 审批。不要用其他值绕过。',
+          );
+        }
+        try {
+          const result = await scriptRun({
+            language: args.language,
+            code: args.code,
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.memoryMb !== undefined ? { memoryMb: args.memoryMb } : {}),
+            network,
+          });
+          const out = trimScriptStream(result.stdout, 'stdout', SCRIPT_STREAM_MAX_CHARS);
+          const err = trimScriptStream(result.stderr, 'stderr', SCRIPT_STREAM_MAX_CHARS);
+          return textResult(JSON.stringify({
+            ...result,
+            stdout: out.text,
+            stderr: err.text,
+            stdoutTruncated: result.stdoutTruncated || out.truncated,
+            stderrTruncated: result.stderrTruncated || err.truncated,
+          }, null, 2), SCRIPT_RESULT_MAX_CHARS);
+        } catch (error) {
+          return scriptGatewayErrorResult(error);
+        }
+      }
+
+      case 'script_sandbox_close': {
+        try {
+          const result = await scriptSandboxClose();
+          return textResult(JSON.stringify({
+            ...result,
+            note: result.closed === false
+              ? '当前对话没有活动的脚本沙盒（无需关闭）。'
+              : '脚本沙盒已关闭；workspace 中的文件保留。',
+          }, null, 2), 4000);
+        } catch (error) {
+          const code = error?.code;
+          if (code === 'NO_SANDBOX' || code === 'SANDBOX_NOT_FOUND') {
+            return textResult(JSON.stringify({
+              ok: true,
+              closed: false,
+              note: '当前对话没有活动的脚本沙盒（无需关闭）。',
+            }, null, 2));
+          }
+          return scriptGatewayErrorResult(error);
+        }
+      }
+
+      case 'script_sandbox_status': {
+        try {
+          const result = await scriptSandboxStatus();
+          return textResult(JSON.stringify({
+            ...result,
+            note: result.exists
+              ? '脚本沙盒当前存在；需要运行代码时直接调用 script_run。'
+              : '当前对话没有活动的脚本沙盒；需要运行代码时调用 script_sandbox_open 或直接 script_run（网关会按需申请审批）。',
+          }, null, 2), 6000);
+        } catch (error) {
+          return scriptGatewayErrorResult(error);
+        }
       }
 
       default:

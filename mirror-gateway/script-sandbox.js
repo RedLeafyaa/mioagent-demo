@@ -5,6 +5,12 @@
 // yet; it is intentionally kept out of the product path until the gateway
 // routes, MCP tools and approval UI are wired.
 //
+// v79 security hardening (see SANDBOX-SECURITY.md):
+//   - the outer systemd-run/bwrap process no longer inherits process.env
+//     (bwrap --clearenv only clears the script's env; /proc/1/environ used to
+//     expose MIRROR_TOKEN_SECRET / provider keys to every sandbox),
+//   - fixed sandbox hostname, IPv4-translated + fec0::/10 treated as private.
+//
 // v76 additions:
 //   - network:'allowlist' (allowlisted hosts need no approval; other public
 //     hosts ask authorizeNetwork; IP/private/localhost are denied) enforced by
@@ -238,6 +244,38 @@ const SCRIPT_ENV = Object.freeze([
   ['NODE_NO_WARNINGS', '1'],
 ]);
 
+// v79: environment handed to `systemd-run --user`. systemd-run needs the user
+// manager connection, but the process it execs (prlimit -> bwrap) stays
+// visible as PID 1 of the sandbox's PID namespace. bwrap's --clearenv clears
+// the environment of the *script* it launches, NOT bwrap's own environment:
+// a script could read /proc/1/environ and recover every secret the gateway
+// had in process.env (MIRROR_TOKEN_SECRET, provider API keys, ...). So the
+// outer process must never receive the gateway environment in the first
+// place; pass only the bus/runtime variables systemd-run actually uses.
+const SYSTEMD_SPAWN_ENV_KEYS = Object.freeze([
+  'PATH',
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'SYSTEMD_LOG_LEVEL',
+]);
+
+function systemdSpawnEnv(env = process.env) {
+  // Never forward the gateway's PATH either: it can reveal host usernames,
+  // WSL drive mounts and per-user tool directories through /proc/1/environ.
+  // Every binary we spawn is resolved to an absolute path already.
+  const result = { PATH: '/usr/local/bin:/usr/bin:/bin' };
+  for (const key of SYSTEMD_SPAWN_ENV_KEYS) {
+    if (key === 'PATH') continue;
+    const value = env?.[key];
+    if (typeof value === 'string' && value) result[key] = value;
+  }
+  return result;
+}
+
 const HIDDEN_ROOTS = Object.freeze([
   '/home',
   '/root',
@@ -463,9 +501,13 @@ export function isPrivateAddress(address) {
     if (bytes.slice(0, 15).every((byte) => byte === 0) && bytes[15] === 1) return true;
     if ((bytes[0] & 0xfe) === 0xfc) return true;
     if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true;
+    // fec0::/10 (deprecated site-local) is reserved too.
+    if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true;
     if (bytes[0] === 0xff) return true;
     const embedded = (offset) => ipv4PartsPrivate([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
     if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff) return embedded(12);
+    // IPv4-translated ::ffff:0:a.b.c.d must be classified like its embedded IPv4.
+    if (bytes.slice(0, 8).every((byte) => byte === 0) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) return embedded(12);
     if (bytes.slice(0, 12).every((byte) => byte === 0)) return embedded(12);
     if (bytes[0] === 0x20 && bytes[1] === 0x02) return embedded(2);
     if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes.slice(4, 12).every((byte) => byte === 0)) return embedded(12);
@@ -1381,6 +1423,8 @@ function buildBwrapArgs({ capabilities, workspace, networkMode, egress, inner })
   const args = ['--unshare-all'];
   if (capabilities.bwrap?.disableUserns) args.push('--unshare-user', '--disable-userns');
   if (networkMode === 'full') args.push('--share-net');
+  // Do not leak the host hostname through UTS or /proc/sys/kernel/hostname.
+  args.push('--hostname', 'script-sandbox');
   args.push(
     '--die-with-parent',
     '--new-session',
@@ -1584,7 +1628,7 @@ function buildCommand({ sandbox, languageKey, networkMode, egress, timeoutMs, me
     unsafe: !bwrapAvailable,
     isolation,
     spawnEnv: useSystemd
-      ? process.env
+      ? systemdSpawnEnv()
       : { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/tmp', TMPDIR: '/tmp', LANG: 'C.UTF-8' },
   };
 }

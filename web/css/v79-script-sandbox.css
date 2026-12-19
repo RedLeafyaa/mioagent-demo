@@ -1,0 +1,138 @@
+/* ==========================================================================
+   MioAgent v79 — script sandbox approval card additions.
+   Loaded after the bundled all.css (same pattern as v74-*.css), so it
+   complements sandbox.css without touching the browser-sandbox card.
+   Token-driven; 12px base; follows light/dark through the shared v35 tokens.
+   ========================================================================== */
+
+:where(.sandbox-card--script) {
+  --v79-mono: var(--font-mono, "SF Mono", ui-monospace, Menlo, Consolas, monospace);
+  --v79-line: var(--line, #e8e7e3);
+  --v79-line-soft: var(--line-soft, #f0efec);
+  --v79-muted: var(--muted, #6b7280);
+  --v79-ink: var(--ink, #1a1d21);
+  --v79-surface: var(--surface-2, #f7f6f4);
+  --v79-blue: var(--blue, #0064e0);
+  --v79-amber: var(--amber, #a05a00);
+}
+
+.sandbox-card--script .sandbox-card__title svg {
+  flex: 0 0 auto;
+  color: var(--v79-blue);
+}
+
+.sandbox-card--network .sandbox-card__title svg {
+  color: var(--v79-amber);
+}
+
+/* Script metadata block: language / limits / hash / code preview. */
+.sandbox-card__script {
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid var(--v79-line, #e8e7e3);
+  border-radius: var(--r-md, 14px);
+  background: var(--v79-surface, #f7f6f4);
+  color: var(--v79-ink, #1a1d21);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.sandbox-card__script-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 3px 0;
+}
+
+.sandbox-card__script-label {
+  flex: 0 0 auto;
+  min-width: 64px;
+  color: var(--v79-muted, #6b7280);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.sandbox-card__script-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--v79-ink, #1a1d21);
+  font-size: 12px;
+  font-weight: 560;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sandbox-card__network-note,
+.sandbox-card__script-empty {
+  margin: 6px 0 0;
+  color: var(--v79-muted, #6b7280);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sandbox-card__script--network .sandbox-card__network-note {
+  color: var(--v79-amber, #a05a00);
+}
+
+.sandbox-card__code-wrap {
+  min-width: 0;
+  margin-top: 10px;
+}
+
+.sandbox-card__code-label {
+  margin-bottom: 5px;
+  color: var(--v79-muted, #6b7280);
+  font-size: 12px;
+}
+
+.sandbox-card__code {
+  margin: 0;
+  max-height: 220px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--v79-line-soft, #f0efec);
+  border-radius: var(--r-sm, 10px);
+  background: var(--surface, #ffffff);
+  color: var(--v79-ink, #1a1d21);
+  font-family: var(--v79-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+  tab-size: 2;
+  overscroll-behavior: contain;
+}
+
+.sandbox-card__code code {
+  color: inherit;
+  font: inherit;
+  white-space: inherit;
+}
+
+/* Full-outbound / host network requests are higher-risk: amber accent. */
+.sandbox-card--network {
+  border-color: var(--amber-line, #f1d8ae);
+}
+
+.sandbox-card--network .sandbox-card__scope-note {
+  color: var(--amber, #a05a00);
+}
+
+@media (max-width: 560px) {
+  .sandbox-card--script {
+    padding: 14px 14px 12px;
+  }
+  .sandbox-card__script {
+    padding: 10px;
+  }
+  .sandbox-card__code {
+    max-height: 180px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sandbox-card--script {
+    animation: none;
+  }
+}

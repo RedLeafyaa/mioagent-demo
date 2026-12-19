@@ -11,6 +11,231 @@ import { t } from '../i18n.js';
 
 const MAX_REASON = 500;
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000;
+// v79: script approval cards show a bounded, escaped preview only. The card
+// never executes the code and never parses it as HTML.
+const MAX_CODE_PREVIEW = 1600;
+const SCRIPT_KINDS = new Set(['script', 'script.network']);
+const LANGUAGE_LABELS = {
+  python: 'Python',
+  python3: 'Python',
+  node: 'Node.js',
+  nodejs: 'Node.js',
+  javascript: 'JavaScript',
+  bash: 'Bash',
+  sh: 'Bash',
+  shell: 'Bash',
+};
+
+/** v79: browser (default/legacy); script / script.network (script sandbox). */
+function requestKind(request) {
+  const raw = request && typeof request.kind === 'string' ? request.kind.trim() : '';
+  return SCRIPT_KINDS.has(raw) ? raw : 'browser';
+}
+
+/**
+ * v79: script metadata may sit top-level on the approval record or nested
+ * under `script`. Merge both without letting an absent top-level field erase
+ * a nested one.
+ */
+function scriptMetadata(request) {
+  const base = request && typeof request === 'object' ? request : {};
+  const nested = base.script && typeof base.script === 'object' ? base.script : {};
+  const merged = { ...nested, ...base };
+  const fields = [
+    'language', 'codePreview', 'preview', 'code', 'codeSha256', 'network',
+    'timeoutMs', 'memoryMb', 'reason', 'subagentId', 'subagentName', 'host',
+    'networkHost',
+  ];
+  for (const key of fields) {
+    const value = merged[key];
+    if ((value === undefined || value === null || value === '') && nested[key] !== undefined) {
+      merged[key] = nested[key];
+    }
+  }
+  return merged;
+}
+
+function scriptReasonDefault(kind) {
+  return kind === 'script.network'
+    ? '脚本想访问网络，需要你确认联网范围。'
+    : 'MioAgent 想在此对话的受限脚本沙盒中运行代码。';
+}
+
+function languageLabel(value) {
+  const raw = String(value == null ? '' : value).trim().slice(0, 32);
+  if (!raw) return '未指定';
+  return LANGUAGE_LABELS[raw.toLowerCase()] || raw;
+}
+
+/** Normalize false / 'allowlist' / true / {mode} into a coarse mode. */
+function networkModeKind(network) {
+  if (network === true) return 'full';
+  if (network === false || network === null || network === undefined || network === '') return 'none';
+  if (typeof network === 'string') {
+    const value = network.toLowerCase();
+    if (value === 'true' || value === 'full') return 'full';
+    if (value === 'allowlist') return 'allowlist';
+    if (value === 'false' || value === 'none' || value === 'off') return 'none';
+    return 'unknown';
+  }
+  if (typeof network === 'object') {
+    const mode = String(network.mode || network.requestedMode || '').toLowerCase();
+    if (mode === 'allowlist') return 'allowlist';
+    if (mode === 'full' || network.requested === true) return 'full';
+    if (mode === 'none' || mode === 'false' || network.requested === false) return 'none';
+  }
+  return 'unknown';
+}
+
+function networkModeLabel(network) {
+  const mode = networkModeKind(network);
+  if (mode === 'allowlist') return '联网白名单';
+  if (mode === 'full') return '完整出网（需单独审批）';
+  return '默认断网';
+}
+
+function scriptLimitsText(script) {
+  const parts = [];
+  const timeoutMs = Number(script.timeoutMs);
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    parts.push(timeoutMs % 1000 === 0 ? `超时 ${timeoutMs / 1000} 秒` : `超时 ${Math.round(timeoutMs)} 毫秒`);
+  }
+  const memoryMb = Number(script.memoryMb);
+  if (Number.isFinite(memoryMb) && memoryMb > 0) parts.push(`内存 ${Math.round(memoryMb)} MB`);
+  parts.push(`网络：${networkModeLabel(script.network)}`);
+  return parts.join(' · ');
+}
+
+function normalizeHostValue(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
+  if (!raw || raw === '*') return '';
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      return new URL(raw).host.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  const bare = raw.toLowerCase().split('/')[0];
+  if (/^[a-z0-9*_.:\-\[\]]{1,255}$/.test(bare) && !bare.includes('..')) return bare;
+  return '';
+}
+
+function scriptNetworkHost(script) {
+  const candidates = [
+    script && script.host,
+    script && script.networkHost,
+    script && script.network && typeof script.network === 'object' ? script.network.host : '',
+    script && script.target,
+  ];
+  for (const candidate of candidates) {
+    const host = normalizeHostValue(candidate);
+    if (host) return host;
+  }
+  return '';
+}
+
+function scriptPreview(script) {
+  const raw = [script.codePreview, script.preview, script.code]
+    .find((candidate) => typeof candidate === 'string' && candidate.trim().length > 0);
+  if (!raw) return { text: '', truncated: false };
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  if (normalized.length <= MAX_CODE_PREVIEW) return { text: normalized, truncated: false };
+  return { text: `${normalized.slice(0, MAX_CODE_PREVIEW)}…`, truncated: true };
+}
+
+function scriptDetailRow(label, value, title) {
+  return el(
+    'div',
+    { class: 'sandbox-card__script-row' },
+    el('span', { class: 'sandbox-card__script-label', text: label }),
+    el('span', {
+      class: 'sandbox-card__script-value',
+      text: value,
+      attrs: title ? { title } : undefined,
+    }),
+  );
+}
+
+function codePreviewNode(script) {
+  const preview = scriptPreview(script);
+  if (!preview.text) {
+    return el('p', {
+      class: 'sandbox-card__script-empty',
+      text: '未提供代码预览（卡内不会执行任何代码）。',
+    });
+  }
+  const label = preview.truncated
+    ? `代码预览（已截断，仅展示前 ${MAX_CODE_PREVIEW} 个字符，不会在此执行）`
+    : '代码预览（仅展示，不会在此执行）';
+  return el(
+    'div',
+    { class: 'sandbox-card__code-wrap' },
+    el('div', { class: 'sandbox-card__code-label', text: label }),
+    el(
+      'pre',
+      { class: 'sandbox-card__code', attrs: { 'aria-label': '代码预览' } },
+      el('code', { text: preview.text }),
+    ),
+  );
+}
+
+function codeHashRow(script) {
+  const hash = String(script.codeSha256 == null ? '' : script.codeSha256).trim().slice(0, 128);
+  if (!hash) return null;
+  return scriptDetailRow('代码 SHA-256', hash.length > 16 ? `${hash.slice(0, 16)}…` : hash, hash);
+}
+
+function buildScriptDetails(script) {
+  return el(
+    'div',
+    { class: 'sandbox-card__script' },
+    scriptDetailRow('语言', languageLabel(script.language)),
+    scriptDetailRow('限制', scriptLimitsText(script)),
+    codeHashRow(script),
+    codePreviewNode(script),
+  );
+}
+
+function buildScriptNetworkDetails(script) {
+  const host = scriptNetworkHost(script);
+  const mode = networkModeKind(script.network);
+  let label = '联网范围';
+  let value = '完整出网';
+  let note = '完整出网可访问本机、内网与公网，请仅在你信任该脚本时允许。';
+  if (host) {
+    label = '联网目标';
+    value = host;
+    note = mode === 'full'
+      ? '完整出网：可访问本机、内网与公网，请仅在你信任该脚本时允许。'
+      : '仅该主机；不等于完整出网。';
+  }
+  const children = [
+    el(
+      'div',
+      { class: 'sandbox-card__script-row' },
+      el('span', { class: 'sandbox-card__script-label', text: label }),
+      el('span', {
+        class: 'sandbox-card__script-value',
+        text: value,
+        attrs: { 'data-network-target': host || 'full' },
+      }),
+    ),
+    el('p', { class: 'sandbox-card__network-note', text: note }),
+  ];
+  if (script.language) children.push(scriptDetailRow('语言', languageLabel(script.language)));
+  const hashRow = codeHashRow(script);
+  if (hashRow) children.push(hashRow);
+  if (scriptPreview(script).text) children.push(codePreviewNode(script));
+  return el('div', { class: 'sandbox-card__script sandbox-card__script--network' }, ...children);
+}
+
+function scriptScopeNote(kind) {
+  return kind === 'script.network'
+    ? '「仅此一次」只允许本次运行联网；「一直允许」仅在当前对话内生效，脚本沙盒回收后需重新确认。'
+    : '「仅此一次」只在本次运行创建临时沙盒，运行结束后销毁；「一直允许」在当前对话内复用脚本沙盒，回收后需重新确认。';
+}
 
 /** v64: welcome the request's validity window for display. */
 function requestExpiryMs(request) {
@@ -70,8 +295,8 @@ function requestHost(request) {
   return '*';
 }
 
-function safeText(value, max = MAX_REASON) {
-  return String(value == null ? '' : value).trim().slice(0, max) || t('sandbox.defaultReason');
+function safeText(value, max = MAX_REASON, fallback = t('sandbox.defaultReason')) {
+  return String(value == null ? '' : value).trim().slice(0, max) || fallback;
 }
 
 /**
@@ -79,38 +304,85 @@ function safeText(value, max = MAX_REASON) {
  * idempotent per requestId and protects against double-submit.
  */
 export function createSandboxCard(request, api) {
+  const kind = requestKind(request);
+  const isScript = kind !== 'browser';
+  const script = isScript ? scriptMetadata(request) : null;
   const requestId = String(request.requestId || request.sandboxRequestId || '').slice(0, 128);
   const taskId = String(request.taskId || '').slice(0, 128);
   // v68 (P2-8): remember the owning scope so a release/prune for one
   // conversation/task/session can never remove another one's approval card.
   const conversationId = String(request.conversationId || '').slice(0, 128);
   const sessionId = String(request.sessionId || '').slice(0, 128);
-  const reason = safeText(request.reason);
+  const reason = safeText(
+    request.reason,
+    MAX_REASON,
+    isScript ? scriptReasonDefault(kind) : t('sandbox.defaultReason'),
+  );
+  const cardClass = kind === 'script.network'
+    ? 'sandbox-card sandbox-card--script sandbox-card--network'
+    : kind === 'script'
+      ? 'sandbox-card sandbox-card--script'
+      : 'sandbox-card';
   const card = el('section', {
-    class: 'sandbox-card',
-    attrs: { 'aria-label': t('sandbox.aria'), 'data-request-id': requestId },
+    class: cardClass,
+    attrs: {
+      'aria-label': isScript
+        ? kind === 'script.network' ? '脚本联网申请' : '脚本沙盒申请'
+        : t('sandbox.aria'),
+      'data-request-id': requestId,
+      'data-kind': kind,
+    },
   });
 
-  const title = el('div', { class: 'sandbox-card__title' }, svgIcon('plug', 16), el('span', { text: t('sandbox.title') }));
+  const titleText = kind === 'script.network'
+    ? '允许脚本联网？'
+    : kind === 'script'
+      ? 'MioAgent 想运行脚本'
+      : t('sandbox.title');
+  const titleIcon = kind === 'script.network' ? 'globe' : kind === 'script' ? 'terminal' : 'plug';
+  const title = el('div', { class: 'sandbox-card__title' }, svgIcon(titleIcon, 16), el('span', { text: titleText }));
   const kicker = el('span', { class: 'sandbox-card__kicker', text: t('sandbox.kicker') });
   const head = el('div', { class: 'sandbox-card__head' }, kicker, title);
 
   const reasonText = el('p', { class: 'sandbox-card__reason', text: t('sandbox.reason', { reason }) });
-  // v64 (FLOW-REVIEW #2): an approval card must state the target site and how
-  // long the request stays valid before the user grants anything.
-  const hostValue = requestHost(request);
-  const hostText = hostValue === '*'
-    ? t('sandbox.targetAny')
-    : t('sandbox.targetSite', { host: hostValue });
-  const meta = el(
-    'div',
-    { class: 'sandbox-card__meta' },
-    taskId ? el('span', { text: t('sandbox.task', { id: taskId.slice(0, 8) }) }) : null,
-    el('span', { text: hostText }),
-    el('span', { text: validityText(request) }),
-    el('span', { text: t('sandbox.scope') }),
-    el('span', { text: t('sandbox.chromium') }),
-  );
+
+  let meta;
+  let bodyNodes;
+  if (!isScript) {
+    // v64 (FLOW-REVIEW #2): an approval card must state the target site and how
+    // long the request stays valid before the user grants anything.
+    const hostValue = requestHost(request);
+    const hostText = hostValue === '*'
+      ? t('sandbox.targetAny')
+      : t('sandbox.targetSite', { host: hostValue });
+    meta = el(
+      'div',
+      { class: 'sandbox-card__meta' },
+      taskId ? el('span', { text: t('sandbox.task', { id: taskId.slice(0, 8) }) }) : null,
+      el('span', { text: hostText }),
+      el('span', { text: validityText(request) }),
+      el('span', { text: t('sandbox.scope') }),
+      el('span', { text: t('sandbox.chromium') }),
+    );
+    bodyNodes = [head, reasonText, meta];
+  } else {
+    // v79: script sandbox / script network cards carry script metadata instead
+    // of a browser target host.
+    const metaItems = [];
+    if (taskId) metaItems.push(el('span', { text: t('sandbox.task', { id: taskId.slice(0, 8) }) }));
+    const subagent = String(script.subagentId || script.subagentName || '').trim().slice(0, 48);
+    if (subagent) metaItems.push(el('span', { text: `子代理归属：${subagent}` }));
+    metaItems.push(el('span', { text: validityText(request) }));
+    metaItems.push(el('span', { text: t('sandbox.scope') }));
+    metaItems.push(el('span', {
+      text: kind === 'script.network' ? '批准后才放行脚本联网' : '批准后才创建受限脚本沙盒',
+    }));
+    meta = el('div', { class: 'sandbox-card__meta' }, ...metaItems);
+    const details = kind === 'script.network'
+      ? buildScriptNetworkDetails(script)
+      : buildScriptDetails(script);
+    bodyNodes = [head, reasonText, details, meta];
+  }
 
   // v74: exactly three user-facing choices. "一直允许" is conversation-scoped
   // and stops working when this sandbox is reclaimed (idle timeout / reclaim).
@@ -134,11 +406,11 @@ export function createSandboxCard(request, api) {
   );
   const scopeNote = el('p', {
     class: 'sandbox-card__scope-note',
-    text: t('sandbox.scopeNote'),
+    text: isScript ? scriptScopeNote(kind) : t('sandbox.scopeNote'),
   });
   const status = el('p', { class: 'sandbox-card__status', text: t('sandbox.waiting'), attrs: { role: 'status' } });
   const actions = el('div', { class: 'sandbox-card__actions' }, denyBtn, onceBtn, alwaysBtn);
-  card.append(head, reasonText, meta, scopeNote, actions, status);
+  card.append(...bodyNodes, scopeNote, actions, status);
 
   let submitting = false;
   let settled = false;
@@ -161,22 +433,28 @@ export function createSandboxCard(request, api) {
     const registered = activeCards.get(requestId);
     if (registered && registered.el === card) activeCards.delete(requestId);
   }
-  function settle(kind) {
+  function settle(outcome) {
     if (settled) return;
     settled = true;
     submitting = false;
     for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = true;
-    card.classList.add(`is-${kind}`);
-    if (kind === 'approved') {
-      status.textContent = t('sandbox.approved');
+    card.classList.add(`is-${outcome}`);
+    if (outcome === 'approved') {
+      status.textContent = isScript
+        ? kind === 'script.network' ? '已批准 · 正在允许脚本联网…' : '已批准 · 正在启动脚本沙盒…'
+        : t('sandbox.approved');
       // v64: once approved, the pending approval card is no longer needed.
       // Remove it from the stream/active map; the browser card takes over.
       setTimeout(removeCard, 0);
-    } else if (kind === 'denied') {
-      status.textContent = t('sandbox.denied');
-    } else if (kind === 'expired') {
+    } else if (outcome === 'denied') {
+      status.textContent = isScript
+        ? kind === 'script.network' ? '已拒绝 · 未允许联网，已告知智能体。' : '已拒绝 · 未创建脚本沙盒，未运行脚本。'
+        : t('sandbox.denied');
+    } else if (outcome === 'expired') {
       // v64 (FLOW-REVIEW #2): expiry is not a user denial and must say so.
-      status.textContent = t('sandbox.expired');
+      status.textContent = isScript
+        ? '已过期 · 未运行任何脚本；需要时可重新发起任务。'
+        : t('sandbox.expired');
     } else {
       status.textContent = t('sandbox.stale');
     }
@@ -269,6 +547,7 @@ export function createSandboxCard(request, api) {
     taskId,
     conversationId,
     sessionId,
+    kind,
     destroy,
     settle,
     isSettled: () => settled,

@@ -23,6 +23,13 @@ const INTERNAL_TOKEN = typeof process.env.MIRROR_TOKEN === 'string' && process.e
   : '';
 
 const REQUEST_TIMEOUT_MS = clampEnvInt(process.env.MCP_GATEWAY_TIMEOUT_MS, 30_000, 1_000, 120_000);
+// v79 script sandbox: open/run can block while a human reviews an approval card
+// (gateway approval TTL is ~5 min). open timeout >= approval wait + margin; run
+// timeout >= approval wait + max run (120s) + margin. The DSH client's
+// toolCallTimeoutMs (mcp-browser.patch.yml) must also cover these — see README.
+const SCRIPT_SANDBOX_OPEN_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBOX_OPEN_TIMEOUT_MS, 320_000, 30_000, 600_000);
+const SCRIPT_SANDBOX_RUN_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBOX_RUN_TIMEOUT_MS, 460_000, 60_000, 900_000);
+const SCRIPT_SANDBOX_CLOSE_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBOX_CLOSE_TIMEOUT_MS, 30_000, 1_000, 120_000);
 const MAX_URL_LENGTH = 4096;
 const DNS_TIMEOUT_MS = 3000;
 // v55: browser_session_open no longer returns `status:"starting"` and lets the
@@ -69,21 +76,33 @@ if (INJECTED_SESSION_ID) {
   rememberSession(INJECTED_SESSION_ID, INJECTED_SESSION_TOKEN);
 }
 
-// v3.2 tool-level sandbox: the acting identity (forwarded from agent-core via
-// mcp-browser.patch.yml env) is sent as X-User-Id / X-Tenant-Id /
-// X-Conversation-Id so the gateway can scope the approval request and reuse a
-// live sandbox. These are identity headers, never credentials.
-const IDENTITY_HEADERS = Object.freeze({
-  ...(process.env.MUSE_USER_ID ? { 'X-User-Id': process.env.MUSE_USER_ID } : {}),
-  ...(process.env.MUSE_TENANT_ID ? { 'X-Tenant-Id': process.env.MUSE_TENANT_ID } : {}),
-  ...(process.env.MUSE_CONVERSATION_ID ? { 'X-Conversation-Id': process.env.MUSE_CONVERSATION_ID } : {}),
-});
-
 // v64 (P1-2): the task this MCP child belongs to. The gateway revokes pending
 // sandbox approvals when the task ends/cancels, so acquire must carry it.
 const MUSE_TASK_ID = typeof process.env.MUSE_TASK_ID === 'string'
   ? process.env.MUSE_TASK_ID.trim()
   : '';
+const MUSE_CONVERSATION_ID = typeof process.env.MUSE_CONVERSATION_ID === 'string'
+  ? process.env.MUSE_CONVERSATION_ID.trim()
+  : '';
+
+// v79 script sandbox: optional subagent attribution. The gateway's SandboxRegistry
+// key ignores subagentId (child shares the parent conversation sandbox); this is
+// audit/display metadata only.
+const MUSE_SUBAGENT_ID = typeof process.env.MUSE_SUBAGENT_ID === 'string'
+  ? process.env.MUSE_SUBAGENT_ID.trim()
+  : '';
+
+// v3.2 tool-level sandbox: the acting identity (forwarded from agent-core via
+// mcp-browser.patch.yml env) is sent as X-User-Id / X-Tenant-Id /
+// X-Conversation-Id so the gateway can scope the approval request and reuse a
+// live sandbox. These are identity headers, never credentials.
+// v79: script sandbox routes also identify the task via X-Task-Id.
+const IDENTITY_HEADERS = Object.freeze({
+  ...(process.env.MUSE_USER_ID ? { 'X-User-Id': process.env.MUSE_USER_ID } : {}),
+  ...(process.env.MUSE_TENANT_ID ? { 'X-Tenant-Id': process.env.MUSE_TENANT_ID } : {}),
+  ...(process.env.MUSE_CONVERSATION_ID ? { 'X-Conversation-Id': process.env.MUSE_CONVERSATION_ID } : {}),
+  ...(MUSE_TASK_ID ? { 'X-Task-Id': MUSE_TASK_ID } : {}),
+});
 
 export function rememberSession(sessionId, token) {
   if (typeof sessionId === 'string' && sessionId) {
@@ -211,7 +230,7 @@ async function request(method, path, { body, sessionId, internal = false, identi
       }
       const code = data?.error || `HTTP_${response.status}`;
       const message = data?.message || `网关返回 HTTP ${response.status}`;
-      throw new GatewayError(`网关错误 ${code}：${message}`, { code, status: response.status });
+      throw new GatewayError(`网关错误 ${code}：${message}`, { code, status: response.status, details: data });
     }
     return data;
   }
@@ -567,6 +586,219 @@ export async function knowledgeRead(sourceId, { offset, maxChars } = {}) {
     identity: true,
   });
   return expectOk(data, '资料原文读取失败');
+}
+
+// ---------------------------------------------------------------------------
+// v79 script sandbox (python / node / bash)
+//
+// The MCP tools below call mirror-gateway's /api/mirror/script-sandbox/*
+// routes. Identity is carried by the MUSE_* env headers (never by model args);
+// the gateway owns approval (sandbox.request card), the conversation workspace
+// and resource policy. The model only ever sees sandboxId / workspace / limits
+// / run output, never an internal approval record or another conversation's
+// sandbox.
+// ---------------------------------------------------------------------------
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function scriptIdentityBody(extra = {}) {
+  const body = { ...extra };
+  if (MUSE_TASK_ID) body.taskId = MUSE_TASK_ID;
+  if (MUSE_SUBAGENT_ID) body.subagentId = MUSE_SUBAGENT_ID;
+  return body;
+}
+
+// A response that actually executed a script always carries a failureKind or an
+// exitCode (NONZERO_EXIT / TIMEOUT / MEMORY_LIMIT / OUTPUT_LIMIT / SPAWN_FAILED).
+// Pre-run refusals (SANDBOX_DENIED / NETWORK_DENIED / INVALID_LIMIT / ...) have
+// neither; they must surface as tool errors, not as an empty "successful" run.
+function isExecutedScriptResult(data) {
+  if (!isPlainObject(data)) return false;
+  return (data.failureKind !== null && data.failureKind !== undefined)
+    || (data.exitCode !== null && data.exitCode !== undefined)
+    || data.timedOut === true
+    || data.outputLimitExceeded === true;
+}
+
+// The gateway may wrap the result as {ok, data:{...}} / {ok, result:{...}};
+// unwrap defensively so the MCP server always sees the flat run result.
+function scriptPayload(data) {
+  if (isPlainObject(data?.result)) return data.result;
+  if (isPlainObject(data?.data)) return data.data;
+  return data;
+}
+
+// Audit-level network.requests can be up to 200 entries/run. Keep the tool
+// result bounded; the full record stays in the gateway audit log.
+function trimScriptNetwork(network) {
+  if (!isPlainObject(network)) return network ?? null;
+  const out = { ...network };
+  if (Array.isArray(out.requests) && out.requests.length > 50) {
+    out.requests = out.requests.slice(0, 50);
+    out.requestsTruncated = true;
+  }
+  return out;
+}
+
+function scriptGatewayFailure(data, fallbackMessage) {
+  const code = typeof data?.error === 'string' && data.error ? data.error : 'GATEWAY_ERROR';
+  const message = typeof data?.message === 'string' && data.message ? data.message : fallbackMessage;
+  return new GatewayError(message, { code, details: data });
+}
+
+export async function scriptSandboxOpen({ reason } = {}) {
+  const body = scriptIdentityBody();
+  if (typeof reason === 'string' && reason.trim()) body.reason = reason.trim().slice(0, 500);
+  const raw = await request('POST', '/api/mirror/script-sandbox/open', {
+    body,
+    identity: true,
+    internal: true,
+    timeoutMs: SCRIPT_SANDBOX_OPEN_TIMEOUT_MS,
+  });
+  const data = scriptPayload(raw);
+  if (!isPlainObject(data)) {
+    throw new GatewayError('脚本沙盒申请返回了无法识别的响应', { code: 'BAD_RESPONSE', details: raw });
+  }
+  if (data.ok !== true) throw scriptGatewayFailure(data, '脚本沙盒申请未成功');
+  const merged = isPlainObject(data.sandbox) ? { ...data.sandbox, ...data } : data;
+  return {
+    ok: true,
+    sandboxId: typeof merged.sandboxId === 'string' ? merged.sandboxId : null,
+    workspace: typeof merged.workspace === 'string' ? merged.workspace : null,
+    languages: Array.isArray(merged.languages) ? merged.languages : null,
+    limits: isPlainObject(merged.limits) ? merged.limits : null,
+    networkGrant: typeof merged.networkGrant === 'string' ? merged.networkGrant : 'none',
+    // Approval "once" creates a temporary sandbox destroyed after this run;
+    // "always" keeps it until the idle TTL. Useful for the agent's next step.
+    temporary: merged.temporary === true,
+    decisionScope: merged.decisionScope === 'once' || merged.decisionScope === 'always'
+      ? merged.decisionScope
+      : null,
+    ...(Array.isArray(merged.networkHostGrants) ? { networkHostGrants: merged.networkHostGrants } : {}),
+    ...(merged.reused === true ? { reused: true } : {}),
+    ...(merged.sandboxRequestId ? { sandboxRequestId: merged.sandboxRequestId } : {}),
+  };
+}
+
+export async function scriptRun({
+  language,
+  code,
+  timeoutMs,
+  memoryMb,
+  network,
+} = {}) {
+  const body = scriptIdentityBody({ language, code });
+  if (timeoutMs !== undefined) body.timeoutMs = timeoutMs;
+  if (memoryMb !== undefined) body.memoryMb = memoryMb;
+  // Default is no network. 'allowlist' is allowlist-only (no upfront approval,
+  // non-allowlisted public hosts go through per-host approval); true is full
+  // egress (separate approval). Send false explicitly so an intermediate route
+  // can never mistake "omitted" for "allowed".
+  body.network = network === undefined ? false : network;
+
+  const raw = await request('POST', '/api/mirror/script-sandbox/run', {
+    body,
+    identity: true,
+    internal: true,
+    timeoutMs: SCRIPT_SANDBOX_RUN_TIMEOUT_MS,
+  });
+  const data = scriptPayload(raw);
+  if (!isPlainObject(data)) {
+    throw new GatewayError('脚本运行返回了无法识别的响应', { code: 'BAD_RESPONSE', details: raw });
+  }
+  if (data.ok !== true && !isExecutedScriptResult(data)) {
+    throw scriptGatewayFailure(data, '脚本运行失败');
+  }
+  return {
+    ok: data.ok === true,
+    ...(data.error ? { error: String(data.error) } : {}),
+    ...(data.message ? { message: String(data.message) } : {}),
+    sandboxId: typeof data.sandboxId === 'string' ? data.sandboxId : null,
+    runId: typeof data.runId === 'string' ? data.runId : null,
+    language: typeof data.language === 'string' ? data.language : null,
+    exitCode: Number.isInteger(data.exitCode) ? data.exitCode : null,
+    signal: data.signal ?? null,
+    timedOut: data.timedOut === true,
+    outputLimitExceeded: data.outputLimitExceeded === true,
+    failureKind: data.failureKind ?? null,
+    memoryLimitLikely: data.memoryLimitLikely === true || data.failureKind === 'memory',
+    stdout: typeof data.stdout === 'string' ? data.stdout : '',
+    stderr: typeof data.stderr === 'string' ? data.stderr : '',
+    stdoutBytes: Number.isFinite(data.stdoutBytes) ? data.stdoutBytes : null,
+    stderrBytes: Number.isFinite(data.stderrBytes) ? data.stderrBytes : null,
+    stdoutTruncated: data.stdoutTruncated === true,
+    stderrTruncated: data.stderrTruncated === true,
+    durationMs: Number.isFinite(data.durationMs) ? data.durationMs : null,
+    network: trimScriptNetwork(data.network),
+    isolation: isPlainObject(data.isolation) ? data.isolation : null,
+    limits: isPlainObject(data.limits) ? data.limits : null,
+    ...(data.temporary === true ? { temporary: true } : {}),
+    ...(data.auditError ? { auditError: data.auditError } : {}),
+  };
+}
+
+export async function scriptSandboxClose() {
+  const raw = await request('POST', '/api/mirror/script-sandbox/close', {
+    body: scriptIdentityBody(),
+    identity: true,
+    internal: true,
+    timeoutMs: SCRIPT_SANDBOX_CLOSE_TIMEOUT_MS,
+  });
+  const data = scriptPayload(raw);
+  if (!isPlainObject(data)) {
+    throw new GatewayError('关闭脚本沙盒返回了无法识别的响应', { code: 'BAD_RESPONSE', details: raw });
+  }
+  if (data.ok !== true) throw scriptGatewayFailure(data, '关闭脚本沙盒失败');
+  return {
+    ok: true,
+    closed: data.closed !== false,
+    ...(typeof data.sandboxId === 'string' ? { sandboxId: data.sandboxId } : {}),
+    ...(typeof data.message === 'string' ? { message: data.message } : {}),
+  };
+}
+
+// v79: read-only gateway status for the current conversation sandbox. Never
+// triggers an approval. GET /api/mirror/script-sandbox/status?conversationId=...
+export async function scriptSandboxStatus() {
+  const query = MUSE_CONVERSATION_ID
+    ? `?conversationId=${encodeURIComponent(MUSE_CONVERSATION_ID)}`
+    : '';
+  const raw = await request('GET', `/api/mirror/script-sandbox/status${query}`, {
+    identity: true,
+    internal: true,
+  });
+  const data = scriptPayload(raw);
+  if (!isPlainObject(data)) {
+    throw new GatewayError('读取脚本沙盒状态返回了无法识别的响应', { code: 'BAD_RESPONSE', details: raw });
+  }
+  if (data.ok !== true) throw scriptGatewayFailure(data, '读取脚本沙盒状态失败');
+  const sandbox = isPlainObject(data.sandbox) ? data.sandbox : null;
+  return {
+    ok: true,
+    exists: data.exists === true,
+    conversationId: typeof data.conversationId === 'string' && data.conversationId
+      ? data.conversationId
+      : (MUSE_CONVERSATION_ID || null),
+    sandbox: sandbox
+      ? {
+          sandboxId: typeof sandbox.id === 'string' ? sandbox.id : null,
+          workspace: typeof sandbox.workspace === 'string' ? sandbox.workspace : null,
+          limits: isPlainObject(sandbox.limits) ? sandbox.limits : null,
+          allowNetwork: sandbox.allowNetwork === true,
+          networkGrant: typeof sandbox.networkGrant === 'string' ? sandbox.networkGrant : 'none',
+          networkHostGrants: Array.isArray(sandbox.networkHostGrants) ? sandbox.networkHostGrants : [],
+          runCount: Number.isFinite(sandbox.runCount) ? sandbox.runCount : null,
+          createdAt: typeof sandbox.createdAt === 'string' ? sandbox.createdAt : null,
+          lastUsedAt: typeof sandbox.lastUsedAt === 'string' ? sandbox.lastUsedAt : null,
+          idleTtlMs: Number.isFinite(sandbox.idleTtlMs) ? sandbox.idleTtlMs : null,
+          destroyed: sandbox.destroyed === true,
+          capabilities: isPlainObject(sandbox.capabilities) ? sandbox.capabilities : null,
+        }
+      : null,
+    grants: isPlainObject(data.grants) ? data.grants : null,
+  };
 }
 
 // ---------------------------------------------------------------------------

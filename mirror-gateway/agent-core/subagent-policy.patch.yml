@@ -1,0 +1,26 @@
+# One-layer subagent policy for the Muse gateway's DSH headless runs.
+#
+# agent-runner.js renders @@MIRROR_SUBAGENT_GUARD@@ with the absolute path of
+# subagent-guard.js and passes this file to `dsh --patch` after the profile,
+# model and browser/connector patches. It is intentionally independent of the
+# MCP browser patch: disabling the browser must not disable the depth policy.
+#
+# Layer 1 (DSH service): explicit tool-level maxDepth 1. `config` replaces the
+# whole row config, so provider/toolName are restated. An explicit numeric cap
+# on the tool takes precedence over the Host `subagent.maxDepth` setting.
+- id: tool-subagent
+  config:
+    provider: spawn
+    toolName: subagent
+    maxDepth: 1
+- id: tool-subagent-fork
+  config:
+    provider: fork
+    toolName: subagent_fork
+    maxDepth: 1
+# Layer 2 (tool layer): deny all delegation entry points for depth >= 1
+# agents. Also closes the workflow path, which bypasses the tool maxDepth by
+# calling the subagent service directly.
+- insert:
+    - id: muse-subagent-depth-guard
+      name: @@MIRROR_SUBAGENT_GUARD@@

@@ -51,6 +51,11 @@ const PROJ_CACHE_SESSIONS = path.join(DSH_HOME, 'storages/session_projcache/sess
 const DEFAULT_PATCH_TEMPLATE = path.join(__dirname, 'mcp-browser.patch.yml');
 const NODE_BIN_TOKEN = '@@MIRROR_NODE_BIN@@';
 const MCP_SERVER_TOKEN = '@@MIRROR_MCP_BROWSER_SERVER@@';
+// v79: the one-layer subagent policy is always applied, independently of the
+// MCP browser patch (see renderSubagentPolicyPatch / writeSubagentPolicyPatch).
+const SUBAGENT_POLICY_TEMPLATE = path.join(__dirname, 'subagent-policy.patch.yml');
+const SUBAGENT_GUARD_TOKEN = '@@MIRROR_SUBAGENT_GUARD@@';
+const SUBAGENT_GUARD_FILE = path.join(__dirname, 'subagent-guard.js');
 // v4.2-compact: mark DSH runs that only produce a context checkpoint.
 const COMPACT_RUN_ENV = 'MUSE_COMPACT_RUN';
 // v3.5: temporary per-run model patch files live inside the isolated DSH home
@@ -302,6 +307,33 @@ export function renderMcpBrowserPatch(options = {}) {
 }
 
 /**
+ * Render the checked-in one-layer subagent policy template. The guard plugin
+ * is loaded by absolute path (DSH's include importer converts it to a file
+ * URL), so the rendered file can live in DSH_HOME/tmp or os.tmpdir().
+ *
+ * @param {{guardPath?:string, templatePath?:string}} [options]
+ * @returns {{ok:true,text:string}|{ok:false,error:string}}
+ */
+export function renderSubagentPolicyPatch(options = {}) {
+  const guardPath = options.guardPath || SUBAGENT_GUARD_FILE;
+  const templatePath = options.templatePath || SUBAGENT_POLICY_TEMPLATE;
+  let template;
+  try {
+    template = readFileSync(templatePath, 'utf8');
+  } catch {
+    return { ok: false, error: 'SUBAGENT_PATCH_TEMPLATE_MISSING' };
+  }
+  if (!template.includes(SUBAGENT_GUARD_TOKEN)) {
+    return { ok: false, error: 'SUBAGENT_PATCH_TEMPLATE_INVALID' };
+  }
+  if (typeof guardPath !== 'string' || !guardPath.trim() || !existsSync(guardPath)) {
+    return { ok: false, error: 'SUBAGENT_GUARD_MISSING' };
+  }
+  const text = template.replaceAll(SUBAGENT_GUARD_TOKEN, JSON.stringify(guardPath));
+  return { ok: true, text };
+}
+
+/**
  * Write a throwaway rendered MCP browser patch for one run. Returns
  * `{ok:true, path}` or `{ok:false, error}`. Callers must delete the file once
  * the DSH child has exited.
@@ -321,6 +353,31 @@ function writeDefaultMcpPatch() {
     writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
     return { ok: false, error: `PATCH_GENERATE_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
+ * Write the throwaway one-layer subagent policy patch for one run. Always
+ * applied (unlike the browser patch, which callers may disable). Returns
+ * `{ok:true, path}` or `{ok:false, error}`. Callers must delete the file once
+ * the DSH child has exited.
+ */
+function writeSubagentPolicyPatch() {
+  const rendered = renderSubagentPolicyPatch();
+  if (!rendered.ok) return rendered;
+  const filename = `subagent-policy-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `SUBAGENT_PATCH_GENERATE_FAILED: ${e.message}` };
   }
   return { ok: true, path: file };
 }
@@ -509,7 +566,26 @@ export async function runAgentTask(opts = {}) {
       return { ...emptyResult(`CONNECTOR_PATCH_NOT_FOUND: ${path.basename(connectorPatchPath)}`), sessionId: resumeId || namespaceId };
     }
   }
+  // v79: the one-layer subagent policy is always layered last. It must not
+  // depend on the MCP browser patch (which callers can disable) or on a
+  // connector overlay. Failure to render it fails the run closed.
+  let policyPatchPath = null;
+  const cleanupPolicyPatch = () => {
+    if (!policyPatchPath) return;
+    try { rmSync(policyPatchPath, { force: true }); } catch { /* best effort */ }
+    policyPatchPath = null;
+  };
+  {
+    const built = writeSubagentPolicyPatch();
+    if (!built.ok) {
+      cleanupModelPatch();
+      cleanupDefaultPatch();
+      return { ...emptyResult(built.error), sessionId: resumeId || namespaceId };
+    }
+    policyPatchPath = built.path;
+  }
   if (modelPatchPath) patchArgs.push('--patch', modelPatchPath);
+  patchArgs.push('--patch', policyPatchPath);
   const args = [...patchArgs, '--profile', 'headless', '--json'];
   if (permissionMode) args.push('--permission-mode', String(permissionMode));
   if (approvalPolicy === 'ask' || approvalPolicy === 'never') args.push('--approval-policy', approvalPolicy);
@@ -828,6 +904,7 @@ export async function runAgentTask(opts = {}) {
   }).finally(() => {
     cleanupModelPatch();
     cleanupDefaultPatch();
+    cleanupPolicyPatch();
     cleanupDeliveryState();
   });
 }

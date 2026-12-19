@@ -4,6 +4,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
@@ -49,6 +50,19 @@ import { TenantRegistry } from './tenant/registry.js';
 // v3.2: task-level browser sandbox gate. The browser is created only after a
 // human approves (sandboxMode:'ask'); the default mode stays fully compatible.
 import { SandboxStore } from './sandbox/index.js';
+// v79: wire the script sandbox prototype into the gateway. The module is
+// unchanged; server.js owns the registry, approvals, routes and cleanup.
+import {
+  ScriptSandboxRegistry,
+  DEFAULT_UPLOAD_LIMITS as SCRIPT_UPLOAD_LIMITS,
+  SCRIPT_LANGUAGES,
+  extractUploadArchive,
+  saveUploadFile,
+} from './script-sandbox.js';
+// v79: a script sandbox mounts the same per-conversation workspace the agent
+// already uses. Static import is safe (no top-level side effects) and keeps
+// the workspace path contract in one place.
+import { ensureWorkspaceDir, getWorkspacesRoot } from './agent-core/agent-runner.js';
 import { ConnectorStore } from './connectors/store.js';
 import { diagnoseConnectors } from './connectors/doctor.js';
 // v3.5 personalization / data stores (each isolated by tenant+user).
@@ -3041,7 +3055,9 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   // sandbox.release: the reaper collects it at lastActivityAt + idle_ttl, or
   // the user can DELETE it immediately. Broadcast a lightweight sandbox.idle.
   try {
-    const sandboxRequest = sandboxStore.findByTask(task.taskId);
+    // v79: script approval records share this store; the browser idle
+    // broadcast must only look at browser sandbox requests.
+    const sandboxRequest = sandboxStore.findByTask(task.taskId, { kind: 'browser' });
     const owner = sandboxStore.findSessionForOwner(ctx);
     const targetSession = owner?.sessionId || browserSessionId || sandboxRequest?.sessionId;
     const liveSession = targetSession ? manager.getSession(targetSession) : null;
@@ -4058,6 +4074,907 @@ function sandboxGrantPayload(session, { reused = false, requestId = null } = {})
   };
 }
 
+// ---------------------------------------------------------------------------
+// v79: script sandbox (script_sandbox_open / script_run) gateway wiring
+// ---------------------------------------------------------------------------
+//
+// One ScriptSandboxRegistry entry per (tenant, user, conversation), created
+// lazily on the first open/run. Approval cards reuse SandboxStore and the
+// existing /api/mirror/sandbox/:requestId/(approve|deny) routes + WS events.
+// Script grants are conversation-scoped and NEVER read the browser site
+// grants or the browser autoApproveAll switch.
+
+const SCRIPT_SANDBOX_SWEEP_MS = (() => {
+  const raw = Number(process.env.MIRROR_SCRIPT_SANDBOX_SWEEP_MS);
+  return Number.isFinite(raw) && raw >= 100 ? Math.min(Math.floor(raw), 60_000) : 30_000;
+})();
+const SCRIPT_SANDBOX_IDLE_TTL_MS = (() => {
+  const raw = Number(process.env.MIRROR_SCRIPT_SANDBOX_IDLE_TTL_MS);
+  if (Number.isFinite(raw) && raw >= 1000) return Math.min(Math.floor(raw), 24 * 60 * 60 * 1000);
+  return SANDBOX_IDLE_TTL_SEC * 1000;
+})();
+const SCRIPT_SANDBOX_APPROVAL_TTL_MS = (() => {
+  const raw = Number(process.env.MIRROR_SCRIPT_SANDBOX_APPROVAL_TTL_MS);
+  if (Number.isFinite(raw) && raw >= 100) return Math.min(Math.floor(raw), 60 * 60 * 1000);
+  return SANDBOX_ACQUIRE_TTL_MS;
+})();
+const SCRIPT_SANDBOX_AUDIT_FILE = path.join(mirrorConfig.dataDir, 'script-audit.jsonl');
+// Run bodies carry code (default max 256KB, hard cap 1MB in the module), so
+// the shared 64KB JSON limit is too small for script_run.
+const SCRIPT_RUN_BODY_LIMIT = 2 * 1024 * 1024;
+const SCRIPT_UPLOAD_BODY_LIMIT = Math.ceil((SCRIPT_UPLOAD_LIMITS.maxArchiveBytes * 4) / 3) + 256 * 1024;
+
+const scriptRunQueues = new Map(); // ctxKey -> tail promise (serialise open/run per conversation)
+const scriptApprovals = new Map(); // requestId -> { resolve, timer, ctx }
+const scriptActiveRuns = new Map(); // ctxKey -> { taskId, subagentId, pendingRequestIds:Set }
+const scriptNetworkOutcomes = new Map(); // runId -> { mode, status, requestId, scope, host }
+const scriptHostGrants = new Map(); // ctxKey -> Map<lowercase host, grantedAtMs>
+let scriptSandboxRegistry = null;
+
+function scriptContextKey(ctx) {
+  return `${ctx?.tenantId || 'default'}\u0000${ctx?.userId || 'default'}\u0000${ctx?.conversationId || ''}`;
+}
+
+function scriptContextFromRequest(req, { queryConversationId = null, requireConversation = true } = {}) {
+  const header = req?.headers?.['x-conversation-id'];
+  const headerConversation = Array.isArray(header) ? header[0] : header;
+  const candidate = queryConversationId || (typeof headerConversation === 'string' ? headerConversation.trim() : '');
+  if (!candidate && requireConversation) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'CONVERSATION_REQUIRED',
+      message: '脚本沙盒接口需要 X-Conversation-Id（或 conversationId 查询参数）',
+    });
+  }
+  // Never trust a model-supplied conversationId in the JSON body: identity
+  // comes from the header/query only.
+  return userContextFrom(req, candidate ? { conversationId: candidate } : {});
+}
+
+function getScriptSandboxRegistry() {
+  if (scriptSandboxRegistry) return scriptSandboxRegistry;
+  scriptSandboxRegistry = new ScriptSandboxRegistry({
+    idleTtlMs: SCRIPT_SANDBOX_IDLE_TTL_MS,
+    workspaceFor: (ctx) => ensureWorkspaceDir(ctx.tenantId, ctx.userId, ctx.conversationId),
+    workspaceRoot: getWorkspacesRoot(),
+    auditFile: SCRIPT_SANDBOX_AUDIT_FILE,
+    authorizeNetwork: authorizeScriptNetwork,
+  });
+  return scriptSandboxRegistry;
+}
+
+function destroyScriptSandbox(ctx) {
+  return getScriptSandboxRegistry().destroy(ctx);
+}
+
+function sweepScriptSandboxes(at = Date.now()) {
+  if (!scriptSandboxRegistry) return [];
+  try {
+    return scriptSandboxRegistry.sweep(at);
+  } catch (error) {
+    logger.warn('[script-sandbox] sweep failed', { error: errorText(error) });
+    return [];
+  }
+}
+
+function revokeScriptConversationGrants(ctx) {
+  if (!ctx || typeof ctx !== 'object') return;
+  try { approvalScopes.revokeConversation(ctx, 'script.sandbox'); } catch { /* ignore */ }
+  try { approvalScopes.revokeConversation(ctx, 'script.network'); } catch { /* ignore */ }
+  scriptHostGrants.delete(scriptContextKey(ctx));
+}
+
+function clearScriptHostGrantsForOwner(ctx) {
+  const prefix = `${ctx?.tenantId || 'default'}\u0000${ctx?.userId || 'default'}\u0000`;
+  let removed = 0;
+  for (const key of [...scriptHostGrants.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    scriptHostGrants.delete(key);
+    removed += 1;
+  }
+  return removed;
+}
+
+function destroyScriptSandboxesForOwner(ctx) {
+  const registry = getScriptSandboxRegistry();
+  let removed = 0;
+  for (const sandbox of [...registry.byKey.values()]) {
+    if (sandbox.tenantId !== (ctx?.tenantId || 'default')) continue;
+    if (sandbox.userId !== (ctx?.userId || 'default')) continue;
+    if (registry.destroy({
+      tenantId: sandbox.tenantId,
+      userId: sandbox.userId,
+      conversationId: sandbox.conversationId,
+    })) removed += 1;
+  }
+  return removed;
+}
+
+function rememberScriptHostGrant(ctx, host) {
+  const normalized = String(host || '').trim().toLowerCase().slice(0, 255);
+  if (!normalized || normalized === '*') return false;
+  const key = scriptContextKey(ctx);
+  let map = scriptHostGrants.get(key);
+  if (!map) {
+    map = new Map();
+    scriptHostGrants.set(key, map);
+  }
+  map.set(normalized, Date.now());
+  return true;
+}
+
+function scriptHostGranted(ctx, host) {
+  const normalized = String(host || '').trim().toLowerCase().slice(0, 255);
+  if (!normalized) return false;
+  const map = scriptHostGrants.get(scriptContextKey(ctx));
+  return Boolean(map && map.has(normalized));
+}
+
+function scriptHostGrantList(ctx) {
+  const map = scriptHostGrants.get(scriptContextKey(ctx));
+  return map ? [...map.keys()].sort() : [];
+}
+
+function scriptExplicitlyDenied(ctx, host = '*') {
+  try {
+    return approvalScopes.isExplicitlyDenied(ctx, { host }) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * v78 precedence, script flavour: explicit site 'never' > conversation
+ * 'always'. The browser autoApproveAll switch and browser site 'always'
+ * grants are deliberately NOT consulted for script execution.
+ */
+function scriptSandboxAutoApproval(ctx) {
+  if (scriptExplicitlyDenied(ctx, '*')) return { autoApproved: false, reason: 'site-never' };
+  if (approvalScopes.hasConversationGrant(ctx, 'script.sandbox')) {
+    return { autoApproved: true, reason: 'conversation' };
+  }
+  return { autoApproved: false, reason: null };
+}
+
+function waitForScriptApproval(ctx, requestId, { timeoutMs = SCRIPT_SANDBOX_APPROVAL_TTL_MS } = {}) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const waiter = scriptApprovals.get(requestId);
+      if (!waiter) return;
+      scriptApprovals.delete(requestId);
+      try { sandboxStore.expire(requestId); } catch { /* ignore */ }
+      resolve({ kind: 'denied', status: 'expired', timedOut: true, requestId });
+    }, timeoutMs);
+    timer.unref?.();
+    scriptApprovals.set(requestId, { resolve, timer, ctx });
+  });
+}
+
+// Second store listener: wake script HTTP waits when the shared store decides
+// a script request (manual approve/deny, lazy expiry, or task-end cancellation).
+sandboxStore.onChange((request, eventType) => {
+  if (!request || (request.kind !== 'script' && request.kind !== 'script.network')) return;
+  const waiter = scriptApprovals.get(request.requestId);
+  if (!waiter) return;
+  if (eventType === 'sandbox.ready') {
+    scriptApprovals.delete(request.requestId);
+    try { clearTimeout(waiter.timer); } catch { /* ignore */ }
+    waiter.resolve({
+      kind: 'approved',
+      requestId: request.requestId,
+      scope: request.decisionScope === 'always' ? 'always' : 'once',
+    });
+  } else if (eventType === 'sandbox.denied' || eventType === 'sandbox.expired' || eventType === 'sandbox.cancelled') {
+    scriptApprovals.delete(request.requestId);
+    try { clearTimeout(waiter.timer); } catch { /* ignore */ }
+    waiter.resolve({
+      kind: 'denied',
+      requestId: request.requestId,
+      status: request.status,
+      reason: request.cancelReason || null,
+    });
+  }
+});
+
+function expirePendingScriptApprovals(requestIds) {
+  for (const requestId of requestIds) {
+    const record = sandboxStore.getUnsafe(requestId);
+    if (record && record.status === 'pending') {
+      try { sandboxStore.expire(requestId); } catch { /* ignore */ }
+    }
+    const waiter = scriptApprovals.get(requestId);
+    if (waiter) {
+      scriptApprovals.delete(requestId);
+      try { clearTimeout(waiter.timer); } catch { /* ignore */ }
+      try { waiter.resolve({ kind: 'denied', status: 'expired', requestId }); } catch { /* ignore */ }
+    }
+  }
+}
+
+async function requestScriptApproval(ctx, options = {}) {
+  const { taskId = null, ...rest } = options;
+  if (taskId && sandboxTaskBlocked(ctx, taskId)) {
+    throw new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法申请脚本审批',
+      taskId,
+    });
+  }
+  const request = sandboxStore.create(ctx, {
+    ...rest,
+    kind: rest.kind,
+    taskId: taskId || null,
+    scope: 'ask',
+  });
+  const active = scriptActiveRuns.get(scriptContextKey(ctx));
+  if (active && active.pendingRequestIds) active.pendingRequestIds.add(request.requestId);
+  return await waitForScriptApproval(ctx, request.requestId);
+}
+
+function scriptSandboxApprovalError(decision, { taskId = null } = {}) {
+  const requestId = decision?.requestId || null;
+  // handleAgentCancel/releaseTaskResources expire pending records with
+  // cancelReason TASK_CANCELLED (status 'expired'), so treat that as a
+  // cancellation rather than a 5-minute approval timeout.
+  const cancelled = decision?.status === 'cancelled' || decision?.reason === 'TASK_CANCELLED';
+  if (!cancelled && (decision?.status === 'expired' || decision?.timedOut === true)) {
+    return new HttpError(408, {
+      ok: false,
+      error: 'SANDBOX_REQUEST_EXPIRED',
+      message: '脚本沙盒申请超时（5 分钟未获批准）；未创建沙盒，请改用非脚本能力或如实说明。',
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+  if (cancelled) {
+    return new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，脚本沙盒申请已撤销',
+      ...(requestId ? { requestId } : {}),
+      ...(taskId ? { taskId } : {}),
+    });
+  }
+  return new HttpError(403, {
+    ok: false,
+    error: 'SANDBOX_DENIED',
+    message: '用户拒绝了脚本执行；请勿重试或换个说法再次申请，改为不依赖脚本的方案或如实说明。',
+    ...(requestId ? { requestId } : {}),
+  });
+}
+
+function scriptNetworkApprovalError(outcome, { runId = null } = {}) {
+  const status = outcome?.status || 'denied';
+  if (status === 'expired' || outcome?.timedOut === true) {
+    return new HttpError(408, {
+      ok: false,
+      error: 'NETWORK_REQUEST_EXPIRED',
+      message: '脚本联网审批超时（5 分钟未获批准），脚本未运行；不要重试或换 host 绕过。',
+      ...(runId ? { runId } : {}),
+    });
+  }
+  if (status === 'cancelled') {
+    return new HttpError(409, {
+      ok: false,
+      error: 'NETWORK_REQUEST_CANCELLED',
+      message: '任务已结束或取消，脚本联网申请已撤销，脚本未运行。',
+      ...(runId ? { runId } : {}),
+    });
+  }
+  return new HttpError(403, {
+    ok: false,
+    error: 'NETWORK_DENIED',
+    message: '用户拒绝了脚本联网申请，脚本未运行；请勿重试或换 host 绕过，改用断网方案或如实说明。',
+    ...(runId ? { runId } : {}),
+  });
+}
+
+/**
+ * Get (or create after approval) the conversation's script sandbox. A live
+ * sandbox is reused with no card. Otherwise a `kind:'script'` pending request
+ * is created and the caller waits for the shared sandbox approval routes.
+ */
+async function ensureScriptSandbox(ctx, { taskId = null, reason = '' } = {}) {
+  const registry = getScriptSandboxRegistry();
+  const live = registry.get(ctx);
+  if (live) {
+    live.touch();
+    return {
+      sandbox: live,
+      reused: true,
+      temporary: live.__ephemeral === true,
+      decisionScope: live.__ephemeral === true ? 'once' : 'always',
+      requestId: null,
+      autoApproved: false,
+      autoApproveReason: null,
+    };
+  }
+  if (taskId && sandboxTaskBlocked(ctx, taskId)) {
+    throw new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法申请脚本沙盒',
+      taskId,
+    });
+  }
+  const auto = scriptSandboxAutoApproval(ctx);
+  const request = sandboxStore.create(ctx, {
+    kind: 'script',
+    taskId: taskId || null,
+    reason: String(reason || '').slice(0, 500) || 'agent 需要运行脚本',
+    scope: 'ask',
+    host: '*',
+    autoApproved: auto.autoApproved,
+    autoApproveReason: auto.autoApproved ? auto.reason : null,
+  });
+  let decision;
+  if (auto.autoApproved) {
+    // No card: decide through the store so status/listeners stay consistent.
+    const decided = sandboxStore.decide(ctx, request.requestId, 'approve', { scope: 'always' });
+    decision = decided
+      ? { kind: 'approved', requestId: request.requestId, scope: 'always' }
+      : { kind: 'denied', status: 'expired', requestId: request.requestId };
+  } else {
+    decision = await waitForScriptApproval(ctx, request.requestId);
+  }
+  if (decision.kind !== 'approved') throw scriptSandboxApprovalError(decision, { taskId });
+  // Approval may have raced a cancel/finish: never create a sandbox for a
+  // terminal task.
+  if (taskId && sandboxTaskBlocked(ctx, taskId)) {
+    sandboxStore.cancelPendingByTask(taskId, { status: 'cancelled', reason: 'TASK_CANCELLED' });
+    throw new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法创建脚本沙盒',
+      taskId,
+      requestId: request.requestId,
+    });
+  }
+  let sandbox;
+  try {
+    sandbox = registry.getOrCreate(ctx, {});
+  } catch (error) {
+    throw new HttpError(500, {
+      ok: false,
+      error: 'SCRIPT_SANDBOX_CREATE_FAILED',
+      message: `创建脚本沙盒失败：${errorText(error)}`,
+      requestId: request.requestId,
+    });
+  }
+  const scope = decision.scope === 'once' ? 'once' : 'always';
+  sandbox.__ephemeral = scope === 'once';
+  sandbox.touch();
+  return {
+    sandbox,
+    reused: false,
+    temporary: scope === 'once',
+    decisionScope: scope,
+    requestId: request.requestId,
+    autoApproved: auto.autoApproved === true,
+    autoApproveReason: auto.autoApproved ? auto.reason : null,
+  };
+}
+
+function scriptSandboxOpenPayload(ctx, ensured) {
+  const sandbox = ensured.sandbox;
+  const described = sandbox.describe();
+  return {
+    ok: true,
+    sandboxId: sandbox.id,
+    workspace: sandbox.workspace,
+    languages: [...SCRIPT_LANGUAGES],
+    limits: described.limits,
+    networkGrant: sandbox.networkGrant,
+    networkHostGrants: [...(sandbox.networkHostGrants || [])],
+    reused: ensured.reused === true,
+    temporary: ensured.temporary === true,
+    decisionScope: ensured.decisionScope || null,
+    ...(ensured.requestId ? { sandboxRequestId: ensured.requestId } : {}),
+    ...(ensured.autoApproved
+      ? { autoApproved: true, autoApproveReason: ensured.autoApproveReason || 'conversation' }
+      : {}),
+    idleTtlMs: sandbox.idleTtlMs,
+    tenantId: ctx.tenantId,
+    userId: ctx.userId,
+    conversationId: ctx.conversationId,
+  };
+}
+
+function withScriptConversationLock(ctx, fn) {
+  const key = scriptContextKey(ctx);
+  const previous = scriptRunQueues.get(key) || Promise.resolve();
+  const run = previous.then(fn, fn);
+  const tail = run.then(() => {}, () => {});
+  scriptRunQueues.set(key, tail);
+  tail.then(() => {
+    if (scriptRunQueues.get(key) === tail) scriptRunQueues.delete(key);
+  });
+  return run;
+}
+
+function resolveScriptTaskId(ctx, rawTaskId) {
+  const explicit = typeof rawTaskId === 'string' ? rawTaskId.trim() : '';
+  if (!explicit) return latestRunningTaskIdForConversation(ctx) || null;
+  if (explicit.length > 200) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_TASK_ID', message: 'taskId 过长' });
+  }
+  const record = tenantRegistry.getByIdUnsafe(explicit);
+  if (record) {
+    if (
+      record.tenantId !== ctx.tenantId
+      || record.userId !== ctx.userId
+      || record.conversationId !== ctx.conversationId
+    ) {
+      throw new HttpError(403, {
+        ok: false,
+        error: 'SCRIPT_TASK_NOT_OWNED',
+        message: 'taskId 不属于当前用户或当前对话',
+        taskId: explicit,
+      });
+    }
+    if (sandboxTaskBlocked(ctx, explicit)) {
+      throw new HttpError(409, {
+        ok: false,
+        error: 'SANDBOX_TASK_FINISHED',
+        message: '任务已结束或已取消，无法申请脚本沙盒',
+        taskId: explicit,
+      });
+    }
+  }
+  return explicit;
+}
+
+const SCRIPT_LANGUAGE_ALIASES = new Map([
+  ['python', 'python'], ['py', 'python'], ['python3', 'python'],
+  ['node', 'node'], ['nodejs', 'node'], ['js', 'node'], ['javascript', 'node'],
+  ['bash', 'bash'], ['sh', 'bash'], ['shell', 'bash'],
+]);
+
+function normalizeScriptLanguage(value) {
+  const raw = value === undefined || value === null ? 'python' : String(value).trim().toLowerCase();
+  return SCRIPT_LANGUAGE_ALIASES.get(raw) || null;
+}
+
+function validateScriptRunBody(body) {
+  const language = normalizeScriptLanguage(body?.language);
+  if (!language) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_LANGUAGE', message: 'language 只能是 python、node 或 bash' });
+  }
+  if (typeof body?.code !== 'string' || !body.code) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_CODE', message: 'code 必须是非空字符串' });
+  }
+  let network = false;
+  if (body.network !== undefined && body.network !== null) {
+    const raw = body.network;
+    if (raw === true) network = true;
+    else if (raw === false) network = false;
+    else if (typeof raw === 'string') {
+      const text = raw.trim().toLowerCase();
+      if (text === 'allowlist' || text === 'allowlisted' || text === 'allowlist-only') network = 'allowlist';
+      else if (text === 'full' || text === 'all' || text === 'true') network = true;
+      else if (text === 'none' || text === 'false' || text === 'off' || text === 'no' || text === '') network = false;
+      else {
+        throw new HttpError(400, {
+          ok: false,
+          error: 'INVALID_NETWORK_MODE',
+          message: "network 只能是 false、'allowlist' 或 true",
+        });
+      }
+    } else {
+      throw new HttpError(400, {
+        ok: false,
+        error: 'INVALID_NETWORK_MODE',
+        message: "network 只能是 false、'allowlist' 或 true",
+      });
+    }
+  }
+  const limits = {};
+  for (const field of ['timeoutMs', 'memoryMb']) {
+    if (body[field] === undefined || body[field] === null) continue;
+    const value = Number(body[field]);
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_LIMIT', message: `${field} 必须是正数` });
+    }
+    limits[field] = Math.floor(value);
+  }
+  return { language, code: body.code, network, limits };
+}
+
+/**
+ * The authorizeNetwork callback passed to every script sandbox. Called by the
+ * sandbox module (a) before a `network:true` run and (b) by the allowlist
+ * egress proxy for a non-allowlisted public host. Both paths wait on the same
+ * `kind:'script.network'` approval cards and resolve to once/always/deny.
+ */
+async function authorizeScriptNetwork(reqInfo) {
+  const ctx = {
+    tenantId: reqInfo?.tenantId || 'default',
+    userId: reqInfo?.userId || 'default',
+    conversationId: reqInfo?.conversationId || '',
+  };
+  const registry = getScriptSandboxRegistry();
+  const sandbox = registry.get(ctx);
+  if (!sandbox) return 'deny';
+  const active = scriptActiveRuns.get(scriptContextKey(ctx)) || null;
+  const taskId = active?.taskId || latestRunningTaskIdForConversation(ctx) || null;
+  const subagentId = reqInfo?.subagentId || active?.subagentId || null;
+  const meta = {
+    language: reqInfo?.language || null,
+    codePreview: reqInfo?.codePreview || null,
+    codeSha256: reqInfo?.codeSha256 || null,
+    timeoutMs: Number.isFinite(reqInfo?.timeoutMs) ? reqInfo.timeoutMs : null,
+    memoryMb: Number.isFinite(reqInfo?.memoryMb) ? reqInfo.memoryMb : null,
+    subagentId,
+  };
+  const runId = String(reqInfo?.runId || '');
+  const full = reqInfo?.networkMode === 'full';
+  if (full) {
+    if (!scriptExplicitlyDenied(ctx, '*')) {
+      if (sandbox.networkGrant === 'always') return 'always';
+      if (approvalScopes.hasConversationGrant(ctx, 'script.network')) return 'always';
+    }
+    let decision;
+    try {
+      decision = await requestScriptApproval(ctx, {
+        kind: 'script.network',
+        ...meta,
+        taskId,
+        reason: `agent 请求完整出网（network:true）运行 ${meta.language || 'script'}`,
+        host: '*',
+        network: 'full',
+      });
+    } catch (error) {
+      scriptNetworkOutcomes.set(runId, {
+        mode: 'full', status: 'cancelled', requestId: null,
+        error: error?.body?.error || 'APPROVAL_FAILED',
+      });
+      return 'deny';
+    }
+    scriptNetworkOutcomes.set(runId, {
+      mode: 'full',
+      status: decision.kind === 'approved'
+        ? 'approved'
+        : (decision.reason === 'TASK_CANCELLED' ? 'cancelled' : (decision.status || 'denied')),
+      requestId: decision.requestId || null,
+      scope: decision.scope || null,
+    });
+    if (decision.kind !== 'approved') return 'deny';
+    if (decision.scope === 'always') {
+      try { approvalScopes.grantConversation(ctx, 'script.network'); } catch { /* ignore */ }
+      return 'always';
+    }
+    return 'once';
+  }
+  // allowlist: only a non-allowlisted public host reaches this branch.
+  const host = String(reqInfo?.host || '').trim().toLowerCase().slice(0, 255);
+  if (!host || host === '*') return 'deny';
+  if (scriptExplicitlyDenied(ctx, host)) return 'deny';
+  if (scriptHostGranted(ctx, host)) return 'always';
+  let decision;
+  try {
+    decision = await requestScriptApproval(ctx, {
+      kind: 'script.network',
+      ...meta,
+      taskId,
+      reason: `脚本请求访问非白名单域名 ${host}`,
+      host,
+      port: Number.isInteger(reqInfo?.port) ? reqInfo.port : null,
+      scheme: typeof reqInfo?.scheme === 'string' ? reqInfo.scheme : null,
+      network: 'allowlist',
+    });
+  } catch {
+    // A task-end/cancel during the wait just denies this host for this run;
+    // the run itself still returns its own result. Only network:true maps to
+    // an HTTP error, so no outcome entry is needed for allowlist hosts.
+    return 'deny';
+  }
+  if (decision.kind !== 'approved') return 'deny';
+  if (decision.scope === 'always') {
+    rememberScriptHostGrant(ctx, host);
+    return 'always';
+  }
+  return 'once';
+}
+
+async function handleScriptSandboxOpen(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = scriptContextFromRequest(req);
+  const taskId = resolveScriptTaskId(ctx, body.taskId);
+  const reason = typeof body.reason === 'string' && body.reason.trim()
+    ? body.reason.trim().slice(0, 500)
+    : 'agent 需要运行脚本';
+  const ensured = await withScriptConversationLock(ctx, () => ensureScriptSandbox(ctx, { taskId, reason }));
+  sendJson(res, 200, scriptSandboxOpenPayload(ctx, ensured));
+}
+
+async function handleScriptSandboxRun(req, res) {
+  const body = await readJsonBody(req, SCRIPT_RUN_BODY_LIMIT);
+  const ctx = scriptContextFromRequest(req);
+  const { language, code, network, limits } = validateScriptRunBody(body);
+  const taskId = resolveScriptTaskId(ctx, body.taskId);
+  const subagentId = typeof body.subagentId === 'string' && body.subagentId.trim()
+    ? body.subagentId.trim().slice(0, 120)
+    : null;
+  const payload = await withScriptConversationLock(ctx, async () => {
+    const ensured = await ensureScriptSandbox(ctx, { taskId, reason: 'agent 需要运行脚本' });
+    const sandbox = ensured.sandbox;
+    if (!sandbox || sandbox.destroyed) {
+      throw new HttpError(409, { ok: false, error: 'SCRIPT_SANDBOX_CLOSED', message: '脚本沙盒已关闭，请重新申请' });
+    }
+    // v78 precedence: an explicit site 'never' must not be bypassed by an
+    // in-memory network grant from an earlier approval.
+    if (network === true && sandbox.networkGrant === 'always' && scriptExplicitlyDenied(ctx, '*')) {
+      sandbox.networkGrant = 'none';
+    }
+    if (network === 'allowlist' && sandbox.networkHostGrants?.size) {
+      for (const host of [...sandbox.networkHostGrants]) {
+        if (scriptExplicitlyDenied(ctx, host)) sandbox.networkHostGrants.delete(host);
+      }
+    }
+    const key = scriptContextKey(ctx);
+    const active = { taskId, subagentId, pendingRequestIds: new Set() };
+    scriptActiveRuns.set(key, active);
+    let result = null;
+    let thrown = null;
+    try {
+      result = await sandbox.runScript({
+        language,
+        code,
+        network,
+        ...(limits.timeoutMs !== undefined ? { timeoutMs: limits.timeoutMs } : {}),
+        ...(limits.memoryMb !== undefined ? { memoryMb: limits.memoryMb } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      });
+    } catch (error) {
+      thrown = error;
+    } finally {
+      if (scriptActiveRuns.get(key) === active) scriptActiveRuns.delete(key);
+      expirePendingScriptApprovals(active.pendingRequestIds);
+      if (ensured.temporary) {
+        try { destroyScriptSandbox(ctx); } catch { /* ignore */ }
+      }
+    }
+    if (thrown) throw thrown;
+    const runId = String(result?.runId || '');
+    const outcome = runId ? scriptNetworkOutcomes.get(runId) : null;
+    if (runId) scriptNetworkOutcomes.delete(runId);
+    if (result && result.ok === false && result.error === 'NETWORK_DENIED') {
+      throw scriptNetworkApprovalError(outcome, { runId });
+    }
+    return {
+      ...result,
+      ok: result?.ok === true,
+      temporary: ensured.temporary === true,
+    };
+  });
+  sendJson(res, 200, payload);
+}
+
+async function handleScriptSandboxClose(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = scriptContextFromRequest(req);
+  const closed = await withScriptConversationLock(ctx, async () => {
+    const existing = getScriptSandboxRegistry().get(ctx);
+    const sandboxId = existing?.id || null;
+    const removed = destroyScriptSandbox(ctx);
+    return { removed, sandboxId };
+  });
+  sendJson(res, 200, {
+    ok: true,
+    closed: closed.removed === true,
+    ...(closed.sandboxId ? { sandboxId: closed.sandboxId } : {}),
+    conversationId: ctx.conversationId,
+  });
+}
+
+async function handleScriptSandboxPendingList(req, res, url) {
+  const queryConversationId = url?.searchParams?.get('conversationId') || null;
+  const ctx = scriptContextFromRequest(req, { queryConversationId, requireConversation: true });
+  const items = sandboxStore.listPending(ctx, {
+    isTaskActive: (taskId) => sandboxTaskIsActive(ctx, taskId),
+  }).filter((item) => item.kind === 'script' || item.kind === 'script.network');
+  sendJson(res, 200, { ok: true, items });
+}
+
+async function handleScriptSandboxStatus(req, res, url) {
+  const queryConversationId = url?.searchParams?.get('conversationId') || null;
+  const ctx = scriptContextFromRequest(req, { queryConversationId, requireConversation: true });
+  const sandbox = getScriptSandboxRegistry().get(ctx);
+  sendJson(res, 200, {
+    ok: true,
+    conversationId: ctx.conversationId,
+    exists: Boolean(sandbox),
+    sandbox: sandbox ? sandbox.describe() : null,
+    grants: {
+      // Conversation grants outlive the sandbox object (TTL / explicit close);
+      // this is what makes "一直允许" conversation-scoped.
+      sandbox: approvalScopes.hasConversationGrant(ctx, 'script.sandbox'),
+      network: approvalScopes.hasConversationGrant(ctx, 'script.network'),
+      hosts: scriptHostGrantList(ctx),
+    },
+  });
+}
+
+function appendScriptAudit(entry) {
+  try {
+    fs.mkdirSync(path.dirname(SCRIPT_SANDBOX_AUDIT_FILE), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(SCRIPT_SANDBOX_AUDIT_FILE, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // audit must never break the request
+  }
+}
+
+function scriptUploadErrorStatus(code) {
+  switch (code) {
+    case 'ARCHIVE_TARGET_EXISTS':
+    case 'UPLOAD_TARGET_EXISTS':
+      return 409;
+    case 'ARCHIVE_TOO_LARGE':
+    case 'ARCHIVE_TOTAL_TOO_LARGE':
+    case 'ARCHIVE_ENTRY_TOO_LARGE':
+    case 'ARCHIVE_TOO_MANY_ENTRIES':
+    case 'UPLOAD_TOO_LARGE':
+      return 413;
+    case 'ARCHIVE_NOT_FOUND':
+      return 404;
+    default:
+      return 400;
+  }
+}
+
+/**
+ * POST /api/mirror/script-sandbox/upload — base64 file into the conversation
+ * workspace. Zip goes through extractUploadArchive (zip-slip / symlink / size
+ * guards); single files through saveUploadFile. No content inspection.
+ */
+async function handleScriptSandboxUpload(req, res) {
+  const body = await readJsonBody(req, SCRIPT_UPLOAD_BODY_LIMIT);
+  const ctx = scriptContextFromRequest(req);
+  const raw = typeof body.data === 'string'
+    ? body.data
+    : (typeof body.base64 === 'string' ? body.base64 : (typeof body.content === 'string' ? body.content : ''));
+  if (!raw.trim()) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_UPLOAD', message: 'data（base64）必须非空' });
+  }
+  let base64 = raw.trim();
+  if (base64.startsWith('data:')) {
+    const comma = base64.indexOf(',');
+    if (comma < 0) throw new HttpError(400, { ok: false, error: 'INVALID_UPLOAD', message: 'data URL 格式非法' });
+    base64 = base64.slice(comma + 1);
+  }
+  base64 = base64.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 === 1) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_UPLOAD', message: 'data 不是合法 base64' });
+  }
+  const buffer = Buffer.from(base64, 'base64');
+  if (!buffer.length) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_UPLOAD', message: '上传内容为空' });
+  }
+  let workspace;
+  try {
+    workspace = ensureWorkspaceDir(ctx.tenantId, ctx.userId, ctx.conversationId);
+  } catch (error) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_WORKSPACE', message: `workspace 不可用：${errorText(error)}` });
+  }
+  const workspaceRoot = getWorkspacesRoot();
+  const filename = (typeof body.filename === 'string'
+    ? body.filename
+    : (typeof body.name === 'string' ? body.name : '')).trim();
+  const requestedKind = typeof body.as === 'string'
+    ? body.as.trim().toLowerCase()
+    : (typeof body.kind === 'string' ? body.kind.trim().toLowerCase() : 'auto');
+  const isZipMagic = buffer.length >= 4
+    && buffer[0] === 0x50 && buffer[1] === 0x4b
+    && (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+  const wantZip = requestedKind === 'zip'
+    || (requestedKind !== 'file' && (isZipMagic || filename.toLowerCase().endsWith('.zip')));
+  const overwrite = body.overwrite === true;
+  const startedAtMs = Date.now();
+  const baseAudit = {
+    at: new Date(startedAtMs).toISOString(),
+    tenantId: ctx.tenantId,
+    userId: ctx.userId,
+    conversationId: ctx.conversationId,
+    workspace,
+    archiveBytes: buffer.length,
+    sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
+  };
+  try {
+    if (wantZip) {
+      const directory = typeof body.directory === 'string'
+        ? body.directory.trim()
+        : (typeof body.targetDir === 'string' ? body.targetDir.trim() : '');
+      const result = await extractUploadArchive(buffer, {
+        workspace,
+        workspaceRoot,
+        ...(directory ? { directory } : {}),
+        overwrite,
+      });
+      appendScriptAudit({
+        ...baseAudit,
+        event: 'upload.zip',
+        ok: true,
+        entries: result.entries,
+        files: result.files?.length ?? 0,
+        directories: result.directories?.length ?? 0,
+        totalBytes: result.totalBytes,
+        durationMs: Date.now() - startedAtMs,
+      });
+      sendJson(res, 201, {
+        ok: true,
+        kind: 'zip',
+        workspace,
+        archiveBytes: result.archiveBytes,
+        entries: result.entries,
+        files: result.files,
+        directories: result.directories,
+        totalBytes: result.totalBytes,
+        directory: result.directory || '',
+      });
+      return;
+    }
+    if (!filename) {
+      throw new HttpError(400, { ok: false, error: 'INVALID_FILENAME', message: 'filename 必须是非空字符串' });
+    }
+    const result = saveUploadFile({ workspace, workspaceRoot, filename, data: buffer, overwrite });
+    appendScriptAudit({
+      ...baseAudit,
+      event: 'upload.file',
+      ok: true,
+      filename,
+      bytes: result.bytes,
+      durationMs: Date.now() - startedAtMs,
+    });
+    sendJson(res, 201, {
+      ok: true,
+      kind: 'file',
+      workspace,
+      path: result.path,
+      relativePath: result.relativePath,
+      filename,
+      bytes: result.bytes,
+    });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    const code = error?.code || 'UPLOAD_FAILED';
+    appendScriptAudit({
+      ...baseAudit,
+      event: wantZip ? 'upload.zip' : 'upload.file',
+      ok: false,
+      error: code,
+      ...(filename ? { filename } : {}),
+      durationMs: Date.now() - startedAtMs,
+    });
+    throw new HttpError(scriptUploadErrorStatus(code), {
+      ok: false,
+      error: code,
+      message: error?.message || '上传失败',
+    });
+  }
+}
+
+/**
+ * v79 restart hygiene: a crashed gateway can leave the sandbox module's
+ * mkdtemp egress directories (v76e-*) behind. Only remove old directories we
+ * own (24h+), never anything fresh or symlinked.
+ */
+function cleanupStaleScriptEgressDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
+  try {
+    const tmp = os.tmpdir();
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of fs.readdirSync(tmp, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith('v76e-')) continue;
+      const full = path.join(tmp, entry.name);
+      try {
+        const stat = fs.lstatSync(full);
+        if (stat.isSymbolicLink() || !stat.isDirectory() || stat.ctimeMs > cutoff) continue;
+        fs.rmSync(full, { recursive: true, force: true });
+      } catch { /* best effort */ }
+    }
+  } catch { /* tmp unreadable */ }
+}
+cleanupStaleScriptEgressDirs();
+
 /**
  * Tool-level sandbox acquisition, called by the MCP browser server exactly
  * when the agent decides it needs a browser (browser_session_open). Reuses a
@@ -5016,6 +5933,14 @@ async function cleanupConversationData(ctx) {
   removeByConversation('inbox', inboxStore.list(ctx), (id) => inboxStore.remove(ctx, id));
   removeByConversation('library', libraryStore.list(ctx), (id) => libraryStore.remove(ctx, id));
   try { knowledgeStore.invalidate(ctx); } catch { /* cache only */ }
+  // v79: drop the conversation's script sandbox + script grants (the workspace
+  // itself is removed by removeConversationWorkspace below).
+  try {
+    destroyScriptSandbox(ctx);
+    revokeScriptConversationGrants(ctx);
+  } catch (error) {
+    logger.warn('[script-sandbox] conversation cleanup failed', { error: errorText(error) });
+  }
   removed.workspace = await removeConversationWorkspace(ctx);
   return removed;
 }
@@ -5275,6 +6200,12 @@ async function cleanupAccountData(ctx) {
   run('approvalScopeConversations', () => {
     approvalScopes.revokeAllConversations(ctx);
     return true;
+  });
+  // v79: destroy every script sandbox + allowlist host grant this account owns.
+  run('scriptSandboxes', () => {
+    const destroyed = destroyScriptSandboxesForOwner(ctx);
+    clearScriptHostGrantsForOwner(ctx);
+    return destroyed;
   });
   // Knowledge indexes are in-memory only; drop this owner's cached entries.
   run('knowledgeCache', () => {
@@ -5584,15 +6515,22 @@ const SANDBOX_DECISION_SCOPES = new Set(['once', 'task', 'site', 'always']);
 async function handleSandboxDecide(req, res, requestId, decision) {
   const body = await readJsonBody(req, JSON_BODY_LIMIT);
   const ctx = userContextFrom(req, body);
+  const existing = sandboxStore.get(ctx, requestId);
+  if (!existing) {
+    throw new HttpError(404, { ok: false, error: 'SANDBOX_REQUEST_NOT_FOUND', message: '沙盒请求不存在或不属于当前用户' });
+  }
+  // v79: script cards share the decision routes but only support
+  // once/always (site is a browser-site grant; task maps to once).
+  const isScriptRequest = existing.kind === 'script' || existing.kind === 'script.network';
   let scope = body.scope === undefined ? 'once' : body.scope;
   if (typeof scope !== 'string' || !SANDBOX_DECISION_SCOPES.has(scope)) {
     throw new HttpError(400, { ok: false, error: 'INVALID_SCOPE', message: 'scope 只能是 once、task、site 或 always' });
   }
   if (decision === 'deny') scope = 'once';
-  const existing = sandboxStore.get(ctx, requestId);
-  if (!existing) {
-    throw new HttpError(404, { ok: false, error: 'SANDBOX_REQUEST_NOT_FOUND', message: '沙盒请求不存在或不属于当前用户' });
+  if (isScriptRequest && scope === 'site') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_SCOPE', message: '脚本审批只支持 once 或 always（site 仅用于浏览器站点授权）' });
   }
+  if (isScriptRequest && scope === 'task') scope = 'once';
   if (existing.status !== 'pending') {
     sendJson(res, 409, { ok: false, error: 'SANDBOX_ALREADY_DECIDED', ...existing });
     return;
@@ -5620,7 +6558,23 @@ async function handleSandboxDecide(req, res, requestId, decision) {
   // reclaim). A deny is forced to once above, so it never creates a grant.
   // `site` stays as a legacy permission-center grant for older callers.
   let grant = null;
-  if (decision === 'approve' && scope === 'site') {
+  if (decision === 'approve' && isScriptRequest && scope === 'always') {
+    const grantCtx = { ...ctx, conversationId: existing.conversationId || ctx.conversationId };
+    if (existing.kind === 'script') {
+      // v79: "一直允许" for script execution is conversation-scoped and is
+      // never the browser `sandbox` grant / autoApproveAll switch.
+      const result = approvalScopes.grantConversation(grantCtx, 'script.sandbox');
+      if (result.ok) grant = { conversation: true, conversationId: result.conversationId, scope: 'script.sandbox' };
+    } else if (existing.network === 'allowlist' && existing.host && existing.host !== '*') {
+      // v79: an allowlist host approval remembers only that host (never full
+      // egress). The egress proxy still enforces the allowlist per run.
+      rememberScriptHostGrant(grantCtx, existing.host);
+      grant = { conversation: true, conversationId: grantCtx.conversationId, scope: 'script.network', host: existing.host };
+    } else {
+      const result = approvalScopes.grantConversation(grantCtx, 'script.network');
+      if (result.ok) grant = { conversation: true, conversationId: result.conversationId, scope: 'script.network' };
+    }
+  } else if (decision === 'approve' && scope === 'site') {
     const result = approvalScopes.setSite(ctx, existing.host || '*', 'always');
     if (result.ok) grant = { site: result.host, mode: 'always' };
   } else if (decision === 'approve' && scope === 'always') {
@@ -6909,6 +7863,31 @@ async function handleApi(req, res, pathname, method) {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleSandboxControl(req, res);
   }
+  // v79: script sandbox lifecycle + approval waits (MCP script_* tools).
+  if (pathname === '/api/mirror/script-sandbox/open') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleScriptSandboxOpen(req, res);
+  }
+  if (pathname === '/api/mirror/script-sandbox/run') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleScriptSandboxRun(req, res);
+  }
+  if (pathname === '/api/mirror/script-sandbox/close') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleScriptSandboxClose(req, res);
+  }
+  if (pathname === '/api/mirror/script-sandbox/upload') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleScriptSandboxUpload(req, res);
+  }
+  if (pathname === '/api/mirror/script-sandbox/pending') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleScriptSandboxPendingList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/script-sandbox/status') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleScriptSandboxStatus(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
   // v3.7 approval scopes (permission center)
   if (pathname === '/api/mirror/approval-scopes') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
@@ -7305,6 +8284,12 @@ const schedulerTimer = setInterval(() => {
 }, SCHEDULER_TICK_MS);
 schedulerTimer.unref?.();
 
+// v79: idle-TTL reaper for script sandboxes (same 600s default as browser).
+const scriptSandboxSweepTimer = setInterval(() => {
+  sweepScriptSandboxes();
+}, SCRIPT_SANDBOX_SWEEP_MS);
+scriptSandboxSweepTimer.unref?.();
+
 manager.on('sessionClosed', ({ sessionId }) => {
   // v74: a reclaimed sandbox (idle timeout or user reclaim) invalidates the
   // conversation's "一直允许" grant; the next browser request must ask again.
@@ -7352,6 +8337,33 @@ async function shutdown(signal) {
     clearInterval(schedulerTimer);
   } catch {
     // ticker not started
+  }
+  try {
+    clearInterval(scriptSandboxSweepTimer);
+  } catch {
+    // ticker not started
+  }
+  // v79: never leave a script approval wait / sandbox behind across restart.
+  try {
+    for (const [requestId, waiter] of [...scriptApprovals]) {
+      scriptApprovals.delete(requestId);
+      try { clearTimeout(waiter.timer); } catch { /* ignore */ }
+      try { waiter.resolve({ kind: 'denied', status: 'cancelled', requestId }); } catch { /* ignore */ }
+    }
+    scriptActiveRuns.clear();
+    scriptNetworkOutcomes.clear();
+    if (sandboxStore) {
+      for (const record of sandboxStore.byId.values()) {
+        if (record && record.status === 'pending'
+          && (record.kind === 'script' || record.kind === 'script.network')) {
+          try { sandboxStore.expire(record.requestId); } catch { /* ignore */ }
+        }
+      }
+    }
+    if (scriptSandboxRegistry) scriptSandboxRegistry.destroyAll();
+    scriptHostGrants.clear();
+  } catch (error) {
+    logger.warn('[script-sandbox] shutdown cleanup failed', { error: errorText(error) });
   }
   // v3.2: close out any task parked at the sandbox gate so it is never left
   // dangling across a gateway restart.
