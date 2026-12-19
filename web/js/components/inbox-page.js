@@ -4,17 +4,18 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t, getLocale } from '../i18n.js';
 
 const VIEW_ID = 'inbox';
 const LOAD_INTERVAL_MS = 2000;
 const PREVIEW_LIMIT = 140;
 
 const TYPE_META = {
-  task_done: { icon: 'check-circle', label: '任务完成', cls: 'is-done' },
-  task_failed: { icon: 'alert-triangle', label: '任务失败', cls: 'is-failed' },
-  approval: { icon: 'hand', label: '需要审批', cls: 'is-approval' },
-  scheduled: { icon: 'clock', label: '排定任务', cls: 'is-scheduled' },
-  system: { icon: 'info', label: '系统通知', cls: 'is-system' },
+  task_done: { icon: 'check-circle', labelKey: 'inbox.type.task_done', cls: 'is-done' },
+  task_failed: { icon: 'alert-triangle', labelKey: 'inbox.type.task_failed', cls: 'is-failed' },
+  approval: { icon: 'hand', labelKey: 'inbox.type.approval', cls: 'is-approval' },
+  scheduled: { icon: 'clock', labelKey: 'inbox.type.scheduled', cls: 'is-scheduled' },
+  system: { icon: 'info', labelKey: 'inbox.type.system', cls: 'is-system' },
 };
 
 function metaFor(type) {
@@ -25,7 +26,7 @@ function formatTime(value) {
   const raw = typeof value === 'number' || /^\d+$/.test(String(value || '')) ? Number(value) : String(value || '');
   const date = new Date(raw);
   if (!Number.isFinite(date.getTime())) return String(value || '');
-  return date.toLocaleString('zh-CN', {
+  return date.toLocaleString(getLocale() === 'en' ? 'en-US' : 'zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   });
 }
@@ -36,7 +37,7 @@ function preview(text, limit) {
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 200);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && payload.message) || error.error || error.code;
@@ -65,7 +66,7 @@ export function createInboxPage(ctx) {
   async function call(name, ...args) {
     const api = ctx && ctx.api;
     const fn = api && api[name];
-    if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+    if (typeof fn !== 'function') throw new Error(t('common.apiNotReady', { name }));
     return fn.apply(api, args);
   }
 
@@ -91,7 +92,7 @@ export function createInboxPage(ctx) {
     {
       class: 'v37-chip',
       type: 'button',
-      attrs: { 'aria-pressed': 'false', title: '只看未读' },
+      attrs: { 'aria-pressed': 'false', title: t('inbox.unreadOnly') },
       on: {
         click: () => {
           unreadOnly = !unreadOnly;
@@ -102,7 +103,7 @@ export function createInboxPage(ctx) {
       },
     },
     svgIcon('inbox', 15),
-    el('span', { text: '只看未读' }),
+    el('span', { text: t('inbox.unreadOnly') }),
   );
 
   const readAllBtn = el(
@@ -110,11 +111,11 @@ export function createInboxPage(ctx) {
     {
       class: 'v37-chip',
       type: 'button',
-      attrs: { title: '把所有通知标为已读' },
+      attrs: { title: t('inbox.markAllReadTitle') },
       on: { click: () => { void markAllRead(); } },
     },
     svgIcon('check', 15),
-    el('span', { text: '全部已读' }),
+    el('span', { text: t('inbox.markAllRead') }),
   );
 
   // --- Page shell ----------------------------------------------------------
@@ -123,15 +124,15 @@ export function createInboxPage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v37-inbox-page', attrs: { role: 'region', 'aria-label': '收件箱' } },
+    { class: 'v35-page v37-inbox-page', attrs: { role: 'region', 'aria-label': t('inbox.title') } },
     el('header', { class: 'v35-page__head' },
       el('div', { class: 'v35-page__heading' },
         el('div', { class: 'v35-page__icon' }, svgIcon('inbox', 20)),
         el('div', {},
-          el('h2', { class: 'v35-page__title', text: '收件箱' }),
+          el('h2', { class: 'v35-page__title', text: t('inbox.title') }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '任务完成、审批请求与排定任务的结果都会留在这里。',
+            text: t('inbox.subtitle'),
           }),
         ),
       ),
@@ -147,32 +148,32 @@ export function createInboxPage(ctx) {
     if (!item || item.readAt) return;
     try {
       const result = await call('markInboxRead', item.id);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '标记失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('inbox.markFailed'));
       item.readAt = (result && result.item && result.item.readAt) || new Date().toISOString();
       void load(true);
     } catch (error) {
-      notify(`标记已读失败：${errorText(error)}`, 'error');
+      notify(t('inbox.markReadFailed', { detail: errorText(error) }), 'error');
     }
   }
 
   async function markAllRead() {
     try {
       const result = await call('markAllInboxRead');
-      if (result && result.ok === false) throw new Error(result.message || result.error || '操作失败');
-      notify('已将所有通知标为已读。', 'success');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('inbox.actionFailed'));
+      notify(t('inbox.markedAll'), 'success');
       void load(true);
     } catch (error) {
-      notify(`全部已读失败：${errorText(error)}`, 'error');
+      notify(t('inbox.markAllFailed', { detail: errorText(error) }), 'error');
     }
   }
 
   async function remove(id) {
     try {
       const result = await call('removeInboxItem', id);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '删除失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('inbox.deleteFailed'));
       void load(true);
     } catch (error) {
-      notify(`删除通知失败：${errorText(error)}`, 'error');
+      notify(t('inbox.deleteFailedDetail', { detail: errorText(error) }), 'error');
     }
   }
 
@@ -194,7 +195,7 @@ export function createInboxPage(ctx) {
   function inboxRow(item) {
     const info = metaFor(item.type);
     const unread = !item.readAt;
-    const title = String(item.title || '通知');
+    const title = String(item.title || t('inbox.notification'));
     const body = String(item.body || '');
 
     const iconNode = el(
@@ -207,16 +208,16 @@ export function createInboxPage(ctx) {
       'div',
       { class: 'v37-main' },
       el('div', { class: 'v37-head' },
-        el('span', { class: 'v37-kind', text: info.label }),
+        el('span', { class: 'v37-kind', text: t(info.labelKey) }),
         el('span', { class: 'v37-time', text: formatTime(item.createdAt) }),
       ),
       el('div', { class: 'v37-title-row' },
         el('span', { class: 'v37-title', text: preview(title, 120) }),
-        unread ? el('span', { class: 'v37-dot', attrs: { 'aria-label': '未读', title: '未读' } }) : null,
+        unread ? el('span', { class: 'v37-dot', attrs: { 'aria-label': t('inbox.unread'), title: t('inbox.unread') } }) : null,
       ),
       body ? el('p', { class: 'v37-body', text: preview(body, PREVIEW_LIMIT) }) : null,
       item.conversationId
-        ? el('span', { class: 'v37-conv', text: `会话 ${preview(item.conversationId, 8)}` })
+        ? el('span', { class: 'v37-conv', text: t('inbox.conversation', { id: preview(item.conversationId, 8) }) })
         : null,
     );
 
@@ -225,7 +226,10 @@ export function createInboxPage(ctx) {
       {
         class: 'icon-btn',
         type: 'button',
-        attrs: { 'aria-label': `删除通知：${preview(title, 30)}`, title: '删除通知' },
+        attrs: {
+          'aria-label': t('inbox.deleteAria', { title: preview(title, 30) }),
+          title: t('inbox.deleteNotification'),
+        },
         on: {
           click: (event) => {
             event.stopPropagation();
@@ -240,7 +244,7 @@ export function createInboxPage(ctx) {
       'article',
       {
         class: `v35-item v37-item${unread ? ' is-unread' : ''}`,
-        attrs: { role: 'button', tabIndex: 0, 'aria-label': `${info.label}：${title}` },
+        attrs: { role: 'button', tabIndex: 0, 'aria-label': `${t(info.labelKey)}: ${title}` },
         on: {
           click: () => { activate(item); },
           keydown: (event) => {
@@ -263,12 +267,13 @@ export function createInboxPage(ctx) {
       listHost.append(
         el('div', { class: 'empty-state v35-empty' },
           el('div', { class: 'empty-state__icon' }, svgIcon('inbox', 22)),
-          el('div', { class: 'empty-state__title', text: unreadOnly ? '没有未读通知' : '收件箱是空的' }),
+          el('div', {
+            class: 'empty-state__title',
+            text: unreadOnly ? t('inbox.emptyUnread') : t('inbox.empty'),
+          }),
           el('p', {
             class: 'empty-state__text',
-            text: unreadOnly
-              ? '所有通知都已读，点「只看未读」查看全部。'
-              : '任务完成、需要审批或排定任务有结果时，会显示在这里。',
+            text: unreadOnly ? t('inbox.emptyUnreadHint') : t('inbox.emptyHint'),
           }),
         ),
       );
@@ -287,7 +292,7 @@ export function createInboxPage(ctx) {
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL_MS) return;
     loading = true;
     lastLoadedAt = Date.now();
-    statusNode.textContent = '载入中…';
+    statusNode.textContent = t('common.loading');
     try {
       const payload = await call('listInbox', { unreadOnly });
       const items = asList(payload, 'items');
@@ -296,7 +301,7 @@ export function createInboxPage(ctx) {
       statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = '';
-      notify(`载入收件箱失败：${errorText(error)}`, 'error');
+      notify(t('inbox.loadFailed', { detail: errorText(error) }), 'error');
     } finally {
       loading = false;
       if (pendingRefresh) {

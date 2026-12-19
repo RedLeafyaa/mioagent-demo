@@ -7,6 +7,7 @@
 
 import { el, svgIcon } from '../utils/dom.js';
 import { onSandboxRequest, onSandboxEvent, emitSandboxEvent } from '../net/api-client.js';
+import { t } from '../i18n.js';
 
 const MAX_REASON = 500;
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000;
@@ -34,7 +35,7 @@ function validityText(request) {
   const minutes = Math.max(1, Math.round(ttl / 60000));
   const date = new Date(expiresAt);
   const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-  return `有效期 ${minutes} 分钟 · 有效至 ${clock}`;
+  return t('sandbox.validity', { minutes, clock });
 }
 
 function host() {
@@ -70,7 +71,7 @@ function requestHost(request) {
 }
 
 function safeText(value, max = MAX_REASON) {
-  return String(value == null ? '' : value).trim().slice(0, max) || 'MioAgent 需要访问网页来完成这个任务。';
+  return String(value == null ? '' : value).trim().slice(0, max) || t('sandbox.defaultReason');
 }
 
 /**
@@ -87,28 +88,28 @@ export function createSandboxCard(request, api) {
   const reason = safeText(request.reason);
   const card = el('section', {
     class: 'sandbox-card',
-    attrs: { 'aria-label': '浏览器沙盒申请', 'data-request-id': requestId },
+    attrs: { 'aria-label': t('sandbox.aria'), 'data-request-id': requestId },
   });
 
-  const title = el('div', { class: 'sandbox-card__title' }, svgIcon('plug', 16), el('span', { text: 'MioAgent 想打开浏览器沙盒' }));
-  const kicker = el('span', { class: 'sandbox-card__kicker', text: '按需资源 · 用完回收' });
+  const title = el('div', { class: 'sandbox-card__title' }, svgIcon('plug', 16), el('span', { text: t('sandbox.title') }));
+  const kicker = el('span', { class: 'sandbox-card__kicker', text: t('sandbox.kicker') });
   const head = el('div', { class: 'sandbox-card__head' }, kicker, title);
 
-  const reasonText = el('p', { class: 'sandbox-card__reason', text: `原因：${reason}` });
+  const reasonText = el('p', { class: 'sandbox-card__reason', text: t('sandbox.reason', { reason }) });
   // v64 (FLOW-REVIEW #2): an approval card must state the target site and how
   // long the request stays valid before the user grants anything.
   const hostValue = requestHost(request);
   const hostText = hostValue === '*'
-    ? '目标站点：未绑定站点（*）'
-    : `目标站点：${hostValue}`;
+    ? t('sandbox.targetAny')
+    : t('sandbox.targetSite', { host: hostValue });
   const meta = el(
     'div',
     { class: 'sandbox-card__meta' },
-    taskId ? el('span', { text: `任务 ${taskId.slice(0, 8)}` }) : null,
+    taskId ? el('span', { text: t('sandbox.task', { id: taskId.slice(0, 8) }) }) : null,
     el('span', { text: hostText }),
     el('span', { text: validityText(request) }),
-    el('span', { text: '授权范围：仅此一次 / 本对话' }),
-    el('span', { text: '批准后才启动真实 Chromium' }),
+    el('span', { text: t('sandbox.scope') }),
+    el('span', { text: t('sandbox.chromium') }),
   );
 
   // v74: exactly three user-facing choices. "一直允许" is conversation-scoped
@@ -117,25 +118,25 @@ export function createSandboxCard(request, api) {
     'button',
     { class: 'sandbox-card__btn sandbox-card__btn--danger', type: 'button' },
     svgIcon('x', 15),
-    el('span', { text: '拒绝' }),
+    el('span', { text: t('sandbox.deny') }),
   );
   const onceBtn = el(
     'button',
     { class: 'sandbox-card__btn sandbox-card__btn--primary', type: 'button' },
     svgIcon('check', 15),
-    el('span', { text: '仅此一次' }),
+    el('span', { text: t('sandbox.once') }),
   );
   const alwaysBtn = el(
     'button',
     { class: 'sandbox-card__btn sandbox-card__btn--ghost', type: 'button' },
     svgIcon('shield', 15),
-    el('span', { text: '一直允许' }),
+    el('span', { text: t('sandbox.always') }),
   );
   const scopeNote = el('p', {
     class: 'sandbox-card__scope-note',
-    text: '「仅此一次」只批准本次请求；「一直允许」仅在本对话内有效，沙盒回收后需重新确认。',
+    text: t('sandbox.scopeNote'),
   });
-  const status = el('p', { class: 'sandbox-card__status', text: '等待你的决定…', attrs: { role: 'status' } });
+  const status = el('p', { class: 'sandbox-card__status', text: t('sandbox.waiting'), attrs: { role: 'status' } });
   const actions = el('div', { class: 'sandbox-card__actions' }, denyBtn, onceBtn, alwaysBtn);
   card.append(head, reasonText, meta, scopeNote, actions, status);
 
@@ -167,23 +168,23 @@ export function createSandboxCard(request, api) {
     for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = true;
     card.classList.add(`is-${kind}`);
     if (kind === 'approved') {
-      status.textContent = '已批准 · 正在启动隔离浏览器…';
+      status.textContent = t('sandbox.approved');
       // v64: once approved, the pending approval card is no longer needed.
       // Remove it from the stream/active map; the browser card takes over.
       setTimeout(removeCard, 0);
     } else if (kind === 'denied') {
-      status.textContent = '已拒绝 · 未启动浏览器，已告知智能体改用其他方式。';
+      status.textContent = t('sandbox.denied');
     } else if (kind === 'expired') {
       // v64 (FLOW-REVIEW #2): expiry is not a user denial and must say so.
-      status.textContent = '已过期 · 未执行任何操作；需要时可重新发起任务。';
+      status.textContent = t('sandbox.expired');
     } else {
-      status.textContent = '该申请已失效。';
+      status.textContent = t('sandbox.stale');
     }
   }
 
   async function decide(decision, scope) {
     if (submitting || settled) return;
-    setBusy(decision === 'approve' ? '正在批准并启动沙盒…' : '正在拒绝…');
+    setBusy(decision === 'approve' ? t('sandbox.approving') : t('sandbox.denying'));
     try {
       const body = {};
       if (decision === 'approve') {
@@ -237,7 +238,9 @@ export function createSandboxCard(request, api) {
         return;
       }
       submitting = false;
-      status.textContent = `提交失败：${error && error.message ? error.message : '未知错误'}，可重试。`;
+      status.textContent = t('sandbox.submitFailed', {
+        detail: error && error.message ? error.message : t('common.unknownError'),
+      });
       for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = false;
     }
   }

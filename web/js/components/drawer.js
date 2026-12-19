@@ -6,6 +6,7 @@
 
 import { el, clear, svgIcon, formatRelative, shortAccountName } from '../utils/dom.js';
 import { NAV_ITEMS } from './desktop-rail.js';
+import { t, localizeAccountName } from '../i18n.js';
 
 export function createDrawer(ctx) {
   const nameBtn = el(
@@ -13,7 +14,7 @@ export function createDrawer(ctx) {
     {
       class: 'drawer-name-btn',
       type: 'button',
-      attrs: { 'aria-label': 'MioAgent 菜单', title: 'MioAgent' },
+      attrs: { 'aria-label': t('drawer.menu'), title: 'MioAgent' },
       on: { click: () => ctx.actions.openMoreMenu() },
     },
     el('span', { class: 'drawer-name', text: 'MioAgent' }),
@@ -33,8 +34,8 @@ export function createDrawer(ctx) {
 
   const searchInput = el('input', {
     type: 'search',
-    placeholder: '搜索会话',
-    attrs: { 'aria-label': '搜索会话', autocomplete: 'off' },
+    placeholder: t('drawer.search'),
+    attrs: { 'aria-label': t('drawer.search'), autocomplete: 'off' },
   });
   searchInput.addEventListener('input', () => update(ctx.store.getState()));
   const search = el(
@@ -48,12 +49,13 @@ export function createDrawer(ctx) {
   const navButtons = new Map();
   const pagesHost = el('div', { class: 'drawer-nav' });
   for (const item of NAV_ITEMS) {
+    const labelText = t(item.tipKey);
     const btn = el(
       'button',
       {
         class: 'drawer-nav-item',
         type: 'button',
-        attrs: { 'aria-label': item.tip, title: item.tip },
+        attrs: { 'aria-label': labelText, title: labelText },
         on: {
           click: () => {
             if (item.id === 'search') ctx.actions.openDrawerSearch?.();
@@ -63,7 +65,7 @@ export function createDrawer(ctx) {
         },
       },
       el('span', { class: 'drawer-nav-item__icon' }, svgIcon(item.icon, 17)),
-      el('span', { class: 'drawer-nav-item__label', text: item.tip }),
+      el('span', { class: 'drawer-nav-item__label', text: labelText }),
     );
     navButtons.set(item.id, btn);
     pagesHost.append(btn);
@@ -71,7 +73,7 @@ export function createDrawer(ctx) {
   const pagesSection = el(
     'section',
     { class: 'drawer-section' },
-    el('div', { class: 'drawer-section__title', text: '页面' }),
+    el('div', { class: 'drawer-section__title', text: t('drawer.pages') }),
     pagesHost,
   );
 
@@ -80,7 +82,7 @@ export function createDrawer(ctx) {
   const conversationSection = el(
     'section',
     { class: 'drawer-section' },
-    el('div', { class: 'drawer-section__title', text: '会话' }),
+    el('div', { class: 'drawer-section__title', text: t('drawer.chats') }),
     conversationHost,
   );
 
@@ -93,14 +95,14 @@ export function createDrawer(ctx) {
       on: { click: () => ctx.actions.openSwitchUser() },
     },
     el('span', { class: 'drawer-more-row__icon' }, svgIcon('user', 15)),
-    el('span', { text: '用户' }),
+    el('span', { text: t('drawer.user') }),
     el('span', { class: 'drawer-more-row__sub drawer-user-id', text: 'default' }),
   );
   const userIdNode = userRow.querySelector('.drawer-user-id');
   const moreSection = el(
     'section',
     { class: 'drawer-section' },
-    el('div', { class: 'drawer-section__title', text: '更多' }),
+    el('div', { class: 'drawer-section__title', text: t('drawer.more') }),
     userRow,
     el(
       'button',
@@ -110,8 +112,8 @@ export function createDrawer(ctx) {
         on: { click: () => ctx.actions.openConnectors() },
       },
       el('span', { class: 'drawer-more-row__icon' }, svgIcon('plug', 15)),
-      el('span', { text: '连接器' }),
-      el('span', { class: 'drawer-more-row__sub', text: '连接状态' }),
+      el('span', { text: t('drawer.connectors') }),
+      el('span', { class: 'drawer-more-row__sub', text: t('drawer.connectorStatus') }),
     ),
     connectorCard,
   );
@@ -129,7 +131,7 @@ export function createDrawer(ctx) {
     {
       class: 'drawer-foot__btn',
       type: 'button',
-      attrs: { 'aria-label': '设置', title: '设置' },
+      attrs: { 'aria-label': t('drawer.settings'), title: t('drawer.settings') },
       on: { click: () => ctx.actions.openSettings() },
     },
     svgIcon('settings', 18),
@@ -139,7 +141,7 @@ export function createDrawer(ctx) {
     {
       class: 'drawer-foot__btn',
       type: 'button',
-      attrs: { 'aria-label': '搜索', title: '搜索' },
+      attrs: { 'aria-label': t('drawer.searchTitle'), title: t('drawer.searchTitle') },
       on: {
         click: () => {
           try {
@@ -157,11 +159,11 @@ export function createDrawer(ctx) {
     {
       class: 'drawer-foot__btn drawer-foot__btn--new',
       type: 'button',
-      attrs: { 'aria-label': '新建会话', title: '新建会话' },
+      attrs: { 'aria-label': t('drawer.newChat'), title: t('drawer.newChat') },
       on: { click: () => ctx.actions.newConversation() },
     },
     svgIcon('plus', 17),
-    el('span', { text: '新建会话' }),
+    el('span', { text: t('drawer.newChat') }),
   );
   const foot = el(
     'div',
@@ -173,7 +175,7 @@ export function createDrawer(ctx) {
 
   const panel = el(
     'aside',
-    { class: 'drawer-panel', attrs: { 'aria-label': '侧边菜单' } },
+    { class: 'drawer-panel', attrs: { 'aria-label': t('drawer.sidebar') } },
     head,
     search,
     scroll,
@@ -244,7 +246,7 @@ export function createDrawer(ctx) {
           class: 'drawer-conv__btn',
           type: 'button',
           attrs: {
-            'aria-label': `切换到会话：${item.title}`,
+            'aria-label': t('nav.switchConversationAria', { title: item.title }),
             title: item.title,
             ...(active ? { 'aria-current': 'true' } : {}),
           },
@@ -261,7 +263,7 @@ export function createDrawer(ctx) {
           el('span', { class: 'drawer-conv__title', text: item.title }),
           el('span', {
             class: 'drawer-conv__meta',
-            text: item.kind === 'main' ? '主会话 · 不可删除' : formatRelative(item.updatedAt),
+            text: item.kind === 'main' ? t('drawer.mainConversation') : formatRelative(item.updatedAt),
           }),
         ),
       ),
@@ -273,7 +275,10 @@ export function createDrawer(ctx) {
           {
             class: 'drawer-conv__delete',
             type: 'button',
-            attrs: { 'aria-label': `删除会话：${item.title}`, title: '删除会话' },
+            attrs: {
+              'aria-label': t('nav.deleteConversationAria', { title: item.title }),
+              title: t('nav.deleteConversation'),
+            },
             on: {
               click: (event) => {
                 event.stopPropagation();
@@ -302,9 +307,9 @@ export function createDrawer(ctx) {
 
     const userId = state.userId || 'default';
     if (userId !== lastUserId) {
-      userIdNode.textContent = shortAccountName(userId);
-      userRow.setAttribute('aria-label', `当前账号：${userId}，点击切换账号`);
-      userRow.title = `当前账号：${userId}`;
+      userIdNode.textContent = localizeAccountName(shortAccountName(userId));
+      userRow.setAttribute('aria-label', t('nav.switchUserAria', { userId }));
+      userRow.title = t('nav.currentAccountTitle', { userId });
       lastUserId = userId;
     }
 
@@ -330,7 +335,7 @@ export function createDrawer(ctx) {
         conversationHost.append(
           el('div', {
             class: 'drawer-empty',
-            text: query ? '没有符合的会话。' : '还没有会话。',
+            text: query ? t('drawer.noMatches') : t('drawer.noChats'),
           }),
         );
       }

@@ -4,6 +4,7 @@
 
 import { el, clear, uid } from '../utils/dom.js';
 import { sanitizeText, sanitizeInline } from '../utils/sanitize.js';
+import { t } from '../i18n.js';
 
 export function createConfirmDialog() {
   const titleId = uid('confirm-title');
@@ -13,12 +14,12 @@ export function createConfirmDialog() {
   const cancelBtn = el(
     'button',
     { class: 'btn btn--secondary', type: 'button' },
-    el('span', { text: '取消' }),
+    el('span', { text: t('confirm.cancel') }),
   );
   const confirmBtn = el(
     'button',
     { class: 'btn btn--primary', type: 'button' },
-    el('span', { text: '确认' }),
+    el('span', { text: t('confirm.confirm') }),
   );
   const dialog = el(
     'dialog',
@@ -62,10 +63,10 @@ export function createConfirmDialog() {
    */
   function confirm(options = {}) {
     if (pendingResolve) finish(false);
-    title.textContent = sanitizeInline(options.title || '请确认', 160);
+    title.textContent = sanitizeInline(options.title || t('confirm.title'), 160);
     text.textContent = sanitizeText(options.message || '', 2000);
-    confirmBtn.textContent = sanitizeInline(options.confirmLabel || '确认', 40);
-    cancelBtn.textContent = sanitizeInline(options.cancelLabel || '取消', 40);
+    confirmBtn.textContent = sanitizeInline(options.confirmLabel || t('confirm.confirm'), 40);
+    cancelBtn.textContent = sanitizeInline(options.cancelLabel || t('confirm.cancel'), 40);
     confirmBtn.className = options.danger ? 'btn btn--danger' : 'btn btn--primary';
     cancelBtn.className = 'btn btn--secondary';
 

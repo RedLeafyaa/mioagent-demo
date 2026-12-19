@@ -99,6 +99,8 @@ import {
 // v63 — server-event dedupe (pure, testable): key includes taskId + full-payload
 // hash, normalizes ISO timestamps, and never collapses sandbox.ready updates.
 import { createServerEventDeduper } from './state/dedup.js';
+// v76 — bilingual UI (zh / en) with a settings-page language switch.
+import { t, getLocale, setLocale, onLocaleChange, localizeAccountName } from './i18n.js';
 
 // ---------------------------------------------------------------------------
 // DOM
@@ -128,7 +130,7 @@ if (!dom.app || !dom.chatView) {
 }
 
 // v74 — dimmed mask behind the narrow-screen right-panel drawer. Clicking it
-// closes the drawer; it is display:none on the >=1280 push layout.
+// closes the drawer; it is display:none on the >=1100 push layout.
 const workspaceRoot = document.getElementById('workspace');
 const activityBackdrop = el('div', {
   class: 'v74-activity-backdrop',
@@ -164,6 +166,11 @@ function localSet(key, value) {
   } catch {
     /* ignore */
   }
+}
+
+/** v76 — localized short account label (utils/dom.js keeps the zh prefix). */
+function accountLabel(userId) {
+  return localizeAccountName(shortAccountName(userId));
 }
 
 // ---------------------------------------------------------------------------
@@ -869,18 +876,18 @@ function promptLogin({ force = false } = {}) {
     const passwordInput = el('input', {
       type: 'password',
       maxlength: 128,
-      placeholder: '请输入密码',
-      attrs: { 'aria-label': '密码', autocomplete: 'current-password' },
+      placeholder: t('settings.passwordPlaceholder'),
+      attrs: { 'aria-label': t('settings.password'), autocomplete: 'current-password' },
     });
     const status = el('p', {
       class: 'sheet-note login-sheet__status',
-      text: '此账号已设置密码，请输入密码后继续。',
+      text: t('settings.loginHint'),
     });
     async function submit() {
       const password = passwordInput.value;
       if (!password) {
         status.classList.add('is-error');
-        status.textContent = '请输入密码。';
+        status.textContent = t('settings.passwordRequired');
         try { passwordInput.focus({ preventScroll: true }); } catch { /* ignore */ }
         return false;
       }
@@ -890,12 +897,12 @@ function promptLogin({ force = false } = {}) {
         if (!token) throw new ApiError('登录回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
         identity.setSessionToken(token);
         finish(true);
-        toast('已登录。', 'success');
+        toast(t('settings.loggedIn'), 'success');
         sheet.close(true);
         return true;
       } catch (error) {
         status.classList.add('is-error');
-        status.textContent = `登录失败：${describeApiError(error)}`;
+        status.textContent = t('settings.loginFailed', { detail: describeApiError(error) });
         try { passwordInput.select(); } catch { /* ignore */ }
         return false;
       }
@@ -907,16 +914,19 @@ function promptLogin({ force = false } = {}) {
       void submit();
     });
     sheet.show({
-      title: '登录账号',
+      title: t('settings.loginTitle'),
       content: [
         el(
           'div',
           { class: 'login-sheet' },
-          el('p', { class: 'login-sheet__account', text: `账号：${shortAccountName(userId)}` }),
+          el('p', {
+            class: 'login-sheet__account',
+            text: t('settings.accountLabel', { account: accountLabel(userId) }),
+          }),
           el(
             'div',
             { class: 'sheet-field login-sheet__field' },
-            el('label', { text: '密码' }),
+            el('label', { text: t('settings.password') }),
             passwordInput,
           ),
           status,
@@ -924,14 +934,14 @@ function promptLogin({ force = false } = {}) {
       ],
       footer: [
         {
-          label: '取消',
+          label: t('common.cancel'),
           variant: 'btn--secondary',
           onClick: () => {
             finish(false);
             return true;
           },
         },
-        { label: '登录', variant: 'btn--primary', onClick: () => submit() },
+        { label: t('settings.login'), variant: 'btn--primary', onClick: () => submit() },
       ],
       onClose: () => {
         if (!settled) finish(false);
@@ -947,29 +957,29 @@ function openSetPassword() {
   const passwordInput = el('input', {
     type: 'password',
     maxlength: 128,
-    placeholder: '至少 6 个字符',
-    attrs: { 'aria-label': '新密码', autocomplete: 'new-password' },
+    placeholder: t('settings.passwordMinPlaceholder'),
+    attrs: { 'aria-label': t('settings.newPassword'), autocomplete: 'new-password' },
   });
   const confirmInput = el('input', {
     type: 'password',
     maxlength: 128,
-    placeholder: '再次输入新密码',
-    attrs: { 'aria-label': '确认新密码', autocomplete: 'new-password' },
+    placeholder: t('settings.passwordAgainPlaceholder'),
+    attrs: { 'aria-label': t('settings.confirmPassword'), autocomplete: 'new-password' },
   });
   const status = el('p', {
     class: 'sheet-note login-sheet__status',
-    text: '设置后，使用此账号前需要先输入密码。',
+    text: t('settings.passwordHint'),
   });
   async function submit() {
     const password = passwordInput.value;
     if (Array.from(password).length < 6) {
       status.classList.add('is-error');
-      status.textContent = '密码至少需要 6 个字符。';
+      status.textContent = t('settings.passwordTooShort');
       return false;
     }
     if (password !== confirmInput.value) {
       status.classList.add('is-error');
-      status.textContent = '两次输入的密码不一致。';
+      status.textContent = t('settings.passwordMismatch');
       return false;
     }
     try {
@@ -978,11 +988,11 @@ function openSetPassword() {
       if (!token) throw new ApiError('设置回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
       identity.setSessionToken(token);
       loginPromptSuppressedFor = '';
-      toast('已设置账号密码，并已登录此账号。', 'success');
+      toast(t('settings.passwordSet'), 'success');
       return true;
     } catch (error) {
       status.classList.add('is-error');
-      status.textContent = `设置失败：${describeApiError(error)}`;
+      status.textContent = t('settings.setFailed', { detail: describeApiError(error) });
       return false;
     }
   }
@@ -995,7 +1005,7 @@ function openSetPassword() {
     });
   });
   sheet.show({
-    title: '设置账号密码',
+    title: t('settings.setPassword'),
     content: [
       el(
         'div',
@@ -1003,88 +1013,169 @@ function openSetPassword() {
         el(
           'div',
           { class: 'sheet-field login-sheet__field' },
-          el('label', { text: '新密码' }),
+          el('label', { text: t('settings.newPassword') }),
           passwordInput,
         ),
         el(
           'div',
           { class: 'sheet-field login-sheet__field' },
-          el('label', { text: '确认新密码' }),
+          el('label', { text: t('settings.confirmPassword') }),
           confirmInput,
         ),
         status,
       ),
     ],
     footer: [
-      { label: '取消', variant: 'btn--secondary', onClick: () => true },
-      { label: '设置', variant: 'btn--primary', onClick: () => submit() },
+      { label: t('common.cancel'), variant: 'btn--secondary', onClick: () => true },
+      { label: t('settings.set'), variant: 'btn--primary', onClick: () => submit() },
     ],
   });
 }
 
 // ---------------------------------------------------------------------------
-// Components
+// Components (v76: the shell is remountable so a locale switch can redraw the
+// whole UI in place — no page reload).
 // ---------------------------------------------------------------------------
-const desktopRail = createDesktopRail(ctx);
-dom.desktopRail.append(desktopRail.el);
-
-const header = createMuseHeader(ctx);
-dom.header.append(header.el);
-
-const welcome = createWelcomeView(ctx);
-dom.welcome.append(welcome.el);
-
-const chatStream = createChatStream(ctx, { scrollRoot: dom.chatScroll });
-dom.stream.append(chatStream.el);
-
-const composer = createComposer(ctx);
-dom.composer.append(composer.el);
+let desktopRail = null;
+let header = null;
+let welcome = null;
+let chatStream = null;
+let composer = null;
+let browserCard = null;
+let activityPage = null;
+let desktopActivityPage = null;
+let drawer = null;
+let skillsPage = null;
+let scheduledPage = null;
+let libraryPage = null;
+let goalsPage = null;
+let ideasPage = null;
+let usagePage = null;
+let identityPage = null;
+let inboxPage = null;
+let connectorsPage = null;
+let pages = {};
+let browserMounted = 'inline';
 // v5.3 — 「本次上下文」sheet 的透视面板（按需创建，复用同一实例）。
 let contextLens = null;
-
-const browserCard = createBrowserCard(ctx);
+// v76 — true while the settings sheet is open; used to reopen it in the new
+// language after a locale switch.
+let settingsSheetOpen = false;
 const overlayHost = el('div', { class: 'browser-overlay-host' });
 
-const activityPage = createActivityPage(ctx);
-const desktopActivityPage = createActivityPage(ctx);
-const drawer = createDrawer(ctx);
-dom.activity.append(activityPage.el);
-dom.desktopActivity.append(desktopActivityPage.el);
-dom.drawer.append(drawer.el);
+function createShell() {
+  desktopRail = createDesktopRail(ctx);
+  dom.desktopRail.append(desktopRail.el);
 
-// Only the chat view exists now. The old feed/ideas/goals/library pages were
-// placeholders with no real backend; they are no longer rendered at all.
-// v3.5: skills / scheduled / library pages (each its own agent view).
-const skillsPage = createSkillsPage(ctx);
-const scheduledPage = createScheduledPage(ctx);
-const libraryPage = createLibraryPage(ctx);
-const goalsPage = createGoalsPage(ctx);
-const ideasPage = createIdeasPage(ctx);
-// v3.7 pages — usage / identity / inbox, all backed by real gateway routes.
-const usagePage = createUsagePage(ctx);
-const identityPage = createIdentityPage(ctx);
-const inboxPage = createInboxPage(ctx);
-// v3.9: connectors as a first-class page (was a settings sheet).
-const connectorsPage = createConnectorsPage(ctx);
-if (dom.viewRoot) dom.viewRoot.append(
-  skillsPage.el, scheduledPage.el, libraryPage.el, goalsPage.el, ideasPage.el,
-  usagePage.el, identityPage.el, inboxPage.el, connectorsPage.el,
-);
+  header = createMuseHeader(ctx);
+  dom.header.append(header.el);
 
-const pages = {
-  chat: dom.chatView,
-  skills: skillsPage.el,
-  scheduled: scheduledPage.el,
-  library: libraryPage.el,
-  goals: goalsPage.el,
-  ideas: ideasPage.el,
-  usage: usagePage.el,
-  identity: identityPage.el,
-  inbox: inboxPage.el,
-  connectors: connectorsPage.el,
-};
+  welcome = createWelcomeView(ctx);
+  dom.welcome.append(welcome.el);
 
-let browserMounted = 'inline';
+  chatStream = createChatStream(ctx, { scrollRoot: dom.chatScroll });
+  dom.stream.append(chatStream.el);
+
+  composer = createComposer(ctx);
+  dom.composer.append(composer.el);
+
+  browserCard = createBrowserCard(ctx);
+
+  activityPage = createActivityPage(ctx);
+  desktopActivityPage = createActivityPage(ctx);
+  drawer = createDrawer(ctx);
+  dom.activity.append(activityPage.el);
+  dom.desktopActivity.append(desktopActivityPage.el);
+  dom.drawer.append(drawer.el);
+
+  // Only the chat view exists now. The old feed/ideas/goals/library pages were
+  // placeholders with no real backend; they are no longer rendered at all.
+  // v3.5: skills / scheduled / library pages (each its own agent view).
+  skillsPage = createSkillsPage(ctx);
+  scheduledPage = createScheduledPage(ctx);
+  libraryPage = createLibraryPage(ctx);
+  goalsPage = createGoalsPage(ctx);
+  ideasPage = createIdeasPage(ctx);
+  // v3.7 pages — usage / identity / inbox, all backed by real gateway routes.
+  usagePage = createUsagePage(ctx);
+  identityPage = createIdentityPage(ctx);
+  inboxPage = createInboxPage(ctx);
+  // v3.9: connectors as a first-class page (was a settings sheet).
+  connectorsPage = createConnectorsPage(ctx);
+  if (dom.viewRoot) dom.viewRoot.append(
+    skillsPage.el, scheduledPage.el, libraryPage.el, goalsPage.el, ideasPage.el,
+    usagePage.el, identityPage.el, inboxPage.el, connectorsPage.el,
+  );
+
+  pages = {
+    chat: dom.chatView,
+    skills: skillsPage.el,
+    scheduled: scheduledPage.el,
+    library: libraryPage.el,
+    goals: goalsPage.el,
+    ideas: ideasPage.el,
+    usage: usagePage.el,
+    identity: identityPage.el,
+    inbox: inboxPage.el,
+    connectors: connectorsPage.el,
+  };
+  browserMounted = 'inline';
+  syncStaticChrome();
+}
+
+/** v76 — the static shell in index.html keeps a few accessible names; keep
+    them in the current language after every remount. */
+function syncStaticChrome() {
+  const labels = [
+    ['desktop-rail', 'chrome.rail'],
+    ['chat-view', 'chrome.chat'],
+    ['desktop-activity', 'activity.title'],
+    ['toast-region', 'chrome.toast'],
+  ];
+  for (const [id, key] of labels) {
+    const node = document.getElementById(id);
+    if (node) node.setAttribute('aria-label', t(key));
+  }
+}
+
+function destroyShell() {
+  try {
+    if (chatStream && typeof chatStream.destroy === 'function') chatStream.destroy();
+  } catch {
+    /* a broken teardown must not block the locale switch */
+  }
+  try {
+    if (browserCard && typeof browserCard.destroy === 'function') browserCard.destroy();
+  } catch {
+    /* ignore */
+  }
+  for (const node of [
+    desktopRail && desktopRail.el,
+    header && header.el,
+    welcome && welcome.el,
+    chatStream && chatStream.el,
+    composer && composer.el,
+    browserCard && browserCard.el,
+    activityPage && activityPage.el,
+    desktopActivityPage && desktopActivityPage.el,
+    drawer && drawer.el,
+    skillsPage && skillsPage.el,
+    scheduledPage && scheduledPage.el,
+    libraryPage && libraryPage.el,
+    goalsPage && goalsPage.el,
+    ideasPage && ideasPage.el,
+    usagePage && usagePage.el,
+    identityPage && identityPage.el,
+    inboxPage && inboxPage.el,
+    connectorsPage && connectorsPage.el,
+  ]) {
+    if (node && node.parentNode) node.parentNode.removeChild(node);
+  }
+  contextLens = null;
+  pages = {};
+}
+
+createShell();
 
 function mountBrowser(expanded) {
   const target = expanded ? overlayHost : dom.browserSlot;
@@ -1103,9 +1194,9 @@ function mountBrowser(expanded) {
 }
 
 function isDesktop() {
-  // Three-column desktop starts at 1280px. Below that the activity panel is a
+  // Three-column desktop starts at 1100px (v76). Below that the activity panel is a
   // toggleable drawer (1024–1279) or an overlay on smaller screens.
-  return Boolean(window.matchMedia && window.matchMedia('(min-width: 1280px)').matches);
+  return Boolean(window.matchMedia && window.matchMedia('(min-width: 1100px)').matches);
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,13 +1836,13 @@ async function deleteConversation(conversationId) {
   const target = state.conversations.find((item) => item.id === conversationId);
   if (!target) return false;
   if (target.kind === 'main') {
-    toast('主会话不能删除。', 'info');
+    toast(t('app.mainCannotDelete'), 'info');
     return false;
   }
   const ok = await ctx.confirm({
-    title: '删除会话？',
-    message: `「${target.title}」的消息、任务与思考纪录将从此浏览器移除。`,
-    confirmLabel: '删除会话',
+    title: t('app.deleteConversationTitle'),
+    message: t('app.deleteConversationMessage', { title: target.title }),
+    confirmLabel: t('app.deleteConversation'),
     danger: true,
   });
   if (!ok) return false;
@@ -2316,7 +2407,7 @@ function registerSandboxSessionFromPayload(payload, label = '沙盒浏览器') {
   addActivity('info', `沙盒已启动 ${shortId(session.sessionId, 8)}`, { source: 'server' });
   refreshSessions();
   refreshHealth();
-  if (window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
+  if (window.matchMedia && window.matchMedia('(min-width: 1100px)').matches) {
     updateUi({ browserPanelVisible: true });
   }
   return session;
@@ -3646,7 +3737,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     }
     pendingUserEcho = null;
     // Desktop: reveal the right-hand browser panel as soon as a task exists.
-    if (serverSessionId && window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
+    if (serverSessionId && window.matchMedia && window.matchMedia('(min-width: 1100px)').matches) {
       updateUi({ browserPanelVisible: true });
     }
     refreshSessions();
@@ -3948,25 +4039,25 @@ function newConversation() {
   const input = el('input', {
     type: 'text',
     maxlength: 60,
-    placeholder: '会话名称（可留空）',
-    attrs: { 'aria-label': '会话名称', autocomplete: 'off' },
+    placeholder: t('app.newConversationName'),
+    attrs: { 'aria-label': t('app.newConversationNameAria'), autocomplete: 'off' },
   });
   sheet.show({
-    title: '新建会话',
+    title: t('app.newConversationTitle'),
     content: el(
       'div',
       { class: 'sheet-field' },
-      el('label', { text: '名称' }),
+      el('label', { text: t('app.newConversationNameLabel') }),
       input,
       el('p', {
         class: 'sheet-note',
-        text: '新会话拥有独立的记忆、思考与任务，不会继承当前会话的内容；主会话永远保留。',
+        text: t('app.newConversationNote'),
       }),
     ),
     footer: [
-      { label: '取消', variant: 'btn--secondary', onClick: () => {} },
+      { label: t('common.cancel'), variant: 'btn--secondary', onClick: () => {} },
       {
-        label: '建立',
+        label: t('common.create'),
         variant: 'btn--primary',
         onClick: () => createConversation(input.value),
       },
@@ -4057,11 +4148,11 @@ async function startBrowserOnly() {
 
 function openMoreMenu() {
   sheet.show({
-    title: '更多',
+    title: t('app.more'),
     actions: [
-      { label: '活动与任务', icon: 'activity', onClick: () => showActivity() },
+      { label: t('app.activityTasks'), icon: 'activity', onClick: () => showActivity() },
       {
-        label: '连接器',
+        label: t('app.connectors'),
         icon: 'plug',
         onClick: () => {
           openConnectors();
@@ -4069,7 +4160,7 @@ function openMoreMenu() {
         },
       },
       {
-        label: '设置',
+        label: t('app.settings'),
         icon: 'settings',
         onClick: () => {
           openSettings();
@@ -4077,7 +4168,7 @@ function openMoreMenu() {
         },
       },
       {
-        label: '切换用户',
+        label: t('app.switchUser'),
         icon: 'user',
         onClick: () => {
           openSwitchUser();
@@ -4106,15 +4197,15 @@ function openContextLens() {
       conversationId,
       prompt: draftText.replace(/^\/plan(?:\s+|$)/i, '').trim(),
       planMode: planDraft ? 'draft' : '',
-      title: '本次上下文',
-      note: '看看下一条消息将注入的身份、记忆、技能与相关资料；可按段关闭本次发送。',
+      title: t('app.contextLensTitle'),
+      note: t('app.contextLensNote'),
       // v65: the host state is the source of truth for the persisted switches.
       ui: state.ui,
       contextVersion: Date.now(),
     });
     sheet.show({
-      title: '本次上下文',
-      ariaLabel: '本次上下文透视',
+      title: t('app.contextLensTitle'),
+      ariaLabel: t('app.contextLensAria'),
       content: [contextLens.el],
     });
   } catch (error) {
@@ -4124,10 +4215,10 @@ function openContextLens() {
 
 function openComposerMenu() {
   sheet.show({
-    title: '新增',
+    title: t('app.add'),
     actions: [
       {
-        label: '新建会话',
+        label: t('common.newConversation'),
         icon: 'plus',
         onClick: () => {
           newConversation();
@@ -4135,9 +4226,9 @@ function openComposerMenu() {
         },
       },
       {
-        label: '先计划（Plan Mode）',
+        label: t('app.planMode'),
         icon: 'list',
-        sub: '先出计划草稿，批准后再执行',
+        sub: t('app.planModeSub'),
         onClick: () => {
           if (composer && typeof composer.setText === 'function') {
             composer.setText('/plan ');
@@ -4146,41 +4237,41 @@ function openComposerMenu() {
         },
       },
       {
-        label: '本次上下文',
+        label: t('app.contextLens'),
         icon: 'layers',
-        sub: '查看下一条消息会注入什么',
+        sub: t('app.contextLensSub'),
         onClick: () => {
           openContextLens();
           return false;
         },
       },
-      { label: '打开真实浏览器', icon: 'globe', onClick: () => startBrowserOnly() },
-      { label: '截取当前画面', icon: 'camera', onClick: () => captureScreenshot() },
+      { label: t('app.openBrowser'), icon: 'globe', onClick: () => startBrowserOnly() },
+      { label: t('app.captureScreen'), icon: 'camera', onClick: () => captureScreenshot() },
     ],
   });
 }
 
 function openConnectors() {
-  const status = el('p', { class: 'sheet-note', text: '正在载入连接器…' });
+  const status = el('p', { class: 'sheet-note', text: t('connectors.loading') });
   const builtinHost = el('div', { class: 'connector-list' });
   const myHost = el('div', { class: 'connector-list' });
   const nameInput = el('input', {
     type: 'text',
     maxlength: 60,
-    placeholder: '名称（可选）',
-    attrs: { 'aria-label': '连接器名称', autocomplete: 'off' },
+    placeholder: t('connectors.namePlaceholder'),
+    attrs: { 'aria-label': t('connectors.name'), autocomplete: 'off' },
   });
   const urlInput = el('input', {
     type: 'url',
     maxlength: 2000,
     placeholder: 'https://ext-agent-api.trip.com/mcp',
-    attrs: { 'aria-label': 'MCP 服务器网址', autocomplete: 'off', spellcheck: 'false' },
+    attrs: { 'aria-label': t('connectors.mcpUrlAria'), autocomplete: 'off', spellcheck: 'false' },
   });
 
-  const authSelect = el('select', { attrs: { 'aria-label': '认证方式' } },
-    el('option', { value: 'none', text: '无认证' }),
+  const authSelect = el('select', { attrs: { 'aria-label': t('connectors.authType') } },
+    el('option', { value: 'none', text: t('connectors.noAuth') }),
     el('option', { value: 'bearer', text: 'Bearer Token' }),
-    el('option', { value: 'oauth', text: 'OAuth 客户端凭据' }),
+    el('option', { value: 'oauth', text: t('connectors.oauthClient') }),
   );
   const tokenInput = el('input', {
     type: 'password',
@@ -4224,7 +4315,7 @@ function openConnectors() {
 
   function authLabel(item) {
     const mode = item && item.authType ? item.authType : 'none';
-    return mode === 'bearer' ? 'Bearer' : mode === 'oauth' ? 'OAuth' : '无认证';
+    return mode === 'bearer' ? 'Bearer' : mode === 'oauth' ? 'OAuth' : t('connectors.noAuth');
   }
 
   function renderBuiltin(items) {
@@ -4234,9 +4325,12 @@ function openConnectors() {
         el('div', { class: 'connector-row' },
           el('div', { class: 'connector-row__main' },
             el('span', { class: 'connector-row__name', text: item.name }),
-            el('span', { class: 'connector-row__url', text: item.description || '本机 MCP 服务' }),
+            el('span', {
+              class: 'connector-row__url',
+              text: item.description || t('connectors.localDefault'),
+            }),
           ),
-          el('span', { class: 'connector-row__badge', text: '内建 · 所有账号' }),
+          el('span', { class: 'connector-row__badge', text: t('connectors.builtinBadge') }),
         ),
       );
     }
@@ -4245,7 +4339,7 @@ function openConnectors() {
   function renderMine(items) {
     myHost.replaceChildren();
     if (!items || !items.length) {
-      myHost.append(el('p', { class: 'connector-empty', text: '尚未加入 HTTPS 连接器。' }));
+      myHost.append(el('p', { class: 'connector-empty', text: t('connectors.emptyLegacy') }));
       return;
     }
     for (const item of items) {
@@ -4259,22 +4353,25 @@ function openConnectors() {
           el('button', {
             class: 'connector-row__del',
             type: 'button',
-            attrs: { 'aria-label': `删除连接器 ${item.name}`, title: '删除连接器' },
+            attrs: {
+              'aria-label': t('connectors.deleteAria', { name: item.name }),
+              title: t('connectors.delete'),
+            },
             on: {
               click: async () => {
                 const ok = await ctx.confirm({
-                  title: '删除连接器？',
-                  message: `「${item.name}」将不会再被此账号的对话使用。`,
-                  confirmLabel: '删除',
+                  title: t('connectors.deleteTitle'),
+                  message: t('connectors.deleteLegacyMessage', { name: item.name }),
+                  confirmLabel: t('common.delete'),
                   danger: true,
                 });
                 if (!ok) return;
                 try {
                   await api.removeConnector(item.id);
-                  toast('已删除连接器。', 'success');
+                  toast(t('connectors.deleted'), 'success');
                   void load();
                 } catch (error) {
-                  toast(`删除失败：${describeApiError(error)}`, 'error');
+                  toast(t('connectors.deleteFailed', { detail: describeApiError(error) }), 'error');
                 }
               },
             },
@@ -4288,7 +4385,7 @@ function openConnectors() {
     const name = sanitizeInline(nameInput.value, 60);
     const url = String(urlInput.value || '').trim();
     if (!url) {
-      toast('请输入 MCP 服务器网址（https://）。', 'warn');
+      toast(t('connectors.mcpUrlRequired'), 'warn');
       return;
     }
     const authType = authSelect.value;
@@ -4310,10 +4407,10 @@ function openConnectors() {
       tokenUrlInput.value = '';
       authSelect.value = 'none';
       syncAuthFields();
-      toast('已新增连接器，可用于此账号的所有对话。', 'success');
+      toast(t('connectors.addedLegacy'), 'success');
       void load();
     } catch (error) {
-      toast(`新增失败：${describeApiError(error)}`, 'error');
+      toast(t('connectors.addFailed', { detail: describeApiError(error) }), 'error');
     }
   }
 
@@ -4322,9 +4419,9 @@ function openConnectors() {
       const payload = await api.getConnectors();
       renderBuiltin(payload && payload.builtin);
       renderMine(payload && payload.connectors);
-      status.textContent = '连接器只对当前账号生效；同一账号的所有对话都可以使用，其他账号看不到。';
+      status.textContent = t('connectors.scopeNote');
     } catch (error) {
-      status.textContent = `载入连接器失败：${describeApiError(error)}`;
+      status.textContent = t('connectors.loadFailed', { detail: describeApiError(error) });
     }
   }
 
@@ -4332,27 +4429,27 @@ function openConnectors() {
     class: 'btn btn--primary btn--sm',
     type: 'button',
     on: { click: () => { void addConnector(); } },
-  }, el('span', { text: '加入连接器' }));
+  }, el('span', { text: t('connectors.join') }));
 
   const authForm = el('div', { class: 'auth-form' },
-    el('div', { class: 'auth-form__row' }, el('label', { text: '认证方式' }), authSelect),
+    el('div', { class: 'auth-form__row' }, el('label', { text: t('connectors.authType') }), authSelect),
     bearerRow,
     oauthRows,
   );
 
   const content = el('div', { class: 'connector-block' },
-    el('label', { text: '本机 MCP 服务（通用）' }),
+    el('label', { text: t('connectors.localService') }),
     builtinHost,
-    el('label', { text: '我的 HTTPS 连接器（此账号）' }),
+    el('label', { text: t('connectors.myHttps') }),
     myHost,
     el('div', { class: 'connector-add' }, nameInput, urlInput, addBtn),
     authForm,
     status,
   );
   sheet.show({
-    title: '连接器',
+    title: t('connectors.title'),
     content,
-    footer: [{ label: '完成', variant: 'btn--primary', onClick: () => true }],
+    footer: [{ label: t('common.done'), variant: 'btn--primary', onClick: () => true }],
   });
   void load();
 }
@@ -4364,13 +4461,13 @@ function buildAccountBlock() {
 
   async function deleteAccount(id) {
     if (id === identity.getUserId()) {
-      toast('当前使用的账号不能删除，请先切换到其他账号。', 'warn');
+      toast(t('app.currentCannotDelete'), 'warn');
       return;
     }
     const ok = await ctx.confirm({
-      title: '删除账号？',
-      message: `「${shortAccountName(id)}」的本机会话与服务器端记忆、工作区等数据将被移除，且无法复原。`,
-      confirmLabel: '删除此账号',
+      title: t('app.deleteAccountTitle'),
+      message: t('app.deleteAccountMessage', { account: accountLabel(id) }),
+      confirmLabel: t('app.deleteAccountConfirm'),
       danger: true,
     });
     if (!ok) return;
@@ -4380,7 +4477,10 @@ function buildAccountBlock() {
     try {
       await api.request(`/api/mirror/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
     } catch (error) {
-      toast(`删除账号 ${shortAccountName(id)} 失败：${describeApiError(error)}`, 'error');
+      toast(
+        t('app.deleteAccountFailed', { account: accountLabel(id), detail: describeApiError(error) }),
+        'error',
+      );
       return;
     }
     // Guard against a pending debounced save re-writing this workspace after
@@ -4394,11 +4494,11 @@ function buildAccountBlock() {
       console.error('[accounts] deleteUserWorkspace failed', error);
     }
     if (!removed) {
-      toast(`删除账号 ${shortAccountName(id)} 时清理工作区失败，请重试。`, 'error');
+      toast(t('app.cleanupWorkspaceFailed', { account: accountLabel(id) }), 'error');
       renderRows();
       return;
     }
-    toast(`已删除账号 ${shortAccountName(id)}。`, 'success');
+    toast(t('app.accountDeleted', { account: accountLabel(id) }), 'success');
     renderRows();
   }
 
@@ -4416,13 +4516,15 @@ function buildAccountBlock() {
           attrs: {
             role: 'listitem',
             'aria-current': active ? 'true' : 'false',
-            'aria-label': active ? `当前用户 ${id}` : `切换到用户 ${id}`,
+            'aria-label': active
+              ? t('app.currentUserAria', { id })
+              : t('app.switchUserAria', { id }),
             title: id,
           },
           on: {
             click: () => {
               if (active) {
-                toast(`已是当前用户 ${id}。`, 'info');
+                toast(t('app.alreadyCurrent', { id }), 'info');
                 return;
               }
               if (switchUser(id)) sheet.close();
@@ -4434,8 +4536,8 @@ function buildAccountBlock() {
           text: (id || '?').slice(0, 1).toUpperCase(),
           attrs: { 'aria-hidden': 'true' },
         }),
-        el('span', { class: 'account-row__name', text: shortAccountName(id) }),
-        active ? el('span', { class: 'account-row__badge', text: '当前' }) : null,
+        el('span', { class: 'account-row__name', text: accountLabel(id) }),
+        active ? el('span', { class: 'account-row__badge', text: t('app.currentBadge') }) : null,
       );
       const delButton = active
         ? null
@@ -4444,7 +4546,10 @@ function buildAccountBlock() {
             {
               class: 'account-row__del',
               type: 'button',
-              attrs: { 'aria-label': `删除账号 ${id}`, title: '删除账号' },
+              attrs: {
+                'aria-label': t('app.deleteAccountAria', { id }),
+                title: t('app.deleteAccount'),
+              },
               on: {
                 click: (event) => {
                   event.stopPropagation();
@@ -4462,17 +4567,17 @@ function buildAccountBlock() {
   const addInput = el('input', {
     type: 'text',
     maxlength: 64,
-    placeholder: '用户 ID（例：alice）',
-    attrs: { 'aria-label': '新用户 ID', autocomplete: 'off', spellcheck: 'false' },
+    placeholder: t('app.userIdPlaceholder'),
+    attrs: { 'aria-label': t('app.newUserId'), autocomplete: 'off', spellcheck: 'false' },
   });
   function addAccount() {
     const next = sanitizeInline(addInput.value, 64);
     if (!next) {
-      toast('请输入用户 ID。', 'warn');
+      toast(t('app.userIdRequired'), 'warn');
       return;
     }
     if (!ACCOUNT_ID_RE.test(next)) {
-      toast('用户 ID 只能使用英文字母、数字与 _ . : @ -（最多 64 字）。', 'warn');
+      toast(t('app.userIdInvalid'), 'warn');
       return;
     }
     if (switchUser(next)) sheet.close();
@@ -4495,7 +4600,7 @@ function buildAccountBlock() {
         type: 'button',
         on: { click: () => addAccount() },
       },
-      el('span', { text: '加入并切换' }),
+      el('span', { text: t('app.joinAndSwitch') }),
     ),
   );
   const addBtn = el(
@@ -4516,17 +4621,17 @@ function buildAccountBlock() {
       },
     },
     svgIcon('plus', 16),
-    el('span', { text: '添加用户' }),
+    el('span', { text: t('app.addUser') }),
   );
 
   return el(
     'div',
     { class: 'sheet-field account-block' },
-    el('label', { text: '账号' }),
+    el('label', { text: t('app.account') }),
     list,
     el('p', {
       class: 'sheet-note',
-      text: '每个账号都有自己独立的会话与记忆，切换后看到的是该账号自己的内容。',
+      text: t('app.accountNote'),
     }),
     addBtn,
     addRow,
@@ -4536,17 +4641,17 @@ function buildAccountBlock() {
 /** v3.5 「个人化记忆」block: enabled toggle, custom instructions, item list. */
 function buildMemoryBlock() {
   const host = el('div', { class: 'memory-panel' });
-  const status = el('p', { class: 'memory-panel__status sheet-note', text: '正在载入记忆…' });
+  const status = el('p', { class: 'memory-panel__status sheet-note', text: t('app.memoryLoading') });
 
   const enabledInput = el('input', {
     type: 'checkbox',
-    attrs: { 'aria-label': '启用个人化记忆' },
+    attrs: { 'aria-label': t('app.memoryEnable') },
   });
   const enabledRow = el(
     'label',
     { class: 'memory-panel__toggle' },
     enabledInput,
-    el('span', { text: '启用个人化记忆' }),
+    el('span', { text: t('app.memoryEnable') }),
   );
   enabledInput.addEventListener('change', () => {
     void (async () => {
@@ -4563,13 +4668,13 @@ function buildMemoryBlock() {
   const instructionsInput = el('textarea', {
     rows: 4,
     maxlength: 8000,
-    placeholder: '例如：一律用繁体中文回复、回答要简洁…',
-    attrs: { 'aria-label': '自订指令', spellcheck: 'false' },
+    placeholder: t('app.customInstructionsPlaceholder'),
+    attrs: { 'aria-label': t('app.customInstructions'), spellcheck: 'false' },
   });
   const saveInstructionsBtn = el(
     'button',
     { class: 'btn btn--primary btn--sm', type: 'button' },
-    el('span', { text: '保存指令' }),
+    el('span', { text: t('app.saveInstructions') }),
   );
   saveInstructionsBtn.addEventListener('click', () => {
     void (async () => {
@@ -4586,13 +4691,13 @@ function buildMemoryBlock() {
   const addInput = el('input', {
     type: 'text',
     maxlength: 2000,
-    placeholder: '新增一则记忆…',
-    attrs: { 'aria-label': '新增记忆', autocomplete: 'off' },
+    placeholder: t('app.newMemoryPlaceholder'),
+    attrs: { 'aria-label': t('app.addMemory'), autocomplete: 'off' },
   });
   const addBtn = el(
     'button',
     { class: 'btn btn--secondary btn--sm', type: 'button' },
-    el('span', { text: '新增' }),
+    el('span', { text: t('app.add') }),
   );
 
   async function addMemory() {
@@ -4622,7 +4727,7 @@ function buildMemoryBlock() {
   function renderMemories(memories) {
     list.replaceChildren();
     if (!Array.isArray(memories) || !memories.length) {
-      list.append(el('p', { class: 'connector-empty', text: '尚未记录任何记忆。' }));
+      list.append(el('p', { class: 'connector-empty', text: t('app.noMemory') }));
       return;
     }
     for (const item of memories) {
@@ -4633,7 +4738,7 @@ function buildMemoryBlock() {
         {
           class: 'memory-panel__del',
           type: 'button',
-          attrs: { 'aria-label': '删除记忆', title: '删除记忆' },
+          attrs: { 'aria-label': t('app.deleteMemory'), title: t('app.deleteMemory') },
           on: {
             click: () => {
               void (async () => {
@@ -4672,7 +4777,7 @@ function buildMemoryBlock() {
       enabledInput.checked = Boolean(memory.enabled);
       instructionsInput.value = typeof memory.customInstructions === 'string' ? memory.customInstructions : '';
       renderMemories(memory.memories);
-      status.textContent = '记忆只属于当前账号，每次对话都会自动参考。';
+      status.textContent = t('app.memoryNote');
     } catch (error) {
       status.textContent = `载入记忆失败：${describeApiError(error)}`;
     }
@@ -4684,11 +4789,11 @@ function buildMemoryBlock() {
     el(
       'div',
       { class: 'sheet-field' },
-      el('label', { text: '自订指令' }),
+      el('label', { text: t('app.customInstructions') }),
       instructionsInput,
       saveInstructionsBtn,
     ),
-    el('label', { class: 'memory-panel__label', text: '记忆条目' }),
+    el('label', { class: 'memory-panel__label', text: t('app.memoryItems') }),
     list,
     el('div', { class: 'memory-panel__add' }, addInput, addBtn),
     status,
@@ -4703,7 +4808,7 @@ function buildMemoryBlock() {
  */
 function buildApprovalScopesBlock() {
   const host = el('div', { class: 'v37-perms' });
-  const status = el('p', { class: 'v37-perms__status sheet-note', text: '正在载入权限…' });
+  const status = el('p', { class: 'v37-perms__status sheet-note', text: t('app.permsLoading') });
 
   // Keep only the bare host (plus optional port) so pasting a full URL works;
   // '*' stays as the wildcard for every site.
@@ -4728,39 +4833,39 @@ function buildApprovalScopesBlock() {
 
   const autoInput = el('input', {
     type: 'checkbox',
-    attrs: { 'aria-label': '始终自动批准沙盒申请' },
+    attrs: { 'aria-label': t('app.autoApproveAllAria') },
   });
   const autoRow = el(
     'label',
     { class: 'v37-perms__toggle' },
     autoInput,
-    el('span', { text: '始终自动批准所有沙盒申请' }),
+    el('span', { text: t('app.autoApproveAll') }),
   );
   const siteHostInput = el('input', {
     type: 'text',
     maxlength: 255,
-    placeholder: 'github.com 或 *',
-    attrs: { 'aria-label': '要记住的站点域名', autocomplete: 'off', spellcheck: 'false' },
+    placeholder: t('app.sitePlaceholder'),
+    attrs: { 'aria-label': t('app.siteHostAria'), autocomplete: 'off', spellcheck: 'false' },
   });
   const siteModeSelect = el(
     'select',
-    { attrs: { 'aria-label': '站点授权模式' } },
-    el('option', { value: 'always', text: '始终允许' }),
-    el('option', { value: 'never', text: '始终拒绝' }),
+    { attrs: { 'aria-label': t('app.siteModeAria') } },
+    el('option', { value: 'always', text: t('app.alwaysAllow') }),
+    el('option', { value: 'never', text: t('app.alwaysDeny') }),
   );
   const addSiteBtn = el('button', {
     class: 'v37-perms__add-btn',
     type: 'button',
-    text: '添加',
+    text: t('app.add'),
   });
   const addSiteSection = el(
     'div',
     { class: 'v37-perms__add-section' },
-    el('label', { class: 'memory-panel__label', text: '添加站点' }),
+    el('label', { class: 'memory-panel__label', text: t('app.addSite') }),
     el('div', { class: 'v37-perms__add' }, siteHostInput, siteModeSelect, addSiteBtn),
     el('p', {
       class: 'v37-perms__hint',
-      text: '输入网站域名即可，* 代表所有网站。',
+      text: t('app.addSiteHint'),
     }),
   );
   const list = el('div', { class: 'v37-perms__list', attrs: { role: 'list' } });
@@ -4775,7 +4880,7 @@ function buildApprovalScopesBlock() {
     list.replaceChildren();
     const rows = Array.isArray(sites) ? sites : [];
     if (!rows.length) {
-      list.append(el('p', { class: 'v37-perms__empty', text: '尚无记住的站点。' }));
+      list.append(el('p', { class: 'v37-perms__empty', text: t('app.noSites') }));
       return;
     }
     for (const item of rows) {
@@ -4786,7 +4891,7 @@ function buildApprovalScopesBlock() {
         {
           class: 'v37-perms__remove',
           type: 'button',
-          attrs: { 'aria-label': `移除 ${siteHost}`, title: '移除' },
+          attrs: { 'aria-label': t('app.removeSiteAria', { host: siteHost }), title: t('app.remove') },
         },
         svgIcon('trash', 14),
       );
@@ -4808,7 +4913,7 @@ function buildApprovalScopesBlock() {
           el('span', { class: 'v37-perms__host', text: siteHost }),
           el('span', {
             class: `v37-perms__mode v37-perms__mode--${mode}`,
-            text: mode === 'always' ? '始终允许' : '始终拒绝',
+            text: mode === 'always' ? t('app.alwaysAllow') : t('app.alwaysDeny'),
           }),
           removeBtn,
         ),
@@ -4872,7 +4977,7 @@ function buildApprovalScopesBlock() {
 
   async function load() {
     if (!available || typeof api.getApprovalScopes !== 'function') {
-      status.textContent = '权限设置暂时无法加载，请稍后重试。';
+      status.textContent = t('app.permsUnavailable');
       autoInput.disabled = true;
       siteHostInput.disabled = true;
       siteModeSelect.disabled = true;
@@ -4882,7 +4987,7 @@ function buildApprovalScopesBlock() {
     try {
       const payload = await api.getApprovalScopes();
       applyScopes(payload && payload.scopes);
-      status.textContent = '这些授权只对当前账号生效；设为「始终允许」的站点以后会自动通过。';
+      status.textContent = t('app.permsNote');
     } catch (error) {
       status.textContent = `载入权限失败：${describeApiError(error)}`;
     }
@@ -4890,10 +4995,10 @@ function buildApprovalScopesBlock() {
   void load();
 
   host.append(
-    el('h3', { class: 'v37-perms__title', text: '权限中心' }),
+    el('h3', { class: 'v37-perms__title', text: t('app.permissionCenter') }),
     autoRow,
     addSiteSection,
-    el('label', { class: 'memory-panel__label', text: '已记住的站点' }),
+    el('label', { class: 'memory-panel__label', text: t('app.rememberedSites') }),
     list,
     status,
   );
@@ -4912,9 +5017,21 @@ function loadTimelinePrefs() {
 }
 
 const TIMELINE_MODE_OPTIONS = Object.freeze([
-  { value: 'collapsed', label: '全部收起', desc: '只看回答，思考与工具过程默认折叠。' },
-  { value: 'current', label: '运行中展开（默认）', desc: '执行时展开，结束后自动收起。' },
-  { value: 'detailed', label: '详细（最新展开）', desc: '最新一轮的思考与工具过程保持展开。' },
+  {
+    value: 'collapsed',
+    labelKey: 'settings.timeline.collapsed',
+    descKey: 'settings.timeline.collapsedDesc',
+  },
+  {
+    value: 'current',
+    labelKey: 'settings.timeline.current',
+    descKey: 'settings.timeline.currentDesc',
+  },
+  {
+    value: 'detailed',
+    labelKey: 'settings.timeline.detailed',
+    descKey: 'settings.timeline.detailedDesc',
+  },
 ]);
 const DEFAULT_TIMELINE_MODE = 'current';
 
@@ -4922,12 +5039,12 @@ function buildTimelineModeBlock() {
   const inputs = new Map();
   const optionsHost = el('div', {
     class: 'v74-timeline-mode__options',
-    attrs: { role: 'radiogroup', 'aria-label': '思考与工具显示模式' },
+    attrs: { role: 'radiogroup', 'aria-label': t('settings.timelineAria') },
   });
   const radioName = `v74-timeline-mode-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const status = el('p', {
     class: 'v74-timeline-mode__status sheet-note',
-    text: '偏好保存在本机浏览器，下次打开仍会沿用。',
+    text: t('settings.timelinePersisted'),
   });
   let disposed = false;
   let prefs = null;
@@ -4967,7 +5084,7 @@ function buildTimelineModeBlock() {
       type: 'radio',
       name: radioName,
       value: option.value,
-      attrs: { 'aria-label': option.label },
+      attrs: { 'aria-label': t(option.labelKey) },
     });
     input.addEventListener('change', () => {
       if (input.checked) apply(option.value);
@@ -4978,8 +5095,8 @@ function buildTimelineModeBlock() {
         'label',
         { class: 'v74-timeline-mode__option' },
         input,
-        el('span', { class: 'v74-timeline-mode__label', text: option.label }),
-        el('span', { class: 'v74-timeline-mode__desc', text: option.desc }),
+        el('span', { class: 'v74-timeline-mode__label', text: t(option.labelKey) }),
+        el('span', { class: 'v74-timeline-mode__desc', text: t(option.descKey) }),
       ),
     );
   }
@@ -4988,7 +5105,7 @@ function buildTimelineModeBlock() {
   void loadTimelinePrefs().then((mod) => {
     if (disposed) return;
     if (!mod) {
-      status.textContent = '显示偏好暂时不可用，当前使用默认方式。';
+      status.textContent = t('settings.timelineUnavailable');
       return;
     }
     prefs = mod;
@@ -5011,7 +5128,7 @@ function buildTimelineModeBlock() {
         });
       }
     } catch {
-      status.textContent = '显示偏好暂时不可用，当前使用默认方式。';
+      status.textContent = t('settings.timelineUnavailable');
     }
   });
 
@@ -5019,10 +5136,10 @@ function buildTimelineModeBlock() {
     el: el(
       'div',
       { class: 'v74-timeline-mode' },
-      el('h3', { class: 'v74-timeline-mode__title', text: '思考/工具显示模式' }),
+      el('h3', { class: 'v74-timeline-mode__title', text: t('settings.timelineTitle') }),
       el('p', {
         class: 'v74-timeline-mode__hint sheet-note',
-        text: '控制对话中思考步骤和工具调用的展开方式。',
+        text: t('settings.timelineHint'),
       }),
       optionsHost,
       status,
@@ -5035,55 +5152,86 @@ function buildTimelineModeBlock() {
   };
 }
 
+/** v76 — interface language selector. Changing it persists the locale, updates
+    <html lang>, and redraws the shell/pages in place (app.js remounts the
+    components through onLocaleChange). */
+function buildLanguageBlock() {
+  const select = el('select', {
+    class: 'settings-language__select',
+    attrs: { 'aria-label': t('settings.language') },
+    on: {
+      change: (event) => {
+        setLocale(event.target.value);
+      },
+    },
+  },
+    el('option', { value: 'zh', text: t('settings.languageZh') }),
+    el('option', { value: 'en', text: t('settings.languageEn') }),
+  );
+  select.value = getLocale();
+  return el(
+    'div',
+    { class: 'sheet-field settings-language' },
+    el('label', { text: t('settings.language') }),
+    select,
+    el('p', { class: 'sheet-note', text: t('settings.languageHint') }),
+  );
+}
+
 function openSettings() {
   const nameInput = el('input', {
     type: 'text',
     maxlength: 40,
     value: store.getState().museName || 'MioAgent',
-    attrs: { 'aria-label': 'MioAgent 名称' },
+    attrs: { 'aria-label': t('settings.nameAria') },
   });
   const timelineModeBlock = buildTimelineModeBlock();
+  settingsSheetOpen = true;
   sheet.show({
-    title: '设置',
-    onClose: () => timelineModeBlock.dispose(),
+    title: t('settings.title'),
+    onClose: () => {
+      settingsSheetOpen = false;
+      timelineModeBlock.dispose();
+    },
     content: [
       el(
         'div',
         { class: 'sheet-field' },
-        el('label', { text: 'MioAgent 名称' }),
+        el('label', { text: t('settings.name') }),
         nameInput,
       ),
+      buildLanguageBlock(),
       timelineModeBlock.el,
       buildAccountBlock(),
       el('button', {
         class: 'account-add-btn',
         type: 'button',
-        attrs: { 'aria-label': '设置账号密码' },
+        attrs: { 'aria-label': t('settings.setPassword') },
         on: { click: () => openSetPassword() },
-      }, svgIcon('lock', 16), el('span', { text: '设置账号密码' })),
+      }, svgIcon('lock', 16), el('span', { text: t('settings.setPassword') })),
       ...(identity.getSessionToken()
         ? []
         : [
             el('button', {
               class: 'account-add-btn',
               type: 'button',
-              attrs: { 'aria-label': '登录已设密码的账号' },
+              attrs: { 'aria-label': t('settings.loginExisting') },
               on: { click: () => { void promptLogin({ force: true }); } },
-            }, svgIcon('lock', 16), el('span', { text: '登录已设密码的账号' })),
+            }, svgIcon('lock', 16), el('span', { text: t('settings.loginExisting') })),
           ]),
       buildMemoryBlock(),
       buildApprovalScopesBlock(),
       el('button', {
         class: 'account-add-btn',
         type: 'button',
-        attrs: { 'aria-label': '连接器' },
+        attrs: { 'aria-label': t('app.connectors') },
         on: { click: () => { sheet.close(); openConnectors(); } },
-      }, svgIcon('plug', 16), el('span', { text: '连接器（MCP）' })),
+      }, svgIcon('plug', 16), el('span', { text: t('settings.connectors') })),
     ],
     footer: [
-      { label: '取消', variant: 'btn--secondary', onClick: () => {} },
+      { label: t('common.cancel'), variant: 'btn--secondary', onClick: () => {} },
       {
-        label: '保存',
+        label: t('common.save'),
         variant: 'btn--primary',
         onClick: () => {
           const name = sanitizeInline(nameInput.value, 40) || 'MioAgent';
@@ -5103,9 +5251,9 @@ function renameMioAgent() {
 /** Multi-user demo switcher: the account manager sheet. */
 function openSwitchUser() {
   sheet.show({
-    title: '账号',
+    title: t('settings.account'),
     content: buildAccountBlock(),
-    footer: [{ label: '完成', variant: 'btn--primary', onClick: () => true }],
+    footer: [{ label: t('common.done'), variant: 'btn--primary', onClick: () => true }],
   });
 }
 
@@ -5794,7 +5942,7 @@ function render(state) {
   // Keep the rail toggle's accessible name truthful after collapsing.
   const collapseToggle = document.querySelector('.rail-collapse');
   if (collapseToggle) {
-    const collapseLabel = state.ui.railCollapsed ? '展开侧栏' : '收窄侧栏';
+    const collapseLabel = state.ui.railCollapsed ? t('nav.expandRail') : t('nav.collapseRail');
     if (collapseToggle.getAttribute('aria-label') !== collapseLabel) {
       collapseToggle.setAttribute('aria-label', collapseLabel);
     }
@@ -5843,6 +5991,17 @@ function render(state) {
 }
 
 store.subscribe(render);
+
+// v76 — language switch: redraw the whole shell and the current page in place.
+// The settings sheet (where the selector lives) is reopened in the new locale.
+onLocaleChange(() => {
+  const reopenSettings = settingsSheetOpen;
+  if (reopenSettings) sheet.close(false);
+  destroyShell();
+  createShell();
+  render(store.getState());
+  if (reopenSettings) openSettings();
+});
 
 // ---------------------------------------------------------------------------
 // Boot
@@ -5894,6 +6053,9 @@ function migrateLegacyHistoryIfAny() {
 
 async function boot() {
   try {
+    // v76 — localize the boot screen before the first network round-trip.
+    const bootText = dom.boot && dom.boot.querySelector('.boot-screen__text');
+    if (bootText) bootText.textContent = t('boot.loading');
     migrateLegacyHistoryIfAny();
     // The workspace (main + sub conversations) is the single source of truth
     // for the active conversation; the identity's conversationId is aligned to
@@ -5954,7 +6116,7 @@ async function boot() {
 boot().catch((error) => {
   toast(`启动失败：${describeApiError(error)}`, 'error');
   if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
-    dom.boot.querySelector('.boot-screen__text').textContent = '启动失败，请检查网络后重试。';
+    dom.boot.querySelector('.boot-screen__text').textContent = t('boot.failed');
   }
 });
 
@@ -5973,8 +6135,7 @@ window.addEventListener('mioagent:storage-error', (event) => {
 setTimeout(() => {
   if (store.getState().booted) return;
   if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
-    dom.boot.querySelector('.boot-screen__text').textContent =
-      '启动时间过长，请刷新页面后重试。';
+    dom.boot.querySelector('.boot-screen__text').textContent = t('boot.slow');
   }
 }, 8000);
 

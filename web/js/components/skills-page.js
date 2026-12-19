@@ -4,6 +4,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon, formatRelative } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const VIEW_ID = 'skills';
 const LOAD_INTERVAL = 3000;
@@ -24,12 +25,12 @@ function apiOf(ctx) {
 async function call(ctx, name, ...args) {
   const api = apiOf(ctx);
   const fn = api[name];
-  if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+  if (typeof fn !== 'function') throw new Error(t('common.apiNotReady', { name }));
   return fn.apply(api, args);
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 200);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && payload.message) || error.error || error.code;
@@ -66,32 +67,32 @@ export function createSkillsPage(ctx) {
   const nameInput = el('input', {
     type: 'text',
     maxlength: 60,
-    placeholder: '技能名称（最多 60 字）',
-    attrs: { 'aria-label': '技能名称', autocomplete: 'off' },
+    placeholder: t('skills.namePlaceholder'),
+    attrs: { 'aria-label': t('skills.name'), autocomplete: 'off' },
   });
   const descInput = el('input', {
     type: 'text',
     maxlength: 300,
-    placeholder: '简短描述（可选）',
-    attrs: { 'aria-label': '技能描述', autocomplete: 'off' },
+    placeholder: t('skills.descPlaceholder'),
+    attrs: { 'aria-label': t('skills.description'), autocomplete: 'off' },
   });
   const instrInput = el('textarea', {
     maxlength: 8000,
-    placeholder: '技能指令：请描述 MioAgent 使用了这个技能时该怎么做…',
-    attrs: { 'aria-label': '技能指令', spellcheck: 'false' },
+    placeholder: t('skills.instructionPlaceholder'),
+    attrs: { 'aria-label': t('skills.instruction'), spellcheck: 'false' },
   });
   const submitBtn = el(
     'button',
     { class: 'btn btn--primary', type: 'submit' },
     svgIcon('plus', 16),
-    el('span', { text: '新增技能' }),
+    el('span', { text: t('skills.add') }),
   );
   const form = el(
     'form',
-    { class: 'v35-form', attrs: { 'aria-label': '新增技能' } },
-    el('div', { class: 'sheet-field' }, el('label', { text: '名称' }), nameInput),
-    el('div', { class: 'sheet-field' }, el('label', { text: '描述' }), descInput),
-    el('div', { class: 'sheet-field' }, el('label', { text: '指令' }), instrInput),
+    { class: 'v35-form', attrs: { 'aria-label': t('skills.add') } },
+    el('div', { class: 'sheet-field' }, el('label', { text: t('skills.name') }), nameInput),
+    el('div', { class: 'sheet-field' }, el('label', { text: t('skills.description') }), descInput),
+    el('div', { class: 'sheet-field' }, el('label', { text: t('skills.instruction') }), instrInput),
     el('div', { class: 'v35-form__actions' }, submitBtn),
   );
 
@@ -101,12 +102,12 @@ export function createSkillsPage(ctx) {
     const description = String(descInput.value || '').trim();
     const instructions = String(instrInput.value || '');
     if (!name) {
-      notify(ctx, '请输入技能名称。', 'warn');
+      notify(ctx, t('skills.nameRequired'), 'warn');
       try { nameInput.focus(); } catch { /* ignore */ }
       return;
     }
     if (!instructions.trim()) {
-      notify(ctx, '请输入技能指令。', 'warn');
+      notify(ctx, t('skills.instructionRequired'), 'warn');
       try { instrInput.focus(); } catch { /* ignore */ }
       return;
     }
@@ -114,15 +115,15 @@ export function createSkillsPage(ctx) {
     try {
       const result = await call(ctx, 'addSkill', { name, description, instructions });
       if (result && result.ok === false) {
-        throw new Error(result.message || result.error || '新增失败');
+        throw new Error(result.message || result.error || t('skills.add'));
       }
       nameInput.value = '';
       descInput.value = '';
       instrInput.value = '';
-      notify(ctx, `已新增技能「${name}」。`, 'success');
+      notify(ctx, t('skills.added', { name }), 'success');
       void load(true);
     } catch (error) {
-      notify(ctx, `新增技能失败：${errorText(error)}`, 'error');
+      notify(ctx, t('skills.addFailed', { detail: errorText(error) }), 'error');
     } finally {
       if (submitBtn.isConnected) submitBtn.disabled = false;
     }
@@ -136,7 +137,7 @@ export function createSkillsPage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v35-page--skills', attrs: { role: 'region', 'aria-label': '技能' } },
+    { class: 'v35-page v35-page--skills', attrs: { role: 'region', 'aria-label': t('skills.title') } },
     el(
       'header',
       { class: 'v35-page__head' },
@@ -147,10 +148,10 @@ export function createSkillsPage(ctx) {
         el(
           'div',
           {},
-          el('h2', { class: 'v35-page__title', text: '技能' }),
+          el('h2', { class: 'v35-page__title', text: t('skills.title') }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '新增自定义指令，让 MioAgent 在任务中依照你的方式执行。',
+            text: t('skills.subtitle'),
           }),
         ),
       ),
@@ -159,11 +160,11 @@ export function createSkillsPage(ctx) {
       'div',
       { class: 'v35-page__scroll' },
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '新增技能' }),
+        el('div', { class: 'v35-panel__title', text: t('skills.add') }),
         form,
       ),
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '我的技能' }),
+        el('div', { class: 'v35-panel__title', text: t('skills.mine') }),
         statusNode,
         listHost,
       ),
@@ -177,18 +178,18 @@ export function createSkillsPage(ctx) {
     try {
       const result = await call(ctx, 'removeSkill', id);
       if (result && result.ok === false) {
-        throw new Error(result.message || result.error || '删除失败');
+        throw new Error(result.message || result.error || t('common.delete'));
       }
-      notify(ctx, `已删除技能「${name}」。`, 'success');
+      notify(ctx, t('skills.deleted', { name }), 'success');
       void load(true);
     } catch (error) {
-      notify(ctx, `删除技能失败：${errorText(error)}`, 'error');
+      notify(ctx, t('skills.deleteFailed', { detail: errorText(error) }), 'error');
     }
   }
 
   function skillRow(skill) {
     const id = String(skill.id || '');
-    const name = String(skill.name || '未命名技能');
+    const name = String(skill.name || t('skills.untitled'));
     const description = String(skill.description || '');
     const instructions = String(skill.instructions || '');
     const meta = displayTime(skill.updatedAt || skill.createdAt);
@@ -202,13 +203,16 @@ export function createSkillsPage(ctx) {
     const toggle = el('button', {
       class: 'btn btn--ghost btn--sm',
       type: 'button',
-      text: '展开',
-      attrs: { 'aria-expanded': 'false', 'aria-label': `展开 ${name} 的完整指令` },
+      text: t('skills.expand'),
+      attrs: {
+        'aria-expanded': 'false',
+        'aria-label': t('skills.expandAria', { name }),
+      },
       on: {
         click: () => {
           expanded = !expanded;
           codeNode.textContent = expanded ? instructions : preview(instructions, PREVIEW_LEN);
-          toggle.textContent = expanded ? '收合' : '展开';
+          toggle.textContent = expanded ? t('skills.collapse') : t('skills.expand');
           toggle.setAttribute('aria-expanded', String(expanded));
         },
       },
@@ -217,7 +221,7 @@ export function createSkillsPage(ctx) {
     const delBtn = el('button', {
       class: 'icon-btn',
       type: 'button',
-      attrs: { 'aria-label': `删除技能：${name}`, title: '删除技能' },
+      attrs: { 'aria-label': t('skills.deleteAria', { name }), title: t('skills.delete') },
       on: { click: () => { void remove(id, name); } },
     }, svgIcon('trash', 16));
 
@@ -242,10 +246,10 @@ export function createSkillsPage(ctx) {
       listHost.append(
         el('div', { class: 'empty-state v35-empty' },
           el('div', { class: 'empty-state__icon' }, svgIcon('sparkles', 22)),
-          el('div', { class: 'empty-state__title', text: '还没有技能' }),
+          el('div', { class: 'empty-state__title', text: t('skills.empty') }),
           el('p', {
             class: 'empty-state__text',
-            text: '新增一个技能，让 MioAgent 在任务中使用你的专属指令。',
+            text: t('skills.emptyText'),
           }),
         ),
       );
@@ -259,14 +263,14 @@ export function createSkillsPage(ctx) {
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL) return;
     loading = true;
     lastLoadedAt = Date.now();
-    statusNode.textContent = '载入中…';
+    statusNode.textContent = t('common.loading');
     try {
       const payload = await call(ctx, 'listSkills');
       render(asList(payload, 'skills'));
       statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = '';
-      notify(ctx, `载入技能失败：${errorText(error)}`, 'error');
+      notify(ctx, t('skills.loadFailed', { detail: errorText(error) }), 'error');
     } finally {
       loading = false;
     }

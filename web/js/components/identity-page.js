@@ -4,22 +4,23 @@
    ========================================================================== */
 
 import { el, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const VIEW_ID = 'identity';
 const MAX_NAME = 60;
 const MAX_SOUL = 4000;
 
 const TONE_OPTIONS = [
-  { value: 'default', label: '默认' },
-  { value: 'concise', label: '简洁' },
-  { value: 'friendly', label: '友好' },
-  { value: 'professional', label: '专业' },
+  { value: 'default', labelKey: 'identity.tone.default' },
+  { value: 'concise', labelKey: 'identity.tone.concise' },
+  { value: 'friendly', labelKey: 'identity.tone.friendly' },
+  { value: 'professional', labelKey: 'identity.tone.professional' },
 ];
 
 const LANGUAGE_OPTIONS = [
-  { value: 'auto', label: '自动（跟随界面）' },
-  { value: 'zh-CN', label: '简体中文' },
-  { value: 'en', label: 'English' },
+  { value: 'auto', labelKey: 'identity.lang.auto' },
+  { value: 'zh-CN', labelKey: 'identity.lang.zh' },
+  { value: 'en', labelKey: 'identity.lang.en' },
 ];
 
 function notify(ctx, message, kind) {
@@ -37,12 +38,12 @@ function apiOf(ctx) {
 async function call(ctx, name, ...args) {
   const api = apiOf(ctx);
   const fn = api[name];
-  if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+  if (typeof fn !== 'function') throw new Error(t('common.apiNotReady', { name }));
   return fn.apply(api, args);
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 200);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && payload.message) || error.error || error.code;
@@ -70,7 +71,7 @@ function identityOf(payload) {
 }
 
 function optionsOf(list) {
-  return list.map((item) => el('option', { value: item.value, text: item.label }));
+  return list.map((item) => el('option', { value: item.value, text: t(item.labelKey) }));
 }
 
 function stamp() {
@@ -119,8 +120,8 @@ export function createIdentityPage(ctx) {
   const nameInput = el('input', {
     type: 'text',
     maxlength: MAX_NAME,
-    placeholder: '例如：Mio',
-    attrs: { 'aria-label': '名字', autocomplete: 'off' },
+    placeholder: t('identity.namePlaceholder'),
+    attrs: { 'aria-label': t('identity.name'), autocomplete: 'off' },
   });
   const nameCount = el('span', { class: 'v37e-counter', text: `0 / ${MAX_NAME}` });
 
@@ -129,24 +130,24 @@ export function createIdentityPage(ctx) {
     maxlength: MAX_SOUL,
     rows: 9,
     placeholder: '例如：\n- 回答先给结论，再给理由；\n- 不确定时直说，不编造；\n- 语气轻松，不用敬语。',
-    attrs: { 'aria-label': '人格 / 准则', spellcheck: 'false' },
+    attrs: { 'aria-label': t('identity.persona'), spellcheck: 'false' },
   });
   const soulCount = el('span', { class: 'v37e-counter', text: `0 / ${MAX_SOUL}` });
 
-  const toneSelect = el('select', { attrs: { 'aria-label': '语气' } }, optionsOf(TONE_OPTIONS));
-  const languageSelect = el('select', { attrs: { 'aria-label': '语言' } }, optionsOf(LANGUAGE_OPTIONS));
+  const toneSelect = el('select', { attrs: { 'aria-label': t('identity.tone') } }, optionsOf(TONE_OPTIONS));
+  const languageSelect = el('select', { attrs: { 'aria-label': t('identity.language') } }, optionsOf(LANGUAGE_OPTIONS));
 
   const saveBtn = el(
     'button',
     { class: 'btn btn--primary', type: 'submit' },
     svgIcon('check', 16),
-    el('span', { text: '保存' }),
+    el('span', { text: t('identity.save') }),
   );
   const resetBtn = el(
     'button',
     { class: 'btn btn--ghost', type: 'button' },
     svgIcon('refresh', 16),
-    el('span', { text: '重置' }),
+    el('span', { text: t('identity.reset') }),
   );
 
   const identityStatus = el('div', {
@@ -156,26 +157,26 @@ export function createIdentityPage(ctx) {
 
   const form = el(
     'form',
-    { class: 'v35-form v37e-form', attrs: { 'aria-label': '身份设置' } },
+    { class: 'v35-form v37e-form', attrs: { 'aria-label': t('identity.formAria') } },
     el('div', { class: 'sheet-field v37e-field' },
       el('div', { class: 'v37e-field__head' },
-        el('label', { text: '名字' }),
+        el('label', { text: t('identity.name') }),
         nameCount,
       ),
       nameInput,
-      el('div', { class: 'v37e-hint', text: 'MioAgent 对自己的称呼，会写进每次对话的提示词；留空则使用默认名字。' }),
+      el('div', { class: 'v37e-hint', text: t('identity.nameHint') }),
     ),
     el('div', { class: 'sheet-field v37e-field' },
       el('div', { class: 'v37e-field__head' },
-        el('label', { text: '人格 / 准则' }),
+        el('label', { text: t('identity.persona') }),
         soulCount,
       ),
       soulInput,
-      el('div', { class: 'v37e-hint', text: '描述人格、语气与做事准则；保存后会作为 [SOUL] 注入每次对话的提示词。' }),
+      el('div', { class: 'v37e-hint', text: t('identity.personaHint') }),
     ),
     el('div', { class: 'v35-form__row' },
-      el('div', { class: 'sheet-field' }, el('label', { text: '语气' }), toneSelect),
-      el('div', { class: 'sheet-field' }, el('label', { text: '语言' }), languageSelect),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('identity.tone') }), toneSelect),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('identity.language') }), languageSelect),
     ),
     el('div', { class: 'v35-form__actions v37e-actions' }, saveBtn, resetBtn),
     identityStatus,
@@ -190,26 +191,26 @@ export function createIdentityPage(ctx) {
     'button',
     { class: 'btn btn--secondary', type: 'button' },
     svgIcon('download', 16),
-    el('span', { text: '下载 JSON' }),
+    el('span', { text: t('identity.downloadJson') }),
   );
   const copyBtn = el(
     'button',
     { class: 'btn btn--ghost', type: 'button' },
     svgIcon('layers', 16),
-    el('span', { text: '复制 JSON' }),
+    el('span', { text: t('identity.copyJson') }),
   );
 
   const importInput = el('textarea', {
     class: 'v37e-import',
     rows: 7,
-    placeholder: '在这里粘贴导出的 JSON…',
-    attrs: { 'aria-label': '导入 JSON', spellcheck: 'false' },
+    placeholder: t('identity.importPlaceholder'),
+    attrs: { 'aria-label': t('identity.importAria'), spellcheck: 'false' },
   });
   const importBtn = el(
     'button',
     { class: 'btn btn--primary', type: 'button' },
     svgIcon('inbox', 16),
-    el('span', { text: '导入' }),
+    el('span', { text: t('identity.import') }),
   );
   const importStatus = el('div', {
     class: 'v35-status v37e-status',
@@ -219,15 +220,15 @@ export function createIdentityPage(ctx) {
   const transferPanel = el(
     'section',
     { class: 'v35-panel v37e-transfer' },
-    el('div', { class: 'v35-panel__title', text: '导入 / 导出' }),
+    el('div', { class: 'v35-panel__title', text: t('identity.importExport') }),
     el('p', {
       class: 'v37e-hint',
-      text: '导出会打包三块：身份（名字 / 人格 / 语气 / 语言）、记忆、技能。导入时只写入 JSON 里出现的块：记忆和技能按内容去重合并，不会清空现有数据；身份设置会被覆盖。',
+      text: t('identity.exportNote'),
     }),
     el('div', { class: 'v37e-export-row' }, exportBtn, copyBtn),
     exportStatus,
     el('div', { class: 'sheet-field v37e-field' },
-      el('label', { text: '粘贴 JSON 导入' }),
+      el('label', { text: t('identity.importLabel') }),
       importInput,
     ),
     el('div', { class: 'v35-form__actions v37e-actions' }, importBtn),
@@ -236,22 +237,22 @@ export function createIdentityPage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v37e-page', attrs: { role: 'region', 'aria-label': '身份' } },
+    { class: 'v35-page v37e-page', attrs: { role: 'region', 'aria-label': t('identity.title') } },
     el('header', { class: 'v35-page__head' },
       el('div', { class: 'v35-page__heading' },
         el('div', { class: 'v35-page__icon' }, svgIcon('fingerprint', 20)),
         el('div', {},
-          el('h2', { class: 'v35-page__title', text: '身份' }),
+          el('h2', { class: 'v35-page__title', text: t('identity.title') }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '设定 MioAgent 对自己的称呼、人格与做事准则；这些内容会注入每次对话的提示词。',
+            text: t('identity.subtitle'),
           }),
         ),
       ),
     ),
     el('div', { class: 'v35-page__scroll' },
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '身份' }),
+        el('div', { class: 'v35-panel__title', text: t('identity.title') }),
         form,
       ),
       transferPanel,
@@ -286,7 +287,7 @@ export function createIdentityPage(ctx) {
     if (loading) return;
     if (!force && loaded) return;
     loading = true;
-    identityStatus.textContent = '载入中…';
+    identityStatus.textContent = t('common.loading');
     try {
       const result = await call(ctx, 'getIdentity');
       const record = identityOf(result);
@@ -295,7 +296,7 @@ export function createIdentityPage(ctx) {
       identityStatus.textContent = '';
     } catch (error) {
       identityStatus.textContent = '';
-      notify(ctx, `载入身份失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.loadFailed', { detail: errorText(error) }), 'error');
     } finally {
       loading = false;
     }
@@ -309,30 +310,30 @@ export function createIdentityPage(ctx) {
       language: String(languageSelect.value || 'auto'),
     };
     if (charCount(payload.name) > MAX_NAME) {
-      notify(ctx, `名字最多 ${MAX_NAME} 字。`, 'warn');
+      notify(ctx, t('identity.nameMax', { max: MAX_NAME }), 'warn');
       try { nameInput.focus(); } catch { /* ignore */ }
       return;
     }
     if (charCount(payload.soul) > MAX_SOUL) {
-      notify(ctx, `人格 / 准则最多 ${MAX_SOUL} 字。`, 'warn');
+      notify(ctx, t('identity.personaMax', { max: MAX_SOUL }), 'warn');
       try { soulInput.focus(); } catch { /* ignore */ }
       return;
     }
     saveBtn.disabled = true;
-    identityStatus.textContent = '保存中…';
+    identityStatus.textContent = t('identity.saving');
     try {
       const result = await call(ctx, 'saveIdentity', payload);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '保存失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('identity.save'));
       const saved = identityOf(result);
       if (Object.keys(saved).length) applyIdentity(saved, true);
       else applyIdentity(payload, true);
       dirty = false;
       loaded = true;
-      identityStatus.textContent = '已保存。';
-      notify(ctx, '身份已保存。', 'success');
+      identityStatus.textContent = t('identity.saved');
+      notify(ctx, t('identity.saved'), 'success');
     } catch (error) {
       identityStatus.textContent = '';
-      notify(ctx, `保存身份失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.saveFailed', { detail: errorText(error) }), 'error');
     } finally {
       if (saveBtn.isConnected) saveBtn.disabled = false;
     }
@@ -343,9 +344,9 @@ export function createIdentityPage(ctx) {
       let ok = false;
       try {
         ok = await ctx.confirm({
-          title: '重置身份',
-          message: '会清空名字和人格 / 准则，并恢复默认语气与语言。记忆和技能不受影响。',
-          confirmLabel: '重置',
+          title: t('identity.resetTitle'),
+          message: t('identity.resetMessage'),
+          confirmLabel: t('identity.reset'),
           danger: true,
         });
       } catch {
@@ -354,10 +355,10 @@ export function createIdentityPage(ctx) {
       if (!ok) return;
     }
     resetBtn.disabled = true;
-    identityStatus.textContent = '重置中…';
+    identityStatus.textContent = t('identity.resetting');
     try {
       const result = await call(ctx, 'resetIdentity');
-      if (result && result.ok === false) throw new Error(result.message || result.error || '重置失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('identity.reset'));
       const record = identityOf(result);
       applyIdentity(
         Object.keys(record).length ? record : { name: '', soul: '', tone: 'default', language: 'auto' },
@@ -365,11 +366,11 @@ export function createIdentityPage(ctx) {
       );
       dirty = false;
       loaded = true;
-      identityStatus.textContent = '已重置。';
-      notify(ctx, '身份已重置。', 'success');
+      identityStatus.textContent = t('identity.resetDone');
+      notify(ctx, t('identity.resetDone'), 'success');
     } catch (error) {
       identityStatus.textContent = '';
-      notify(ctx, `重置身份失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.resetFailed', { detail: errorText(error) }), 'error');
     } finally {
       if (resetBtn.isConnected) resetBtn.disabled = false;
     }
@@ -378,15 +379,15 @@ export function createIdentityPage(ctx) {
   async function exportData() {
     exportBtn.disabled = true;
     copyBtn.disabled = true;
-    exportStatus.textContent = '正在整理导出数据…';
+    exportStatus.textContent = t('identity.exporting');
     try {
       const data = await call(ctx, 'exportMirror');
-      if (data && data.ok === false) throw new Error(data.message || data.error || '导出失败');
-      exportStatus.textContent = '已生成导出数据。';
+      if (data && data.ok === false) throw new Error(data.message || data.error || t('identity.exportFailed', { detail: '' }));
+      exportStatus.textContent = t('identity.exported');
       return data;
     } catch (error) {
       exportStatus.textContent = '';
-      notify(ctx, `导出失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.exportFailed', { detail: errorText(error) }), 'error');
       return null;
     } finally {
       if (exportBtn.isConnected) exportBtn.disabled = false;
@@ -397,7 +398,7 @@ export function createIdentityPage(ctx) {
   async function importData() {
     const raw = String(importInput.value || '').trim();
     if (!raw) {
-      notify(ctx, '请先粘贴要导入的 JSON。', 'warn');
+      notify(ctx, t('identity.pasteJson'), 'warn');
       try { importInput.focus(); } catch { /* ignore */ }
       return;
     }
@@ -405,20 +406,20 @@ export function createIdentityPage(ctx) {
     try {
       payload = JSON.parse(raw);
     } catch {
-      notify(ctx, '这不是有效的 JSON，请检查粘贴内容。', 'warn');
+      notify(ctx, t('identity.invalidJson'), 'warn');
       return;
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      notify(ctx, '导入内容必须是 JSON 对象。', 'warn');
+      notify(ctx, t('identity.objectJson'), 'warn');
       return;
     }
     if (typeof ctx.confirm === 'function') {
       let ok = false;
       try {
         ok = await ctx.confirm({
-          title: '导入数据',
-          message: '导入会合并记忆与技能（重复项会跳过），并覆盖当前身份设置。确定继续？',
-          confirmLabel: '导入',
+          title: t('identity.importTitle'),
+          message: t('identity.importMessage'),
+          confirmLabel: t('identity.import'),
           danger: true,
         });
       } catch {
@@ -427,26 +428,26 @@ export function createIdentityPage(ctx) {
       if (!ok) return;
     }
     importBtn.disabled = true;
-    importStatus.textContent = '正在导入…';
+    importStatus.textContent = t('identity.importing');
     try {
       const result = await call(ctx, 'importMirror', payload);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '导入失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('identity.import'));
       const imported = (result && result.imported) || {};
       const parts = [
-        imported.identity ? '身份已更新' : '未导入身份',
-        `记忆 ${Number(imported.memory) || 0} 条`,
-        `技能 ${Number(imported.skills) || 0} 个`,
+        imported.identity ? t('identity.identityUpdated') : t('identity.identityNotImported'),
+        t('identity.memoryCount', { count: Number(imported.memory) || 0 }),
+        t('identity.skillCount', { count: Number(imported.skills) || 0 }),
       ];
-      const summary = parts.join('，');
-      importStatus.textContent = `导入完成：${summary}。`;
-      notify(ctx, `导入完成：${summary}。`, 'success');
+      const summary = parts.join(t('identity.listSeparator'));
+      importStatus.textContent = t('identity.imported', { summary });
+      notify(ctx, t('identity.imported', { summary }), 'success');
       importInput.value = '';
       dirty = false;
       loaded = false;
       void load(true);
     } catch (error) {
       importStatus.textContent = '';
-      notify(ctx, `导入失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.importFailed', { detail: errorText(error) }), 'error');
     } finally {
       if (importBtn.isConnected) importBtn.disabled = false;
     }
@@ -473,9 +474,9 @@ export function createIdentityPage(ctx) {
     if (!data) return;
     try {
       downloadJson(`mioagent-export-${stamp()}.json`, JSON.stringify(data, null, 2));
-      exportStatus.textContent = '已下载 JSON 文件。';
+      exportStatus.textContent = t('identity.downloaded');
     } catch (error) {
-      notify(ctx, `下载失败：${errorText(error)}`, 'error');
+      notify(ctx, t('identity.downloadFailed', { detail: errorText(error) }), 'error');
     }
   });
 
@@ -485,10 +486,10 @@ export function createIdentityPage(ctx) {
     const text = JSON.stringify(data, null, 2);
     try {
       await copyText(text);
-      exportStatus.textContent = `已复制 JSON（${text.length} 字符）。`;
-      notify(ctx, '已复制导出 JSON。', 'success');
+      exportStatus.textContent = t('identity.copied', { count: text.length });
+      notify(ctx, t('identity.copied', { count: text.length }), 'success');
     } catch {
-      notify(ctx, '复制失败，请改用「下载 JSON」。', 'warn');
+      notify(ctx, t('identity.copyFailed'), 'warn');
     }
   });
 

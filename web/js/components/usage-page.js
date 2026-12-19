@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t, getLocale } from '../i18n.js';
 
 const VIEW_ID = 'usage';
 const LOAD_INTERVAL_MS = 3000;
@@ -13,11 +14,11 @@ const CHART_DAYS = 14;
 
 const COUNTER_KEYS = ['tasks', 'prompts', 'promptChars', 'toolCalls', 'errors'];
 const COUNTER_LABELS = {
-  tasks: '任务数',
-  prompts: '提示词',
-  promptChars: '提示词字符',
-  toolCalls: '工具调用',
-  errors: '错误',
+  tasks: 'usage.counter.tasks',
+  prompts: 'usage.counter.prompts',
+  promptChars: 'usage.counter.promptChars',
+  toolCalls: 'usage.counter.toolCalls',
+  errors: 'usage.counter.errors',
 };
 /** v53 token counters (flat in day/totals, or nested under day.tokens). */
 const TOKEN_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'uncachedInputTokens', 'totalTokens'];
@@ -37,12 +38,12 @@ function apiOf(ctx) {
 async function call(ctx, name, ...args) {
   const api = apiOf(ctx);
   const fn = api[name];
-  if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+  if (typeof fn !== 'function') throw new Error(t('common.apiNotReady', { name }));
   return fn.apply(api, args);
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 200);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && payload.message) || error.error || error.code;
@@ -57,7 +58,7 @@ function toCount(value) {
 }
 
 function formatCount(value) {
-  return toCount(value).toLocaleString('zh-CN');
+  return toCount(value).toLocaleString(getLocale() === 'en' ? 'en-US' : 'zh-CN');
 }
 
 /** Read one token counter from either `source.tokens[key]` or `source[key]`. */
@@ -153,14 +154,14 @@ export function createUsagePage(ctx) {
 
   const todayFill = el('div', { class: 'usage-today__fill' });
   const todayTrack = el('div', { class: 'usage-today__track' }, todayFill);
-  const todayNote = el('div', { class: 'usage-today__note', text: '正在读取用量…' });
+  const todayNote = el('div', { class: 'usage-today__note', text: t('usage.loading') });
 
   const refreshBtn = el(
     'button',
     {
       class: 'icon-btn',
       type: 'button',
-      attrs: { 'aria-label': '刷新用量', title: '刷新用量' },
+      attrs: { 'aria-label': t('usage.refresh'), title: t('usage.refresh') },
       on: { click: () => { void load(true); } },
     },
     svgIcon('refresh', 15),
@@ -170,16 +171,16 @@ export function createUsagePage(ctx) {
     'section',
     { class: 'v35-panel usage-today' },
     el('div', { class: 'usage-panel__head' },
-      el('div', { class: 'v35-panel__title', text: '今日用量' }),
+      el('div', { class: 'v35-panel__title', text: t('usage.today') }),
       refreshBtn,
     ),
     el('div', { class: 'usage-today__stats' },
       el('div', { class: 'usage-stat' },
-        el('div', { class: 'usage-stat__label', text: '任务数 / 配额' }),
+        el('div', { class: 'usage-stat__label', text: t('usage.tasksQuota') }),
         el('div', { class: 'usage-stat__line' }, todayTasksValue, todayTasksUnit),
       ),
       el('div', { class: 'usage-stat' },
-        el('div', { class: 'usage-stat__label', text: '剩余' }),
+        el('div', { class: 'usage-stat__label', text: t('usage.remaining') }),
         el('div', { class: 'usage-stat__line' }, todayRemainingValue, todayRemainingUnit),
       ),
     ),
@@ -190,14 +191,14 @@ export function createUsagePage(ctx) {
   // --- 14-day bar chart (pure CSS bars, no canvas) -----------------------
   const chartHost = el('div', {
     class: 'usage-chart',
-    attrs: { role: 'img', 'aria-label': `近 ${CHART_DAYS} 天每日任务数柱状图` },
+    attrs: { role: 'img', 'aria-label': t('usage.chartAria', { days: CHART_DAYS }) },
   });
-  const chartSummary = el('div', { class: 'usage-chart__summary', text: '正在读取用量…' });
+  const chartSummary = el('div', { class: 'usage-chart__summary', text: t('usage.loading') });
 
   const chartPanel = el(
     'section',
     { class: 'v35-panel' },
-    el('div', { class: 'v35-panel__title', text: `近 ${CHART_DAYS} 天` }),
+    el('div', { class: 'v35-panel__title', text: t('usage.lastDays', { days: CHART_DAYS }) }),
     chartHost,
     chartSummary,
   );
@@ -225,23 +226,23 @@ export function createUsagePage(ctx) {
     'section',
     { class: 'v35-panel usage-tokens' },
     el('div', { class: 'usage-panel__head' },
-      el('div', { class: 'v35-panel__title', text: 'Token 用量' }),
-      el('span', { class: 'usage-tokens__tag', text: '缓存命中' }),
+      el('div', { class: 'v35-panel__title', text: t('usage.tokens') }),
+      el('span', { class: 'usage-tokens__tag', text: t('usage.cacheHit') }),
     ),
     el('div', { class: 'usage-tokens__today' },
-      el('span', { class: 'usage-tokens__today-label', text: '今日 token' }),
+      el('span', { class: 'usage-tokens__today-label', text: t('usage.todayToken') }),
       el('span', { class: 'usage-tokens__today-line' }, tokenTodayValue, tokenTodayUnit),
     ),
     el('div', { class: 'usage-tokens__grid' },
-      tokenCard('输入（未缓存）', tokenInputValue),
-      tokenCard('缓存读取', tokenCacheReadValue),
-      tokenCard('输出', tokenOutputValue),
-      tokenCard('累计 token', tokenTotalValue),
-      tokenCard('缓存命中率', tokenRateValue, tokenRateUnit),
+      tokenCard(t('usage.inputUncached'), tokenInputValue),
+      tokenCard(t('usage.cacheRead'), tokenCacheReadValue),
+      tokenCard(t('usage.output'), tokenOutputValue),
+      tokenCard(t('usage.totalToken'), tokenTotalValue),
+      tokenCard(t('usage.cacheRate'), tokenRateValue, tokenRateUnit),
     ),
     el('div', {
       class: 'usage-tokens__note',
-      text: '累计口径。缓存命中率 = 缓存读取 /（缓存读取 + 未缓存输入）；仅统计模型上报的 token。',
+      text: t('usage.tokenNote'),
     }),
   );
   // No token data yet: the whole block stays out of the layout.
@@ -255,7 +256,7 @@ export function createUsagePage(ctx) {
     totalValueNodes.set(key, value);
     totalsGrid.append(
       el('div', { class: 'usage-total' },
-        el('span', { class: 'usage-total__label', text: COUNTER_LABELS[key] }),
+        el('span', { class: 'usage-total__label', text: t(COUNTER_LABELS[key]) }),
         value,
       ),
     );
@@ -263,25 +264,25 @@ export function createUsagePage(ctx) {
   const totalsPanel = el(
     'section',
     { class: 'v35-panel' },
-    el('div', { class: 'v35-panel__title', text: '总计' }),
+    el('div', { class: 'v35-panel__title', text: t('usage.total') }),
     totalsGrid,
     el('div', {
       class: 'usage-totals__note',
-      text: '全部时间累计。只保存计数，不保存提示词与回答正文。',
+      text: t('usage.totalNote'),
     }),
   );
 
   // --- Explanation --------------------------------------------------------
   const noteItems = {
-    reset: el('li', { text: '配额按 Asia/Shanghai 每日 0 点重置。' }),
-    limit: el('li', { text: '免费版每日 50 个任务；可用环境变量 MIRROR_DAILY_TASK_QUOTA 调整。' }),
-    exceeded: el('li', { text: '超出配额后，新建任务会收到 429 QUOTA_EXCEEDED 并提示明日再试。' }),
-    privacy: el('li', { text: '这里只保存计数（任务 / 提示词 / 字符 / 工具调用 / 错误 / token），不保存任何正文。' }),
+    reset: el('li', { text: t('usage.noteReset') }),
+    limit: el('li', { text: t('usage.noteLimit') }),
+    exceeded: el('li', { text: t('usage.noteExceeded') }),
+    privacy: el('li', { text: t('usage.notePrivacy') }),
   };
   const notesPanel = el(
     'section',
     { class: 'v35-panel usage-note' },
-    el('div', { class: 'v35-panel__title', text: '说明' }),
+    el('div', { class: 'v35-panel__title', text: t('usage.notes') }),
     el('ul', { class: 'usage-note__list' }, noteItems.reset, noteItems.limit, noteItems.exceeded, noteItems.privacy),
   );
 
@@ -290,15 +291,15 @@ export function createUsagePage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v35-page--usage', attrs: { role: 'region', 'aria-label': '用量' } },
+    { class: 'v35-page v35-page--usage', attrs: { role: 'region', 'aria-label': t('usage.title') } },
     el('header', { class: 'v35-page__head' },
       el('div', { class: 'v35-page__heading' },
         el('div', { class: 'v35-page__icon' }, svgIcon('activity', 20)),
         el('div', {},
-          el('h2', { class: 'v35-page__title', text: '用量' }),
+          el('h2', { class: 'v35-page__title', text: t('usage.title') }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '查看每日任务消耗、配额与 Token 用量。',
+            text: t('usage.subtitle'),
           }),
         ),
       ),
@@ -319,11 +320,11 @@ export function createUsagePage(ctx) {
 
     if (q.unlimited) {
       todayTasksValue.textContent = formatCount(used);
-      todayTasksUnit.textContent = ' / 无限制';
-      todayRemainingValue.textContent = '无限制';
+      todayTasksUnit.textContent = t('usage.unlimitedSuffix');
+      todayRemainingValue.textContent = t('usage.unlimited');
       todayRemainingUnit.textContent = '';
       todayTrack.hidden = true;
-      todayNote.textContent = '当前配额为无限制（MIRROR_DAILY_TASK_QUOTA=0）。';
+      todayNote.textContent = t('usage.unlimitedQuota');
       todayNote.classList.remove('is-exhausted');
       return;
     }
@@ -331,7 +332,7 @@ export function createUsagePage(ctx) {
     todayTasksValue.textContent = formatCount(used);
     todayTasksUnit.textContent = ` / ${formatCount(q.dailyTasks)}`;
     todayRemainingValue.textContent = formatCount(q.remaining);
-    todayRemainingUnit.textContent = ' 次';
+    todayRemainingUnit.textContent = t('usage.timesUnit');
     todayTrack.hidden = false;
 
     const pct = q.dailyTasks > 0 ? Math.min(100, Math.round((used / q.dailyTasks) * 100)) : 0;
@@ -340,10 +341,10 @@ export function createUsagePage(ctx) {
     todayFill.classList.toggle('is-exhausted', exhausted);
 
     if (exhausted) {
-      todayNote.textContent = '今日配额已用完：新建任务会提示 QUOTA_EXCEEDED，明天 0 点（Asia/Shanghai）重置。';
+      todayNote.textContent = t('usage.quotaUsed');
       todayNote.classList.add('is-exhausted');
     } else {
-      todayNote.textContent = `今日还可创建 ${formatCount(q.remaining)} 个任务。`;
+      todayNote.textContent = t('usage.quotaRemaining', { count: formatCount(q.remaining) });
       todayNote.classList.remove('is-exhausted');
     }
   }
@@ -352,7 +353,7 @@ export function createUsagePage(ctx) {
     clear(chartHost);
     const days = data.days;
     if (!days.length) {
-      chartHost.append(el('div', { class: 'usage-chart__empty', text: '暂无用量数据。' }));
+      chartHost.append(el('div', { class: 'usage-chart__empty', text: t('usage.chartEmpty') }));
       chartSummary.textContent = '';
       return;
     }
@@ -367,7 +368,11 @@ export function createUsagePage(ctx) {
       // Give any non-zero day a visible stub so a single task is not a 1px bar.
       const pct = max > 0 ? Math.max(tasks > 0 ? 6 : 0, Math.round((tasks / max) * 100)) : 0;
       const isToday = Boolean(data.today) && day.date === data.today;
-      const tip = `${day.date || '未知日期'}：${formatCount(tasks)} 个任务 · ${formatCount(day.toolCalls)} 次工具调用`;
+      const tip = t('usage.chartTip', {
+        date: day.date || t('usage.unknownDate'),
+        tasks: formatCount(tasks),
+        tools: formatCount(day.toolCalls),
+      });
       chartHost.append(
         el('div', {
           class: `usage-bar${isToday ? ' is-today' : ''}`,
@@ -388,7 +393,11 @@ export function createUsagePage(ctx) {
       sumTasks += day.tasks;
       sumTools += day.toolCalls;
     }
-    chartSummary.textContent = `近 ${days.length} 天合计：${formatCount(sumTasks)} 个任务 · ${formatCount(sumTools)} 次工具调用`;
+    chartSummary.textContent = t('usage.chartSummary', {
+      days: days.length,
+      tasks: formatCount(sumTasks),
+      tools: formatCount(sumTools),
+    });
   }
 
   function renderTokens(data) {
@@ -408,7 +417,7 @@ export function createUsagePage(ctx) {
     const rate = cacheHitRate(totals);
     if (rate === null) {
       tokenRateValue.textContent = '—';
-      tokenRateUnit.textContent = '暂无输入';
+      tokenRateUnit.textContent = t('usage.noInput');
     } else {
       tokenRateValue.textContent = `${rate.toFixed(1)}%`;
       tokenRateUnit.textContent = '';
@@ -428,8 +437,8 @@ export function createUsagePage(ctx) {
     renderTokens(data);
     renderTotals(data.totals);
     noteItems.limit.textContent = data.quota.unlimited
-      ? '当前配额无限制（MIRROR_DAILY_TASK_QUOTA=0）。'
-      : `免费版每日 ${formatCount(data.quota.dailyTasks)} 个任务；可用环境变量 MIRROR_DAILY_TASK_QUOTA 调整。`;
+      ? t('usage.quotaNoteUnlimited')
+      : t('usage.quotaNoteFree', { count: formatCount(data.quota.dailyTasks) });
   }
 
   let lastLoadedAt = 0;
@@ -440,17 +449,17 @@ export function createUsagePage(ctx) {
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL_MS) return;
     loading = true;
     lastLoadedAt = Date.now();
-    statusNode.textContent = '载入中…';
+    statusNode.textContent = t('common.loading');
     try {
       const payload = await call(ctx, 'getUsage', CHART_DAYS);
       if (payload && payload.ok === false) {
-        throw new Error(payload.message || payload.error || '载入用量失败');
+        throw new Error(payload.message || payload.error || t('usage.loadFailed'));
       }
       render(normalizePayload(payload));
       statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = '';
-      notify(ctx, `载入用量失败：${errorText(error)}`, 'error');
+      notify(ctx, t('usage.loadFailedDetail', { detail: errorText(error) }), 'error');
     } finally {
       loading = false;
     }

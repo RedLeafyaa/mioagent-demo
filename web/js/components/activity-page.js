@@ -3,12 +3,13 @@
    ========================================================================== */
 
 import { el, clear, svgIcon, formatRelative, formatClock } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const SEGMENTS = [
-  { id: 'tasks', icon: 'list', label: '列表' },
-  { id: 'sentinel', icon: 'shield', label: '批准' },
-  { id: 'permissions', icon: 'fingerprint', label: '身份' },
-  { id: 'activity', icon: 'activity', label: '活动' },
+  { id: 'tasks', icon: 'list', labelKey: 'activity.tab.tasks' },
+  { id: 'sentinel', icon: 'shield', labelKey: 'activity.tab.sentinel' },
+  { id: 'permissions', icon: 'fingerprint', labelKey: 'activity.tab.permissions' },
+  { id: 'activity', icon: 'activity', labelKey: 'activity.tab.activity' },
 ];
 
 function sameDay(a, b) {
@@ -24,9 +25,9 @@ function groupFor(ts) {
   const date = new Date(time);
   const today = new Date();
   const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  if (sameDay(date, today)) return '今天';
-  if (sameDay(date, yesterday)) return '昨天';
-  return '较早';
+  if (sameDay(date, today)) return 'today';
+  if (sameDay(date, yesterday)) return 'yesterday';
+  return 'earlier';
 }
 
 function entriesFor(state, segment) {
@@ -36,8 +37,8 @@ function entriesFor(state, segment) {
       entries.push({
         icon: 'zap',
         id: `task:${task.taskId}`,
-        title: task.title || '真实任务',
-        body: task.status === 'queued' ? '等待真实浏览器执行。' : task.status || '',
+        title: task.title || t('activity.realTask'),
+        body: task.status === 'queued' ? t('activity.queuedHint') : task.status || '',
         meta: [task.taskId, formatRelative(task.createdAt)],
         ts: task.createdAt || Date.now(),
       });
@@ -48,7 +49,7 @@ function entriesFor(state, segment) {
         icon: 'message',
         id: `prompt:${message.id}`,
         title: message.text.slice(0, 80),
-        body: '已提交给 MioAgent',
+        body: t('activity.submitted'),
         meta: [formatRelative(message.ts)],
         ts: message.ts,
       });
@@ -58,7 +59,7 @@ function entriesFor(state, segment) {
       entries.push({
         icon: 'shield',
         id: `approval:${approval.approvalId}`,
-        title: approval.summary || 'Sentinel 审批',
+        title: approval.summary || t('activity.sentinelApproval'),
         body: approval.action || '',
         meta: [approval.risk || 'L1', approval.status || 'pending', formatRelative(approval.receivedAt)],
         ts: approval.receivedAt || Date.now(),
@@ -68,8 +69,8 @@ function entriesFor(state, segment) {
     entries.push({
       icon: 'lock',
       id: 'permission-control',
-      title: '浏览器控制权',
-      body: state.owner === 'human' ? '你正在接管真实浏览器。' : 'MioAgent 正在控制真实浏览器。',
+      title: t('activity.browserControl'),
+      body: state.owner === 'human' ? t('activity.browserHuman') : t('activity.browserAgent'),
       meta: [state.owner === 'human' ? 'human' : 'agent'],
       ts: Date.now(),
     });
@@ -77,10 +78,10 @@ function entriesFor(state, segment) {
     entries.push({
       icon: 'monitor',
       id: 'permission-health',
-      title: '执行环境',
+      title: t('activity.runtime'),
       body: health
         ? `${health.mode} · browserAvailable=${Boolean(health.browserAvailable)} · Docker=${Boolean(health.dockerAvailable)} · DSH=${Boolean(health.dshReady)}`
-        : '尚未读取 gateway 健康状态。',
+        : t('activity.healthUnknown'),
       meta: [health ? health.mode : 'unknown'],
       ts: Date.now(),
     });
@@ -108,7 +109,7 @@ export function createActivityPage(ctx) {
     {
       class: 'round-btn',
       type: 'button',
-      attrs: { 'aria-label': '关闭活动页', title: '关闭' },
+      attrs: { 'aria-label': t('activity.close'), title: t('common.close') },
       on: { click: () => ctx.actions.closeActivity() },
     },
     svgIcon('x', 19),
@@ -116,7 +117,7 @@ export function createActivityPage(ctx) {
   const topBar = el(
     'div',
     { class: 'activity-top' },
-    el('span', { class: 'activity-top__title', text: '活动与任务' }),
+    el('span', { class: 'activity-top__title', text: t('activity.title') }),
     el('div', { class: 'browser-actions' }, closeBtn),
   );
 
@@ -134,31 +135,32 @@ export function createActivityPage(ctx) {
       {
         class: 'activity-pencil',
         type: 'button',
-        attrs: { 'aria-label': '重新命名 MioAgent', title: '重新命名' },
+        attrs: { 'aria-label': t('activity.rename'), title: t('activity.renameShort') },
         on: { click: () => ctx.actions.renameMioAgent() },
       },
       svgIcon('pencil', 15),
     ),
   );
   const nameNode = el('div', { class: 'activity-name', text: 'MioAgent' });
-  const statusNode = el('p', { class: 'activity-status', text: '就绪' });
+  const statusNode = el('p', { class: 'activity-status', text: t('activity.ready') });
 
   const segButtons = new Map();
   const segBar = el(
     'div',
-    { class: 'activity-seg', attrs: { role: 'tablist', 'aria-label': '活动分类' } },
+    { class: 'activity-seg', attrs: { role: 'tablist', 'aria-label': t('activity.tabs') } },
   );
   for (const segment of SEGMENTS) {
+    const labelText = t(segment.labelKey);
     const button = el(
       'button',
       {
         class: 'activity-seg__btn',
         type: 'button',
-        attrs: { role: 'tab', 'aria-selected': 'false', 'aria-label': segment.label },
+        attrs: { role: 'tab', 'aria-selected': 'false', 'aria-label': labelText },
         on: { click: () => setSegment(segment.id) },
       },
       svgIcon(segment.icon, 18),
-      el('span', { text: segment.label }),
+      el('span', { text: labelText }),
     );
     segButtons.set(segment.id, button);
     segBar.append(button);
@@ -175,7 +177,7 @@ export function createActivityPage(ctx) {
     segBar,
     content,
   );
-  const root = el('section', { class: 'view', 'aria-label': '活动与任务' }, scroll);
+  const root = el('section', { class: 'view', 'aria-label': t('activity.title') }, scroll);
 
   let activeSegment = 'tasks';
   let lastKey = '';
@@ -213,19 +215,27 @@ export function createActivityPage(ctx) {
       lastName = name;
     }
     let status;
-    if (state.connection === 'offline' || state.agentPhase === 'error') status = '连接错误';
-    else if (state.agentPhase === 'planning') status = '正在规划';
-    else if (state.agentPhase === 'running') status = '执行中';
-    else if (state.agentPhase === 'browsing') status = '浏览网页中';
-    else if (state.agentPhase === 'awaiting_approval') status = '等待批准';
-    else if (state.agentPhase === 'cancelling') status = '正在取消';
-    else if (state.owner === 'human') status = '你正在接管';
+    if (state.connection === 'offline' || state.agentPhase === 'error') status = t('header.error');
+    else if (state.agentPhase === 'planning') status = t('activity.status.planning');
+    else if (state.agentPhase === 'running') status = t('activity.status.running');
+    else if (state.agentPhase === 'browsing') status = t('header.browsing');
+    else if (state.agentPhase === 'awaiting_approval') status = t('activity.status.awaitingApproval');
+    else if (state.agentPhase === 'cancelling') status = t('timeline.cancelling');
+    else if (state.owner === 'human') status = t('header.humanControl');
     else if (state.agentPhase === 'idle' || state.agentPhase === 'done') {
-      status = state.activeSessionId ? '已连接' : '空闲中';
-    } else status = '已连接';
+      status = state.activeSessionId ? t('header.connected') : t('header.idle');
+    } else status = t('header.connected');
     if (statusNode.classList) {
-      statusNode.classList.toggle('is-error', status.indexOf('错误') >= 0);
-      statusNode.classList.toggle('is-ok', status.indexOf('已连接') >= 0);
+      statusNode.classList.toggle(
+        'is-error',
+        state.connection === 'offline' || state.agentPhase === 'error',
+      );
+      statusNode.classList.toggle(
+        'is-ok',
+        state.owner !== 'human' &&
+          (state.agentPhase === 'idle' || state.agentPhase === 'done') &&
+          Boolean(state.activeSessionId),
+      );
     }
     if (status !== lastStatus) {
       statusNode.textContent = status;
@@ -243,10 +253,10 @@ export function createActivityPage(ctx) {
         'div',
         { class: 'activity-empty' },
         el('div', { class: 'activity-empty__icon' }, svgIcon(SEGMENTS.find((s) => s.id === activeSegment).icon, 22)),
-        el('div', { class: 'activity-empty__title', text: '暂时没有项目' }),
+        el('div', { class: 'activity-empty__title', text: t('activity.emptyTitle') }),
         el('p', {
           class: 'activity-empty__text',
-          text: activeSegment === 'tasks' ? '等待你送出第一个真实请求，活动纪录会出现在这里。' : '这个分类当前没有活动纪录。',
+          text: activeSegment === 'tasks' ? t('activity.emptyTasks') : t('activity.emptyOther'),
         }),
       );
       if (activeSegment === 'tasks') {
@@ -254,7 +264,7 @@ export function createActivityPage(ctx) {
           el('button', {
             class: 'activity-empty__cta',
             type: 'button',
-            text: '从主对话开始',
+            text: t('activity.startFromChat'),
             on: { click: () => { ctx.actions.closeActivity(); ctx.actions.setView('chat'); } },
           }),
         );
@@ -269,14 +279,17 @@ export function createActivityPage(ctx) {
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(entry);
     }
-    const ordered = ['今天', '昨天', '较早'].filter((group) => groups.has(group));
+    const ordered = ['today', 'yesterday', 'earlier'].filter((group) => groups.has(group));
     for (const group of ordered) {
       const section = el('section', { class: 'activity-group' });
       const count = groups.get(group).length;
+      const groupLabel = t(`activity.${group}`);
       section.append(
         el('div', {
           class: 'activity-group__title',
-          text: activeSegment === 'tasks' ? `${count} 项 · ${group}` : group,
+          text: activeSegment === 'tasks'
+            ? t('activity.itemCount', { count, group: groupLabel })
+            : groupLabel,
         }),
       );
       for (const entry of groups.get(group)) section.append(cardNode(entry));

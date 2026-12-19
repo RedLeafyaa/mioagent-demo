@@ -4,13 +4,14 @@
    ========================================================================== */
 
 import { el, clear, svgIcon, formatRelative } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const VIEW_ID = 'goals';
 const LOAD_INTERVAL = 3000;
 const STATUS_LABELS = {
-  active: '进行中',
-  paused: '已暂停',
-  done: '已完成',
+  active: 'goals.status.active',
+  paused: 'goals.status.paused',
+  done: 'goals.status.done',
 };
 
 function notify(ctx, message, kind) {
@@ -28,12 +29,12 @@ function apiOf(ctx) {
 async function call(ctx, name, ...args) {
   const api = apiOf(ctx);
   const fn = api[name];
-  if (typeof fn !== 'function') throw new Error(`API 尚未就绪：${name}`);
+  if (typeof fn !== 'function') throw new Error(t('common.apiNotReady', { name }));
   return fn.apply(api, args);
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 200);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && payload.message) || error.error || error.code;
@@ -93,9 +94,9 @@ function dueText(value) {
   const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
   const due = Date.parse(`${text}T00:00:00Z`);
   const days = Math.round((due - todayUtc) / 86400000);
-  if (days < 0) return `已逾期 ${Math.abs(days)} 天 · ${text}`;
-  if (days === 0) return `今天截止 · ${text}`;
-  return `截止 ${text} · 还剩 ${days} 天`;
+  if (days < 0) return t('goals.dueOverdue', { days: Math.abs(days), text });
+  if (days === 0) return t('goals.dueToday', { text });
+  return t('goals.dueIn', { text, days });
 }
 
 export function createGoalsPage(ctx) {
@@ -103,54 +104,54 @@ export function createGoalsPage(ctx) {
   const titleInput = el('input', {
     type: 'text',
     maxlength: 80,
-    placeholder: '目标标题（最多 80 字）',
-    attrs: { 'aria-label': '目标标题', autocomplete: 'off' },
+    placeholder: t('goals.titlePlaceholder'),
+    attrs: { 'aria-label': t('goals.titleLabel'), autocomplete: 'off' },
   });
   const descInput = el('input', {
     type: 'text',
     maxlength: 500,
-    placeholder: '描述 / 当前进展（可选）',
-    attrs: { 'aria-label': '目标描述', autocomplete: 'off' },
+    placeholder: t('goals.descPlaceholder'),
+    attrs: { 'aria-label': t('goals.description'), autocomplete: 'off' },
   });
   const metricInput = el('input', {
     type: 'text',
     maxlength: 40,
-    placeholder: '指标名，如「已存金额 / 天数」',
-    attrs: { 'aria-label': '指标名', autocomplete: 'off' },
+    placeholder: t('goals.metricPlaceholder'),
+    attrs: { 'aria-label': t('goals.metric'), autocomplete: 'off' },
   });
   const currentInput = el('input', {
     type: 'number',
     step: 'any',
-    placeholder: '当前值',
-    attrs: { 'aria-label': '当前值' },
+    placeholder: t('goals.currentPlaceholder'),
+    attrs: { 'aria-label': t('goals.current') },
   });
   const targetInput = el('input', {
     type: 'number',
     step: 'any',
-    placeholder: '目标值',
-    attrs: { 'aria-label': '目标值' },
+    placeholder: t('goals.targetPlaceholder'),
+    attrs: { 'aria-label': t('goals.target') },
   });
   const dateInput = el('input', {
     type: 'date',
-    attrs: { 'aria-label': '截止日期' },
+    attrs: { 'aria-label': t('goals.deadline') },
   });
   const submitBtn = el(
     'button',
     { class: 'btn btn--primary', type: 'submit' },
     svgIcon('plus', 16),
-    el('span', { text: '新增目标' }),
+    el('span', { text: t('goals.add') }),
   );
   const form = el(
     'form',
-    { class: 'v35-form', attrs: { 'aria-label': '新增目标' } },
-    el('div', { class: 'sheet-field' }, el('label', { text: '标题' }), titleInput),
-    el('div', { class: 'sheet-field' }, el('label', { text: '描述' }), descInput),
-    el('div', { class: 'sheet-field' }, el('label', { text: '指标名' }), metricInput),
+    { class: 'v35-form', attrs: { 'aria-label': t('goals.add') } },
+    el('div', { class: 'sheet-field' }, el('label', { text: t('goals.titleLabel') }), titleInput),
+    el('div', { class: 'sheet-field' }, el('label', { text: t('goals.description') }), descInput),
+    el('div', { class: 'sheet-field' }, el('label', { text: t('goals.metric') }), metricInput),
     el('div', { class: 'v35-form__row' },
-      el('div', { class: 'sheet-field' }, el('label', { text: '当前值' }), currentInput),
-      el('div', { class: 'sheet-field' }, el('label', { text: '目标值' }), targetInput),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('goals.current') }), currentInput),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('goals.target') }), targetInput),
     ),
-    el('div', { class: 'sheet-field' }, el('label', { text: '截止日期' }), dateInput),
+    el('div', { class: 'sheet-field' }, el('label', { text: t('goals.deadline') }), dateInput),
     el('div', { class: 'v35-form__actions' }, submitBtn),
   );
 
@@ -158,7 +159,7 @@ export function createGoalsPage(ctx) {
     event.preventDefault();
     const title = String(titleInput.value || '').trim();
     if (!title) {
-      notify(ctx, '请输入目标标题。', 'warn');
+      notify(ctx, t('goals.titleRequired'), 'warn');
       try { titleInput.focus(); } catch { /* ignore */ }
       return;
     }
@@ -173,17 +174,17 @@ export function createGoalsPage(ctx) {
     submitBtn.disabled = true;
     try {
       const result = await call(ctx, 'addGoal', payload);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '新增失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('goals.add'));
       titleInput.value = '';
       descInput.value = '';
       metricInput.value = '';
       currentInput.value = '';
       targetInput.value = '';
       dateInput.value = '';
-      notify(ctx, `已新增目标「${title}」。`, 'success');
+      notify(ctx, t('goals.added', { title }), 'success');
       void load(true);
     } catch (error) {
-      notify(ctx, `新增目标失败：${errorText(error)}`, 'error');
+      notify(ctx, t('goals.addFailed', { detail: errorText(error) }), 'error');
     } finally {
       if (submitBtn.isConnected) submitBtn.disabled = false;
     }
@@ -198,26 +199,26 @@ export function createGoalsPage(ctx) {
 
   const root = el(
     'section',
-    { class: 'v35-page v35-page--goals', attrs: { role: 'region', 'aria-label': '目标' } },
+    { class: 'v35-page v35-page--goals', attrs: { role: 'region', 'aria-label': t('goals.title') } },
     el('header', { class: 'v35-page__head' },
       el('div', { class: 'v35-page__heading' },
         el('div', { class: 'v35-page__icon' }, svgIcon('target', 20)),
         el('div', {},
-          el('h2', { class: 'v35-page__title', text: '目标' }),
+          el('h2', { class: 'v35-page__title', text: t('goals.title') }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '记录你在追踪的长期目标：进展、状态和截止日期一目了然。',
+            text: t('goals.subtitle'),
           }),
         ),
       ),
     ),
     el('div', { class: 'v35-page__scroll' },
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '新增目标' }),
+        el('div', { class: 'v35-panel__title', text: t('goals.add') }),
         form,
       ),
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '追踪中的目标' }),
+        el('div', { class: 'v35-panel__title', text: t('goals.tracking') }),
         statusNode,
         listHost,
       ),
@@ -230,7 +231,7 @@ export function createGoalsPage(ctx) {
 
   function goalCard(item) {
     const id = String(item.id || '');
-    const title = String(item.title || '未命名目标');
+    const title = String(item.title || t('goals.untitled'));
     const description = String(item.description || '');
     const metric = String(item.metric || '');
     const status = STATUS_LABELS[item.status] ? item.status : 'active';
@@ -244,8 +245,8 @@ export function createGoalsPage(ctx) {
       class: 'icon-btn',
       type: 'button',
       attrs: {
-        'aria-label': `${status === 'done' ? '标记为进行中' : '标记完成'}：${title}`,
-        title: status === 'done' ? '标记为进行中' : '标记完成',
+        'aria-label': `${status === 'done' ? t('goals.markActive') : t('goals.markDone')}: ${title}`,
+        title: status === 'done' ? t('goals.markActive') : t('goals.markDone'),
       },
       on: { click: () => { void patchGoal(id, { status: status === 'done' ? 'active' : 'done' }); } },
     }, svgIcon(status === 'done' ? 'circle' : 'check-circle', 16));
@@ -253,21 +254,21 @@ export function createGoalsPage(ctx) {
     const editBtn = el('button', {
       class: 'icon-btn',
       type: 'button',
-      attrs: { 'aria-label': `编辑目标：${title}`, title: '编辑目标' },
+      attrs: { 'aria-label': `${t('goals.edit')}: ${title}`, title: t('goals.edit') },
       on: { click: () => openEditor(item) },
     }, svgIcon('pencil', 16));
 
     const delBtn = el('button', {
       class: 'icon-btn',
       type: 'button',
-      attrs: { 'aria-label': `删除目标：${title}`, title: '删除目标' },
+      attrs: { 'aria-label': `${t('goals.delete')}: ${title}`, title: t('goals.delete') },
       on: { click: () => { void removeGoal(id, title); } },
     }, svgIcon('trash', 16));
 
     const statusBadge = el('span', {
       class: `goal-badge goal-badge--${status}`,
-      text: STATUS_LABELS[status],
-      attrs: { 'aria-label': `状态：${STATUS_LABELS[status]}` },
+      text: t(STATUS_LABELS[status]),
+      attrs: { 'aria-label': t('goals.statusAria', { status: t(STATUS_LABELS[status]) }) },
     });
 
     const progressTrack = el('div', { class: 'goal-progress__track' },
@@ -275,16 +276,18 @@ export function createGoalsPage(ctx) {
     );
     const progressRow = el('div', { class: 'goal-progress' },
       el('div', { class: 'goal-progress__head' },
-        el('span', { text: metric ? `指标：${metric}` : '进度' }),
+        el('span', { text: metric ? t('goals.metricLine', { metric }) : t('goals.progress') }),
         el('span', { text: `${percent}%` }),
       ),
       progressTrack,
     );
 
     const metaParts = [];
-    if (current !== '' || target !== '') metaParts.push(`当前 ${current || '—'} / 目标 ${target || '—'}`);
+    if (current !== '' || target !== '') {
+      metaParts.push(t('goals.currentTarget', { current: current || '—', target: target || '—' }));
+    }
     if (due) metaParts.push(due);
-    if (updated) metaParts.push(`更新于 ${updated}`);
+    if (updated) metaParts.push(t('goals.updatedAt', { time: updated }));
 
     return el(
       'article',
@@ -309,10 +312,10 @@ export function createGoalsPage(ctx) {
       listHost.append(
         el('div', { class: 'empty-state v35-empty' },
           el('div', { class: 'empty-state__icon' }, svgIcon('target', 22)),
-          el('div', { class: 'empty-state__title', text: '还没有目标' }),
+          el('div', { class: 'empty-state__title', text: t('goals.empty') }),
           el('p', {
             class: 'empty-state__text',
-            text: '新增一个长期目标，让 MioAgent 帮你持续追踪进展和截止日期。',
+            text: t('goals.emptyText'),
           }),
         ),
       );
@@ -326,22 +329,22 @@ export function createGoalsPage(ctx) {
   async function patchGoal(id, patch) {
     try {
       const result = await call(ctx, 'updateGoal', id, patch);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '更新失败');
-      notify(ctx, '目标已更新。', 'success');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('goals.updated'));
+      notify(ctx, t('goals.updated'), 'success');
       void load(true);
     } catch (error) {
-      notify(ctx, `更新目标失败：${errorText(error)}`, 'error');
+      notify(ctx, t('goals.updateFailed', { detail: errorText(error) }), 'error');
     }
   }
 
   async function removeGoal(id, title) {
     try {
       const result = await call(ctx, 'removeGoal', id);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '删除失败');
-      notify(ctx, `已删除目标「${title}」。`, 'success');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('common.delete'));
+      notify(ctx, t('goals.deleted', { title }), 'success');
       void load(true);
     } catch (error) {
-      notify(ctx, `删除目标失败：${errorText(error)}`, 'error');
+      notify(ctx, t('goals.deleteFailed', { detail: errorText(error) }), 'error');
     }
   }
 
@@ -351,17 +354,17 @@ export function createGoalsPage(ctx) {
       type: 'text',
       maxlength: 80,
       value: String(item.title || ''),
-      attrs: { 'aria-label': '目标标题' },
+      attrs: { 'aria-label': t('goals.titleLabel') },
     });
     const descField = el('textarea', {
       maxlength: 500,
-      attrs: { 'aria-label': '目标描述', rows: 3, spellcheck: 'false' },
+      attrs: { 'aria-label': t('goals.description'), rows: 3, spellcheck: 'false' },
     });
     descField.value = String(item.description || '');
-    const statusField = el('select', { attrs: { 'aria-label': '状态' } },
-      el('option', { value: 'active', text: '进行中' }),
-      el('option', { value: 'paused', text: '已暂停' }),
-      el('option', { value: 'done', text: '已完成' }),
+    const statusField = el('select', { attrs: { 'aria-label': t('goals.status.active') } },
+      el('option', { value: 'active', text: t('goals.status.active') }),
+      el('option', { value: 'paused', text: t('goals.status.paused') }),
+      el('option', { value: 'done', text: t('goals.status.done') }),
     );
     statusField.value = STATUS_LABELS[item.status] ? item.status : 'active';
     const percentField = el('input', {
@@ -370,29 +373,33 @@ export function createGoalsPage(ctx) {
       max: '100',
       step: '1',
       value: String(percentOf(item)),
-      attrs: { 'aria-label': '进度百分比' },
+      attrs: { 'aria-label': t('goals.progressAria') },
     });
     const dateField = el('input', {
       type: 'date',
       value: /^\d{4}-\d{2}-\d{2}$/.test(String(item.targetDate || '')) ? item.targetDate : '',
-      attrs: { 'aria-label': '截止日期' },
+      attrs: { 'aria-label': t('goals.deadline') },
     });
-    const saveBtn = el('button', { class: 'btn btn--primary', type: 'button', text: '保存' });
-    const cancelBtn = el('button', { class: 'btn btn--ghost', type: 'button', text: '取消' });
+    const saveBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('common.save') });
+    const cancelBtn = el('button', { class: 'btn btn--ghost', type: 'button', text: t('common.cancel') });
 
     const overlay = el('div', {
       class: 'goal-editor__overlay',
-      attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': `编辑目标：${item.title || ''}` },
+      attrs: {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': `${t('goals.editTitle')}: ${item.title || ''}`,
+      },
     }, editor);
     editor.append(
-      el('div', { class: 'goal-editor__title', text: '编辑目标' }),
-      el('div', { class: 'sheet-field' }, el('label', { text: '标题' }), titleField),
-      el('div', { class: 'sheet-field' }, el('label', { text: '描述' }), descField),
+      el('div', { class: 'goal-editor__title', text: t('goals.editTitle') }),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('goals.titleLabel') }), titleField),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('goals.description') }), descField),
       el('div', { class: 'v35-form__row' },
-        el('div', { class: 'sheet-field' }, el('label', { text: '状态' }), statusField),
-        el('div', { class: 'sheet-field' }, el('label', { text: '进度 %' }), percentField),
+        el('div', { class: 'sheet-field' }, el('label', { text: t('goals.status.active') }), statusField),
+        el('div', { class: 'sheet-field' }, el('label', { text: t('goals.progress') }), percentField),
       ),
-      el('div', { class: 'sheet-field' }, el('label', { text: '截止日期' }), dateField),
+      el('div', { class: 'sheet-field' }, el('label', { text: t('goals.deadline') }), dateField),
       el('div', { class: 'v35-form__actions' }, saveBtn, cancelBtn),
     );
 
@@ -406,7 +413,7 @@ export function createGoalsPage(ctx) {
     saveBtn.addEventListener('click', () => {
       const title = String(titleField.value || '').trim();
       if (!title) {
-        notify(ctx, '请输入目标标题。', 'warn');
+        notify(ctx, t('goals.titleRequired'), 'warn');
         return;
       }
       // Progress is stored in two shapes by the gateway: current/target when a
@@ -441,14 +448,14 @@ export function createGoalsPage(ctx) {
     if (!force && Date.now() - lastLoadedAt < LOAD_INTERVAL) return;
     loading = true;
     lastLoadedAt = Date.now();
-    statusNode.textContent = '载入中…';
+    statusNode.textContent = t('common.loading');
     try {
       const payload = await call(ctx, 'listGoals');
       render(asList(payload, 'goals'));
       statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = '';
-      notify(ctx, `载入目标失败：${errorText(error)}`, 'error');
+      notify(ctx, t('goals.loadFailed', { detail: errorText(error) }), 'error');
     } finally {
       loading = false;
     }

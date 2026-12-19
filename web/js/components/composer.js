@@ -6,6 +6,7 @@
 import { el, svgIcon } from '../utils/dom.js';
 import { sanitizeText, sanitizeInline } from '../utils/sanitize.js';
 import { isAgentRunningPhase } from '../state/timeline.js';
+import { t } from '../i18n.js';
 
 const MAX_LENGTH = 2000;
 
@@ -14,9 +15,9 @@ export function createComposer(ctx) {
     class: 'composer__input',
     rows: 1,
     maxlength: MAX_LENGTH,
-    placeholder: '消息 MioAgent…',
+    placeholder: t('composer.placeholder'),
     attrs: {
-      'aria-label': '消息 MioAgent',
+      'aria-label': t('composer.inputAria'),
       spellcheck: 'false',
       autocomplete: 'off',
     },
@@ -27,7 +28,7 @@ export function createComposer(ctx) {
     {
       class: 'composer__plus',
       type: 'button',
-      attrs: { 'aria-label': '更多操作', title: '更多' },
+      attrs: { 'aria-label': t('composer.moreActions'), title: t('composer.more') },
       on: { click: () => ctx.actions.openComposerMenu() },
     },
     svgIcon('plus', 20),
@@ -39,7 +40,7 @@ export function createComposer(ctx) {
       class: 'composer__send',
       type: 'button',
       disabled: true,
-      attrs: { 'aria-label': '发送消息', title: '发送消息（Enter）' },
+      attrs: { 'aria-label': t('composer.send'), title: t('composer.sendTitle') },
       on: { click: () => onSendClick() },
     },
     svgIcon('arrow-up', 19),
@@ -53,7 +54,7 @@ export function createComposer(ctx) {
   function togglePlanMode() {
     planMode = !planMode;
     if (planMode && typeof ctx.toast === 'function') {
-      ctx.toast('已开启「先计划」：发送后只生成计划草稿，批准后才执行。', 'info');
+      ctx.toast(t('composer.planOn'), 'info');
     }
     refresh();
     input.focus();
@@ -65,8 +66,8 @@ export function createComposer(ctx) {
       class: 'composer__tool-btn composer__plan-btn',
       type: 'button',
       attrs: {
-        'aria-label': '先计划：只生成计划草稿，批准后再执行',
-        title: '先计划（Plan Mode 草案，批准后执行）',
+        'aria-label': t('composer.planAria'),
+        title: t('composer.planTitle'),
         'aria-pressed': 'false',
       },
       on: { click: () => togglePlanMode() },
@@ -74,14 +75,14 @@ export function createComposer(ctx) {
     svgIcon('list', 18),
   );
 
-  const modeLabel = el('span', { text: '插话' });
+  const modeLabel = el('span', { text: t('composer.interject') });
   const modeBtn = el(
     'button',
     {
       class: 'composer__mode',
       type: 'button',
       hidden: true,
-      attrs: { 'aria-label': '发送模式', title: '发送模式：插话 / 排队' },
+      attrs: { 'aria-label': t('composer.modeAria'), title: t('composer.modeTitle') },
       on: { click: () => { if (ctx.actions.toggleSendMode) ctx.actions.toggleSendMode(); } },
     },
     modeLabel,
@@ -93,14 +94,14 @@ export function createComposer(ctx) {
   const fileInput = el('input', {
     type: 'file',
     class: 'composer__file-input',
-    attrs: { multiple: 'multiple', 'aria-label': '选择附件' },
+    attrs: { multiple: 'multiple', 'aria-label': t('composer.attach') },
   });
   const attachBtn = el(
     'button',
     {
       class: 'composer__tool-btn composer__attach-btn',
       type: 'button',
-      attrs: { 'aria-label': '上传附件', title: '上传附件' },
+      attrs: { 'aria-label': t('composer.upload'), title: t('composer.upload') },
       on: { click: () => fileInput.click() },
     },
     svgIcon('paperclip', 18),
@@ -127,7 +128,10 @@ export function createComposer(ctx) {
         el('button', {
           class: 'composer__attach-remove',
           type: 'button',
-          attrs: { 'aria-label': `移除附件 ${item.name}`, title: '移除附件' },
+          attrs: {
+            'aria-label': t('composer.removeAttachment', { name: item.name }),
+            title: t('composer.removeAttachmentTitle'),
+          },
           on: {
             click: () => {
               const idx = attachments.findIndex((a) => a.path === item.path && a.name === item.name);
@@ -146,7 +150,7 @@ export function createComposer(ctx) {
     fileInput.value = '';
     if (!files.length) return;
     if (typeof ctx.actions.uploadAttachment !== 'function') {
-      ctx.toast('附件上传尚未就绪。', 'warn');
+      ctx.toast(t('composer.attachmentsNotReady'), 'warn');
       return;
     }
     void (async () => {
@@ -178,7 +182,7 @@ export function createComposer(ctx) {
     {
       class: 'composer__tool-btn composer__voice-btn',
       type: 'button',
-      attrs: { 'aria-label': '语音输入', title: '语音输入' },
+      attrs: { 'aria-label': t('composer.voice'), title: t('composer.voice') },
       on: { click: () => toggleVoice() },
     },
     svgIcon('mic', 18),
@@ -187,7 +191,7 @@ export function createComposer(ctx) {
   function toggleVoice() {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      ctx.toast('此浏览器不支持语音输入。', 'warn');
+      ctx.toast(t('composer.voiceUnsupported'), 'warn');
       return;
     }
     if (recognizing) {
@@ -198,7 +202,7 @@ export function createComposer(ctx) {
     }
     try {
       recognition = new SpeechRecognition();
-      recognition.lang = 'zh-CN';
+      recognition.lang = t('composer.voiceLang');
       recognition.interimResults = false;
       recognition.continuous = false;
       recognition.onresult = (event) => {
@@ -212,31 +216,34 @@ export function createComposer(ctx) {
         }
       };
       recognition.onerror = (event) => {
-        ctx.toast(`语音输入失败：${event.error || '未知错误'}`, 'error');
+        ctx.toast(t('composer.voiceFailed', { detail: event.error || t('common.unknownError') }), 'error');
       };
       recognition.onend = () => {
         recognizing = false;
         voiceBtn.classList.remove('is-recording');
-        voiceBtn.setAttribute('aria-label', '语音输入');
-        voiceBtn.title = '语音输入';
+        voiceBtn.setAttribute('aria-label', t('composer.voice'));
+        voiceBtn.title = t('composer.voice');
       };
       recognition.start();
       recognizing = true;
       voiceBtn.classList.add('is-recording');
-      voiceBtn.setAttribute('aria-label', '停止语音输入');
-      voiceBtn.title = '停止语音输入';
-      ctx.toast('正在聆听…再次点击可停止。', 'info');
+      voiceBtn.setAttribute('aria-label', t('composer.voiceStop'));
+      voiceBtn.title = t('composer.voiceStop');
+      ctx.toast(t('composer.listening'), 'info');
     } catch (error) {
       recognizing = false;
       voiceBtn.classList.remove('is-recording');
-      ctx.toast(`无法启动语音输入：${(error && error.message) || '未知错误'}`, 'error');
+      ctx.toast(
+        t('composer.voiceStartFailed', { detail: (error && error.message) || t('common.unknownError') }),
+        'error',
+      );
     }
   }
 
   // --- v3.5: model picker ---------------------------------------------------
   const modelSelect = el('select', {
     class: 'composer__model',
-    attrs: { 'aria-label': '选择模型', title: '选择模型' },
+    attrs: { 'aria-label': t('composer.chooseModel'), title: t('composer.chooseModel') },
   });
   let modelsLoaded = false;
 
@@ -258,7 +265,7 @@ export function createComposer(ctx) {
       if (!result || !Array.isArray(result.models)) return;
       const current = modelSelect.value;
       modelSelect.replaceChildren();
-      modelSelect.append(el('option', { value: '', text: '预设模型' }));
+      modelSelect.append(el('option', { value: '', text: t('composer.presetModel') }));
       for (const model of result.models) {
         modelSelect.append(el('option', { value: model.id, text: model.label }));
       }
@@ -281,7 +288,7 @@ export function createComposer(ctx) {
   const mentionHost = el('div', {
     class: 'composer__mentions',
     hidden: true,
-    attrs: { role: 'listbox', 'aria-label': '提及候选' },
+    attrs: { role: 'listbox', 'aria-label': t('composer.mentionAria') },
   });
   let mentionCandidates = [];
   let mentionToken = '';
@@ -349,7 +356,7 @@ export function createComposer(ctx) {
     mentionActive = mentionCandidates.length ? 0 : -1;
     mentionHost.replaceChildren();
     if (!mentionCandidates.length) {
-      mentionHost.append(el('div', { class: 'composer__mention-empty', text: '没有符合的连接器或技能' }));
+      mentionHost.append(el('div', { class: 'composer__mention-empty', text: t('composer.mentionEmpty') }));
       mentionHost.hidden = false;
       return;
     }
@@ -397,13 +404,13 @@ export function createComposer(ctx) {
 
   // --- v4.2-compact: slash command menu ------------------------------------
   const SLASH_COMMANDS = [
-    { name: '/plan', description: '先给出计划草稿，批准后再执行' },
-    { name: '/compact', description: '压缩当前会话上下文' },
+    { name: '/plan', descriptionKey: 'composer.slashPlan' },
+    { name: '/compact', descriptionKey: 'composer.slashCompact' },
   ];
   const slashHost = el('div', {
     class: 'composer__slash',
     hidden: true,
-    attrs: { role: 'listbox', 'aria-label': '斜杠命令' },
+    attrs: { role: 'listbox', 'aria-label': t('composer.slashAria') },
   });
   let slashActive = -1;
 
@@ -440,7 +447,7 @@ export function createComposer(ctx) {
     slashActive = matched.length ? 0 : -1;
     slashHost.replaceChildren();
     if (!matched.length) {
-      slashHost.append(el('div', { class: 'composer__slash-empty', text: '没有匹配的命令' }));
+      slashHost.append(el('div', { class: 'composer__slash-empty', text: t('composer.slashEmpty') }));
       slashHost.hidden = false;
       return;
     }
@@ -452,7 +459,7 @@ export function createComposer(ctx) {
         on: { mousedown: (event) => { event.preventDefault(); chooseSlash(item.name); } },
       },
         el('span', { class: 'composer__slash-name', text: item.name }),
-        el('span', { class: 'composer__slash-desc', text: item.description }),
+        el('span', { class: 'composer__slash-desc', text: t(item.descriptionKey) }),
       ));
     });
     slashHost.hidden = false;
@@ -495,8 +502,8 @@ export function createComposer(ctx) {
     if (busy) {
       sendBtn.replaceChildren(el('span', { class: 'spinner' }));
       sendBtn.disabled = true;
-      sendBtn.setAttribute('aria-label', '正在发送');
-      sendBtn.title = '正在发送';
+      sendBtn.setAttribute('aria-label', t('composer.sending'));
+      sendBtn.title = t('composer.sending');
       return;
     }
     if (isAgentRunning()) {
@@ -504,14 +511,14 @@ export function createComposer(ctx) {
         sendBtn.replaceChildren(svgIcon('arrow-up', 17));
         sendBtn.disabled = false;
         const queueMode = lastState && lastState.ui && lastState.ui.sendMode === 'queue';
-        const label = queueMode ? '排队发送' : '发送插话';
+        const label = queueMode ? t('composer.queueSend') : t('composer.sendInterject');
         sendBtn.setAttribute('aria-label', label);
-        sendBtn.title = `${label}（Enter）`;
+        sendBtn.title = t('composer.titleEnter', { label });
       } else {
         sendBtn.replaceChildren(el('span', { class: 'composer__stop-ring' }));
         sendBtn.disabled = false;
-        sendBtn.setAttribute('aria-label', '停止任务');
-        sendBtn.title = '停止任务';
+        sendBtn.setAttribute('aria-label', t('composer.stop'));
+        sendBtn.title = t('composer.stop');
       }
       return;
     }
@@ -519,8 +526,8 @@ export function createComposer(ctx) {
     sendBtn.disabled = Boolean(
       !hasText || !lastState || lastState.connection !== 'online' || lastState.ui.sending || localSending,
     );
-    sendBtn.setAttribute('aria-label', '发送消息');
-    sendBtn.title = '发送消息（Enter）';
+    sendBtn.setAttribute('aria-label', t('composer.send'));
+    sendBtn.title = t('composer.sendTitle');
   }
 
   function refresh() {
@@ -539,23 +546,26 @@ export function createComposer(ctx) {
     const running = isAgentRunning();
     modeBtn.hidden = !running;
     const queueMode = Boolean(lastState && lastState.ui && lastState.ui.sendMode === 'queue');
-    modeLabel.textContent = queueMode ? '排队' : '插话';
+    modeLabel.textContent = queueMode ? t('composer.queue') : t('composer.interject');
     modeBtn.dataset.mode = queueMode ? 'queue' : 'interject';
-    modeBtn.setAttribute('aria-label', queueMode ? '发送模式：排队发送，点击切换为插话发送' : '发送模式：插话发送，点击切换为排队发送');
+    modeBtn.setAttribute(
+      'aria-label',
+      queueMode ? t('composer.modeAriaQueue') : t('composer.modeAriaInterject'),
+    );
   }
 
   function noteTextFor() {
     if (!lastState) return '';
-    if (lastState.ui && lastState.ui.compacting) return '正在压缩上下文，请稍候…';
-    if (lastState.demo) return 'UI 自检模式：当前使用 ?mock=fallback，不会连接真实 gateway。';
-    if (lastState.connection === 'offline') return '无法连接 gateway，暂时不能发送消息。';
-    if (lastState.connection === 'booting') return '正在读取 gateway 状态…';
+    if (lastState.ui && lastState.ui.compacting) return t('composer.compacting');
+    if (lastState.demo) return t('composer.demoNote');
+    if (lastState.connection === 'offline') return t('composer.offline');
+    if (lastState.connection === 'booting') return t('composer.booting');
     const health = lastState.health;
     if (health && (health.mode === 'local-fallback' || health.browserAvailable === false)) {
-      return `浏览器当前不可用：${health.reason || 'local-fallback'}。消息仍会交给 gateway，并显示真实错误。`;
+      return t('composer.browserUnavailable', { reason: health.reason || 'local-fallback' });
     }
     const queued = Array.isArray(lastState.promptQueue) ? lastState.promptQueue.length : 0;
-    if (queued > 0) return `排队中 ${queued} 则消息，当前任务结束后自动发送。`;
+    if (queued > 0) return t('composer.queued', { count: queued });
     return '';
   }
 
@@ -577,7 +587,7 @@ export function createComposer(ctx) {
     if (planPrefix) {
       text = text.slice(planPrefix[0].length).trim();
       if (!text) {
-        ctx.toast('请在 /plan 后输入内容，例如：/plan 调研…', 'warn');
+        ctx.toast(t('composer.planNeedInput'), 'warn');
         return;
       }
     }

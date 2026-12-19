@@ -31,6 +31,8 @@ import {
 // detailed). The settings page writes it; this module only reads it and
 // re-renders when it changes.
 import { getTimelineMode, onTimelineModeChange } from '../state/ui-prefs.js';
+// v76 — user-facing labels resolve through the shared i18n layer.
+import { t, getLocale } from '../i18n.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -65,12 +67,12 @@ function extractSources(text) {
 function sourcesNode(sources) {
   const row = el(
     'div',
-    { class: 'msg__sources', attrs: { 'aria-label': '来源' } },
+    { class: 'msg__sources', attrs: { 'aria-label': t('msg.sources') } },
     el(
       'span',
       { class: 'msg__sources-label' },
       svgIcon('globe', 12),
-      el('span', { text: '来源' }),
+      el('span', { text: t('msg.sources') }),
     ),
   );
   for (const source of sources) {
@@ -117,12 +119,12 @@ function knowledgeNode(message, state) {
   const wrap = el('div', { class: 'msg__knowledge-wrap' });
   const row = el(
     'div',
-    { class: 'msg__sources msg__knowledge', attrs: { 'aria-label': '参考资料' } },
+    { class: 'msg__sources msg__knowledge', attrs: { 'aria-label': t('msg.references') } },
     el(
       'span',
       { class: 'msg__sources-label' },
       svgIcon('newspaper', 12),
-      el('span', { text: '参考资料' }),
+      el('span', { text: t('msg.references') }),
     ),
   );
   const openEntries = [];
@@ -130,7 +132,7 @@ function knowledgeNode(message, state) {
     const key = `${rowKey}:${index}`;
     const open = openKnowledgeSnippets.has(key);
     if (open) openEntries.push(hit);
-    const title = String(hit.title || '未命名资料');
+    const title = String(hit.title || t('msg.untitledReference'));
     row.append(
       el(
         'button',
@@ -182,7 +184,7 @@ function knowledgeNode(message, state) {
   if (openEntries.length) {
     const snippets = el('div', { class: 'msg__knowledge-snippets' });
     for (const hit of openEntries) {
-      const title = String(hit.title || '未命名资料');
+      const title = String(hit.title || t('msg.untitledReference'));
       snippets.append(
         el(
           'div',
@@ -377,48 +379,48 @@ function staticAction({ action, icon, text, title, ariaLabel }) {
 function agentActions(message) {
   const row = el(
     'div',
-    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': '消息操作' } },
+    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': t('msg.actions') } },
     actionButton(message, {
       action: 'copy',
       icon: 'layers',
-      label: '复制',
+      label: t('msg.copy'),
       run: () => ctxActions?.copyMessage?.(message),
     }),
     actionButton(message, {
       action: 'retry',
       icon: 'refresh',
-      label: '重试',
+      label: t('msg.retry'),
       run: () => ctxActions?.retryMessage?.(message),
     }),
     actionButton(message, {
       action: 'up',
       icon: 'arrow-up',
-      label: '赞',
+      label: t('msg.like'),
       run: () => ctxActions?.rateMessage?.(message, 'up'),
     }),
     actionButton(message, {
       action: 'down',
       icon: 'arrow-up',
       iconClass: 'msg__action-icon--down',
-      label: '踩',
+      label: t('msg.dislike'),
       run: () => ctxActions?.rateMessage?.(message, 'down'),
     }),
     actionButton(message, {
       action: 'share',
       icon: 'share',
-      label: '分享',
+      label: t('msg.share'),
       run: () => ctxActions?.shareMessage?.(message),
     }),
     actionButton(message, {
       action: 'branch',
       icon: 'message',
-      label: '分支新对话',
+      label: t('msg.branch'),
       run: () => ctxActions?.branchMessage?.(message),
     }),
     actionButton(message, {
       action: 'regenerate',
       icon: 'refresh',
-      label: '重新生成',
+      label: t('msg.regenerate'),
       run: () => ctxActions?.regenerateMessage?.(message),
     }),
   );
@@ -430,8 +432,8 @@ function agentActions(message) {
       staticAction({
         action: 'usage',
         icon: 'circleDollar',
-        text: `用量 ${usageText}`,
-        title: '本消息用量',
+        text: t('msg.usage', { usage: usageText }),
+        title: t('msg.usageTitle'),
       }),
     );
   }
@@ -443,8 +445,8 @@ function agentActions(message) {
         action: 'end-time',
         icon: 'clock',
         text: finished,
-        title: `结束时间 ${finished}`,
-        ariaLabel: `结束时间 ${finished}`,
+        title: t('msg.endTime', { time: finished }),
+        ariaLabel: t('msg.endTime', { time: finished }),
       }),
     );
   }
@@ -459,8 +461,8 @@ function agentActions(message) {
         type: 'button',
         dataset: { focusKey: `msg-action:${messageId}:hash`, action: 'hash' },
         attrs: {
-          title: `复制消息组哈希 #${hash}`,
-          'aria-label': `复制消息组哈希 #${hash}`,
+          title: t('msg.copyHash', { hash }),
+          'aria-label': t('msg.copyHash', { hash }),
         },
         on: { click: () => copyHashToClipboard(hash, message) },
       },
@@ -473,7 +475,7 @@ function agentActions(message) {
     actionButton(message, {
       action: 'report',
       icon: 'alert-triangle',
-      label: '举报',
+      label: t('msg.report'),
       run: () => ctxActions?.reportMessage?.(message, hash),
     }),
   );
@@ -484,11 +486,11 @@ function agentActions(message) {
 function userActions(message) {
   return el(
     'div',
-    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': '消息操作' } },
+    { class: 'msg__actions', attrs: { role: 'group', 'aria-label': t('msg.actions') } },
     actionButton(message, {
       action: 'edit',
       icon: 'pencil',
-      label: '编辑',
+      label: t('msg.edit'),
       run: () => ctxActions?.editMessage?.(message),
     }),
   );
@@ -508,9 +510,9 @@ function messageNode(message, state) {
     const body = el('div', { class: 'msg__body' });
     body.append(el('div', { class: 'msg__bubble', text: message.text }));
     if (/^(嗨|你好|哈啰|hi|hello)/i.test(String(message.text || '').trim())) {
-      body.append(el('span', { class: 'msg__reaction', attrs: { 'aria-label': '挥手回应' } }, svgIcon('sparkles', 15)));
+      body.append(el('span', { class: 'msg__reaction', attrs: { 'aria-label': t('msg.wave') } }, svgIcon('sparkles', 15)));
     }
-    if (message.pending) body.append(el('div', { class: 'msg__sending', text: '仍在发送中' }));
+    if (message.pending) body.append(el('div', { class: 'msg__sending', text: t('msg.stillSending') }));
     body.append(userActions(message));
     return el('div', { class: 'msg msg--user' }, body);
   }
@@ -563,22 +565,22 @@ function messageNode(message, state) {
 }
 
 const TOOL_LABELS = [
-  [/browser_search/i, '搜索网页'],
-  [/browser_navigate|navigate/i, '打开网页'],
-  [/browser_extract|extract/i, '读取页面'],
-  [/browser_locate|locate/i, '扫描页面元素'],
-  [/browser_click|click/i, '点击'],
-  [/browser_fill|fill/i, '填写表单'],
-  [/browser_snapshot|snapshot/i, '查看页面'],
-  [/browser_scroll|scroll/i, '滚动页面'],
-  [/browser_screenshot|screenshot/i, '截取画面'],
-  [/mcp__.*browser/i, '浏览器工具'],
+  [/browser_search/i, 'timeline.tool.search'],
+  [/browser_navigate|navigate/i, 'timeline.tool.navigate'],
+  [/browser_extract|extract/i, 'timeline.tool.extract'],
+  [/browser_locate|locate/i, 'timeline.tool.locate'],
+  [/browser_click|click/i, 'timeline.tool.click'],
+  [/browser_fill|fill/i, 'timeline.tool.fill'],
+  [/browser_snapshot|snapshot/i, 'timeline.tool.snapshot'],
+  [/browser_scroll|scroll/i, 'timeline.tool.scroll'],
+  [/browser_screenshot|screenshot/i, 'timeline.tool.screenshot'],
+  [/mcp__.*browser/i, 'timeline.tool.browser'],
 ];
 
 function toolLabel(tool) {
   const value = String(tool || '');
-  for (const [re, label] of TOOL_LABELS) if (re.test(value)) return label;
-  return value.slice(0, 22) || '工具';
+  for (const [re, key] of TOOL_LABELS) if (re.test(value)) return t(key);
+  return value.slice(0, 22) || t('timeline.toolGeneric');
 }
 
 /* --------------------------------------------------------------------------
@@ -811,7 +813,7 @@ export async function performRetryRun({
 } = {}) {
   const targetId = String(taskId == null ? '' : taskId).trim();
   if (!targetId) {
-    retryToast(toast, '找不到要重试的任务。', 'warn');
+    retryToast(toast, t('msg.retryNoTask'), 'warn');
     return false;
   }
   if (retryInFlight.has(targetId)) return false;
@@ -819,25 +821,25 @@ export async function performRetryRun({
   try {
     const state = typeof getState === 'function' ? getState() : null;
     if (!state || typeof state !== 'object') {
-      retryToast(toast, '当前无法读取任务状态。', 'warn');
+      retryToast(toast, t('msg.retryNoState'), 'warn');
       return false;
     }
     if (state.connection && state.connection !== 'online') {
       retryToast(
         toast,
-        state.connection === 'offline' ? 'gateway 不可达，暂时无法重试。' : '正在连接 gateway，请稍候再重试。',
+        state.connection === 'offline' ? t('msg.retryOffline') : t('msg.retryBooting'),
         'warn',
       );
       return false;
     }
     const target = resolveRetryTarget(state, targetId);
     if (!target) {
-      retryToast(toast, '找不到该轮的用户提问，无法重试。', 'warn');
+      retryToast(toast, t('msg.retryNoQuestion'), 'warn');
       return false;
     }
     const targetRun = (state.taskRuns || {})[targetId] || null;
     if (targetRun && !targetRun.terminal) {
-      retryToast(toast, '该任务仍在运行，无法重试。', 'info');
+      retryToast(toast, t('msg.retryRunning'), 'info');
       return false;
     }
     // Never start a second live attempt for the same turn.
@@ -846,7 +848,7 @@ export async function performRetryRun({
       if (id === targetId || !run || run.terminal) continue;
       const key = String(run.userMessageId || turns[id] || '');
       if (key && target.userMessageId && key === target.userMessageId) {
-        retryToast(toast, '该轮已有任务在运行，请稍候再重试。', 'info');
+        retryToast(toast, t('msg.retryTurnRunning'), 'info');
         return false;
       }
     }
@@ -855,13 +857,13 @@ export async function performRetryRun({
       (targetRun.outcome === 'cancelled' || targetRun.status === 'cancelled') &&
       typeof toast === 'function'
     ) {
-      retryToast(toast, '该任务已取消，将重新发起同一问题。', 'info');
+      retryToast(toast, t('msg.retryCancelled'), 'info');
     }
     const busy = typeof isRunning === 'function' ? Boolean(isRunning(state)) : false;
     if (busy) {
       const queue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
       if (queue.some((item) => item && item.opts && item.opts.retryOf === targetId)) {
-        retryToast(toast, '该任务的重试已在排队中。', 'info');
+        retryToast(toast, t('msg.retryAlreadyQueued'), 'info');
         return false;
       }
       if (typeof queuePrompt === 'function') {
@@ -872,24 +874,30 @@ export async function performRetryRun({
           opts: target.opts,
           at: Date.now(),
         });
-        retryToast(toast, '当前任务运行中，重试已排队，不会中断当前任务。', 'info');
+        retryToast(toast, t('msg.retryQueued'), 'info');
         return true;
       }
-      retryToast(toast, '当前任务运行中，请稍候再重试。', 'info');
+      retryToast(toast, t('msg.retryBusy'), 'info');
       return false;
     }
     if (state.ui && state.ui.sending) {
-      retryToast(toast, '正在发送中，请稍候再重试。', 'info');
+      retryToast(toast, t('msg.retrySending'), 'info');
       return false;
     }
     if (typeof sendPrompt !== 'function') {
-      retryToast(toast, '发送接口尚未就绪。', 'error');
+      retryToast(toast, t('msg.retryNotReady'), 'error');
       return false;
     }
     const sent = await sendPrompt(target.text, null, null, target.opts);
     return Boolean(sent);
   } catch (error) {
-    retryToast(toast, `重试失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+    retryToast(
+      toast,
+      t('msg.retryFailed', {
+        detail: error && error.message ? error.message : t('common.unknownError'),
+      }),
+      'error',
+    );
     return false;
   } finally {
     retryInFlight.delete(targetId);
@@ -936,12 +944,21 @@ function fallbackFormatDuration(ms) {
   const total = Number(ms);
   if (!Number.isFinite(total) || total < 0) return '';
   const seconds = Math.round(total / 1000);
+  if (getLocale() === 'en') {
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  }
   if (seconds < 60) return `${seconds} 秒`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes} 分 ${seconds % 60} 秒`;
 }
 
 function formatDurationMs(ms) {
+  // state/timeline.js returns Chinese duration wording; keep the English UI
+  // English by formatting locally when the locale is English.
+  if (getLocale() === 'en') return fallbackFormatDuration(ms);
   const fn = timelineFn('formatDuration');
   if (fn) {
     try {
@@ -977,9 +994,39 @@ function fallbackSummarizeActivity(entries) {
   }
   const ordered = [...counts.entries()].sort((a, b) => b[1] - a[1]);
   const parts = ordered.slice(0, 3).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
-  if (parts.length) return parts.join('、');
-  if (thinkCount > 0) return '思考';
+  if (parts.length) return parts.join(getLocale() === 'en' ? ', ' : '、');
+  if (thinkCount > 0) return t('timeline.thinking');
   return '';
+}
+
+// state/timeline.js is a pure, Chinese-worded helper (and is outside this
+// module's write scope). Translate its known category labels for English.
+const TIMELINE_SUMMARY_EN = {
+  '搜索网页': 'Web search',
+  '打开网页': 'Open page',
+  '读取页面': 'Read page',
+  '扫描页面元素': 'Scan page',
+  '点击': 'Click',
+  '填写表单': 'Fill form',
+  '查看页面': 'View page',
+  '滚动页面': 'Scroll page',
+  '截取画面': 'Screenshot',
+  '浏览器工具': 'Browser tool',
+  '其他工具': 'Other tool',
+  '思考': 'Thinking',
+};
+
+function translateTimelineSummary(text) {
+  if (getLocale() !== 'en') return text;
+  let out = String(text || '');
+  for (const [zh, en] of Object.entries(TIMELINE_SUMMARY_EN)) {
+    if (zh === '思考') {
+      out = out.replace(new RegExp(zh, 'g'), en);
+    } else {
+      out = out.split(zh).join(en);
+    }
+  }
+  return out.replace(/、/g, ', ');
 }
 
 function summarizeEntries(entries) {
@@ -994,8 +1041,8 @@ function summarizeEntries(entries) {
   }
   if (!out) out = fallbackSummarizeActivity(entries);
   // Never present the old "思考 1" count as a primary summary.
-  if (/^思考\s*\d+$/.test(out)) out = '思考';
-  return out;
+  if (/^思考\s*\d+$/.test(out)) out = t('timeline.thinking');
+  return translateTimelineSummary(out);
 }
 
 function activityCountsDetail(entries) {
@@ -1015,8 +1062,8 @@ function activityCountsDetail(entries) {
     counts.set(name, (counts.get(name) || 0) + 1);
   }
   const parts = [];
-  if (thinkCount) parts.push(`思考 ×${thinkCount}`);
-  if (toolCount) parts.push(`工具 ×${toolCount}`);
+  if (thinkCount) parts.push(`${t('timeline.thinking')} ×${thinkCount}`);
+  if (toolCount) parts.push(`${t('timeline.toolGeneric')} ×${toolCount}`);
   for (const [name, count] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
     parts.push(`${name} ×${count}`);
   }
@@ -1538,19 +1585,19 @@ function toolStepNode(step, groupState) {
     step.status === 'active' && groupState !== 'running' ? 'interrupted' : step.status;
   const statusText =
     status === 'active'
-      ? '进行中'
+      ? t('timeline.stepActive')
       : status === 'done'
-        ? '完成'
+        ? t('timeline.stepDone')
         : status === 'failed'
-          ? '失败'
+          ? t('timeline.stepFailed')
           : status === 'interrupted'
-            ? '已中断'
+            ? t('timeline.stepInterrupted')
             : status === 'skipped'
-              ? '已跳过'
-              : '等待';
+              ? t('timeline.stepSkipped')
+              : t('timeline.stepWaiting');
   return el(
     'div',
-    { class: `trace trace--tool trace--${status}`, attrs: { 'aria-label': '工具调用' } },
+    { class: `trace trace--tool trace--${status}`, attrs: { 'aria-label': t('timeline.toolCall') } },
     el(
       'button',
       {
@@ -1561,7 +1608,7 @@ function toolStepNode(step, groupState) {
         on: { click: () => ctxActions.toggleTool(key) },
       },
       traceChevron(expanded),
-      el('span', { class: 'trace__label', text: '工具调用' }),
+      el('span', { class: 'trace__label', text: t('timeline.toolCall') }),
       el('span', { class: 'trace__name', text: label }),
       el('span', { class: 'trace__status' },
         status === 'active' ? el('span', { class: 'spinner spinner--xs' }) : null,
@@ -1570,12 +1617,12 @@ function toolStepNode(step, groupState) {
     el('div', { class: 'trace__body', id: bodyId, hidden: !expanded },
       step.inputDetail
         ? el('div', { class: 'trace__section' },
-            el('span', { class: 'trace__section-label', text: '参数' }),
+            el('span', { class: 'trace__section-label', text: t('timeline.toolArgs') }),
             el('pre', { class: 'trace__text', text: step.inputDetail }))
         : null,
       step.resultDetail
         ? el('div', { class: 'trace__section' },
-            el('span', { class: 'trace__section-label', text: '结果' }),
+            el('span', { class: 'trace__section-label', text: t('timeline.toolResult') }),
             el('pre', { class: 'trace__text', text: step.resultDetail }))
         : (!step.inputDetail && step.detail
             ? el('pre', { class: 'trace__text', text: step.detail })
@@ -1591,7 +1638,7 @@ function thinkingNode(thought) {
   const bodyId = `think-body-${thought.thoughtId}`;
   return el(
     'div',
-    { class: 'trace trace--think', attrs: { 'aria-label': '思考' } },
+    { class: 'trace trace--think', attrs: { 'aria-label': t('timeline.thinking') } },
     el(
       'button',
       {
@@ -1602,18 +1649,26 @@ function thinkingNode(thought) {
         on: { click: () => ctxActions.toggleThinking(key) },
       },
       traceChevron(expanded),
-      el('span', { class: 'trace__label', text: '思考' }),
-      el('span', { class: 'trace__meta', text: length ? `已思考 ${length} 字` : '思考中…' }),
+      el('span', { class: 'trace__label', text: t('timeline.thinking') }),
+      el('span', {
+        class: 'trace__meta',
+        text: length
+          ? t('timeline.thinkingDone', { count: length })
+          : t('timeline.thinkingNow'),
+      }),
     ),
     el('div', { class: 'trace__body', id: bodyId, hidden: !expanded },
-      el('pre', { class: 'trace__text', text: thought.text || '思考中…' })),
+      el('pre', {
+        class: 'trace__text',
+        text: thought.text || t('timeline.thinkingNow'),
+      })),
   );
 }
 
 function planStatusLabel(status) {
-  if (status === 'completed') return '已完成';
-  if (status === 'in_progress') return '进行中';
-  return '待办';
+  if (status === 'completed') return t('timeline.planCompleted');
+  if (status === 'in_progress') return t('timeline.planInProgress');
+  return t('timeline.planPending');
 }
 
 // v3.6 Plan Mode: todo_write snapshot rendered above the task's run group.
@@ -1658,12 +1713,15 @@ function planCardNode(plan) {
   }
   return el(
     'section',
-    { class: 'plan-card', attrs: { 'aria-label': '执行计划' } },
+    { class: 'plan-card', attrs: { 'aria-label': t('timeline.plan') } },
     el(
       'div',
       { class: 'plan-card__head' },
-      el('span', { class: 'plan-card__title', text: '执行计划' }),
-      el('span', { class: 'plan-card__progress', text: `已完成 ${done}/${todos.length}` }),
+      el('span', { class: 'plan-card__title', text: t('timeline.plan') }),
+      el('span', {
+        class: 'plan-card__progress',
+        text: t('timeline.planProgress', { done, total: todos.length }),
+      }),
     ),
     list,
   );
@@ -1699,8 +1757,8 @@ function pauseGlyph(size = 12) {
 
 function stallTextForIdle(ms) {
   const idle = Number(ms) || 0;
-  if (idle >= 90000) return ' · 长时间没有新进展，可能卡住了';
-  if (idle >= 30000) return ` · 已 ${Math.floor(idle / 1000)} 秒无新进展`;
+  if (idle >= 90000) return t('timeline.stallLong');
+  if (idle >= 30000) return t('timeline.stallSome', { seconds: Math.floor(idle / 1000) });
   return '';
 }
 
@@ -1767,7 +1825,9 @@ function planActivityText(state, taskId) {
   const next = todos.find((item) => item && item.status !== 'completed' && item.status !== 'in_progress');
   const content = cleanActivityText((active || next || {}).content, 30);
   if (!content) return '';
-  return /^(正在|在|准备|已)/.test(content) ? content : `正在${content}`;
+  return /^(正在|在|准备|已)/.test(content)
+    ? content
+    : t('timeline.ongoingTodo', { content });
 }
 
 function recentThinkingActivity(group, state, taskId) {
@@ -1826,18 +1886,18 @@ function latestToolActivity(group) {
   if (!chosen) return '';
   const label = toolLabel(chosen.tool || chosen.title || '');
   if (!label) return '';
-  return /^(正在|在|准备|已)/.test(label) ? label : `正在${label}`;
+  return t('timeline.ongoingTool', { label });
 }
 
 function runGroupActivityText(group, run, state) {
-  if (run && run.status === 'cancelling') return '正在取消';
+  if (run && run.status === 'cancelling') return t('timeline.cancelling');
   const taskId = group.taskId || '';
   return (
     planActivityText(state, taskId) ||
     recentThinkingActivity(group, state, taskId) ||
     stageReplyActivity(state, taskId) ||
     latestToolActivity(group) ||
-    '正在执行'
+    t('timeline.executing')
   );
 }
 
@@ -1846,20 +1906,24 @@ function runGroupTitle(group, run, mode = 'current', state = null) {
   let title;
   if (stateName === 'running') {
     if (run && run.status === 'cancelling') {
-      title = mode === 'collapsed' ? '运行中 · 正在取消' : '正在取消';
+      title = mode === 'collapsed' ? t('timeline.runningCancel') : t('timeline.cancelling');
     } else {
       const activity = runGroupActivityText(group, run, state);
-      title = mode === 'collapsed' ? `运行中 · ${activity}` : activity;
+      title = mode === 'collapsed'
+        ? t('timeline.runningActivity', { activity })
+        : activity;
     }
   } else if (stateName === 'failed') {
-    title = run && run.outcome === 'timeout' ? '已超时' : '执行失败';
+    title = run && run.outcome === 'timeout' ? t('timeline.timeout') : t('timeline.failed');
   } else if (stateName === 'cancelled') {
-    title = group.isOldAttempt ? '已中断' : '已取消';
+    title = group.isOldAttempt ? t('timeline.interrupted') : t('timeline.cancelled');
   } else {
-    title = '已完成';
+    title = t('timeline.done');
   }
   const attempt = group.attempt;
-  if (attempt && attempt.count > 1) title = `第 ${attempt.index + 1} 次尝试 · ${title}`;
+  if (attempt && attempt.count > 1) {
+    title = t('timeline.attempt', { n: attempt.index + 1, title });
+  }
   return title;
 }
 
@@ -2004,7 +2068,7 @@ function runGroupNode(group, state) {
     metaText = `${startedAt > 0 ? formatElapsedClock(now - startedAt) : ''}${stallText}`;
   } else {
     const parts = [];
-    if (durationText) parts.push(`用时 ${durationText}`);
+    if (durationText) parts.push(t('timeline.duration', { duration: durationText }));
     else if (groupState === 'done' && summary) parts.push(summary);
     metaText = parts.length ? `· ${parts.join(' · ')}` : '';
     metaChildren.push(el('span', { class: 'run-group__meta-text', text: metaText }));
@@ -2019,7 +2083,7 @@ function runGroupNode(group, state) {
 
   const ariaBits = [titleText];
   if (groupState === 'done' && summary) ariaBits.push(summary);
-  if (durationText) ariaBits.push(`用时 ${durationText}`);
+  if (durationText) ariaBits.push(t('timeline.duration', { duration: durationText }));
   if (failedError) ariaBits.push(failedError);
   const ariaLabel = ariaBits.join('，');
 
@@ -2194,15 +2258,15 @@ function approvalNode(approval, state) {
       el(
         'div',
         { class: 'approval__heading' },
-        el('div', { class: 'approval__kicker', text: 'SENTINEL · 审批请求' }),
+        el('div', { class: 'approval__kicker', text: t('sentinel.kicker') }),
         el('div', {
           class: 'approval__title',
-          text: approval.risk === 'L2' ? '高风险操作需要确认' : '需要你的确认',
+          text: approval.risk === 'L2' ? t('sentinel.highRiskTitle') : t('sentinel.confirmTitle'),
         }),
       ),
       el('span', {
         class: 'approval__risk',
-        text: approval.risk === 'L2' ? 'L2 · 高风险' : 'L1 · 需确认',
+        text: approval.risk === 'L2' ? t('sentinel.riskL2') : t('sentinel.riskL1'),
       }),
     ),
     el(
@@ -2218,7 +2282,7 @@ function approvalNode(approval, state) {
               'span',
               { class: 'approval__meta-item' },
               svgIcon('terminal', 12),
-              el('span', { text: `任务 ${shortId(approval.taskId)}` }),
+              el('span', { text: t('sentinel.task', { id: shortId(approval.taskId) }) }),
             )
           : null,
         approval.expiresAt
@@ -2228,8 +2292,8 @@ function approvalNode(approval, state) {
               svgIcon('clock', 12),
               el('span', {
                 text: expired
-                  ? `已过期（${formatClock(Date.parse(approval.expiresAt))}）`
-                  : `有效至 ${formatClock(Date.parse(approval.expiresAt))}`,
+                  ? t('sentinel.expiredAt', { time: formatClock(Date.parse(approval.expiresAt)) })
+                  : t('sentinel.validUntil', { time: formatClock(Date.parse(approval.expiresAt)) }),
               }),
             )
           : null,
@@ -2249,7 +2313,7 @@ function approvalNode(approval, state) {
     children.push(
       el('p', {
         class: 'approval__note approval__note--warn',
-        text: 'L2 高风险操作：Sentinel 策略预设拒绝；即使这里提交批准，也可能被服务端强制拒绝或要求人工接管。',
+        text: t('sentinel.l2Note'),
       }),
     );
   }
@@ -2258,7 +2322,7 @@ function approvalNode(approval, state) {
     children.push(
       el('p', {
         class: 'approval__note approval__note--ok',
-        text: '你正在接管浏览器；这张审批仍需单独决定。',
+        text: t('sentinel.takeoverNote'),
       }),
     );
   }
@@ -2267,9 +2331,9 @@ function approvalNode(approval, state) {
     const approved = approval.status === 'approved';
     const label = approved
       ? approval.scope === 'task'
-        ? '已批准 · 本任务允许'
-        : '已批准 · 仅此一次'
-      : '已拒绝，未执行该操作';
+        ? t('sentinel.resolvedTask')
+        : t('sentinel.resolvedOnce')
+      : t('sentinel.resolvedDenied');
     children.push(
       el(
         'div',
@@ -2286,7 +2350,7 @@ function approvalNode(approval, state) {
         'div',
         { class: 'approval__resolved approval__resolved--stale' },
         svgIcon('info', 15),
-        el('span', { text: approval.error || '该审批已处理或已失效，未执行任何操作。' }),
+        el('span', { text: approval.error || t('sentinel.staleFallback') }),
       ),
     );
   } else {
@@ -2301,10 +2365,14 @@ function approvalNode(approval, state) {
             type: 'button',
             disabled,
             dataset: { focusKey: `approval:${approval.approvalId}:once` },
-            attrs: { title: approval.risk === 'L2' ? 'L2 操作可能被策略拒绝' : '仅批准这一次操作' },
+            attrs: {
+              title: approval.risk === 'L2'
+                ? t('sentinel.l2PolicyTitle')
+                : t('sentinel.approveOnceTitle'),
+            },
             on: { click: () => actions.decideApproval(approval.approvalId, 'approve', 'once') },
           },
-          el('span', { text: '批准一次' }),
+          el('span', { text: t('sentinel.approveOnce') }),
         ),
         el(
           'button',
@@ -2313,10 +2381,14 @@ function approvalNode(approval, state) {
             type: 'button',
             disabled,
             dataset: { focusKey: `approval:${approval.approvalId}:task` },
-            attrs: { title: approval.risk === 'L2' ? 'L2 操作可能被策略拒绝' : '在本任务内允许同类操作' },
+            attrs: {
+              title: approval.risk === 'L2'
+                ? t('sentinel.l2PolicyTitle')
+                : t('sentinel.allowTaskTitle'),
+            },
             on: { click: () => actions.decideApproval(approval.approvalId, 'approve', 'task') },
           },
-          el('span', { text: '本任务允许' }),
+          el('span', { text: t('sentinel.allowTask') }),
         ),
         el(
           'button',
@@ -2325,10 +2397,10 @@ function approvalNode(approval, state) {
             type: 'button',
             disabled,
             dataset: { focusKey: `approval:${approval.approvalId}:deny` },
-            attrs: { title: '拒绝该操作' },
+            attrs: { title: t('sentinel.denyTitle') },
             on: { click: () => actions.decideApproval(approval.approvalId, 'deny') },
           },
-          el('span', { text: '拒绝' }),
+          el('span', { text: t('sentinel.deny') }),
         ),
         el(
           'button',
@@ -2341,16 +2413,16 @@ function approvalNode(approval, state) {
               approval.takeover === 'done' ||
               state.owner === 'human',
             dataset: { focusKey: `approval:${approval.approvalId}:takeover` },
-            attrs: { title: '接管克隆浏览器，自己完成这一步' },
+            attrs: { title: t('sentinel.takeoverTitle') },
             on: { click: () => actions.takeoverFromApproval(approval.approvalId) },
           },
           takeoverSubmitting ? el('span', { class: 'spinner spinner--sm' }) : svgIcon('hand', 13),
           el('span', {
             text: takeoverSubmitting
-              ? '接管中…'
+              ? t('sentinel.takingOver')
               : approval.takeover === 'done' || state.owner === 'human'
-                ? '你已接管浏览器'
-                : '接管浏览器',
+                ? t('sentinel.takeoverDone')
+                : t('sentinel.takeover'),
           }),
         ),
       ),
@@ -2367,18 +2439,18 @@ function approvalNode(approval, state) {
       el('p', {
         class: 'approval__error',
         attrs: { role: 'alert' },
-        text: `接管浏览器失败：${approval.takeoverError}`,
+        text: t('sentinel.takeoverFailed', { detail: approval.takeoverError }),
       }),
     );
   }
 
   if (!decided && !stale) {
     let footText = '';
-    if (submitting) footText = '正在提交审批决定…';
-    else if (expired) footText = '审批已过期，未执行任何操作。';
-    else if (takeoverSubmitting) footText = '正在请求接管浏览器…';
-    else if (approval.taskId) footText = `任务 ${shortId(approval.taskId)}`;
-    else footText = '决定只会提交一次；已决审批不会重放。';
+    if (submitting) footText = t('sentinel.submitting');
+    else if (expired) footText = t('sentinel.expired');
+    else if (takeoverSubmitting) footText = t('sentinel.requestingTakeover');
+    else if (approval.taskId) footText = t('sentinel.task', { id: shortId(approval.taskId) });
+    else footText = t('sentinel.oneShotNote');
     children.push(
       el(
         'div',
@@ -2389,7 +2461,7 @@ function approvalNode(approval, state) {
           submitting || takeoverSubmitting ? el('span', { class: 'spinner spinner--sm' }) : null,
           el('span', { text: footText }),
         ),
-        el('span', { text: 'Sentinel 审批 · 一次性' }),
+        el('span', { text: t('sentinel.footer') }),
       ),
     );
   }
@@ -2398,7 +2470,7 @@ function approvalNode(approval, state) {
     'section',
     {
       class: `approval${approval.risk === 'L2' ? ' is-L2' : ''}`,
-      attrs: { 'aria-label': 'Sentinel 审批卡' },
+      attrs: { 'aria-label': t('sentinel.aria') },
     },
     children,
   );
@@ -2473,7 +2545,7 @@ function makeTurnFooterItem({ taskId, kind, parts, retryable, turnKey, seq, nore
                 action: 'retry-run',
                 taskId,
               },
-              attrs: { title: '重试本轮任务', 'aria-label': '重试本轮任务' },
+              attrs: { title: t('msg.retryTurn'), 'aria-label': t('msg.retryTurn') },
               on: {
                 click: () => {
                   const retry = ctxActions?.retryRun || ctxActions?.retryTask;
@@ -2488,7 +2560,7 @@ function makeTurnFooterItem({ taskId, kind, parts, retryable, turnKey, seq, nore
               },
             },
             svgIcon('refresh', 12),
-            el('span', { class: 'turn-footer__retry-label', text: '重试' }),
+            el('span', { class: 'turn-footer__retry-label', text: t('msg.retryTurnLabel') }),
           ),
         );
       }
@@ -2500,7 +2572,7 @@ function makeTurnFooterItem({ taskId, kind, parts, retryable, turnKey, seq, nore
 export function createChatStream(ctx, { scrollRoot } = {}) {
   ctxRef = ctx;
   forceUpdateRef = () => { if (ctxState) update(ctxState, ctxState, true); };
-  const root = el('div', { class: 'stream', attrs: { role: 'log', 'aria-label': '对话与任务' } });
+  const root = el('div', { class: 'stream', attrs: { role: 'log', 'aria-label': t('msg.streamAria') } });
   let lastSlices = null;
   let lastState = null;
   let lastCounts = null;
@@ -2792,12 +2864,12 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         const outcome = run.outcome || (run.status === 'error' ? 'failed' : 'done');
         const label =
           outcome === 'failed'
-            ? '执行失败'
+            ? t('timeline.failed')
             : outcome === 'timeout'
-              ? '已超时'
+              ? t('timeline.timeout')
               : outcome === 'cancelled'
-                ? '已取消'
-                : '已完成';
+                ? t('timeline.cancelled')
+                : t('timeline.done');
         const startedAt = Number(run.startedAt) || 0;
         const finishedAt = Number(run.finishedAt) || 0;
         const duration =
@@ -2805,7 +2877,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
             ? formatDurationMs(finishedAt - startedAt)
             : '';
         const parts = [label];
-        if (duration) parts.push(`用时 ${duration}`);
+        if (duration) parts.push(t('timeline.duration', { duration }));
         // v63 (P1-7): taskId-based evidence first; the seq rule is a legacy fallback.
         const noAnswer =
           outcome === 'done' && userMessage
@@ -2817,13 +2889,15 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
                 lastUser: userMessage,
               })
             : false;
-        if (noAnswer) parts.push('本轮未生成回答');
+        if (noAnswer) parts.push(t('timeline.noAnswer'));
         if (outcome === 'failed' || outcome === 'timeout') {
           const reason = describeRunErrorText(run.errorCode, run);
           if (reason) parts.push(reason);
         }
         // v6.4 (P0-3): show the attempt count in the turn footer as well.
-        if (attempts.length > 1) parts.push(`第 ${attempts.length} 次尝试`);
+        if (attempts.length > 1) {
+          parts.push(t('timeline.attemptShort', { n: attempts.length }));
+        }
         const kind =
           outcome === 'failed' || outcome === 'timeout'
             ? 'failed'
@@ -2870,7 +2944,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
           footerItem = makeTurnFooterItem({
             taskId: '',
             kind: 'noreply',
-            parts: ['本轮未生成回答'],
+            parts: [t('timeline.noAnswer')],
             retryable: false,
             turnKey,
             seq: anchorSeq + 0.01,
@@ -2910,8 +2984,8 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       items.push({
         seq: Number.MAX_SAFE_INTEGER,
         create: () =>
-          el('div', { class: 'stream-end', attrs: { 'aria-label': '结束' } },
-            el('span', { text: '结束' })),
+          el('div', { class: 'stream-end', attrs: { 'aria-label': t('msg.streamEnd') } },
+            el('span', { text: t('msg.streamEnd') })),
       });
     }
     return items;

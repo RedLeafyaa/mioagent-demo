@@ -9895,10 +9895,10 @@ dialog.confirm::backdrop {
 }
 
 /* --------------------------------------------------------------------------
-   3. >=1280 — three columns: rail 200 / chat flexible (max 720) / activity 240–300
+   3. >=1100 — three columns: rail 200 / chat flexible (max 720) / activity 240–300
    -------------------------------------------------------------------------- */
 
-@media (min-width: 1280px) {
+@media (min-width: 1100px) {
   :root {
     --rail-w: 200px;
     --activity-w: 240px;
@@ -9940,7 +9940,7 @@ dialog.confirm::backdrop {
     display: none;
   }
 
-  /* Chat stays readable: cap at 720 but never below 700 in 1280–1439. */
+  /* Chat stays readable: cap at 720 but never below 700 in 1100–1439. */
   .chat-inner,
   .composer-inner,
   .chat-browser-host,
@@ -9968,7 +9968,7 @@ dialog.confirm::backdrop {
    drawer driven by the existing .activity-open class / openActivity() path.
    -------------------------------------------------------------------------- */
 
-@media (min-width: 1024px) and (max-width: 1279px) {
+@media (min-width: 1024px) and (max-width: 1099px) {
   :root {
     --rail-w: 200px;
     --activity-w: 240px;

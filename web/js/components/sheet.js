@@ -3,6 +3,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 export function createSheet() {
   const title = el('h2', { class: 'sheet-title' });
@@ -14,7 +15,7 @@ export function createSheet() {
     {
       class: 'sheet-close',
       type: 'button',
-      attrs: { 'aria-label': '关闭' },
+      attrs: { 'aria-label': t('common.close') },
     },
     svgIcon('x', 16),
   );
@@ -22,7 +23,7 @@ export function createSheet() {
     'div',
     {
       class: 'sheet-panel',
-      attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '菜单' },
+      attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': t('header.menu') },
     },
     el('div', { class: 'sheet-handle', attrs: { 'aria-hidden': 'true' } }),
     el('div', { class: 'sheet-head' }, title, closeBtn),
@@ -103,7 +104,8 @@ export function createSheet() {
     clear(actionsHost);
     clear(footerHost);
     title.textContent = options.title || '';
-    panel.setAttribute('aria-label', options.ariaLabel || options.title || '菜单');
+    closeBtn.setAttribute('aria-label', t('common.close'));
+    panel.setAttribute('aria-label', options.ariaLabel || options.title || t('header.menu'));
     const content = Array.isArray(options.content) ? options.content : options.content ? [options.content] : [];
     for (const node of content) {
       if (node instanceof Node) body.append(node);
