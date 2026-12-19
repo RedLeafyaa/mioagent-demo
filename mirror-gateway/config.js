@@ -90,7 +90,20 @@ export function loadConfig(env = process.env) {
     dshHome = path.join(root, 'dsh-standalone', '.dsh-home');
   }
   const dshBinRaw = firstString(env, ['MIRROR_DSH_BIN']);
-  const dshBin = dshBinRaw || path.join(root, 'dsh-standalone', '.dsh-runtime', 'node_modules', '.bin', 'dsh');
+  // v72-dshupgrade: the bundled DSH runtime is versioned under
+  // dsh-standalone/.dsh-runtimes/<version>/ and selected by a pointer file.
+  // The pre-upgrade .dsh-runtime prefix stays as the legacy fallback.
+  const dshLegacyDir = path.join(root, 'dsh-standalone', '.dsh-runtime');
+  const dshLegacyBin = path.join(dshLegacyDir, 'node_modules', '.bin', 'dsh');
+  const dshBin = dshBinRaw || dshLegacyBin;
+  const dshRuntimesDir = resolveDir(
+    firstString(env, ['MIRROR_DSH_RUNTIME_DIR']),
+    path.join(root, 'dsh-standalone', '.dsh-runtimes'),
+  );
+  const dshRuntimePointer = path.resolve(
+    firstString(env, ['MIRROR_DSH_RUNTIME_POINTER']) ||
+      path.join(root, 'dsh-standalone', '.dsh-runtime.json'),
+  );
   const modelEnv = resolveDir(
     firstString(env, ['MIRROR_MODEL_ENV']),
     path.join(root, 'dsh-standalone', 'config', 'model.env'),
@@ -138,6 +151,11 @@ export function loadConfig(env = process.env) {
     dshHome,
     ignoredDshHome,
     dshBin,
+    dshBinExplicit: Boolean(dshBinRaw),
+    dshLegacyDir,
+    dshLegacyBin,
+    dshRuntimesDir,
+    dshRuntimePointer,
     modelEnv,
     mcpBrowserServer,
     nodeBin,

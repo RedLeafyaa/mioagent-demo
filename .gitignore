@@ -21,6 +21,7 @@
 .agent-workspaces/
 .dsh-home/
 .dsh-runtime/
+.dsh-runtimes/
 .mirror-home/
 **/.data/
 mirror-gateway/.data/

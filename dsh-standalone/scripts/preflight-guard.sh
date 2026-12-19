@@ -22,10 +22,14 @@ preflight_guard() {
   local npm_cache="${4:-}"
   shift 4 || true
 
-  local expected_workspace="/home/aoi/bishe/dockerdemo"
-  local expected_standalone="$expected_workspace/dsh-standalone"
-  local expected_dsh_home="$expected_standalone/.dsh-home"
-  local expected_npm_cache="$expected_standalone/.npm-cache"
+  # v72: derive the frozen workspace from this script's own location instead of
+  # hardcoding a host path, so the guard is portable across checkouts.
+  local script_dir expected_standalone expected_workspace expected_dsh_home expected_npm_cache
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  expected_standalone="$(cd "$script_dir/.." && pwd)"
+  expected_workspace="$(cd "$expected_standalone/.." && pwd)"
+  expected_dsh_home="$expected_standalone/.dsh-home"
+  expected_npm_cache="$expected_standalone/.npm-cache"
 
   command -v realpath >/dev/null 2>&1 || guard_fail "需要 realpath（coreutils）"
   [ -n "$standalone_dir" ] || guard_fail "STANDALONE_DIR 未设置"

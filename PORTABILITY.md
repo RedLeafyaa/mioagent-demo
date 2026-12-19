@@ -24,7 +24,9 @@
 | `MIRROR_CONNECTOR_DIR` | — | 未设置（与数据目录相同） | 连接器 patch 目录（可选） |
 | `MIRROR_WORKSPACES_ROOT` | `MIRROR_WORKSPACES_DIR`（别名） | `<MIRROR_ROOT>/.agent-workspaces` | 每 `tenant/user/conversation` 的 agent 工作区根；uploads / artifacts / knowledge 共用 |
 | `MIRROR_DSH_HOME` | `DSH_HOME` | `<MIRROR_ROOT>/dsh-standalone/.dsh-home` | DSH 家目录（sessions、临时 patch、交付状态）。**安全护栏**：`DSH_HOME` 仅在位于 `MIRROR_ROOT` 内时生效；外部路径会被忽略并回退默认（防止继承宿主 `~/.dsh` 泄漏），外部 DSH home 请用 `MIRROR_DSH_HOME` |
-| `MIRROR_DSH_BIN` | — | `<MIRROR_ROOT>/dsh-standalone/.dsh-runtime/node_modules/.bin/dsh` | DSH 可执行文件；测试可指向 fake DSH |
+| `MIRROR_DSH_BIN` | — | `<MIRROR_ROOT>/dsh-standalone/.dsh-runtime/node_modules/.bin/dsh` | DSH 可执行文件；显式设置时优先级最高（高于指针）；测试可指向 fake DSH |
+| `MIRROR_DSH_RUNTIME_DIR` | — | `<MIRROR_ROOT>/dsh-standalone/.dsh-runtimes` | 版本化 DSH 运行时目录：`<version>/node_modules/.bin/dsh`；`update-dsh.mjs` 的安装目标 |
+| `MIRROR_DSH_RUNTIME_POINTER` | — | `<MIRROR_ROOT>/dsh-standalone/.dsh-runtime.json` | 运行时指针文件（`current` / `previous` / `updatedAt` / `bin`）；网关在每次 spawn 时读取 |
 | `MIRROR_MODEL_ENV` | — | `<MIRROR_ROOT>/dsh-standalone/config/model.env` | 模型密钥 / baseURL（不打印、不入库） |
 | `MIRROR_MCP_BROWSER_SERVER` | — | `<MIRROR_ROOT>/dsh-standalone/mcp-browser/server.js` | 生成 MCP patch 时的 server.js 路径 |
 | `MIRROR_NODE_BIN` | — | `process.execPath` | 生成 MCP patch 时的 node 路径；也可写 `node` 走 PATH |
@@ -42,6 +44,8 @@
 | `MIRROR_GATEWAY_IN_DOCKER` | — | 未设置 | 容器内标记（Dockerfile 设为 `1`） |
 
 > 说明：多个 store 文件仍各自读取 `MIRROR_DATA_DIR`（v68 未改 store，按分工要求）。因此**只改 `MIRROR_ROOT` 不会自动搬迁已存在的数据**；换目录部署时请同时设置 `MIRROR_DATA_DIR` 与 `MIRROR_WORKSPACES_ROOT`（或沿用旧位置）。
+
+**DSH 运行时解析（v72-dshupgrade）**：`agent-runner.js` 在**每次 spawn** 时调用 `mirror-gateway/dsh-runtime.js` 的 `resolveDshBin()`，顺序为 `MIRROR_DSH_BIN` → 指针 `current` → legacy `.dsh-runtime`。因此 `node dsh-standalone/scripts/update-dsh.mjs --to <version>` 切换指针后，下一个任务立即使用新版本，无需重启网关。指针指向的二进制不存在时回退 legacy 并 warn；`MIRROR_DSH_HOME` / `DSH_HOME` 不随升级迁移。`GET /api/mirror/health` 新增 `dshVersion` / `dshRuntime {bin,source}`（版本按解析结果缓存，不会每次 health 都 spawn）。升级、兼容性预检、回滚与接口面清单见 `dsh-standalone/README.md` §3.1；本轮契约见 `CONTRACTS.md` v4.11。
 
 ## 3. MCP browser patch 不再硬编码路径
 
@@ -117,13 +121,14 @@ node /path/to/dockerdemo/mirror-gateway/kernel.js
 
 ## 5. 可移植性检查清单
 
-- [ ] 逐个 `node --check`：`mirror-gateway/config.js`、`kernel.js`、`server.js`、`local-chrome-manager.js`、`agent-core/agent-runner.js` 全部通过。
+- [ ] 逐个 `node --check`：`mirror-gateway/config.js`、`kernel.js`、`server.js`、`local-chrome-manager.js`、`agent-core/agent-runner.js`、`dsh-runtime.js`、`dsh-standalone/scripts/update-dsh.mjs` 全部通过。
 - [ ] `grep -R "/home/aoi\\|/opt/node-v24" mirror-gateway --include=*.js --include=*.yml` 无匹配（`mirror-gateway/README.md` 的示例文字除外；产品代码已无硬编码）。
 - [ ] `MIRROR_ROOT` / `MIRROR_DATA_DIR` / `MIRROR_WORKSPACES_ROOT` 指向临时目录，从 `/tmp` 启动 `kernel.js`，`/api/mirror/health` 200、`/` 在 `MIRROR_SERVE_WEB=0` 时为 404 `WEB_UI_DISABLED`。
 - [ ] fake DSH 下运行一次任务，生成的 `--patch` 内容含 `MIRROR_NODE_BIN` 与 `MIRROR_MCP_BROWSER_SERVER` 的实际值、无 `@@MIRROR_*@@` 占位符，且运行后临时 patch 被删除。
 - [ ] `MIRROR_PLAYWRIGHT_ROOT` 指向临时目录时，local-chrome 探测只在该目录寻找 Chromium；`CHROME_PATH` 覆盖优先。
-- [ ] `node tests/run-all.mjs` 仍为 18/18（现有测试不受影响；测试里的旧 chrome 路径由 config 兼容，不改测试文件）。
-- [ ] `node .lead-chrome-test/v68-portable-test.mjs` 通过（本次新增的隔离验证）。
+- [ ] `node tests/run-all.mjs` 仍为 20/20（现有测试不受影响；测试里的旧 chrome 路径由 config 兼容，不改测试文件）。
+- [ ] `node .lead-chrome-test/v68-portable-test.mjs` 通过（v68 可移植性隔离验证）。
+- [ ] `node .lead-chrome-test/v72-dshupgrade-test.mjs` 通过（v72 版本化运行时、指针原子切换、兼容性预检、回滚与 health `dshVersion`）。
 
 ## 6. 本次验证记录（v68-portable）
 
@@ -140,3 +145,5 @@ node /path/to/dockerdemo/mirror-gateway/kernel.js
 - 镜像不内置 DSH 运行时与产品壳；它们是外部依赖，需挂载或单独提供。
 - `MIRROR_SERVE_WEB=0` 只关闭静态文件托管，不关闭 `/share/:id`（由服务端渲染的公开分享页）与 API。
 - `kernel.js` 依赖 `server.js` 的导入即启动行为；同一进程只启动一次内核（第二次 `startKernel()` 返回已启动的 handle）。
+- v72 未改 `dsh-standalone/scripts/preflight-guard.sh`：它仍把期望工作区固定为 `/home/aoi/bishe/dockerdemo`。`install-dsh.sh` 自身的 `DSH_HOME` / `npm_config_cache` 已改为从脚本位置推导，但跨机安装仍需同步调整 guard 的期望路径。
+- v72 新增的运行时产物 `.dsh-runtimes/` 与 `.dsh-runtime.json` 尚未加入 `.gitignore`（本轮未改 `.gitignore`）；它们属于运行态，提交前应忽略或清理。

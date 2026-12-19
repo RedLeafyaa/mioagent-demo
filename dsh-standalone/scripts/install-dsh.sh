@@ -15,14 +15,19 @@
 
 set -euo pipefail
 
-# --- Frozen isolation environment: set and export before any dsh/npm call ---
-export DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
-export DSH_TELEMETRY_MODE=DISABLED
-export npm_config_cache=/home/aoi/bishe/dockerdemo/dsh-standalone/.npm-cache
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STANDALONE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$STANDALONE_DIR/.." && pwd)"
+
+# --- Frozen isolation environment: set and export before any dsh/npm call ---
+# v72-dshupgrade: defaults are derived from this script's location instead of a
+# hard-coded /home/aoi/... path; explicit env overrides are still honoured and
+# then validated by the Pre-flight Guard (anything outside the frozen workspace
+# is rejected). Existing usage with no env set is unchanged.
+export DSH_HOME="${DSH_HOME:-$STANDALONE_DIR/.dsh-home}"
+export DSH_TELEMETRY_MODE=DISABLED
+export npm_config_cache="${npm_config_cache:-$STANDALONE_DIR/.npm-cache}"
+
 RUNTIME_DIR="$STANDALONE_DIR/.dsh-runtime"
 LOGS_DIR="$STANDALONE_DIR/logs"
 NPM_SPEC="${DSH_NPM_SPEC:-@deepseek-ai/dsh@0.3.0-rc.3}"

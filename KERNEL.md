@@ -107,7 +107,7 @@ CLI 启动后会额外打印一行 `[kernel] listening http://... (serveWeb=...)
 2. **先设置 options 再启动**：`config.js` 是导入时快照；`startKernel()` 在导入 `server.js` 之前写环境，因此 options 能生效。若宿主进程已经提前导入过 `server.js` 或 `config.js`，请改为在子进程里启动，或在导入前自行设置环境变量。
 3. **`close()` 只关闭本进程内核**：不会结束宿主进程，也不替代 `server.js` 在信号下的 `process.exit`。嵌入式使用建议由宿主管理信号与 `close()`。
 4. **API-only 模式**：`serveWeb:false` 等价 `MIRROR_SERVE_WEB=0`。静态路径返回 `404 {ok:false,error:'WEB_UI_DISABLED'}`；`/api/*`、`/internal/*`、`/ws/*`、`/share/:id` 仍由内核提供。`GET /api/mirror/health` 的 `webUiEnabled` 字段反映该开关。
-5. **外部依赖仍可配置**：内核不会内置 DSH 运行时 / 模型密钥 / Chrome / MCP browser server；通过 options 或 `MIRROR_*` 指向实际位置。默认值见 `PORTABILITY.md` §2。
+5. **外部依赖仍可配置**：内核不会内置 DSH 运行时 / 模型密钥 / Chrome / MCP browser server；通过 options 或 `MIRROR_*` 指向实际位置。默认值见 `PORTABILITY.md` §2。DSH 可执行文件在**每次 spawn** 时按 `MIRROR_DSH_BIN` → 指针 `.dsh-runtime.json` → legacy `.dsh-runtime` 解析，所以 `node dsh-standalone/scripts/update-dsh.mjs --to <version>` 切换指针后，下一个任务即使用新版本，无需重启内核；升级、兼容性预检与回滚见 `dsh-standalone/README.md` §3.1。内核 options 未单独暴露运行时目录/指针，可用 `env: { MIRROR_DSH_RUNTIME_DIR, MIRROR_DSH_RUNTIME_POINTER }` 或直接设置环境变量。`GET /api/mirror/health` 返回 `dshVersion` 与 `dshRuntime: { bin, source }`（版本按解析结果缓存）。
 6. **MCP patch**：默认 `--patch` 由 `agent-core/agent-runner.js` 从模板渲染（node 与 MCP server 路径来自 config），每次运行生成临时文件并在结束时删除；显式 `extraPatchPath` / `connectorPatchPath` 行为不变。
 
 ## 5. 最小嵌入示例（API-only + 临时目录）

@@ -18,14 +18,15 @@
 
 set -euo pipefail
 
-# --- Frozen isolation environment: set and export before any dsh call ---
-export DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
-export DSH_TELEMETRY_MODE=DISABLED
-export npm_config_cache=/home/aoi/bishe/dockerdemo/dsh-standalone/.npm-cache
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STANDALONE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$STANDALONE_DIR/.." && pwd)"
+
+# --- Frozen isolation environment: set and export before any dsh call ---
+export DSH_HOME="$STANDALONE_DIR/.dsh-home"
+export DSH_TELEMETRY_MODE=DISABLED
+export npm_config_cache="$STANDALONE_DIR/.npm-cache"
+
 RUNTIME_DIR="$STANDALONE_DIR/.dsh-runtime"
 LOGS_DIR="$STANDALONE_DIR/logs"
 LOG_FILE="$LOGS_DIR/dsh-web.log"
@@ -190,6 +191,15 @@ if [ -n "${DSH_BIN:-}" ]; then
     warn "DSH_BIN 不可执行，已忽略：$DSH_BIN"
   elif ! try_candidate "$DSH_BIN" "DSH_BIN"; then
     warn "DSH_BIN 不支持 'dsh web'，已忽略：$DSH_BIN"
+  fi
+fi
+
+# v72: prefer the active version pointer (written by scripts/update-dsh.mjs),
+# then fall back to the legacy .dsh-runtime prefix.
+if [ -z "$SELECTED_DSH" ] && [ -f "$STANDALONE_DIR/.dsh-runtime.json" ]; then
+  POINTER_BIN="$(node -e "try{const fs=require('fs');const p=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));process.stdout.write(String(p.bin||''));}catch(e){}" "$STANDALONE_DIR/.dsh-runtime.json" 2>/dev/null || true)"
+  if [ -n "$POINTER_BIN" ] && [ -x "$WORKSPACE_ROOT/$POINTER_BIN" ]; then
+    try_candidate "$WORKSPACE_ROOT/$POINTER_BIN" "pointer runtime" || true
   fi
 fi
 

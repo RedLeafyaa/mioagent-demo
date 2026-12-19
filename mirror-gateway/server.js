@@ -85,6 +85,9 @@ import { AccountStore, AccountError } from './accounts/store.js';
 // JSON store I/O as the stores themselves.
 import { readJsonFile, writeJsonFile, withFileLockSync } from './store-io.js';
 import { logger, errorText } from './logger.js';
+// v72-dshupgrade: health reports the runtime currently resolved from the
+// MIRROR_DSH_BIN / .dsh-runtime.json pointer / legacy fallback chain.
+import { resolveDshBin, getDshVersion } from './dsh-runtime.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1034,6 +1037,17 @@ async function handleHealth(req, res) {
     const health = await bridge.health();
     dshReady = health.ready === true;
   }
+  // v72-dshupgrade: version is read from the pointer/package metadata or, when
+  // that is unknown (e.g. MIRROR_DSH_BIN), from one cached `dsh --version`.
+  let dshVersion = null;
+  let dshRuntime = null;
+  try {
+    const runtime = await getDshVersion();
+    dshVersion = runtime.version || null;
+    dshRuntime = { bin: runtime.bin, source: runtime.source };
+  } catch (error) {
+    logger.warn('[dsh] health version lookup failed', errorText(error));
+  }
   sendJson(res, 200, {
     ok: true,
     dockerAvailable: info.dockerAvailable === true,
@@ -1044,6 +1058,8 @@ async function handleHealth(req, res) {
     activeSessions: manager.listSessions().length,
     maxSessions: manager.maxSessions,
     dshReady,
+    dshVersion,
+    dshRuntime,
     webUiEnabled: SERVE_WEB,
     timestamp: new Date().toISOString(),
   });
@@ -6939,6 +6955,19 @@ if (!SERVE_WEB) {
   logger.info('[gateway] static web UI disabled (MIRROR_SERVE_WEB=0); API-only kernel');
 } else if (!fs.existsSync(WEB_ROOT)) {
   logger.warn('[gateway] web root not found; static requests will 404 until web/ exists', { webRoot: WEB_ROOT });
+}
+// v72-dshupgrade: one startup line showing which DSH runtime the next task
+// will use. The actual resolution is repeated on every spawn, so a pointer
+// switched by update-dsh.mjs takes effect without restarting the gateway.
+try {
+  const dshRuntime = resolveDshBin();
+  logger.info('[dsh] runtime', {
+    bin: dshRuntime.bin,
+    version: dshRuntime.version,
+    source: dshRuntime.source,
+  });
+} catch (error) {
+  logger.warn('[dsh] runtime resolution failed', errorText(error));
 }
 
 server.listen(PORT, HOST, () => {

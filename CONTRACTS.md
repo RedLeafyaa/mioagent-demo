@@ -1,6 +1,6 @@
 # dockerdemo 冻结契约（CONTRACTS.md）
 
-> 版本：v4.10（2026-12-19；**v4.10：v66 统一任务终态收尾（`finalizeTask`）/task-control 终态 409/share 每用户配额+TTL+撤销/connectors 并发 RMW/会话级联删除；v67 footer 失败态；v68 可移植内核 `config.js`/`kernel.js`/API-only 模式与 `store-io.js` 损坏备份+文件锁+LRU+相对路径、knowledge 上限、scheduler 配额、前端 localStorage 按会话拆分+`limits.js`+history 迁移+scoped sandbox card；v69 账号删除级联路由 `DELETE /api/mirror/accounts/:userId` 与 approval-scopes 损坏备份/doctor 目录兼容**；v4.9：工作区租户化与路径穿越防护、控制通道 identity 隔离、sandbox 待审批随任务撤销与 `MUSE_TASK_ID` 绑定、`sandbox.ready` 控制广播移除 token、审批卡语义、失败/超时/取消重试闭环（`retryOf`/`retryAttempt`）、`messageId` 必带 taskId、事件去重与终态收敛、上下文开关 `contextOverrides`（v65-flowfix）**；v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
+> 版本：v4.11（2026-12-19；**v4.11：内置 DSH 可更新升级（v72-dshupgrade）：版本化运行时 `.dsh-runtimes/<version>/`、原子指针 `.dsh-runtime.json`、`update-dsh.mjs`（`--check`/`--list`/`--to`/`--latest`/`--rollback`）+ 兼容性预检、每次 spawn 解析 `resolveDshBin()`、health `dshVersion`；不修改 DSH 包内文件、不迁移 DSH_HOME**；v4.10：v66 统一任务终态收尾（`finalizeTask`）/task-control 终态 409/share 每用户配额+TTL+撤销/connectors 并发 RMW/会话级联删除；v67 footer 失败态；v68 可移植内核 `config.js`/`kernel.js`/API-only 模式与 `store-io.js` 损坏备份+文件锁+LRU+相对路径、knowledge 上限、scheduler 配额、前端 localStorage 按会话拆分+`limits.js`+history 迁移+scoped sandbox card；v69 账号删除级联路由 `DELETE /api/mirror/accounts/:userId` 与 approval-scopes 损坏备份/doctor 目录兼容**；v4.9：工作区租户化与路径穿越防护、控制通道 identity 隔离、sandbox 待审批随任务撤销与 `MUSE_TASK_ID` 绑定、`sandbox.ready` 控制广播移除 token、审批卡语义、失败/超时/取消重试闭环（`retryOf`/`retryAttempt`）、`messageId` 必带 taskId、事件去重与终态收敛、上下文开关 `contextOverrides`（v65-flowfix）**；v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
 
 ## v4.2–v4.6 契约（新增；与旧节冲突处以本节为准）
 
@@ -383,6 +383,44 @@ DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/
 - `node tests/run-all.mjs`：18/18（既有离线套件；本次 v69 运行结果见 `tests/test-results.json`）。
 - v4.10 专项（`.lead-chrome-test/`，均离线 / 隔离端口 / 临时数据目录，尚未并入 `run-all`）：`v66-p1fix-test.mjs` **50/50**、`v67-footer-test.mjs` **6 passed / 0 failed**、`v68-datap2-test.mjs` **28/28**、`v68-frontp2-test.mjs` **12 checks / 0 failed**、`v68-portable-test.mjs` **66/66**、`v69-wiring-test.mjs` **19/19**（2026-12-19 16:52–16:53 +08 实际运行）。
 - **待验证 / 未完成**：① 真实浏览器多用户下的账号删除 / 切换 / 旧 workspace 迁移；② 真实模型下的 footer 失败态与重试视觉验收；③ 真实容器 / 跨机器部署的可移植内核与容器内 agent 运行；④ 账号删除是否应关闭该用户内存中的浏览器会话（当前未做）；⑤ 控制 token 的会话归属校验仍缺失；⑥ 多实例共享 `.data` 的写入并发仍受 P2-16 限制。
+
+---
+
+## v4.11 契约（新增；与旧节冲突处以本节为准）
+
+> 2026-12-19。v72-dshupgrade：内置 DSH 可更新升级。目标是在**不修改 / 不 fork `node_modules/@deepseek-ai/dsh`** 的前提下，低成本跟随社区版 `@deepseek-ai/dsh` 发布。事实来源：`dsh-standalone/scripts/update-dsh.mjs`、`mirror-gateway/dsh-runtime.js`、`mirror-gateway/config.js`、`mirror-gateway/agent-core/agent-runner.js`、`mirror-gateway/server.js`、`dsh-standalone/README.md` §3.1、`.lead-chrome-test/v72-dshupgrade-test.mjs` 与本轮实际运行结果。
+
+### v4.11 版本化运行时与原子指针
+
+- 版本目录：`dsh-standalone/.dsh-runtimes/<version>/`，每个版本一个独立 npm 前缀，内含 `node_modules/.bin/dsh`；旧 `dsh-standalone/.dsh-runtime/` 保留为 legacy 回退，升级器不删除。
+- 指针文件：`dsh-standalone/.dsh-runtime.json`，形状 `{current, previous, updatedAt, bin}`；`bin` 为相对 `MIRROR_ROOT` 的路径（跨根 / 绝对路径时为绝对路径）。写入采用 tmp + fsync + rename，失败不改指针。
+- npm 安装仅使用工作区缓存 `dsh-standalone/.npm-cache` 与版本前缀；`npm_config_userconfig` / `npm_config_globalconfig` 指向工作区空文件；禁止全局安装。安装先写入 `.dsh-runtimes/.tmp-<version>-*`，校验后 rename 到版本目录。
+- `MIRROR_DSH_RUNTIME_DIR`（默认 `<root>/dsh-standalone/.dsh-runtimes`）与 `MIRROR_DSH_RUNTIME_POINTER`（默认 `<root>/dsh-standalone/.dsh-runtime.json`）可覆盖目录 / 指针；`MIRROR_ROOT` 决定工作区根。
+
+### v4.11 升级 CLI 与兼容性预检（`update-dsh.mjs`）
+
+- `--check`（默认）：显示当前版本、当前运行时兼容性、npm registry 最新版本；registry 不可达时输出清晰错误并退出非零，不修改任何文件。`--list`：离线列出已安装版本与当前版本。`--to <version>` / `--latest`：安装并预检后切换指针（previous 记录旧版本，legacy 版本在无指针时作为 previous）。`--rollback`：仅在目标二进制存在且通过预检时切回 previous（swap current/previous），否则不改指针。
+- **兼容性预检**（`--to` / `--latest` / `--rollback` 切换前；`--check` 对当前运行时执行）：使用临时 `DSH_HOME`（OS temp，不触碰 `.dsh-home`）依次运行：
+  - `dsh --version`：输出必须包含目标版本；
+  - `dsh --help`：必须包含 `--profile`、`--patch`、`--version`；
+  - `dsh --profile headless --help`：必须包含 `--json`、`--session-id`、`--permission-mode`、`--approval-policy`、`--add-dir`；
+  - `dsh web --help`：必须包含 `--port`、`--host`、`--no-open`。
+  任一命令失败或 flag 缺失 → 拒绝切换指针，输出差异（如 `dsh --profile headless --help: 缺少 --json`）；本次新建的版本目录会被删除，指针不变。
+- 失败原子性：npm 安装失败、二进制缺失、版本不匹配、预检失败、指针写失败均不改指针；临时目录清理。`--to` 目标版本目录已存在时不联网，仅重新预检并切换。
+- 升级不迁移 / 不修改 `DSH_HOME`：会话与用户数据保持在 `dsh-standalone/.dsh-home`。
+
+### v4.11 运行时解析、可观测与接口面
+
+- `mirror-gateway/dsh-runtime.js`：`resolveDshBin()` 优先级 `MIRROR_DSH_BIN` → 指针 `current`（`pointer.bin` 或 `<runtimeDir>/<current>/node_modules/.bin/dsh`）→ legacy `.dsh-runtime`；指针二进制缺失时回退 legacy 并 warn。`agent-runner.js` 在**每次 spawn** 时解析，因此切换指针后下一个任务即用新版本，无需重启网关。
+- `GET /api/mirror/health` 新增 `dshVersion`（string|null）与 `dshRuntime: {bin, source}`（source ∈ env|pointer|legacy|missing）；版本优先来自指针 / 包元数据，未知时缓存一次 `<bin> --version`，不每次 health spawn。启动日志新增一条 `[dsh] runtime`（bin/version/source）。
+- 接口面（仅依赖公开 / 稳定接口，不改包内文件）：CLI launcher flags（`--profile`/`--patch`/`--version`）、headless flags（`--json`/`--session-id`/`--permission-mode`/`--approval-policy`/`--add-dir`/stdin `-`）、`--json` NDJSON 事件（`session`/`text`/`thinking`/`tool_call`/`tool_result`/`status`/`final`/`error` 等，见 `agent-core/event-stream.js`）、`--patch` YAML（`- id: <plugin>` + `config`，`insert` overlay，`!!js`）、MCP stdio（`@deepseek-ai/dsh-mcp-client` 的 `transport: stdio` / command/args/env/timeouts）、`DSH_HOME` 布局（`sessions/<cwd-slug>/<sessionId>`、`storages/session_projcache/sessions/<id>.json`、`tmp/`、`cordis.patch.yml`、`profiles/`）、环境（`DSH_HOME`/`DEEPSEEK_API_KEY`/`DEEPSEEK_BASE_URL`/`DSH_TELEMETRY_MODE`/`npm_config_cache`/`MUSE_*`）、`web` flags（`--port`/`--host`/`--no-open`）。完整清单与上游变更适配点见 `dsh-standalone/README.md` §3.1。
+- 上游变更需适配的位置：flag 改名 → `COMPATIBILITY_GROUPS` + `agent-runner.js` args；NDJSON 事件形状 → `event-stream.js`；patch schema / plugin id → `mcp-browser.patch.yml`/`writeModelPatch`/connector patch/`cordis.patch.example.yml`；`DSH_HOME` 布局 → `dshSessionExists()`/session cleanup；`web` flags → `start-dsh.sh`/`install-dsh.sh`。**不 fork DSH 包**。
+
+### v4.11 验证状态与待验证
+
+- `node .lead-chrome-test/v72-dshupgrade-test.mjs`：**46/46**（临时根 + fake DSH/fake npm：解析优先级与缺失回退、`--list`/`--check` 离线与在线、`--check` 不创建工作区 npm 缓存、安装失败 / 预检失败不改指针、版本目录校验、`--to` 全流程、回滚 swap、health `dshVersion` 与运行中指针切换）。
+- **真实安装 0.3.0-rc.4**：`.dsh-runtimes/0.3.0-rc.4/`；兼容性预检通过后指针 `current=0.3.0-rc.4, previous=0.3.0-rc.3`；`resolveDshBin()` 返回 rc.4；真实小任务（`只回复 OK`，临时 `DSH_HOME`/工作区，模型来自 `config/model.env`）返回 `ok:true, finalText:"OK"`。未重启 `:8790`。**`start-dsh.sh` 独立 `dsh web` 仍使用 legacy `.dsh-runtime`；让独立 web 也跟随指针待验证 / 待接线。** **真实 8790 重启后的端到端升级验收待 lead 执行。**
+- `node tests/run-all.mjs`：**20/20**（未改测试源码；运行会刷新 `tests/test-results.json` 等既有产物）。
 
 ---
 

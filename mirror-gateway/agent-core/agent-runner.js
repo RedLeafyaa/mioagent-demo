@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as mirrorConfig } from '../config.js';
+import { resolveDshBin } from '../dsh-runtime.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,8 +31,10 @@ const __dirname = path.dirname(__filename);
 // never from a hard-coded repo/home absolute path. The defaults derive from
 // this module's location, so the kernel can be copied/mounted anywhere.
 // v44-back: MIRROR_DSH_BIN lets tests point at a fake DSH binary without
-// touching the real runtime; production keeps the bundled path below.
-const DSH_BIN = mirrorConfig.dshBin;
+// touching the real runtime.
+// v72-dshupgrade: the DSH binary is resolved at spawn time (MIRROR_DSH_BIN ->
+// runtime pointer -> legacy .dsh-runtime), so an upgrade applied while the
+// gateway is running is picked up by the next task without a restart.
 const DSH_HOME = mirrorConfig.dshHome;
 const NPM_CACHE = mirrorConfig.NPM_CACHE;
 const MODEL_ENV = mirrorConfig.modelEnv;
@@ -559,7 +562,10 @@ export async function runAgentTask(opts = {}) {
   return await new Promise((resolve) => {
     let child;
     try {
-      child = spawn(DSH_BIN, args, {
+      // v72-dshupgrade: resolve on every spawn; a pointer switched by
+      // update-dsh.mjs applies to the next task without a gateway restart.
+      const runtime = resolveDshBin();
+      child = spawn(runtime.bin, args, {
         cwd: workspace,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],

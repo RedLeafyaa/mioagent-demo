@@ -61,7 +61,9 @@ Runtime-only directories (not source):
 |---|---|
 | `dsh-standalone/.dsh-home` | isolated `DSH_HOME` (first `dsh web` run initializes the web profile here) |
 | `dsh-standalone/.npm-cache` | isolated npm cache and empty npmrc files |
-| `dsh-standalone/.dsh-runtime` | workspace-only npm prefix for `@deepseek-ai/dsh` |
+| `dsh-standalone/.dsh-runtime` | legacy workspace-only npm prefix for `@deepseek-ai/dsh` (kept as fallback) |
+| `dsh-standalone/.dsh-runtimes` | versioned npm prefixes (`<version>/node_modules/.bin/dsh`) written by `update-dsh.mjs` |
+| `dsh-standalone/.dsh-runtime.json` | active runtime pointer (`current` / `previous` / `updatedAt` / `bin`) |
 | `dsh-standalone/logs` | `dsh-web.log` (mode 600, contains the one-time auth URL) |
 
 No source file is written outside the C-agent paths
@@ -146,6 +148,166 @@ npm install --prefix .dsh-runtime --cache .npm-cache \
 
 `DSH_BIN` is optional. If set, the start script uses it too. The host desktop
 helper is never treated as a standalone DSH runtime.
+
+---
+
+## 3.1 Update the isolated DSH CLI (更新 DSH, v72-dshupgrade)
+
+The community package `@deepseek-ai/dsh` is installed as-is. **No file inside
+`node_modules/@deepseek-ai/dsh` is patched or forked**; an upgrade is a clean
+npm install into a new prefix. The gateway resolves the DSH executable at every
+spawn, so a pointer switch applies to the next task without restarting
+`mirror-gateway`.
+
+Each version gets its own workspace-local prefix:
+
+```text
+dsh-standalone/.dsh-runtimes/<version>/node_modules/.bin/dsh
+```
+
+The active version is selected by the pointer file
+`dsh-standalone/.dsh-runtime.json`:
+
+```json
+{
+  "current": "0.3.0-rc.4",
+  "previous": "0.3.0-rc.3",
+  "updatedAt": "2026-12-19T11:09:44.054Z",
+  "bin": "dsh-standalone/.dsh-runtimes/0.3.0-rc.4/node_modules/.bin/dsh"
+}
+```
+
+Commands (run from the repository root; no global install):
+
+```sh
+# current version + registry latest + current-runtime compatibility (default)
+node dsh-standalone/scripts/update-dsh.mjs --check
+
+# installed versions + current (offline)
+node dsh-standalone/scripts/update-dsh.mjs --list
+
+# install a specific version, preflight it, then switch the pointer
+node dsh-standalone/scripts/update-dsh.mjs --to 0.3.0-rc.4
+
+# resolve the registry latest, install it and switch
+node dsh-standalone/scripts/update-dsh.mjs --latest
+
+# switch back to the recorded previous version (offline; legacy is allowed)
+node dsh-standalone/scripts/update-dsh.mjs --rollback
+```
+
+What the updater guarantees:
+
+- npm uses only the workspace cache (`dsh-standalone/.npm-cache`) and the
+  version prefix; `npm_config_userconfig` / `npm_config_globalconfig` point at
+  empty workspace files. There is no global install and no host npm config read.
+  Read-only registry lookups (`--check` / `--latest` version discovery) use an
+  ephemeral cache under the OS temp dir, so `--check` writes nothing in the
+  workspace.
+- Installation goes into `.dsh-runtimes/.tmp-<version>-*` first. The version
+  directory is renamed into place only after `dsh --version` confirms the target
+  version. The pointer is written with tmp + fsync + rename only after every
+  check passed. Any failure leaves the pointer byte-for-byte unchanged and
+  removes the temp directory.
+- **Compatibility preflight** before a switch (also run by `--check` against the
+  active runtime and by `--rollback` against the target):
+
+  | command | required flags |
+  |---|---|
+  | `dsh --version` | output contains the target version |
+  | `dsh --help` | `--profile`, `--patch`, `--version` |
+  | `dsh --profile headless --help` | `--json`, `--session-id`, `--permission-mode`, `--approval-policy`, `--add-dir` |
+  | `dsh web --help` | `--port`, `--host`, `--no-open` |
+
+  The preflight uses a throwaway `DSH_HOME` under the OS temp dir, so it never
+  reads or writes the real `.dsh-home`. If any command fails or any flag is
+  missing, the switch is refused with the exact diff (for example
+  `dsh --profile headless --help: 缺少 --json`). A version directory created by
+  this run is removed again; the pointer is never touched.
+- Resolution order in `mirror-gateway/dsh-runtime.js`:
+  `MIRROR_DSH_BIN` -> pointer `current` -> legacy
+  `dsh-standalone/.dsh-runtime/node_modules/.bin/dsh`. A pointer whose binary is
+  missing falls back to legacy and logs a warning. `MIRROR_DSH_BIN` wins over
+  the pointer even when it points at a missing file.
+- `DSH_HOME` is not migrated or rewritten: sessions and user data stay in
+  `dsh-standalone/.dsh-home`. Upgrading only changes the executable.
+- Offline: `--list` and `--rollback` need no network. `--check` / `--latest`
+  need the npm registry and print a clear error without changing anything when
+  it is unreachable. `--to <version>` needs the registry unless that version
+  directory already exists (then it only re-runs the preflight and switches).
+- `GET /api/mirror/health` reports `dshVersion` and
+  `dshRuntime: { bin, source }`; the gateway logs one `[dsh] runtime` line at
+  startup. The version is cached per resolved binary; health does not spawn
+  `dsh --version` on every request.
+- Environment overrides: `MIRROR_DSH_RUNTIME_DIR` (default
+  `dsh-standalone/.dsh-runtimes`), `MIRROR_DSH_RUNTIME_POINTER` (default
+  `dsh-standalone/.dsh-runtime.json`). `MIRROR_ROOT` moves the workspace root
+  used by the updater.
+- The old `dsh-standalone/.dsh-runtime` prefix is never deleted by the updater;
+  it remains the legacy fallback. `scripts/install-dsh.sh` still installs that
+  legacy prefix for a fresh workspace. `scripts/start-dsh.sh` (independent
+  `dsh web`) still reads the legacy prefix; the versioned pointer is used by the
+  embedded gateway runtime.
+
+### Upgrade runbook (社区版发布新版本时)
+
+1. Read the upstream release notes for `@deepseek-ai/dsh` (GitHub
+   `@deepseek-ai/dsh`) and check the interface surface below for breaking
+   changes.
+2. Run `node dsh-standalone/scripts/update-dsh.mjs --latest` (or `--to <version>`
+   for a pinned release). The command installs into
+   `.dsh-runtimes/<version>/`, runs the compatibility preflight, and only then
+   switches the pointer. If the preflight fails, the pointer is unchanged and
+   the missing flags are printed.
+3. Run a real smoke task, for example:
+
+   ```sh
+   MIRROR_SERVE_WEB=0 MIRROR_PORT=8791 node mirror-gateway/kernel.js
+   # in another shell, POST a small task through /api/mirror/* or run
+   # runAgentTask({ prompt: '只回复 OK' }) with a temporary MIRROR_DSH_HOME
+   ```
+
+   A successful task ends with `finalText: "OK"` and `ok: true`.
+4. If the smoke task or the preflight fails, run
+   `node dsh-standalone/scripts/update-dsh.mjs --rollback`. The pointer goes
+   back to the recorded `previous` version (the legacy prefix is accepted when
+   its version matches) and the pointer is only written after the target's
+   preflight passes.
+5. If an upstream change is intentional, adapt our side (see below) and then
+   upgrade. Do not patch files inside `node_modules/@deepseek-ai/dsh`.
+
+### Interface surface we depend on (当前支持 0.3.0-rc.3 / 0.3.0-rc.4)
+
+Only public CLI output, file layout and the MCP stdio protocol are used. The
+following is the complete list of coupling points; an upstream change here
+needs an adapter on our side, not a fork of DSH.
+
+| Surface | What we rely on | Where to adapt if upstream changes |
+|---|---|---|
+| Launcher flags | `--profile <name>`, `--patch <path>` (repeatable), `--version` / `-V` | `mirror-gateway/agent-core/agent-runner.js` args; `COMPATIBILITY_GROUPS` in `update-dsh.mjs` |
+| Headless profile flags | `--json`, `--session-id <id>`, `--permission-mode <preset>`, `--approval-policy <ask\|never>`, `--add-dir <path>` (repeatable), `-` reads stdin | same as above; preflight list |
+| Headless I/O | one-shot task from stdin; final text on stdout, diagnostics on stderr; `--json` emits NDJSON events on stdout | `agent-runner.js` spawn/stdin/exit handling; `agent-core/event-stream.js` |
+| `--json` NDJSON events | event types `session`, `text`, `thinking`, `tool_call`, `tool_result`, `status` (`phase` includes `turn_start` / `step_start` / `step_end` / `turn_end`), `final` (`reason.kind`), `error`; fields such as `sessionId`, `text`, `tool`, `input`, `result`, `status`, `error`, `reason`, `phase`, `turn`, `step`, `usage` | `agent-core/event-stream.js` (`normalizeEvent` / `phaseFromStatus` / `reasonKind`); `agent-runner.js` final/error selection |
+| `--patch` YAML | patch list entries `- id: <plugin>` with `config`; the `insert` overlay used by the MCP patch; `!!js` values for env forwarding | `agent-core/mcp-browser.patch.yml` (template), `writeModelPatch()` in `agent-runner.js`, connector patches, `config/cordis.patch.example.yml` |
+| Model / provider ids | plugin ids `llm-deepseek` and `agent-default-model`; provider `deepseek-official`; model `deepseek-v4.1-flash` in the example patch | `config/cordis.patch.example.yml`, `.dsh-home/cordis.patch.yml`, `config/model.env` |
+| MCP stdio | `@deepseek-ai/dsh-mcp-client` plugin id, `transport: stdio`, `command` / `args` / `env`, `toolCallTimeoutMs`, `startupTimeoutMs`, `failOnStartupError`; MCP server speaks JSON-RPC over stdio | `agent-core/mcp-browser.patch.yml`; `dsh-standalone/mcp-browser/server.js` |
+| `DSH_HOME` layout | `sessions/<cwd-slug>/<sessionId>`, `storages/session_projcache/sessions/<id>.json`, `tmp/`, `cordis.patch.yml`, `profiles/` | `dshSessionExists()` / session cleanup in `agent-runner.js` and `server.js`; `stableWorkspace()` cwd derivation |
+| Environment | `DSH_HOME`, `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DSH_TELEMETRY_MODE`, `npm_config_cache`; `MUSE_*` forwarded to the MCP child | `buildDshEnv()` in `agent-runner.js`; `install-dsh.sh` / `start-dsh.sh` |
+| Web profile flags | `dsh web --port <port> --host <host> --no-open`; `dsh web --help` | `dsh-standalone/scripts/start-dsh.sh` / `install-dsh.sh` (not changed by v72) |
+
+Known upstream-change triage:
+
+- **Flag renamed/removed**: the updater refuses the switch with the missing flag;
+  update the preflight list and the corresponding args, then re-run `--to`.
+- **NDJSON event shape changed**: tasks may still run but the UI loses
+  steps/final text; update `event-stream.js` normalization and add a smoke test.
+- **Patch schema or plugin id changed**: the MCP browser or model patch fails to
+  mount; update the patch templates and re-run a real browser/model smoke task.
+- **`DSH_HOME` layout changed**: resume detection or session cleanup breaks;
+  update `dshSessionExists()` / the cleanup slug logic and verify a two-turn
+  conversation.
+- **`web` flags changed**: the independent `dsh web` start script fails before
+  listening; update `start-dsh.sh` and the preflight `web` group.
 
 ---
 
