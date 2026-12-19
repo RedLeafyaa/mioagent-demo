@@ -3348,6 +3348,60 @@ async function compactContext() {
   }
 }
 
+/**
+ * v74: three-way confirmation for the user's own HTTPS MCP connectors.
+ * Returns 'deny' | 'once' | 'conversation' | null (cancelled).
+ */
+function promptConnectorApproval(connectors) {
+  return new Promise((resolve) => {
+    const list = Array.isArray(connectors) ? connectors : [];
+    const names = list.map((item) => item && (item.name || item.id)).filter(Boolean).join('、') || '连接器';
+    const dialog = document.createElement('dialog');
+    dialog.className = 'confirm connector-approval-dialog';
+    const title = document.createElement('h2');
+    title.className = 'confirm__title';
+    title.textContent = '允许使用你的连接器？';
+    const text = document.createElement('p');
+    text.className = 'confirm__text';
+    text.textContent = `这个对话将使用：${names}。是否允许？`;
+    const actions = document.createElement('div');
+    actions.className = 'confirm__actions';
+    let settled = false;
+    function finish(value) {
+      if (settled) return;
+      settled = true;
+      try { if (dialog.open) dialog.close(); } catch { /* ignore */ }
+      dialog.remove();
+      resolve(value);
+    }
+    function button(label, value, cls) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `btn ${cls}`;
+      btn.textContent = label;
+      btn.addEventListener('click', () => finish(value));
+      return btn;
+    }
+    actions.append(
+      button('拒绝', 'deny', 'btn--secondary'),
+      button('仅此一次', 'once', 'btn--primary'),
+      button('本对话始终允许', 'conversation', 'btn--secondary'),
+    );
+    const body = document.createElement('div');
+    body.className = 'confirm__body';
+    body.append(title, text);
+    dialog.append(body, actions);
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); finish(null); });
+    document.body.append(dialog);
+    try {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
   const state = store.getState();
   if (state.ui.sending) return false;
@@ -3482,7 +3536,26 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     if (sendOpts.planMode === 'draft') body.planMode = 'draft';
     if (retryMarker) body.retryOf = retryMarker;
 
-    const payload = await api.createTask(body);
+    // v74: an enabled HTTPS MCP connector needs a per-conversation confirmation
+    // before the task starts. The server answers 409 CONNECTOR_APPROVAL_REQUIRED
+    // with the pending connectors; ask the user and retry the same body.
+    let payload = null;
+    for (let attempt = 0; attempt < 4 && !payload; attempt += 1) {
+      try {
+        payload = await api.createTask(body);
+      } catch (error) {
+        const pending = error && error.code === 'CONNECTOR_APPROVAL_REQUIRED' && error.payload
+          ? error.payload.connectors
+          : null;
+        if (!Array.isArray(pending) || !pending.length) throw error;
+        const decision = await promptConnectorApproval(pending);
+        if (!decision) throw error;
+        body.connectorApproval = {
+          decision,
+          connectorIds: pending.map((item) => item && item.id).filter(Boolean),
+        };
+      }
+    }
     if (!payload || typeof payload !== 'object' || payload.ok === false) {
       throw new ApiError('任务回应无法解析。', { code: 'INVALID_RESPONSE' });
     }
