@@ -61,10 +61,13 @@ function readStore() {
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
   const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
   fs.renameSync(tmp, STORE_FILE);
+  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
 }
 
 function scryptAsync(password, salt) {

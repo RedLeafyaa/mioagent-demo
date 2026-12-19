@@ -35,10 +35,13 @@ function writeStore(store) {
   // under a single Node event loop turn, so one gateway process cannot
   // interleave two updates; multi-process sharing of MIRROR_DATA_DIR would
   // still need an OS file lock (known limitation, unchanged).
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
   const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
   fs.renameSync(tmp, STORE_FILE);
+  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
 }
 
 /** tenant\0user\0conversationId — plans are scoped to a conversation. */

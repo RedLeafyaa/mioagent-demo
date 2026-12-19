@@ -119,6 +119,57 @@ const IDENTITY_LANGUAGE_LABELS = Object.freeze({
 const CONTEXT_PREVIEW_LIMIT = 4;
 const SCHEDULER_TICK_MS = 30_000;
 
+// P1-5: local data files can contain prompts, answers and connector secrets.
+// Tighten the data dir + known data files on startup so pre-existing 0644 files
+// are fixed before their next write. Only known store files are touched: a
+// MIRROR_DATA_DIR may point at a temp dir that also holds test helpers (e.g.
+// an executable fake DSH wrapper) which must keep their mode. Symlinks are
+// never followed or chmodded.
+const DATA_FILE_NAMES = new Set([
+  'accounts.json', 'approval-scopes.json', 'compaction.json', 'connectors.json',
+  'feedback.json', 'goals.json', 'grader.json', 'identity.json', 'inbox.json',
+  'library.json', 'memory.json', 'plans.json', 'receipts.json', 'scheduled.json',
+  'shares.json', 'site-notes.json', 'skills.json', 'task-control.json', 'usage.json',
+]);
+
+function tightenDataDirPermissions() {
+  const dataDir = path.resolve(process.env.MIRROR_DATA_DIR || path.join(__dirname, '.data'));
+  const dirs = [dataDir];
+  if (process.env.MIRROR_CONNECTOR_DIR) {
+    const connectorDir = path.resolve(process.env.MIRROR_CONNECTOR_DIR);
+    if (connectorDir !== dataDir) dirs.push(connectorDir);
+  }
+  for (const dir of dirs) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      continue;
+    }
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const target = path.join(dir, entry.name);
+      try {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isFile() && DATA_FILE_NAMES.has(entry.name)) {
+          fs.chmodSync(target, 0o600);
+        } else if (entry.isDirectory() && entry.name === 'connector-patches') {
+          fs.chmodSync(target, 0o700);
+          for (const child of fs.readdirSync(target, { withFileTypes: true })) {
+            if (child.isSymbolicLink() || !child.isFile()) continue;
+            fs.chmodSync(path.join(target, child.name), 0o600);
+          }
+        }
+      } catch { /* best effort per entry */ }
+    }
+  }
+}
+
 // v3.5 fixed model catalog. Every model is served by the deepseek-official
 // provider; the ids must exist in dsh-standalone/.dsh-home/cordis.patch.yml.
 const MODEL_CATALOG = Object.freeze([
@@ -309,6 +360,9 @@ const graderStore = new GraderStore();
 const autoGradeAttempted = new Set();
 const AUTO_GRADE_ATTEMPTED_MAX = 500;
 
+// P1-5: fix pre-existing permissions on the data dir before any store writes.
+tightenDataDirPermissions();
+
 // v56: automatic grading is on by default, but tests that drive the gateway
 // with a fake DSH set MIRROR_AUTO_GRADE=0. Otherwise every completed task
 // launches an extra grader DSH run, which races with the test's capture and
@@ -316,6 +370,47 @@ const AUTO_GRADE_ATTEMPTED_MAX = 500;
 function autoGradeEnabled() {
   const raw = String(process.env.MIRROR_AUTO_GRADE ?? '').trim().toLowerCase();
   return !['0', 'false', 'off', 'no'].includes(raw);
+}
+
+/**
+ * Tenant-aware grader model call. grader/run-grader.js's default callModel runs
+ * with the default tenant; the server passes the requesting tenant explicitly
+ * so the read-only grader workspace and DSH namespace stay inside that tenant.
+ */
+function graderCallModel(ctx) {
+  const tenantId = ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
+  return async (promptText, { model = null, taskId = '', timeoutMs } = {}) => {
+    const core = await loadAgentCore();
+    const run = core && typeof core.runAgentTask === 'function' ? core.runAgentTask : null;
+    if (!run) {
+      const error = new Error('AGENT_RUNNER_UNAVAILABLE');
+      error.code = 'AGENT_RUNNER_UNAVAILABLE';
+      throw error;
+    }
+    let modelOverride = null;
+    if (model && typeof model === 'object') modelOverride = model;
+    else if (typeof model === 'string' && model.trim()) {
+      modelOverride = { provider: 'deepseek-official', model: model.trim() };
+    }
+    const result = await run({
+      prompt: promptText,
+      tenantId,
+      userId: 'grader',
+      conversationId: `grader-${taskId || 'default'}`,
+      permissionMode: 'read-only',
+      approvalPolicy: 'never',
+      extraPatchPath: '',
+      timeout: timeoutMs,
+      ...(modelOverride ? { model: modelOverride } : {}),
+      env: { MUSE_GRADER_RUN: '1' },
+    });
+    if (!result || !result.ok) {
+      const error = new Error(`GRADER_RUN_FAILED: ${result?.error || 'UNKNOWN'}`);
+      error.code = 'GRADER_RUN_FAILED';
+      throw error;
+    }
+    return typeof result.finalText === 'string' ? result.finalText : '';
+  };
 }
 
 // v55: after a task finishes NORMALLY, grade it once in the background. The
@@ -342,6 +437,7 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId 
           taskId,
           prompt,
           finalText,
+          callModel: graderCallModel(ctx),
           ...(typeof task.model === 'string' && task.model ? { model: task.model } : {}),
         });
         const saved = graderStore.add(ctx, {
@@ -3466,9 +3562,11 @@ async function handleInboxRemove(req, res, id) {
 }
 
 async function handleArtifactsList(req, res, url) {
-  const ctx = userContextFrom(req, {});
   const requested = url.searchParams.get('conversationId');
-  if (requested) ctx.conversationId = requested;
+  // Route the optional query override through the same validator as the
+  // header/body so `.`/`..` or other illegal ids are rejected with 400 and a
+  // raw query value can never be written into ctx.conversationId.
+  const ctx = userContextFrom(req, requested ? { conversationId: requested } : {});
   sendJson(res, 200, { ok: true, items: artifactStore.list(ctx) });
 }
 
@@ -3498,6 +3596,8 @@ async function handleArtifactsRemove(req, res, url) {
   if (!result || result.ok === false) {
     throwStoreError(result, { status: 404, code: 'ARTIFACT_NOT_FOUND', message: '交付物不存在' });
   }
+  // Artifacts are workspace files indexed by knowledge; drop the stale cache.
+  knowledgeStore.invalidate(ctx);
   sendJson(res, 200, { ok: true, relPath: result.relPath });
 }
 
@@ -5066,6 +5166,7 @@ async function handleGraderRun(req, res) {
     finalText,
     criteria: body.criteria,
     model: body.model,
+    callModel: graderCallModel(ctx),
     ...(typeof body.traceSummary === 'string' ? { traceSummary: body.traceSummary } : {}),
     ...(timeoutMs ? { timeoutMs } : {}),
   });

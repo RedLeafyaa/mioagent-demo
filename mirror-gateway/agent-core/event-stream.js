@@ -112,9 +112,10 @@ export function normalizeEvent(event, ctx = {}) {
         role: 'agent',
         text,
         ts,
-        // v61: include the taskId so an answer bubble from a later task in the
-        // same DSH session never overwrites an earlier task's answer.
-        messageId: sessionId ? `${sessionId}:${taskId || 'task'}:m${index}` : `m${index}`,
+        // v61/v63: always include the taskId so an answer bubble from a later
+        // task never overwrites an earlier task's answer — even in auto mode
+        // where the task runs without a DSH sessionId.
+        messageId: `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`,
         stream: 'snapshot',
         ...(taskId ? { taskId } : {}),
         ...(sessionId ? { sessionId } : {}),

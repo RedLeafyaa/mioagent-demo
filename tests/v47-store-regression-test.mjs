@@ -30,8 +30,8 @@ process.env.MIRROR_DATA_DIR = tmpDir;
 
 const user = `v47store${process.pid}`;
 const artConv = 'conv-v47-store-art';
-const artWorkspace = path.join(REPO, '.agent-workspaces', user, artConv);
-const artUserDir = path.join(REPO, '.agent-workspaces', user);
+const artWorkspace = path.join(REPO, '.agent-workspaces', 'default', user, artConv);
+const artUserDir = path.join(REPO, '.agent-workspaces', 'default', user);
 
 let fatal = null;
 try {
@@ -216,9 +216,10 @@ try {
   {
     const { ArtifactStore } = await importRepo('mirror-gateway/artifacts/store.js');
     const { stableWorkspace } = await importRepo('mirror-gateway/agent-core/agent-runner.js');
-    const expectedWorkspace = path.join(REPO, '.agent-workspaces', user, artConv);
+    const expectedWorkspace = path.join(REPO, '.agent-workspaces', 'default', user, artConv);
     check('artifact: stableWorkspace matches test workspace',
-      stableWorkspace(user, artConv) === expectedWorkspace, stableWorkspace(user, artConv));
+      stableWorkspace('default', user, artConv) === expectedWorkspace,
+      stableWorkspace('default', user, artConv));
 
     fs.rmSync(expectedWorkspace, { recursive: true, force: true });
     fs.mkdirSync(path.join(expectedWorkspace, 'sub'), { recursive: true });
@@ -234,7 +235,7 @@ try {
     fs.symlinkSync(outsideFile, path.join(expectedWorkspace, 'link.txt'));
 
     const store = new ArtifactStore();
-    const ctx = { userId: user, conversationId: artConv };
+    const ctx = { tenantId: 'default', userId: user, conversationId: artConv };
     const items = store.list(ctx);
     const rels = items.map((item) => item.relPath);
     check('artifact: list includes nested files',
@@ -330,7 +331,7 @@ try {
 } finally {
   // Cleanup: only the unique workspace tree created above and the temp data dir.
   try {
-    if (artWorkspace === path.join(REPO, '.agent-workspaces', user, artConv)) {
+    if (artWorkspace === path.join(REPO, '.agent-workspaces', 'default', user, artConv)) {
       fs.rmSync(artWorkspace, { recursive: true, force: true });
       try { fs.rmdirSync(artUserDir); } catch { /* not empty or absent */ }
     }

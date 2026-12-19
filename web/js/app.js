@@ -21,7 +21,11 @@ import { createComposer } from './components/composer.js';
 import { createContextLens } from './components/context-lens.js';
 import { createBrowserCard } from './components/browser-viewport.js';
 // v61: approval-card recovery helpers (pull fallback when a WS broadcast is missed).
-import { mountPendingSandboxRequests, releasePendingSandboxCards } from './components/sandbox-card.js';
+import {
+  mountPendingSandboxRequests,
+  prunePendingSandboxCards,
+  releasePendingSandboxCards,
+} from './components/sandbox-card.js';
 import { createActivityPage } from './components/activity-page.js';
 import { createDrawer } from './components/drawer.js';
 import { createSkillsPage } from './components/skills-page.js';
@@ -76,7 +80,12 @@ import {
   touchRun,
   phaseTargetsActive,
   upsertStep,
+  AGENT_RUNNING_PHASES,
+  messageMatchesAgentKey,
 } from './state/timeline.js';
+// v63 — server-event dedupe (pure, testable): key includes taskId + full-payload
+// hash, normalizes ISO timestamps, and never collapses sandbox.ready updates.
+import { createServerEventDeduper } from './state/dedup.js';
 
 // ---------------------------------------------------------------------------
 // DOM
@@ -485,7 +494,11 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
     });
     return;
   }
-  const existing = state.messages.find((m) => m.messageId === id);
+  // v63: match on BOTH the task id and messageId. Older snapshots may carry
+  // the same `m0` messageId for different tasks; the taskId keeps a later
+  // task's answer from overwriting the earlier task's bubble.
+  const matchesMessage = (m) => messageMatchesAgentKey(m, id, safeTaskId);
+  const existing = state.messages.find(matchesMessage);
   if (!existing) {
     appendMessage({
       id: uid('m'),
@@ -502,7 +515,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
   }
   store.setState((current) => ({
     messages: current.messages.map((m) =>
-      m.messageId === id
+      matchesMessage(m)
         ? {
             ...m,
             ...(m.taskId ? {} : safeTaskId ? { taskId: safeTaskId } : {}),
@@ -1192,6 +1205,9 @@ function destroyLocalSessions() {
 function resetConversationRuntime() {
   pendingUserEcho = null;
   pendingInterject = null;
+  // v63 (P1-5): dedupe keys are identity-scoped; a switch must not let the
+  // previous conversation/user suppress a new event with the same id.
+  serverEventDedup.reset();
   closeWs();
   releaseSandboxUi();
   store.setState({
@@ -1219,6 +1235,15 @@ async function syncConversationTasks() {
     const knownTexts = new Set(
       messages.filter((m) => m.role === 'agent').map((m) => String(m.text || '').trim()),
     );
+    const localRuns = current.taskRuns && typeof current.taskRuns === 'object' ? current.taskRuns : {};
+    const localTurns = current.taskTurns && typeof current.taskTurns === 'object' ? current.taskTurns : {};
+    const tasksWithAgentMessage = new Set(
+      messages
+        .filter((m) => m && m.role === 'agent' && String(m.text || '').trim() && m.taskId)
+        .map((m) => String(m.taskId)),
+    );
+    const lastUser = [...messages].reverse().find((m) => m && m.role === 'user');
+    const lastUserId = lastUser && lastUser.id ? String(lastUser.id) : '';
     let runningTask = null;
     const ACTIVE_SERVER_STATUSES = [
       'queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
@@ -1226,18 +1251,43 @@ async function syncConversationTasks() {
     for (const task of payload.tasks) {
       if (!task || typeof task.taskId !== 'string') continue;
       if (ACTIVE_SERVER_STATUSES.includes(task.status)) runningTask = task;
-      const finalText = typeof task.finalText === 'string' ? task.finalText.trim() : '';
-      if (task.status === 'done' && finalText && !knownTexts.has(finalText)) {
-        messages.push({
-          id: uid('m'),
-          role: 'agent',
-          text: finalText,
-          ts: Date.now(),
-          seq: nextSeq(),
-          taskId: task.taskId,
-        });
-        knownTexts.add(finalText);
+      // v63 (P1-3): cap like applyAgentMessage so a >12000-char answer can
+      // never be re-appended on every sync.
+      const finalText =
+        typeof task.finalText === 'string' ? sanitizeText(task.finalText, 12000).trim() : '';
+      if (task.status !== 'done' || !finalText) continue;
+      // Only backfill a task that has no local answer bubble at all. Old
+      // answers from a trimmed/refreshed transcript must not be re-appended
+      // at the end of the conversation (out of order).
+      if (tasksWithAgentMessage.has(task.taskId)) continue;
+      if (knownTexts.has(finalText)) continue;
+      // Prove the task owns the LAST user message; only then is appending at
+      // the end chronologically correct. No guess -> no backfill.
+      const run = localRuns[task.taskId];
+      const turnKey = String((run && run.userMessageId) || localTurns[task.taskId] || '');
+      let owner = turnKey
+        ? messages.find((m) => m && m.role === 'user' && m.id === turnKey)
+        : null;
+      if (!owner && typeof task.prompt === 'string' && task.prompt.trim()) {
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const m = messages[i];
+          if (m && m.role === 'user' && String(m.text || '').trim() === task.prompt.trim()) {
+            owner = m;
+            break;
+          }
+        }
       }
+      if (!owner || !lastUserId || owner.id !== lastUserId) continue;
+      messages.push({
+        id: uid('m'),
+        role: 'agent',
+        text: finalText,
+        ts: normalizeTimestamp(task.finishedAt || task.updatedAt || task.createdAt, Date.now()),
+        seq: nextSeq(),
+        taskId: task.taskId,
+      });
+      knownTexts.add(finalText);
+      tasksWithAgentMessage.add(task.taskId);
     }
     if (messages.length !== current.messages.length) {
       store.setState({ messages: messages.slice(-300) });
@@ -1252,6 +1302,11 @@ async function syncConversationTasks() {
     const seeded = store.getState();
     const activeRun = seeded.activeTaskId ? (seeded.taskRuns || {})[seeded.activeTaskId] : null;
     const activeFinished = Boolean(activeRun && activeRun.terminal);
+    // v63 (P1-8): after applyServerTasks converged stale local runs, no
+    // non-terminal run may remain for a non-running conversation.
+    const anyLiveRun = Object.values(seeded.taskRuns || {}).some(
+      (run) => run && typeof run === 'object' && !run.terminal,
+    );
     if (runningTask && (!isAgentRunningState(seeded) || activeFinished)) {
       const run = (seeded.taskRuns || {})[runningTask.taskId];
       const restoredPhase =
@@ -1266,9 +1321,10 @@ async function syncConversationTasks() {
             ? 'MioAgent 正在运行（后台恢复）'
             : (run && run.label) || 'MioAgent 正在运行（后台恢复）',
       });
-    } else if (!runningTask && isAgentRunningState(seeded) && activeFinished) {
-      // The gateway says nothing is running and the seeded run is terminal:
-      // a late/missed terminal event must not leave the global phase stuck.
+    } else if (!runningTask && isAgentRunningState(seeded) && (activeFinished || !anyLiveRun)) {
+      // The gateway says nothing is running and the seeded/active run is
+      // terminal (or no live run remains after convergence): a late/missed
+      // terminal event must not leave the global phase stuck.
       store.setState({ agentPhase: 'idle', phaseLabel: '' });
       // v61: same cleanup as a normal task end.
       cleanupPendingSandboxCards();
@@ -1865,7 +1921,9 @@ function restartControlWs() {
 // ---------------------------------------------------------------------------
 const PENDING_SANDBOX_POLL_MS = 5000;
 let pendingSandboxPollTimer = null;
-let pendingSandboxPollInFlight = false;
+// v63 (P1-6): single-flight per conversation. A poll still in flight for the
+// previous conversation must not block the new conversation's immediate pull.
+const pendingSandboxPollInFlight = new Set();
 let pendingSandboxLastPollError = '';
 
 function activeSandboxConversationId() {
@@ -1879,26 +1937,53 @@ function activeSandboxConversationId() {
 }
 
 function syncPendingSandboxRequests(reason = 'poll') {
-  if (pendingSandboxPollInFlight) return Promise.resolve({ mounted: 0, skipped: 0, error: null });
   const conversationId = activeSandboxConversationId();
-  if (!conversationId) return Promise.resolve({ mounted: 0, skipped: 0, error: null });
+  if (!conversationId) return Promise.resolve({ mounted: 0, pruned: 0, skipped: 0, error: null });
+  if (pendingSandboxPollInFlight.has(conversationId)) {
+    return Promise.resolve({ mounted: 0, pruned: 0, skipped: 0, error: null, inFlight: true });
+  }
   const epoch = conversationEpoch;
-  pendingSandboxPollInFlight = true;
+  // v63 (P1-6): the list is authoritative. Cards mounted after this request
+  // started are never pruned by its (possibly stale) response.
+  const startedAt = Date.now();
+  pendingSandboxPollInFlight.add(conversationId);
   return api
     .listPendingSandboxRequests(conversationId)
     .then((payload) => {
       if (epoch !== conversationEpoch || activeSandboxConversationId() !== conversationId) {
-        return { mounted: 0, skipped: 0, error: null };
+        return { mounted: 0, pruned: 0, skipped: 0, error: null };
       }
       const items = payload && Array.isArray(payload.items) ? payload.items : [];
-      const result = mountPendingSandboxRequests(items, api);
+      const runState = store.getState();
+      const taskRuns =
+        runState.taskRuns && typeof runState.taskRuns === 'object' ? runState.taskRuns : {};
+      const isTaskTerminal = (taskId) =>
+        Boolean(taskRuns[taskId] && taskRuns[taskId].terminal === true);
+      const result = mountPendingSandboxRequests(items, api, { isTaskTerminal });
+      // Reconcile both directions: a still-pending card whose request vanished
+      // from the list (decided/expired while the WS event was lost) is removed;
+      // a card for an already-terminal task is removed even if the gateway
+      // still reports the request as pending (it does not expire on cancel).
+      const keepIds = new Set();
+      for (const request of items) {
+        if (!request || typeof request !== 'object') continue;
+        const requestId = String(request.requestId || request.sandboxRequestId || '');
+        if (!requestId) continue;
+        const taskId = String(request.taskId || '');
+        if (taskId && isTaskTerminal(taskId)) continue;
+        keepIds.add(requestId);
+      }
+      const pruned = prunePendingSandboxCards(keepIds, startedAt);
+      if (pruned > 0) {
+        addActivity('info', `已撤回 ${pruned} 张过期的待审批沙盒卡。`, { source: 'client' });
+      }
       if (result.error) {
         addActivity('warn', `审批卡挂载失败（${reason}）：${describeApiError(result.error)}`, {
           source: 'client',
         });
       }
       pendingSandboxLastPollError = '';
-      return result;
+      return { ...result, pruned };
     })
     .catch((error) => {
       // De-duplicated: a 5s poll must not flood the activity log while the
@@ -1908,10 +1993,10 @@ function syncPendingSandboxRequests(reason = 'poll') {
         addActivity('warn', `待审批申请补拉失败（${reason}）：${message}`, { source: 'client' });
       }
       pendingSandboxLastPollError = message;
-      return { mounted: 0, skipped: 0, error: null };
+      return { mounted: 0, pruned: 0, skipped: 0, error: null };
     })
     .finally(() => {
-      pendingSandboxPollInFlight = false;
+      pendingSandboxPollInFlight.delete(conversationId);
     });
 }
 
@@ -1989,30 +2074,14 @@ function onSandboxIdle(message) {
   addActivity('info', `沙盒空闲保留中 · ${minutes} 分钟后可自动回收`, { source: 'server' });
 }
 
-const seenServerEvents = new Map();
+// v63 (P1-5): see state/dedup.js. The key includes type + taskId + entity id +
+// a stable hash of the full (normalized) payload, so a same-messageId event in
+// another task, a sandbox.ready that gains its sessionId/token, or two events
+// that only differ by ISO timestamp are not mistaken for replays. Clear it on
+// conversation/user switches (resetConversationRuntime).
+const serverEventDedup = createServerEventDeduper();
 function isDuplicateServerEvent(message) {
-  const id =
-    sanitizeId(message.messageId || message.eventId || message.stepId || message.requestId, 200) ||
-    (message.type === 'activity.log' && message.ts
-      ? `${message.ts}:${sanitizeText(message.message, 60)}`
-      : '');
-  if (!id) return false;
-  // Include content so legitimate same-id updates (deltas, status changes)
-  // are not suppressed; only byte-identical replays are dropped.
-  const content = [
-    sanitizeText(message.text || message.message || message.detail, 80),
-    sanitizeInline(message.status || message.phase || message.stream, 40),
-    Number(message.seq) || 0,
-    Number(message.ts) || 0,
-  ].join('|');
-  const key = `${message.type}:${id}:${content}`;
-  const now = Date.now();
-  for (const [k, ts] of seenServerEvents) {
-    if (now - ts > 60000) seenServerEvents.delete(k);
-  }
-  if (seenServerEvents.has(key)) return true;
-  seenServerEvents.set(key, now);
-  return false;
+  return serverEventDedup.isDuplicate(message);
 }
 
 function handleServerMessage(message) {
@@ -2650,7 +2719,8 @@ async function switchSession(sessionId) {
 }
 
 function isAgentRunningState(state) {
-  return ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(state.agentPhase);
+  // v63: shared with the composer so running/cancelling never lose the stop button.
+  return AGENT_RUNNING_PHASES.includes(state.agentPhase);
 }
 
 function toggleSendMode() {
@@ -2888,30 +2958,51 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
       registerSession(session);
     }
     const taskId = sanitizeId(payload.taskId) || uid('task');
-    store.setState((current) => ({
+    store.setState((current) => {
       // v60: one authoritative run per task attempt + turn ownership.
-      ...registerRun(current, taskId, userMsgId, now, {
+      const runPatch = registerRun(current, taskId, userMsgId, now, {
         status: 'queued',
         outcome: null,
         label: '',
         startedAt: now,
         lastEventAt: now,
-      }),
-      tasks: [
-        ...current.tasks,
-        {
-          taskId,
-          title: text.length > 32 ? `${text.slice(0, 32)}…` : text,
-          createdAt: now,
-          status: payload.status || 'queued',
-          seq: nextSeq(),
-        },
-      ].slice(-40),
-      activeTaskId: taskId,
-      activeCaseId: effectiveCaseId || current.activeCaseId,
-      agentPhase: 'planning',
-      phaseLabel: 'MioAgent 正在理解你的请求',
-    }));
+      });
+      const seededRun = (runPatch.taskRuns || current.taskRuns || {})[taskId];
+      // v63 (P1-1): WS events can beat the POST response. If the run is
+      // already terminal, do not set the global phase back to "planning".
+      const finished = Boolean(seededRun && seededRun.terminal);
+      const finishedError = finished && seededRun.status === 'error';
+      return {
+        ...runPatch,
+        tasks: [
+          ...current.tasks,
+          {
+            taskId,
+            title: text.length > 32 ? `${text.slice(0, 32)}…` : text,
+            createdAt: now,
+            status: payload.status || 'queued',
+            seq: nextSeq(),
+          },
+        ].slice(-40),
+        activeTaskId: taskId,
+        activeCaseId: effectiveCaseId || current.activeCaseId,
+        agentPhase: finished ? (finishedError ? 'error' : 'done') : 'planning',
+        phaseLabel: finished
+          ? seededRun.label || (finishedError ? '发生错误' : '已完成')
+          : 'MioAgent 正在理解你的请求',
+      };
+    });
+    // The early terminal event could not own the global phase (activeTaskId
+    // was not set yet), so run the same end-of-task cleanup here.
+    const settledRun = (store.getState().taskRuns || {})[taskId];
+    if (settledRun && settledRun.terminal) {
+      clearPendingUser();
+      // Defer until updateUi({ sending: false }) runs in `finally`, otherwise
+      // flushPendingPrompt would see ui.sending and bail out.
+      setTimeout(() => { void flushPendingPrompt(); }, 0);
+      cleanupPendingSandboxCards();
+      void refreshConversationArtifacts();
+    }
     addActivity('info', `Agent 任务已提交 ${shortId(taskId, 8)}`, {
       source: 'client',
       meta: { sessionId: serverSessionId ? shortId(serverSessionId, 8) : null },
@@ -4782,6 +4873,17 @@ boot().catch((error) => {
   if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
     dom.boot.querySelector('.boot-screen__text').textContent = '启动失败，请检查 gateway 连接。';
   }
+});
+
+// v63 (P1-9): localStorage quota/unavailable failures used to be swallowed;
+// surface them so the user knows the newest conversation may not persist.
+window.addEventListener('mioagent:storage-error', (event) => {
+  const detail = event && event.detail && typeof event.detail === 'object' ? event.detail : {};
+  const message = detail.quota
+    ? '浏览器本地存储已满，最新对话可能无法保存。请删除部分旧会话或清理站点数据。'
+    : '浏览器本地存储不可用，最新对话可能无法保存。';
+  toast(message, 'warn');
+  addActivity('warn', `会话快照保存失败：${detail.message || message}`, { source: 'client' });
 });
 
 // Watchdog: if boot never completes, say so instead of spinning forever.

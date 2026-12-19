@@ -40,8 +40,8 @@ export function normalizeUserId(value, { required = false, source = 'header' } =
     return { id: 'default', source: 'default' };
   }
   const id = typeof value === 'string' ? value.trim() : String(value).trim();
-  if (!ID_RE.test(id)) {
-    throw new UserContextError(400, 'INVALID_USER_ID', 'userId 非法：只允许 1-64 位字母、数字、下划线、点或连字符');
+  if (!ID_RE.test(id) || id === '.' || id === '..') {
+    throw new UserContextError(400, 'INVALID_USER_ID', 'userId 非法：只允许 1-64 位字母、数字、下划线、点或连字符，且不能是 . 或 ..');
   }
   return { id, source };
 }
@@ -49,8 +49,8 @@ export function normalizeUserId(value, { required = false, source = 'header' } =
 export function normalizeTenantId(value) {
   if (value === null || value === undefined || value === '') return 'default';
   const id = typeof value === 'string' ? value.trim() : String(value).trim();
-  if (!ID_RE.test(id)) {
-    throw new UserContextError(400, 'INVALID_TENANT_ID', 'tenantId 非法：只允许 1-64 位字母、数字、下划线、点或连字符');
+  if (!ID_RE.test(id) || id === '.' || id === '..') {
+    throw new UserContextError(400, 'INVALID_TENANT_ID', 'tenantId 非法：只允许 1-64 位字母、数字、下划线、点或连字符，且不能是 . 或 ..');
   }
   return id;
 }
@@ -58,8 +58,8 @@ export function normalizeTenantId(value) {
 export function normalizeConversationId(value) {
   if (value === null || value === undefined || value === '') return crypto.randomUUID();
   const id = typeof value === 'string' ? value.trim() : String(value).trim();
-  if (!CONVERSATION_RE.test(id)) {
-    throw new UserContextError(400, 'INVALID_CONVERSATION_ID', 'conversationId 非法：只允许 1-128 位字母、数字、下划线、点、冒号或连字符');
+  if (!CONVERSATION_RE.test(id) || id === '.' || id === '..') {
+    throw new UserContextError(400, 'INVALID_CONVERSATION_ID', 'conversationId 非法：只允许 1-128 位字母、数字、下划线、点、冒号或连字符，且不能是 . 或 ..');
   }
   return id;
 }

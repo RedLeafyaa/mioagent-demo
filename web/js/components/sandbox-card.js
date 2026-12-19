@@ -235,6 +235,9 @@ export function mountPendingRequest(request, api = null) {
   const cardApi = api || defaultSandboxApi;
   if (!cardApi) return null;
   const card = createSandboxCard(request, cardApi);
+  // v63: mountedAt lets polling reconciliation avoid pruning a card that was
+  // mounted from WS while its (older) pending-list request was in flight.
+  card.mountedAt = Date.now();
   activeCards.set(requestId, card);
   return attachCard(card, parent);
 }
@@ -252,14 +255,23 @@ export function hasMountedSandboxRequest(requestId) {
  * only what is missing (or was dropped from the DOM), so it is safe to call on
  * boot, on every WS (re)connect and on the running-task poll.
  */
-export function mountPendingSandboxRequests(items, api = null) {
+export function mountPendingSandboxRequests(items, api = null, options = {}) {
   const list = Array.isArray(items) ? items : [];
+  const isTaskTerminal =
+    options && typeof options.isTaskTerminal === 'function' ? options.isTaskTerminal : null;
   let mounted = 0;
   let skipped = 0;
   let error = null;
   for (const request of list) {
     if (!request || typeof request !== 'object') continue;
     if (request.status && request.status !== 'pending') continue;
+    // v63 (P1-6): a pending approval belonging to an already-finished task is
+    // stale (the gateway does not expire it on cancel). Never mount it.
+    const taskId = String(request.taskId || '');
+    if (isTaskTerminal && taskId && isTaskTerminal(taskId)) {
+      skipped += 1;
+      continue;
+    }
     const requestId = String(request.requestId || request.sandboxRequestId || '');
     if (!requestId) continue;
     if (hasMountedSandboxRequest(requestId)) {
@@ -278,6 +290,30 @@ export function mountPendingSandboxRequests(items, api = null) {
     }
   }
   return { mounted, skipped, error };
+}
+
+/**
+ * v63 (P1-6): reconciliation — remove still-undecided cards that are absent
+ * from the authoritative pending list (approved/denied/expired while the WS
+ * event was lost). `keepIds` is the requestId set of that list. Cards mounted
+ * after `notBefore` (a fetch that raced the list request) are left alone.
+ * Settled cards stay mounted, matching the existing retention behavior.
+ */
+export function prunePendingSandboxCards(keepIds, notBefore = Infinity) {
+  const keep = keepIds instanceof Set
+    ? keepIds
+    : new Set(Array.isArray(keepIds) ? keepIds.map(String) : []);
+  const cutoff = Number.isFinite(Number(notBefore)) ? Number(notBefore) : Infinity;
+  let removed = 0;
+  for (const [requestId, card] of [...activeCards]) {
+    if (card.isSettled && card.isSettled()) continue;
+    if (keep.has(String(requestId))) continue;
+    if (Number(card.mountedAt) > cutoff) continue;
+    card.destroy();
+    activeCards.delete(requestId);
+    removed += 1;
+  }
+  return removed;
 }
 
 /**

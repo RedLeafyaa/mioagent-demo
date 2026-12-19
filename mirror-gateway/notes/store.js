@@ -193,11 +193,15 @@ export class NotesStore {
   }
 
   _writeStore(store) {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const dir = path.dirname(this.file);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
     const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
       fs.renameSync(tmp, this.file);
+      try { fs.chmodSync(this.file, 0o600); } catch { /* best effort */ }
     } catch (error) {
       try { fs.unlinkSync(tmp); } catch { /* best effort */ }
       throw error;

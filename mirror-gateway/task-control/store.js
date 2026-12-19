@@ -55,10 +55,13 @@ function writeStore(store) {
   // v44-back P2-16: methods are synchronous read-modify-write inside one
   // event-loop turn, so single-process updates cannot interleave; sharing
   // MIRROR_DATA_DIR across processes still needs an OS file lock (unchanged).
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
   const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
   fs.renameSync(tmp, STORE_FILE);
+  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
 }
 
 function ownerKey(ctx) {

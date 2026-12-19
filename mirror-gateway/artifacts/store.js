@@ -2,9 +2,9 @@
  * mirror-gateway/artifacts/store.js
  *
  * v3.7 — Artifacts (交付物): files the agent produced inside the conversation's
- * stable workspace. This store is a *view* over the filesystem: it scans
- * stableWorkspace(userId, conversationId) directly and never keeps its own
- * index file, so files created by the agent appear immediately.
+ * tenant-scoped stable workspace. This store is a *view* over the filesystem:
+ * it scans stableWorkspace(tenantId, userId, conversationId) directly and
+ * never keeps its own index file, so files created by the agent appear immediately.
  *
  * Zero third-party dependencies. Node 24 ESM.
  */
@@ -17,6 +17,14 @@ const MAX_ITEMS = 100;
 
 // Directories that must never be surfaced as artifacts.
 const EXCLUDED_DIRS = new Set(['uploads', 'node_modules']);
+
+// Defense in depth: never list or read sensitive project/config names even if
+// one somehow appears inside a workspace (dotfiles are also excluded).
+const SENSITIVE_NAME_RE = /(^|[._-])env([._-]|$)|secret|credential|token|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|^id_(rsa|ed25519|ecdsa|dsa)|\.pem$|\.key$|\.p12$|\.pfx$/i;
+
+function isSensitivePart(part) {
+  return part === '.' || part === '..' || part.startsWith('.') || SENSITIVE_NAME_RE.test(part);
+}
 
 const KIND_BY_EXT = {
   png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image',
@@ -63,12 +71,19 @@ function idOf(relPath) {
 }
 
 function workspaceOf(ctx) {
+  const tenantId = ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
   const userId = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
   const conversationId =
     ctx && typeof ctx.conversationId === 'string' && ctx.conversationId
       ? ctx.conversationId
       : 'default';
-  return stableWorkspace(userId, conversationId);
+  try {
+    return stableWorkspace(tenantId, userId, conversationId);
+  } catch {
+    // Invalid identity/path (e.g. `.`/`..`) is treated as an empty workspace,
+    // never as a path outside the fixed workspace root.
+    return null;
+  }
 }
 
 /** POSIX-style relative path (safe inside URLs / query strings). */
@@ -93,8 +108,9 @@ function collectFiles(root) {
     }
     for (const entry of entries) {
       const name = entry.name;
-      // Hidden files / dirs, excluded dirs and symlinks are never artifacts.
-      if (name.startsWith('.')) continue;
+      // Hidden files / dirs, sensitive names, excluded dirs and symlinks are
+      // never artifacts.
+      if (name.startsWith('.') || SENSITIVE_NAME_RE.test(name)) continue;
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (EXCLUDED_DIRS.has(name.toLowerCase())) continue;
@@ -125,6 +141,7 @@ export class ArtifactStore {
    */
   list(ctx) {
     const workspace = workspaceOf(ctx);
+    if (!workspace) return [];
     const files = collectFiles(workspace);
     const items = files.map(({ absolute, stat }) => {
       const relPath = toRelPath(workspace, absolute);
@@ -202,10 +219,12 @@ function resolveWithContext(ctx, relPath) {
   const clean = relPath.trim();
   if (path.isAbsolute(clean)) return null;
   if (/^[A-Za-z]:[\\/]/.test(clean) || clean.startsWith('\\\\')) return null;
-  const parts = clean.split(/[\\/]+/);
-  if (!parts.length || parts.some((part) => part === '..')) return null;
-  if (parts.every((part) => !part || part === '.')) return null;
-  return { relPath: clean, workspace: workspaceOf(ctx) };
+  const parts = clean.split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return null;
+  if (parts.some((part) => isSensitivePart(part))) return null;
+  const workspace = workspaceOf(ctx);
+  if (!workspace) return null;
+  return { relPath: clean, workspace };
 }
 
 /** Confirm target is a regular file whose real path stays inside the workspace. */

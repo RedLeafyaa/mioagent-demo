@@ -7,7 +7,7 @@
  * Isolation model:
  *   - env: forced DSH_HOME / npm_config_cache / DSH_TELEMETRY_MODE + key/baseURL
  *          loaded from dsh-standalone/config/model.env (never printed)
- *   - cwd: one workspace directory per (userId, conversationId); created on disk
+ *   - cwd: one workspace directory per (tenantId, userId, conversationId); created on disk
  *   - session: DSH `--session-id` is only passed when the given id is known to
  *              exist (persisted under $DSH_HOME/sessions). Otherwise a fresh
  *              `session-<uuid>` is created and returned to the caller, who must
@@ -16,7 +16,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +33,11 @@ const DSH_HOME = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-home');
 const NPM_CACHE = path.join(PROJECT_ROOT, 'dsh-standalone/.npm-cache');
 const MODEL_ENV = path.join(PROJECT_ROOT, 'dsh-standalone/config/model.env');
 const WORKSPACES_ROOT = path.join(PROJECT_ROOT, '.agent-workspaces');
+
+/** Absolute `.agent-workspaces` root shared by uploads/artifacts/knowledge. */
+export function getWorkspacesRoot() {
+  return WORKSPACES_ROOT;
+}
 const SESSIONS_ROOT = path.join(DSH_HOME, 'sessions');
 const PROJ_CACHE_SESSIONS = path.join(DSH_HOME, 'storages/session_projcache/sessions');
 const DEFAULT_PATCH = path.join(__dirname, 'mcp-browser.patch.yml');
@@ -152,10 +157,19 @@ export function buildDshEnv(overrides = {}) {
 }
 
 /** Restrict a path segment to [A-Za-z0-9._-], bounded length (prevents traversal). */
-function safeSegment(value, fallback) {
-  const s = typeof value === 'string' ? value : '';
+export function safeSegment(value, fallback = 'default') {
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (!s) return fallback;
+  // Reject traversal segments and path separators outright instead of silently
+  // rewriting them; a workspace path segment is always one plain directory name.
+  if (s === '.' || s === '..' || s.includes('/') || s.includes('\\') || s.includes('\0')) {
+    throw new Error('INVALID_WORKSPACE_SEGMENT');
+  }
   const cleaned = s.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
-  return cleaned || fallback;
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    throw new Error('INVALID_WORKSPACE_SEGMENT');
+  }
+  return cleaned;
 }
 
 /**
@@ -179,16 +193,75 @@ function dshSessionExists(sessionId) {
   return false;
 }
 
+function isPathInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 /**
- * Stable per-(user, conversation) workspace directory. Exported for other
- * gateway modules (e.g. uploads) that must write inside the same sandbox dir.
+ * Stable per-(tenant, user, conversation) workspace directory. Exported for
+ * other gateway modules (e.g. uploads/artifacts/knowledge) that must agree on
+ * the same sandbox dir. The resolved path is asserted to stay inside the fixed
+ * `.agent-workspaces` root; `.`/`..`, empty or separator-bearing segments are
+ * rejected by safeSegment().
  *
+ * @param {string} tenantId
  * @param {string} userId
  * @param {string} conversationId
  * @returns {string} absolute directory path
  */
-export function stableWorkspace(userId, conversationId) {
-  return path.join(WORKSPACES_ROOT, safeSegment(userId, 'default'), safeSegment(conversationId, 'default'));
+export function stableWorkspace(tenantId, userId, conversationId) {
+  const root = path.resolve(WORKSPACES_ROOT);
+  const tenant = safeSegment(tenantId, 'default');
+  const user = safeSegment(userId, 'default');
+  const conversation = safeSegment(conversationId, 'default');
+  const resolved = path.resolve(root, tenant, user, conversation);
+  const parts = path.relative(root, resolved).split(path.sep).filter(Boolean);
+  if (!isPathInside(root, resolved) || parts.length !== 3) {
+    throw new Error('WORKSPACE_OUT_OF_ROOT');
+  }
+  return resolved;
+}
+
+/**
+ * Create the tenant/user/conversation workspace without ever following a
+ * symlink below the fixed workspace root. Returns the validated directory.
+ */
+export function ensureWorkspaceDir(tenantId, userId, conversationId) {
+  const workspace = stableWorkspace(tenantId, userId, conversationId);
+  const root = path.resolve(WORKSPACES_ROOT);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  let rootStat;
+  try {
+    rootStat = lstatSync(root);
+  } catch {
+    throw new Error('WORKSPACE_ROOT_INVALID');
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error('WORKSPACE_ROOT_INVALID');
+  }
+  let current = root;
+  for (const part of path.relative(root, workspace).split(path.sep).filter(Boolean)) {
+    if (part === '.' || part === '..') throw new Error('INVALID_WORKSPACE_SEGMENT');
+    const next = path.join(current, part);
+    let stat = null;
+    try {
+      stat = lstatSync(next);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    if (stat) {
+      if (stat.isSymbolicLink()) throw new Error('WORKSPACE_SYMLINK');
+      if (!stat.isDirectory()) throw new Error('WORKSPACE_NOT_DIRECTORY');
+    } else {
+      mkdirSync(next, { mode: 0o700 });
+    }
+    current = next;
+  }
+  const realRoot = realpathSync(root);
+  const realWorkspace = realpathSync(workspace);
+  if (!isPathInside(realRoot, realWorkspace)) throw new Error('WORKSPACE_OUT_OF_ROOT');
+  return workspace;
 }
 
 /**
@@ -233,6 +306,7 @@ function writeModelPatch(model) {
  *
  * @param {object} opts
  * @param {string} opts.prompt                 task text (sent on stdin)
+ * @param {string} [opts.tenantId='default']   tenant namespace for workspace + DSH session
  * @param {string} [opts.userId='default']
  * @param {string} [opts.conversationId]       conversation namespace; defaults to a fresh id
  * @param {string} [opts.sessionId]            DSH session id to RESUME (pass the id from a prior call)
@@ -262,6 +336,7 @@ export async function runAgentTask(opts = {}) {
     prompt,
     promptPrefix,
     model,
+    tenantId = 'default',
     userId = 'default',
     conversationId = `conv-${Date.now().toString(36)}`,
     permissionMode = 'workspace-write',
@@ -297,14 +372,13 @@ export async function runAgentTask(opts = {}) {
   const softDeadlineMs = Number.isFinite(requestedSoftDeadline) && requestedSoftDeadline > 0 && requestedSoftDeadline < timeout
     ? Math.floor(requestedSoftDeadline)
     : Math.floor(timeout * SOFT_DEADLINE_RATIO);
-  const workspace = stableWorkspace(userId, conversationId);
-
-  let mkdirError = null;
+  let workspace;
   try {
-    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    workspace = ensureWorkspaceDir(tenantId, userId, conversationId);
   } catch (e) {
-    mkdirError = e;
+    return emptyResult(`INVALID_WORKSPACE: ${e.message}`);
   }
+  const mkdirError = null;
 
   // v3.5: optional model override -> throwaway patch layered last so it wins
   // over the agent-default-model entry in cordis.patch.yml.
@@ -327,7 +401,7 @@ export async function runAgentTask(opts = {}) {
   const requestedSessionId = typeof opts.sessionId === 'string' && opts.sessionId
     ? opts.sessionId
     : null;
-  const namespaceId = `muse-${safeSegment(userId, 'default')}-${safeSegment(conversationId, 'default')}`;
+  const namespaceId = `muse-${safeSegment(tenantId, 'default')}-${safeSegment(userId, 'default')}-${safeSegment(conversationId, 'default')}`;
   // Only pass --session-id for a real persisted DSH session; a fresh conversation
   // starts without the flag and returns its real id for the caller to reuse.
   const resumeId = dshSessionExists(requestedSessionId)

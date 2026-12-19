@@ -1,10 +1,15 @@
 // Per-conversation file uploads. Files are written INSIDE the conversation's
-// agent workspace (uploads/ subdir) so the agent can read them with its fs
-// tools; the gateway is the only writer.
+// tenant-scoped agent workspace (uploads/ subdir) so the agent can read them
+// with its fs tools; the gateway is the only writer.
+//
+// The agent can create symlinks inside its workspace, so every write verifies
+// that both the workspace and the `uploads` directory still resolve inside the
+// workspace real root and rejects symlinked directories. Files are written
+// with mode 0600 via a same-directory tmp+rename.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { stableWorkspace } from '../agent-core/agent-runner.js';
+import { ensureWorkspaceDir } from '../agent-core/agent-runner.js';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 
@@ -24,6 +29,54 @@ function sniffImage(buffer) {
     return { ext: '.webp', mime: 'image/webp' };
   }
   return null;
+}
+
+function isInside(parent, child) {
+  const prefix = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return child === parent || child.startsWith(prefix);
+}
+
+function tenantOf(ctx) {
+  return ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
+}
+
+function userOf(ctx) {
+  return ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+}
+
+function conversationOf(ctx) {
+  return ctx && typeof ctx.conversationId === 'string' && ctx.conversationId
+    ? ctx.conversationId
+    : 'default';
+}
+
+/** Resolve and create the tenant workspace (rejects symlinked components). */
+function workspaceOf(ctx) {
+  return ensureWorkspaceDir(tenantOf(ctx), userOf(ctx), conversationOf(ctx));
+}
+
+/**
+ * Validate `<workspace>/uploads` without following a symlink. Returns the
+ * directory descriptor or null when the path is missing/replaced abnormally.
+ */
+function prepareUploadsDir(workspace) {
+  const realWorkspace = fs.realpathSync(workspace);
+  const dir = path.join(workspace, 'uploads');
+  let stat = null;
+  try {
+    stat = fs.lstatSync(dir);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (stat) {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+  } else {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  }
+  const realDir = fs.realpathSync(dir);
+  if (!isInside(realWorkspace, realDir)) return null;
+  try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
+  return { dir, realWorkspace, realDir };
 }
 
 export class UploadStore {
@@ -56,14 +109,7 @@ export class UploadStore {
     const base = rawName.split(/[\\/]/).pop() || 'file';
     const declaredMime = typeof mime === 'string' ? mime.slice(0, 120) : '';
     const sniffed = sniffImage(buffer);
-    if (sniffed) {
-      // Only PNG/JPEG/GIF/WebP can be handed to read_image; anything else that
-      // claims to be an image is rejected instead of wasting an agent turn.
-      const looksLikeImage = declaredMime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?|svg)$/i.test(base);
-      if (!looksLikeImage && declaredMime && !declaredMime.startsWith('image/')) {
-        // A non-image declared as something else but with image magic: treat as image anyway.
-      }
-    } else if (declaredMime.startsWith('image/')) {
+    if (!sniffed && declaredMime.startsWith('image/')) {
       return { ok: false, error: 'UNSUPPORTED_IMAGE_FORMAT', message: '仅支持 PNG / JPEG / WebP / GIF 图片' };
     }
     let safeName = base.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'file';
@@ -74,21 +120,36 @@ export class UploadStore {
     const id = crypto.randomBytes(6).toString('hex');
 
     let workspace;
+    let prepared;
     try {
-      workspace = stableWorkspace(ctx.userId || 'default', ctx.conversationId || 'default');
+      workspace = workspaceOf(ctx);
+      prepared = prepareUploadsDir(workspace);
     } catch {
-      return { ok: false, error: 'WORKSPACE_FAILED', message: '無法定位工作區' };
+      prepared = null;
     }
-    const dir = path.join(workspace, 'uploads');
-    try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    } catch {
-      return { ok: false, error: 'WORKSPACE_FAILED', message: '無法建立上傳目錄' };
+    if (!prepared) {
+      return { ok: false, error: 'WORKSPACE_FAILED', message: '無法定位或建立安全的上傳目錄' };
     }
+    const dir = prepared.dir;
     const filePath = path.join(dir, `${id}-${safeName}`);
+    // Random hidden tmp name in the same directory; then re-validate before rename.
+    const tmpPath = path.join(dir, `.upload-${id}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+    let tmpCreated = false;
     try {
-      fs.writeFileSync(filePath, buffer, { mode: 0o600 });
+      fs.writeFileSync(tmpPath, buffer, { mode: 0o600, flag: 'wx' });
+      tmpCreated = true;
+      // The agent may replace `uploads` with a symlink between check and write.
+      const realWorkspaceNow = fs.realpathSync(workspace);
+      const realDirNow = fs.realpathSync(dir);
+      if (!isInside(realWorkspaceNow, realDirNow)) throw new Error('UPLOAD_DIR_OUTSIDE');
+      const realTmp = fs.realpathSync(tmpPath);
+      if (!isInside(realDirNow, realTmp)) throw new Error('UPLOAD_TMP_OUTSIDE');
+      fs.renameSync(tmpPath, filePath);
+      tmpCreated = false;
     } catch {
+      if (tmpCreated) {
+        try { fs.unlinkSync(tmpPath); } catch { /* best effort */ }
+      }
       return { ok: false, error: 'WRITE_FAILED', message: '寫入檔案失敗' };
     }
 

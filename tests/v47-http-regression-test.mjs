@@ -77,7 +77,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v47-http-'));
 process.env.MIRROR_DATA_DIR = tmpDir;
 const user = `v47http${process.pid}${Math.random().toString(36).slice(2, 6)}`;
 const workspaceRoot = path.join(REPO, '.agent-workspaces');
-const workspaceUserDir = path.join(workspaceRoot, user);
+const workspaceUserDir = path.join(workspaceRoot, 'default', user);
 const captureDir = path.join(tmpDir, 'captures');
 fs.mkdirSync(captureDir, { recursive: true });
 
@@ -406,7 +406,7 @@ try {
   // ==========================================================================
   {
     const conv = 'conv-v47-art';
-    const artWs = path.join(workspaceRoot, user, conv);
+    const artWs = path.join(workspaceRoot, 'default', user, conv);
     fs.mkdirSync(path.join(artWs, 'sub'), { recursive: true });
     fs.mkdirSync(path.join(artWs, 'uploads'), { recursive: true });
     fs.writeFileSync(path.join(artWs, 'report.md'), '# Report\nhello v47 artifacts\n', 'utf8');
@@ -541,7 +541,7 @@ try {
     JSON.stringify(leftovers.map((p) => ({ pid: p.pid, state: p.state.slice(0, 20) }))));
   // Cleanup only our unique workspace user tree.
   try {
-    if (workspaceUserDir === path.join(workspaceRoot, user)) {
+    if (workspaceUserDir === path.join(workspaceRoot, 'default', user)) {
       fs.rmSync(workspaceUserDir, { recursive: true, force: true });
     }
   } catch { /* best effort */ }

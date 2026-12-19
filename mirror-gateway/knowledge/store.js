@@ -6,11 +6,12 @@
  *   1. libraryStore.list(ctx) items that carry text (library docs / answers), and
  *   2. text files inside the user's TENANT-scoped workspace root
  *      `.agent-workspaces/<safe tenant>/<safe user>/<safe conversation>/`.
- *      For backward compatibility only the `default` tenant (configurable via
- *      `legacyTenant`) also scans the pre-tenant legacy layout
- *      `.agent-workspaces/<safe user>/<safe conversation>/`. Legacy files are
- *      NEVER visible to any other tenant, so two tenants with the same userId
- *      can no longer read each other's files.
+ *      The pre-tenant legacy layout `.agent-workspaces/<safe user>/...` is
+ *      opt-in and marked: only the literal `default` tenant may scan it, and
+ *      only when the legacy user dir carries an explicit `.legacy-workspace`
+ *      marker file (one-time migration). Non-default tenants never read the
+ *      legacy layout, so two tenants with the same userId cannot read each
+ *      other's files.
  *
  * Design notes:
  *   - Zero third-party dependencies, Node 24 ESM, pure JS tokenisation/scoring
@@ -25,22 +26,22 @@
  *     (realpath containment) and symlinks / hidden / sensitive / oversized /
  *     binary files are skipped.
  */
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { LibraryStore } from '../library/store.js';
-import { stableWorkspace } from '../agent-core/agent-runner.js';
+import { getWorkspacesRoot } from '../agent-core/agent-runner.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 
-// The workspace root is the PARENT of stableWorkspace(userId, conversationId),
-// i.e. `<project>/.agent-workspaces`. Legacy (pre-tenant) workspaces live at
-// `.agent-workspaces/<user>/...`; tenant-scoped workspaces live at
-// `.agent-workspaces/<tenant>/<user>/...`.
-const DEFAULT_WORKSPACES_ROOT = path.dirname(stableWorkspace('default', 'default'));
+// `<project>/.agent-workspaces` is the fixed root shared with agent-runner.
+// Tenant-scoped workspaces live at `.agent-workspaces/<tenant>/<user>/...`;
+// legacy (pre-tenant) workspaces live at `.agent-workspaces/<user>/...`.
+const DEFAULT_WORKSPACES_ROOT = path.resolve(getWorkspacesRoot());
 
 /** Tunable defaults (all overridable through the constructor for tests). */
 export const DEFAULTS = Object.freeze({
@@ -91,9 +92,16 @@ const SOURCE_ID_RE = /^(lib|upl|art)_[0-9a-f]{16}$/;
 
 /** Restrict a path segment the same way agent-runner does (safeSegment). */
 function safeSegment(value, fallback) {
-  const s = typeof value === 'string' ? value : '';
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (!s) return fallback;
+  if (s === '.' || s === '..' || s.includes('/') || s.includes('\\') || s.includes('\0')) {
+    throw new Error('INVALID_WORKSPACE_SEGMENT');
+  }
   const cleaned = s.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
-  return cleaned || fallback;
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    throw new Error('INVALID_WORKSPACE_SEGMENT');
+  }
+  return cleaned;
 }
 
 function tenantOf(ctx) {
@@ -344,8 +352,10 @@ export class KnowledgeStore {
    * @param {number} [options.chunkOverlap]
    * @param {number} [options.fileTimeoutMs]
    * @param {number} [options.buildTimeoutMs]
-   * @param {string} [options.legacyTenant] tenant allowed to read the legacy
-   *   `.agent-workspaces/<user>` layout (default `default`)
+   * @param {string} [options.legacyTenant] must be `default` for the marked
+   *   legacy `.agent-workspaces/<user>` fallback to be active (default `default`)
+   * @param {string} [options.legacyMarker] marker file that opts a legacy user
+   *   dir into the fallback (default `.legacy-workspace`)
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -378,6 +388,8 @@ export class KnowledgeStore {
       ? Math.trunc(opts.buildTimeoutMs) : DEFAULTS.buildTimeoutMs;
     this.legacyTenant = typeof opts.legacyTenant === 'string' && opts.legacyTenant
       ? opts.legacyTenant : 'default';
+    this.legacyMarker = typeof opts.legacyMarker === 'string' && opts.legacyMarker
+      ? opts.legacyMarker : '.legacy-workspace';
 
     /** @type {Map<string, object>} cacheKey -> index entry */
     this.cache = new Map();
@@ -401,16 +413,27 @@ export class KnowledgeStore {
     return path.join(this.workspacesRoot, safeSegment(userOf(ctx), 'default'));
   }
 
+  /** True only when a pre-tenant user dir carries the explicit legacy marker. */
+  _legacyMarked(root) {
+    try {
+      const stat = fs.lstatSync(path.join(root, this.legacyMarker));
+      return stat.isFile() && !stat.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Workspace roots visible to this context. Only the configured legacy
-   * tenant may read the legacy unscoped layout; every other tenant is strictly
-   * confined to its own `<tenant>/<user>` directory.
+   * Workspace roots visible to this context. Every tenant is confined to its
+   * own `<tenant>/<user>` directory. Only the literal default tenant may add
+   * the legacy unscoped layout, and only when the user dir is explicitly
+   * marked (see `_legacyMarked`); non-default tenants never read legacy data.
    */
   _rootsFor(ctx) {
     const roots = [this._userRoot(ctx)];
-    if (tenantOf(ctx) === this.legacyTenant) {
+    if (tenantOf(ctx) === 'default' && this.legacyTenant === 'default') {
       const legacy = this._legacyUserRoot(ctx);
-      if (legacy !== roots[0]) roots.push(legacy);
+      if (legacy !== roots[0] && this._legacyMarked(legacy)) roots.push(legacy);
     }
     return roots;
   }
@@ -470,7 +493,7 @@ export class KnowledgeStore {
     }
   }
 
-  /** Scan tenant-scoped (and legacy, for the legacy tenant) workspace roots. */
+  /** Scan tenant-scoped (and marked legacy, for the default tenant) roots. */
   async _scanWorkspace(ctx, deadline = Infinity) {
     const result = {
       files: [],

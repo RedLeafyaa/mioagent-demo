@@ -5,6 +5,7 @@
 
 import { el, svgIcon } from '../utils/dom.js';
 import { sanitizeText, sanitizeInline } from '../utils/sanitize.js';
+import { isAgentRunningPhase } from '../state/timeline.js';
 
 const MAX_LENGTH = 2000;
 
@@ -483,8 +484,11 @@ export function createComposer(ctx) {
   }
 
   function isAgentRunning() {
+    // v63 (P1-4): use the shared phase set. `running` (task started) and
+    // `cancelling` (cancel requested) must keep showing the stop button and
+    // the interject/queue mode switch, matching app.js sendPrompt.
     const phase = lastState && lastState.agentPhase;
-    return phase === 'planning' || phase === 'browsing' || phase === 'awaiting_approval';
+    return isAgentRunningPhase(phase);
   }
 
   function setSendMode(hasText, busy) {

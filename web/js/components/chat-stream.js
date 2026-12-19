@@ -24,6 +24,7 @@ import {
   summarizeActivity as timelineSummarizeActivity,
   formatDuration as timelineFormatDuration,
   describeRunError as timelineDescribeRunError,
+  AGENT_RUNNING_PHASES,
 } from '../state/timeline.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
@@ -390,6 +391,46 @@ function timelineFn(name) {
 function sequenceOf(value) {
   const seq = Number(value);
   return Number.isFinite(seq) ? seq : 0;
+}
+
+/**
+ * v63 (P1-7): does the latest turn have an agent answer?
+ *
+ * Evidence is keyed by taskId first (messages belonging to the turn's task(s)),
+ * with the old "seq after the last user message" rule kept only as a legacy
+ * fallback for messages that predate taskId. A non-empty agent message whose
+ * taskId is not present in taskRuns is treated as possibly belonging to this
+ * turn (the task registry may have pruned it) so the footer never claims
+ * "本轮未生成回答" when an answer is visible but misattributed.
+ */
+export function turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!lastUser) return false;
+  const runMap = runs && typeof runs === 'object' ? runs : {};
+  const turns = taskTurns && typeof taskTurns === 'object' ? taskTurns : {};
+  const turnId = lastUser.id ? String(lastUser.id) : '';
+  const lastUserSeq = sequenceOf(lastUser.seq);
+  const turnTaskIds = new Set();
+  const latestTaskId = latest && latest.taskId ? String(latest.taskId) : '';
+  if (latestTaskId) turnTaskIds.add(latestTaskId);
+  if (turnId) {
+    for (const [taskId, run] of Object.entries(runMap)) {
+      const key = String((run && run.userMessageId) || turns[taskId] || '');
+      if (key === turnId) turnTaskIds.add(String(taskId));
+    }
+  }
+  for (const message of list) {
+    if (!message || message.role !== 'agent') continue;
+    if (!String(message.text || '').trim()) continue;
+    const taskId = message.taskId ? String(message.taskId) : '';
+    if (taskId) {
+      if (turnTaskIds.has(taskId)) return true;
+      if (!runMap[taskId]) return true; // unowned legacy answer: do not over-claim
+      continue;
+    }
+    if (sequenceOf(message.seq) > lastUserSeq) return true; // legacy task-less answer
+  }
+  return false;
 }
 
 /** Normalize a taskRun from state.taskRuns (tolerates legacy status-only rows). */
@@ -1612,7 +1653,7 @@ const receiptCards = new Map();
 const receiptRetries = new Map();
 // v5.5 — taskId -> grader card instance (independent acceptance verdict).
 const graderCards = new Map();
-const RUNNING_PHASES = ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'];
+const RUNNING_PHASES = AGENT_RUNNING_PHASES;
 const pausedTasks = new Set();
 
 function groupTaskId(group) {
@@ -1783,7 +1824,13 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
           startedAt > 0 && finishedAt > startedAt ? formatDurationMs(finishedAt - startedAt) : '';
         const parts = [label];
         if (duration) parts.push(`用时 ${duration}`);
-        if (outcome === 'done' && !hasAgentAfterLastUser) parts.push('本轮未生成回答');
+        // v63 (P1-7): taskId-based evidence first; the seq rule is a legacy fallback.
+        if (
+          outcome === 'done' &&
+          !turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser })
+        ) {
+          parts.push('本轮未生成回答');
+        }
         if (outcome === 'failed' || outcome === 'timeout') {
           const reason = describeRunErrorText(latest.run.errorCode, latest.run);
           if (reason) parts.push(reason);

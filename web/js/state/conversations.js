@@ -54,6 +54,37 @@ function readRoot() {
   return { version: 1, users, states };
 }
 
+let lastStorageErrorAt = 0;
+/**
+ * v63 (P1-9): a full/unavailable localStorage used to fail silently and the
+ * newest conversation was lost on refresh with no hint. Notify the app so it
+ * can show a visible warning (throttled; reads still never throw).
+ */
+function notifyStorageError(error) {
+  const now = Date.now();
+  if (now - lastStorageErrorAt < 15000) return;
+  lastStorageErrorAt = now;
+  try {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+    const quota = Boolean(error && (
+      error.name === 'QuotaExceededError'
+      || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+      || error.code === 22
+      || error.code === 1014
+    ));
+    const detail = {
+      operation: 'workspace-save',
+      quota,
+      message: String((error && error.message) || ''),
+    };
+    if (typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('mioagent:storage-error', { detail }));
+    }
+  } catch {
+    /* notification must never break persistence */
+  }
+}
+
 function writeRoot(root) {
   const store = storage();
   if (!store) return false;
@@ -67,7 +98,8 @@ function writeRoot(root) {
       }),
     );
     return true;
-  } catch {
+  } catch (error) {
+    notifyStorageError(error);
     return false;
   }
 }
@@ -225,6 +257,11 @@ function normalizeStep(raw) {
     resultDetail: sanitizeText(raw.resultDetail, 4000),
     detail: sanitizeText(raw.detail, 4000),
     finished: raw.finished === true,
+    // v63 (P1-2): keep the step timing/interruption fields so reload/switch
+    // does not lose when a step started/ended or that it was interrupted.
+    startedAt: normalizeTimestamp(raw.startedAt, 0),
+    finishedAt: raw.finishedAt ? normalizeTimestamp(raw.finishedAt, 0) : null,
+    interrupted: raw.interrupted === true,
     ts: normalizeTimestamp(raw.ts, Date.now()),
     seq: Number.isInteger(raw.seq) ? raw.seq : counter.next++,
   };
@@ -238,6 +275,9 @@ function normalizeThinking(raw) {
     thoughtId: sanitizeId(raw.thoughtId, 180) || localId('think'),
     kind: sanitizeInline(raw.kind, 40) || 'thinking',
     text,
+    // v63 (P1-2): the owning task keeps its reasoning attached to the right
+    // turn after a refresh.
+    taskId: sanitizeId(raw.taskId, 200) || '',
     stream: raw.stream === 'delta' ? 'delta' : 'snapshot',
     ts: normalizeTimestamp(raw.ts, Date.now()),
     seq: Number.isInteger(raw.seq) ? raw.seq : 0,
@@ -302,9 +342,11 @@ function normalizeTaskRuns(raw) {
       status: sanitizeInline(value.status, 40) || 'queued',
       outcome: value.outcome ? sanitizeInline(value.outcome, 40) : null,
       label: sanitizeInline(value.label, 120) || '',
-      startedAt: normalizeTimestamp(value.startedAt, Date.now()),
-      finishedAt: value.finishedAt ? normalizeTimestamp(value.finishedAt, Date.now()) : null,
-      lastEventAt: normalizeTimestamp(value.lastEventAt, Date.now()),
+      // v63 (P1-2): missing times stay unknown (0/null); never invent a
+      // "now" that would make an old snapshot look freshly started.
+      startedAt: normalizeTimestamp(value.startedAt, 0),
+      finishedAt: value.finishedAt ? normalizeTimestamp(value.finishedAt, 0) : null,
+      lastEventAt: normalizeTimestamp(value.lastEventAt, 0),
       terminal: value.terminal === true,
       errorCode: sanitizeInline(value.errorCode, 80) || '',
       errorText: sanitizeText(value.errorText, 500) || '',

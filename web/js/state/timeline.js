@@ -37,6 +37,31 @@ export const RUN_TERMINAL_STATUSES = ['done', 'error'];
 export const RUN_ACTIVE_STATUSES = [
   'queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
 ];
+/**
+ * v63: the single source of truth for "this phase means a task is running"
+ * (composer stop button, global phase checks, legacy group fallback). Keep
+ * human_control out: the human — not the agent — is driving the browser.
+ */
+export const AGENT_RUNNING_PHASES = Object.freeze([
+  'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
+]);
+export function isAgentRunningPhase(phase) {
+  return AGENT_RUNNING_PHASES.includes(phase);
+}
+
+/**
+ * v63 (P0-1): does an existing message own this agent `messageId`?
+ * Matching requires the same taskId whenever both sides carry one, so two
+ * auto-mode tasks that both emit `m0` cannot overwrite each other's answer.
+ * Legacy messages without a taskId still match by messageId alone.
+ */
+export function messageMatchesAgentKey(message, messageId, taskId = '') {
+  if (!message || typeof message !== 'object') return false;
+  if (!messageId || message.messageId !== messageId) return false;
+  if (!taskId) return true;
+  const haveTask = sanitizeId(message.taskId);
+  return !haveTask || haveTask === taskId;
+}
 
 const PHASE_LABELS = {
   idle: '就绪',
@@ -186,6 +211,37 @@ export function registerRun(current, taskId, userMessageId = '', now = Date.now(
   const runs = { ...runsOf(state) };
   const turns = { ...turnsOf(state) };
   const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const options = extra && typeof extra === 'object' ? extra : {};
+  const force = options.force === true;
+  const userKey = sanitizeId(userMessageId, 200) || '';
+  const prev = runs[id];
+
+  // v63 (P1-1): registration happens AFTER the POST resolves, so a fast task
+  // may already have emitted its terminal event (WS beat the HTTP response).
+  // A terminal run is sticky: never downgrade it back to queued. Only fill
+  // identity fields that are still missing. Re-submitting the same taskId is
+  // an explicit opt-in via { force: true }.
+  if (prev && prev.terminal && !force) {
+    const patch = {};
+    const turnKey = prev.userMessageId || userKey;
+    let nextRun = prev;
+    if (!prev.userMessageId && userKey) {
+      nextRun = { ...prev, userMessageId: userKey };
+      runs[id] = nextRun;
+      patch.taskRuns = { ...runs };
+    }
+    if (!(Number(prev.startedAt) > 0) && Number.isFinite(Number(now))) {
+      nextRun = { ...nextRun, startedAt: at };
+      runs[id] = nextRun;
+      patch.taskRuns = { ...runs };
+    }
+    if (turnKey && turns[id] !== turnKey) {
+      turns[id] = turnKey;
+      patch.taskTurns = turns;
+    }
+    return patch;
+  }
+
   const closedTaskIds = [];
   for (const key of Object.keys(runs)) {
     if (key === id) continue;
@@ -206,19 +262,19 @@ export function registerRun(current, taskId, userMessageId = '', now = Date.now(
     const interrupted = interruptStepsFor(stepsOut || (state.steps), closedId, at);
     if (interrupted.changed) stepsOut = interrupted.steps;
   }
-  const prev = runs[id];
-  const base = prev ? prev : createRun(id, userMessageId, at);
+  const base = prev ? prev : createRun(id, userKey, at);
+  const { force: _force, ...extraRest } = options;
   const merged = {
     ...base,
     taskId: id,
-    userMessageId: sanitizeId(userMessageId, 200) || base.userMessageId || '',
+    userMessageId: userKey || base.userMessageId || '',
     status: 'queued',
     outcome: null,
     terminal: false,
     finishedAt: null,
     startedAt: base.startedAt || at,
     lastEventAt: at,
-    ...extra,
+    ...extraRest,
   };
   runs[id] = merged;
   if (merged.userMessageId) turns[id] = merged.userMessageId;
@@ -671,6 +727,37 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
     }
   }
   let stepsOut;
+  // v63 (P1-8): the list is authoritative when it was fetched successfully.
+  // A local non-terminal run absent from the server's task list can never
+  // receive another event (gateway restart, registry prune, lost WS), so it
+  // would stay "running" forever. Converge it to an honest terminal state.
+  const serverTaskIds = new Set();
+  for (const task of list) {
+    if (!task || typeof task !== 'object') continue;
+    const taskId = sanitizeId(task.taskId, 200) || sanitizeId(task.id, 200);
+    if (taskId) serverTaskIds.add(taskId);
+  }
+  for (const [taskId, run] of Object.entries(runs)) {
+    if (!run || run.terminal) continue;
+    if (serverTaskIds.has(taskId)) continue;
+    runs[taskId] = patchRun(
+      { taskRuns: runs },
+      taskId,
+      {
+        terminal: true,
+        outcome: 'failed',
+        status: 'error',
+        label: '任务状态不可用',
+        finishedAt: at,
+        lastEventAt: at,
+        errorCode: 'TASK_STATE_UNAVAILABLE',
+        errorText: '任务状态不可用：服务端已不再跟踪该任务。',
+      },
+      at,
+    );
+    terminalTaskIds.push(taskId);
+    runsChanged = true;
+  }
   for (const taskId of terminalTaskIds) {
     const interrupted = interruptStepsFor(stepsOut || (state.steps), taskId, at);
     if (interrupted.changed) stepsOut = interrupted.steps;

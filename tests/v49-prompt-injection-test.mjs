@@ -52,7 +52,7 @@ const captureDir = path.join(tmpDir, 'captures');
 fs.mkdirSync(captureDir, { recursive: true });
 const user = `v49prompt${process.pid}${Math.random().toString(36).slice(2, 6)}`;
 const workspaceRoot = path.join(REPO, '.agent-workspaces');
-const workspaceUserDir = path.join(workspaceRoot, user);
+const workspaceUserDir = path.join(workspaceRoot, 'default', user);
 const KEYWORD = 'V49INJECTKEY';
 const TASK1_PROMPT = `请说明 ${KEYWORD} 这份历史资料的内容`;
 const TASK2_PROMPT = 'zzqqxx yywwvv';
@@ -238,7 +238,7 @@ try {
   ev.passed = results.filter((r) => r.ok).length;
   ev.failed = results.length - ev.passed;
   try {
-    if (workspaceUserDir === path.join(workspaceRoot, user)) {
+    if (workspaceUserDir === path.join(workspaceRoot, 'default', user)) {
       fs.rmSync(workspaceUserDir, { recursive: true, force: true });
     }
   } catch { /* ignore */ }

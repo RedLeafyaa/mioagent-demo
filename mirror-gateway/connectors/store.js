@@ -43,10 +43,13 @@ function readStore() {
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
   const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
   fs.renameSync(tmp, STORE_FILE);
+  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
 }
 
 function ownerKey(ctx) {
@@ -290,9 +293,21 @@ export class ConnectorStore {
 
     const content = `${lines.join('\n')}\n`;
     const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
-    fs.mkdirSync(PATCH_DIR, { recursive: true });
+    fs.mkdirSync(PATCH_DIR, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(PATCH_DIR, 0o700); } catch { /* best effort */ }
     const filePath = path.join(PATCH_DIR, `connectors-${hash}.yml`);
-    if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, content, 'utf8');
+    if (!fs.existsSync(filePath)) {
+      const tmpPatch = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        fs.writeFileSync(tmpPatch, content, { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(tmpPatch, 0o600); } catch { /* best effort */ }
+        fs.renameSync(tmpPatch, filePath);
+      } catch (error) {
+        try { fs.unlinkSync(tmpPatch); } catch { /* best effort */ }
+        throw error;
+      }
+    }
+    try { fs.chmodSync(filePath, 0o600); } catch { /* best effort */ }
     return filePath;
   }
 }
