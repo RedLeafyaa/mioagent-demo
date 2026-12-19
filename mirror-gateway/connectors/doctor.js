@@ -38,7 +38,14 @@ const RAW_FIELDS = ['token', 'oauthClientId', 'oauthClientSecret', 'tokenUrl', '
 function nowIso() { return new Date().toISOString(); }
 
 function resolveStoreFile() {
-  const dataDir = path.resolve(process.env.MIRROR_CONNECTOR_DIR || path.join(__dirname, '..', '.data'));
+  // v69 (v68-datap2 consistency): MIRROR_CONNECTOR_DIR wins, then
+  // MIRROR_DATA_DIR, then the module-relative .data default — the same order
+  // connectors/store.js uses.
+  const dataDir = path.resolve(
+    process.env.MIRROR_CONNECTOR_DIR
+    || process.env.MIRROR_DATA_DIR
+    || path.join(__dirname, '..', '.data'),
+  );
   return path.join(dataDir, 'connectors.json');
 }
 

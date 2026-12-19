@@ -81,6 +81,9 @@ import { gradeTask } from './grader/run-grader.js';
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
 import { AccountStore, AccountError } from './accounts/store.js';
+// v69 (DATA P2-7): account deletion cascade uses the same locked, backed-up
+// JSON store I/O as the stores themselves.
+import { readJsonFile, writeJsonFile, withFileLockSync } from './store-io.js';
 import { logger, errorText } from './logger.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -4562,6 +4565,310 @@ async function handleConversationDelete(req, res, conversationId) {
   sendJson(res, 200, { ok: true, conversationId: ctx.conversationId, removed });
 }
 
+// v69 (DATA P2-7): delete an account and cascade-clean every per-user key.
+// The stores are keyed by `${tenant}\0${user}` (user-scoped) or
+// `${tenant}\0${user}\0${conversation}` (conversation-scoped), so one owner
+// key prefix covers both. Shares are keyed by random id, so they are matched
+// by their tenantId/userId fields. Accounts themselves are handled by
+// AccountStore.deleteAccount (password removal + retryable tombstone).
+function accountOwnerKey(ctx) {
+  return `${ctx?.tenantId || 'default'}\u0000${ctx?.userId || 'default'}`;
+}
+
+/** Remove one owner's keys from a `{ <mapField>: { key: value } }` store. */
+function removeOwnerKeysFromStore(file, mapField, ownerKey, label) {
+  if (!fs.existsSync(file)) return 0;
+  return withFileLockSync(file, () => {
+    const parsed = readJsonFile(file, { label, fallback: () => null });
+    if (!parsed || typeof parsed !== 'object') return 0;
+    const map = parsed[mapField];
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return 0;
+    let removed = 0;
+    for (const key of Object.keys(map)) {
+      if (key === ownerKey || key.startsWith(`${ownerKey}\u0000`)) {
+        delete map[key];
+        removed += 1;
+      }
+    }
+    if (removed) writeJsonFile(file, parsed, { label });
+    return removed;
+  }, { label });
+}
+
+/** Remove shares owned by one tenant+user (shares are keyed by random id). */
+function removeOwnerSharesFromStore(file, ctx, label) {
+  if (!fs.existsSync(file)) return 0;
+  return withFileLockSync(file, () => {
+    const parsed = readJsonFile(file, { label, fallback: () => null });
+    if (!parsed || typeof parsed !== 'object' || !parsed.items || typeof parsed.items !== 'object') return 0;
+    const tenantId = ctx?.tenantId || 'default';
+    const userId = ctx?.userId || 'default';
+    let removed = 0;
+    for (const [id, record] of Object.entries(parsed.items)) {
+      const recordTenant = record?.tenantId || 'default';
+      const recordUser = record?.userId || 'default';
+      if (recordTenant === tenantId && recordUser === userId) {
+        delete parsed.items[id];
+        removed += 1;
+      }
+    }
+    if (removed) writeJsonFile(file, parsed, { label });
+    return removed;
+  }, { label });
+}
+
+/** Connector ids owned by one user (used to purge generated patch files). */
+function connectorIdsForOwner(file, ctx) {
+  try {
+    const parsed = readJsonFile(file, { label: 'connectors', fallback: () => null });
+    const list = parsed && parsed.users ? parsed.users[accountOwnerKey(ctx)] : null;
+    return Array.isArray(list)
+      ? list.map((item) => (item && typeof item.id === 'string' ? item.id : '')).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Best-effort: delete connector patch files that reference this user's ids. */
+function removeConnectorPatchesForIds(ids) {
+  if (!Array.isArray(ids) || !ids.length) return 0;
+  const patchDir = path.join(mirrorConfig.connectorDir || mirrorConfig.dataDir, 'connector-patches');
+  let entries;
+  try {
+    entries = fs.readdirSync(patchDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const file = path.join(patchDir, entry.name);
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      if (ids.some((id) => text.includes(`connector-${id}`))) {
+        fs.rmSync(file, { force: true });
+        removed += 1;
+      }
+    } catch { /* best effort per file */ }
+  }
+  return removed;
+}
+
+// DSH stores a project's sessions under `$DSH_HOME/sessions/<projectKey(cwd)>`;
+// projectKey is the human-readable cwd slug implemented by DSH (separators ->
+// '-', other unsafe code units -> ~XXXX, wrapped in --...-- and bounded to 251).
+function dshProjectKey(cwd) {
+  let readable = '';
+  let separatorRun = false;
+  for (let i = 0; i < cwd.length; i += 1) {
+    const code = cwd.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-';
+      separatorRun = true;
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch;
+      separatorRun = false;
+    } else {
+      readable += `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      separatorRun = false;
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`;
+}
+
+/** Delete the DSH session project directory for one cwd (+ projcache records). */
+function removeDshSessionsForCwd(cwd) {
+  const sessionsRoot = path.resolve(mirrorConfig.dshHome, 'sessions');
+  const projectDir = path.join(sessionsRoot, dshProjectKey(String(cwd || '')));
+  const rel = path.relative(sessionsRoot, projectDir);
+  if (!rel || rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) {
+    return { dirs: 0, sessions: 0 };
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(projectDir);
+  } catch {
+    return { dirs: 0, sessions: 0 };
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return { dirs: 0, sessions: 0 };
+  const sessionIds = [];
+  try {
+    for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith('session-')) {
+        sessionIds.push(entry.name);
+      }
+    }
+  } catch { /* best effort */ }
+  try {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  } catch {
+    return { dirs: 0, sessions: 0 };
+  }
+  const cacheDir = path.join(mirrorConfig.dshHome, 'storages/session_projcache/sessions');
+  for (const id of sessionIds) {
+    try { fs.rmSync(path.join(cacheDir, `${id}.json`), { force: true }); } catch { /* best effort */ }
+  }
+  return { dirs: 1, sessions: sessionIds.length };
+}
+
+/**
+ * Remove `<workspacesRoot>/<tenant>/<user>` after checking every path segment
+ * is a real directory inside the fixed root, and drop the DSH session dirs for
+ * the user dir and each conversation cwd.
+ */
+async function removeUserWorkspaceAndSessions(ctx) {
+  try {
+    const { stableWorkspace, getWorkspacesRoot } = await import('./agent-core/agent-runner.js');
+    const root = path.resolve(getWorkspacesRoot());
+    // stableWorkspace validates tenant/user and returns root/tenant/user/<probe>.
+    const probe = stableWorkspace(ctx.tenantId, ctx.userId, '__account_probe__');
+    const userDir = path.dirname(probe);
+    if (userDir === root || !userDir.startsWith(`${root}${path.sep}`)) {
+      return { workspace: false, sessionDirs: 0, sessions: 0 };
+    }
+    const parts = path.relative(root, userDir).split(path.sep).filter(Boolean);
+    if (parts.length !== 2) return { workspace: false, sessionDirs: 0, sessions: 0 };
+    let current = root;
+    for (const part of parts) {
+      current = path.join(current, part);
+      let stat;
+      try { stat = fs.lstatSync(current); } catch { return { workspace: false, sessionDirs: 0, sessions: 0 }; }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        return { workspace: false, sessionDirs: 0, sessions: 0 };
+      }
+    }
+    const conversationDirs = [];
+    try {
+      for (const entry of fs.readdirSync(userDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && !entry.isSymbolicLink()) conversationDirs.push(path.join(userDir, entry.name));
+      }
+    } catch { /* best effort */ }
+    let sessionDirs = 0;
+    let sessions = 0;
+    for (const cwd of [userDir, ...conversationDirs]) {
+      const result = removeDshSessionsForCwd(cwd);
+      sessionDirs += result.dirs;
+      sessions += result.sessions;
+    }
+    fs.rmSync(userDir, { recursive: true, force: true });
+    return { workspace: true, sessionDirs, sessions };
+  } catch (error) {
+    logger.warn('[account] workspace cleanup failed', { error: errorText(error) });
+    return { workspace: false, sessionDirs: 0, sessions: 0 };
+  }
+}
+
+async function cleanupAccountData(ctx) {
+  const ownerKey = accountOwnerKey(ctx);
+  const dataDir = mirrorConfig.dataDir;
+  const removed = {};
+  const errors = [];
+  const run = (name, fn) => {
+    try {
+      removed[name] = fn();
+    } catch (error) {
+      errors.push({ store: name, error: errorText(error) });
+    }
+  };
+  // User-scoped stores (key = tenant\0user).
+  const userStores = [
+    ['approvalScopes', 'approval-scopes.json', 'approval-scopes', 'users'],
+    ['memory', 'memory.json', 'memory', 'users'],
+    ['skills', 'skills.json', 'skills', 'users'],
+    ['library', 'library.json', 'library', 'users'],
+    ['identity', 'identity.json', 'identity', 'users'],
+    ['goals', 'goals.json', 'goals', 'users'],
+    ['inbox', 'inbox.json', 'inbox', 'users'],
+    ['usage', 'usage.json', 'usage', 'users'],
+    ['receipts', 'receipts.json', 'receipt', 'users'],
+    ['feedback', 'feedback.json', 'feedback', 'users'],
+    ['notes', 'site-notes.json', 'notes', 'users'],
+    ['grader', 'grader.json', 'grader', 'users'],
+    ['scheduled', 'scheduled.json', 'scheduler', 'users'],
+  ];
+  for (const [name, fileName, label, mapField] of userStores) {
+    run(name, () => removeOwnerKeysFromStore(path.join(dataDir, fileName), mapField, ownerKey, label));
+  }
+  // Conversation-scoped stores (key = tenant\0user\0conversation).
+  const conversationStores = [
+    ['plans', 'plans.json', 'plan', 'users'],
+    ['compaction', 'compaction.json', 'compaction', 'entries'],
+    ['taskControl', 'task-control.json', 'task-control', 'conversations'],
+  ];
+  for (const [name, fileName, label, mapField] of conversationStores) {
+    run(name, () => removeOwnerKeysFromStore(path.join(dataDir, fileName), mapField, ownerKey, label));
+  }
+  run('shares', () => removeOwnerSharesFromStore(path.join(dataDir, 'shares.json'), ctx, 'share'));
+  // Connectors may live in MIRROR_CONNECTOR_DIR; generated patches contain the
+  // user's connector ids/tokens, so purge the ones that reference those ids.
+  const connectorFile = path.join(mirrorConfig.connectorDir || dataDir, 'connectors.json');
+  let connectorIds = [];
+  try { connectorIds = connectorIdsForOwner(connectorFile, ctx); } catch { /* best effort */ }
+  run('connectors', () => removeOwnerKeysFromStore(connectorFile, 'users', ownerKey, 'connectors'));
+  run('connectorPatches', () => removeConnectorPatchesForIds(connectorIds));
+  // Knowledge indexes are in-memory only; drop this owner's cached entries.
+  run('knowledgeCache', () => {
+    knowledgeStore.invalidate(ctx);
+    return true;
+  });
+  // Workspace (uploads/artifacts included) + DSH session project dirs.
+  try {
+    const ws = await removeUserWorkspaceAndSessions(ctx);
+    removed.workspace = ws.workspace;
+    removed.dshSessionDirs = ws.sessionDirs;
+    removed.dshSessions = ws.sessions;
+  } catch (error) {
+    errors.push({ store: 'workspace', error: errorText(error) });
+  }
+  return { ok: errors.length === 0, removed, errors };
+}
+
+async function handleAccountDelete(req, res, userIdRaw) {
+  // The caller's identity (tenant + current user) comes from the request;
+  // the account being deleted is the path parameter. A user can never delete
+  // the account they are currently using.
+  const caller = userContextFrom(req, {});
+  let targetUserId;
+  try {
+    targetUserId = normalizeUserId(userIdRaw, { required: true, source: 'path' }).id;
+  } catch (error) {
+    if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
+    throw error;
+  }
+  if (targetUserId === caller.userId) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'SELF_DELETE',
+      message: '不能删除当前使用的账号，请先切换到其他账号',
+    });
+  }
+  const targetCtx = { tenantId: caller.tenantId, userId: targetUserId };
+  // Invalidate any login sessions for the deleted account even if the cascade
+  // fails halfway; the tombstone prevents future password login.
+  revokeAuthSessionsFor(targetCtx);
+  const result = await accountStore.deleteAccount(targetCtx, { cleanup: cleanupAccountData });
+  if (!result.ok) {
+    throw new HttpError(500, {
+      ok: false,
+      error: 'ACCOUNT_CLEANUP_FAILED',
+      message: '账号已标记删除，但部分数据清理失败，可重试删除',
+      userId: targetUserId,
+      cleanup: result.cleanup,
+      cleanupResult: result.cleanupResult,
+    });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    userId: targetUserId,
+    removed: result.removed,
+    cleanup: result.cleanup,
+    tombstone: result.tombstone,
+    cleanupResult: result.cleanupResult,
+  });
+}
+
 async function handleSandboxAcquire(req, res) {
   const body = await readJsonBody(req, JSON_BODY_LIMIT);
   const ctx = userContextFrom(req, body);
@@ -5993,6 +6300,14 @@ async function handleApi(req, res, pathname, method) {
   if (conversationMatch) {
     if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
     return handleConversationDelete(req, res, decodeParam(conversationMatch[1]));
+  }
+  // v69 (DATA P2-7): delete another account in this tenant and cascade-clean
+  // its stores, workspace and DSH session directories. Deleting the current
+  // account is rejected (SELF_DELETE).
+  const accountMatch = /^\/api\/mirror\/accounts\/([^/]+)$/.exec(pathname);
+  if (accountMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleAccountDelete(req, res, decodeParam(accountMatch[1]));
   }
   if (pathname === '/api/mirror/compaction') {
     if (method === 'POST') return handleCompact(req, res);

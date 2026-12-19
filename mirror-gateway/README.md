@@ -5,6 +5,8 @@
 （`docker` / `local-chrome` / `local-fallback`）。Node.js >= 24，原生 ESM，
 无需 `npm install` 即可启动。
 
+> **路径与配置（v68-portable）**：路径/端口/开关的唯一来源是 `config.js`（默认值从模块位置推导，不依赖 cwd）。`MIRROR_ROOT` / `MIRROR_DATA_DIR` / `MIRROR_WORKSPACES_ROOT` / `MIRROR_PORT` / `MIRROR_HOST` / `MIRROR_SERVE_WEB` 等覆盖默认值；旧变量名（`PORT` / `HOST` / `WEB_ROOT` / `DSH_HOME`）在对应 `MIRROR_*` 未设置时兼容。完整 env 表与独立运行步骤见 `../PORTABILITY.md`，内核嵌入 API（`startKernel` / `kernel.js`）见 `../KERNEL.md`。`MIRROR_SERVE_WEB=0` 可只启动 API 内核（不托管 `web/`）。
+
 > Docker 状态（lead 已实测更新）：系统级 Docker Engine 29.1.3 已安装可用，`docker compose version` 为 2.40.3，hello-world（docker.1ms.run 镜像源）真实通过。网关按真实 `docker info` 决定模式：非 root 网关进程能看到 Docker 时优先 `mode:"docker"`；`docker info` 因 socket 权限失败但本地 Chromium 可用时进入 `mode:"local-chrome"`。当前 WSL 用户直接执行 `docker info` 会遇到 `/var/run/docker.sock` permission denied（lead 用 sudo 验证通过），因此普通用户网关在此环境实际会走 local-chrome；请按部署身份决定 socket 权限/用户组。Docker 镜像构建与容器路径由 lead/E 继续验证。
 
 ## 启动
@@ -45,7 +47,13 @@ MIRROR_PORT=8790 MIRROR_HOST=127.0.0.1 WEB_ROOT=/abs/path/to/web node server.js
 |---|---|---|
 | `MIRROR_HOST` / `HOST` | `127.0.0.1` | 监听地址；compose 设 `HOST=0.0.0.0`（宿主侧仍由 compose 限制为 127.0.0.1:8790） |
 | `MIRROR_PORT` / `PORT` | `8790` | 监听端口 |
-| `WEB_ROOT` | `../web`（相对 `server.js`） | 静态根；镜像内为 `/app/web` |
+| `MIRROR_ROOT` | 由 `config.js` 位置推导的仓库根 | DSH / MCP / web / workspaces 默认路径的根 |
+| `MIRROR_DATA_DIR` | `<mirror-gateway>/.data` | gateway stores 数据目录（与现有 store 默认一致） |
+| `MIRROR_CONNECTOR_DIR` | 未设置（跟随 `MIRROR_DATA_DIR`） | 连接器 patch 目录（可选；`connectors/doctor.js` 也按此顺序读取） |
+| `MIRROR_WORKSPACES_ROOT` | `<MIRROR_ROOT>/.agent-workspaces` | 每 `tenant/user/conversation` 的 agent 工作区根 |
+| `MIRROR_DSH_HOME` | `<MIRROR_ROOT>/dsh-standalone/.dsh-home` | DSH 家目录（旧名 `DSH_HOME` 仅在位于 `MIRROR_ROOT` 内时生效） |
+| `MIRROR_SERVE_WEB` | `1` | `0/false/off/no` = 只提供 API，不托管 `web/` |
+| `MIRROR_WEB_ROOT` / `WEB_ROOT` | `<MIRROR_ROOT>/web` | 静态根；镜像内为 `/app/web` |
 | `MIRROR_TOKEN_SECRET` | 进程内随机 32 字节 | token HMAC 密钥；缺失时随机生成并记录“已生成”，不打印密钥；重启后旧 token 失效 |
 | `MIRROR_TOKEN_TTL_SEC` | `300` | token 有效期（30–3600 秒） |
 | `MIRROR_ALLOWED_ORIGINS` | 仅 `http://127.0.0.1:8790`、`http://localhost:8790` | 逗号分隔的额外 WS Origin |
@@ -60,7 +68,7 @@ MIRROR_PORT=8790 MIRROR_HOST=127.0.0.1 WEB_ROOT=/abs/path/to/web node server.js
 | `MIRROR_CDP_CONNECT_MODE` | 自动 | 显式 `host` / `network`；容器内默认 `network`（`/.dockerenv` 或上面的变量） |
 | `MIRROR_CDP_PORT_MIN/MAX` | `19222`/`19299` | 动态 CDP 回环端口范围（Docker/local-chrome 共用） |
 | `MIRROR_CDP_READY_TIMEOUT_MS` | `30000` | 等待 CDP `/json/version` 就绪 |
-| `CHROME_PATH` | 自动探测 | local-chrome 首选路径；之后依次为 `/home/aoi/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`（取最新）、PATH `chromium`/`chromium-browser`/`google-chrome`/`google-chrome-stable` |
+| `CHROME_PATH` | 自动探测 | local-chrome 首选路径；之后依次为 `<MIRROR_PLAYWRIGHT_ROOT>/chromium-*/chrome-linux64/chrome`（取最新）、PATH `chromium`/`chromium-browser`/`google-chrome`/`google-chrome-stable`。`MIRROR_PLAYWRIGHT_ROOT` 默认 `~/.cache/ms-playwright`（见 `../PORTABILITY.md` §2） |
 | `MIRROR_PROFILE_ROOT` | `/tmp/muse-profiles` | 本地会话 Profile 根目录；每会话 `/tmp/muse-profiles/<sessionId>` |
 | `MIRROR_XVFB_DISPLAY_MIN/MAX` | `100`/`199` | Xvfb 显示号范围；显示号/锁被占用会自动跳过 |
 | `MIRROR_XVFB_READY_TIMEOUT_MS` | `5000` | 等待 X socket / lock 出现 |
@@ -188,7 +196,7 @@ C 的 SSE（`GET /api/events`）不消费；默认使用 C 的 push。若 bridge
 
 ## 运行时：`local-chrome`（Docker 不可用时的真实回退）
 
-自动探测顺序：`CHROME_PATH` → `/home/aoi/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`（取最新）→ PATH `chromium` / `chromium-browser` / `google-chrome` / `google-chrome-stable`。每个会话：
+自动探测顺序：`CHROME_PATH` → `<MIRROR_PLAYWRIGHT_ROOT>/chromium-*/chrome-linux64/chrome`（取最新）→ PATH `chromium` / `chromium-browser` / `google-chrome` / `google-chrome-stable`。每个会话：
 
 - 独立 Chromium 子进程（`--user-data-dir=/tmp/muse-profiles/<sessionId>`）、独立回环 CDP 端口 19222–19299、`--remote-allow-origins=*`、`--no-sandbox`、`--disable-dev-shm-usage` 等实测参数；
 - 默认优先 Xvfb 有头模式：独立显示号 `:100–:199`，等待 X socket/lock 后设置 `DISPLAY`；Xvfb 不可用或启动失败自动回退 `--headless=new`；
@@ -249,7 +257,7 @@ clone 使用干净 profile。若希望可靠使用 seed，建议给 gateway 增�
 
 - `for f in *.js; do node --check "$f"; done`：全部通过（含 v2.0 新增 `runtime-manager.js`、`local-chrome-manager.js`）。
 - v2.0 local-chrome 真机验收（Docker 安装前，真实 Chromium 159 + Xvfb，非 mock）：
-  - health：`dockerAvailable:false, mode:"local-chrome", browserAvailable:true, chromePath:/home/aoi/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome, reason:null, dshReady:false`。
+  - health：`dockerAvailable:false, mode:"local-chrome", browserAvailable:true, chromePath:<MIRROR_PLAYWRIGHT_ROOT>/chromium-1255/chrome-linux64/chrome, reason:null, dshReady:false`。
   - `POST /api/mirror/sessions` → 201，返回 `runtime:"local-chrome"`；实际启动耗时约 0.6–1.2 秒，独立 `chromePid`、`xvfbPid`、display `:100`、CDP 19222、Profile `/tmp/muse-profiles/<sessionId>`。
   - WS：`Sec-WebSocket-Protocol` 协商 `mirror-v1`，hello.mode=`local-chrome`；收到多帧真实 JPEG（16B 头 version=1/codec=1；1280×800；frameSeq 从 1 递增；SOI=`ffd8`；实测单帧约 5–40KB）。
   - 真实 `Page.startScreencast` 动态画质：low→960×600/q45/everyNthFrame=3，high→1440×900/q88，custom q60→沿用 1440×900，normal→1280×800/q70；每档均收到匹配分辨率的真实 JPEG 帧。

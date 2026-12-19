@@ -4048,11 +4048,20 @@ function buildAccountBlock() {
     }
     const ok = await ctx.confirm({
       title: '删除账号？',
-      message: `「${shortAccountName(id)}」的本机会话、记忆与子会话将被移除，且无法复原。`,
+      message: `「${shortAccountName(id)}」的本机会话与服务器端记忆、工作区等数据将被移除，且无法复原。`,
       confirmLabel: '删除此账号',
       danger: true,
     });
     if (!ok) return;
+    // v69 (DATA P2-7): delete the account's server-side data (stores, workspace,
+    // DSH sessions) before clearing local state. If the gateway fails, keep the
+    // local workspace so the user can retry instead of hiding the failure.
+    try {
+      await api.request(`/api/mirror/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch (error) {
+      toast(`删除账号 ${shortAccountName(id)} 失败：${describeApiError(error)}`, 'error');
+      return;
+    }
     // Guard against a pending debounced save re-writing this workspace after
     // we remove it, then clear every local trace of the account.
     flushConversationSave();

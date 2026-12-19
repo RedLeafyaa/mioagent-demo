@@ -7,12 +7,12 @@
 // url/target host matches; `autoApproveAll` does the same for every site.
 // Deny never writes a grant (the caller forces scope 'once').
 //
-// Zero third-party dependencies; every write is atomic (tmp file + rename),
-// mirroring mirror-gateway/memory/store.js.
-import fs from 'node:fs';
+// Zero third-party dependencies; reads/writes go through ../store-io.js so a
+// corrupt file is backed up (`.corrupt-<ts>`) before returning an empty
+// fallback and writes stay atomic (tmp + fsync + rename, 0600).
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile } from './store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,21 +27,21 @@ const HOST_RE = /^[a-z0-9*_.:\-\[\]]{1,255}$/;
 const ACTION_RE = /^[A-Za-z0-9_.:/-]{1,120}$/;
 
 function readStore(file) {
-  try {
-    const raw = fs.readFileSync(file, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(file, {
+    label: 'approval-scopes',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (parsed) => Boolean(
+      parsed
+      && typeof parsed === 'object'
+      && parsed.users
+      && typeof parsed.users === 'object'
+      && !Array.isArray(parsed.users),
+    ),
+  });
 }
 
 function writeStore(file, store) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeJsonFile(file, store, { label: 'approval-scopes' });
 }
 
 function ownerKey(ctx) {

@@ -1,6 +1,6 @@
 # dockerdemo 冻结契约（CONTRACTS.md）
 
-> 版本：v4.9（2026-12-19；**v4.9：工作区租户化与路径穿越防护、控制通道 identity 隔离、sandbox 待审批随任务撤销与 `MUSE_TASK_ID` 绑定、`sandbox.ready` 控制广播移除 token、审批卡语义、失败/超时/取消重试闭环（`retryOf`/`retryAttempt`）、`messageId` 必带 taskId、事件去重与终态收敛、上下文开关 `contextOverrides`（v65-flowfix）**；v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
+> 版本：v4.10（2026-12-19；**v4.10：v66 统一任务终态收尾（`finalizeTask`）/task-control 终态 409/share 每用户配额+TTL+撤销/connectors 并发 RMW/会话级联删除；v67 footer 失败态；v68 可移植内核 `config.js`/`kernel.js`/API-only 模式与 `store-io.js` 损坏备份+文件锁+LRU+相对路径、knowledge 上限、scheduler 配额、前端 localStorage 按会话拆分+`limits.js`+history 迁移+scoped sandbox card；v69 账号删除级联路由 `DELETE /api/mirror/accounts/:userId` 与 approval-scopes 损坏备份/doctor 目录兼容**；v4.9：工作区租户化与路径穿越防护、控制通道 identity 隔离、sandbox 待审批随任务撤销与 `MUSE_TASK_ID` 绑定、`sandbox.ready` 控制广播移除 token、审批卡语义、失败/超时/取消重试闭环（`retryOf`/`retryAttempt`）、`messageId` 必带 taskId、事件去重与终态收敛、上下文开关 `contextOverrides`（v65-flowfix）**；v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
 
 ## v4.2–v4.6 契约（新增；与旧节冲突处以本节为准）
 
@@ -337,6 +337,52 @@ DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/
 - 离线总套件：`tests/test-results.json` 记录 2026-12-19 05:33:46–05:34:18 UTC（13:33–13:34 +08）**18/18 文件通过、0 失败**（含 `v58-delivery-test.mjs` 51/51；`tests/README.md` 的旧表仍为 17 文件 / 487 断言，未含 v58，按各文件断言合计 **538**）。全部离线自包含，不依赖运行中的 `:8790` / 外网 / 真实模型。`v65-flowfix` 报告在最终改动后复跑 `tests/run-all.mjs` 仍为 18/18（31406ms；该次运行未保留到 `tests/test-results.json`，以该代理报告为准）。
 - v4.9 专项（`.lead-chrome-test/`，均为离线 / 隔离端口 / 临时数据目录；2026-12-19 13:40–13:51 由文档代理复核执行）：`v63-datafix-test.mjs` **25/25**、`v63-frontfix-test.mjs` **25 项 / 0 失败**、`v64-approval-test.mjs` **45/45**、`v64-retry-test.mjs` **13/13**、`v65-flowfix-test.mjs` **29/29**（含 fake DSH 捕获的真实 stdin 关/开段标记、preview overrides、`GET /api/mirror/sandbox/:id` 凭证、retry 快照字段）。这些脚本**尚未并入 `tests/run-all.mjs`**。
 - **待验证 / 未实现**：① 真实浏览器多用户界面下的跨租户数据、切换账号与旧数据迁移体验；② 真实浏览器页面点击上下文开关、`sandbox.ready` 凭证恢复的 UI 端到端；③ 真实模型失败后的重试闭环与刷新后尝试标记恢复；④ 真实浏览器对审批卡批准 / 过期 / 多会话并行的点击验收；⑤ `preview` 仍非全量逐字 prompt（`[计划]` / `[计划模式：草稿]` 不在 preview、`[附件]` 固定空、`budget` / `hint` 为静态摘录）；⑥ 控制 token 的会话归属校验仍缺失（仅广播侧过滤）；⑦ 多实例共享 `.data` 的写入并发仍受 P2-16 限制。
+
+---
+
+## v4.10 契约（新增；与旧节冲突处以本节为准）
+
+> 2026-12-19。覆盖 v66 / v67 / v68 修复批次与 v69 接线：v66 提交 `cfc159c`（统一 `finalizeTask` 终态收尾、task-control 终态 sticky + 409、share 每用户配额/TTL/撤销、connectors 并发 RMW、会话级联删除）；v67 提交 `eee895e`（footer 失败态、迟到 DSH_ERROR 抑制、footer 重试）；v68 提交 `22b1781`（可移植内核 + store-io 加固）与 `9de4fd1`（前端 localStorage 按会话拆分 + limits.js + history 迁移 + scoped sandbox card）；v69 为账号删除级联与文档/接线批次（`DELETE /api/mirror/accounts/:userId`、approval-scopes 损坏备份、doctor 目录兼容）。零 npm 依赖 / 零构建不变。事实来源：当前代码、`PORTABILITY.md`、`KERNEL.md`、`.lead-chrome-test/v66-p1fix-test.mjs` / `v67-footer-test.mjs` / `v68-datap2-test.mjs` / `v68-frontp2-test.mjs` / `v68-portable-test.mjs` / `v69-wiring-test.mjs` 与本轮实际运行结果。未实跑项标「待验证」。
+
+### v4.10 统一任务终态收尾（v66）
+
+- `server.js` 的 `finalizeTask({ctx,task,result,finalRecord,finishOptions,usage,receipt,browserSessionId,broadcastFinal,budgetHit,partial,terminate,code,message,sandboxReason})` 成为任务终态的唯一收尾入口：登记任务终态（不覆盖已有终态）、`trackTaskFinish`（task-control 记 `done` / `failed` / `cancelled`）、可选回执、inbox 通知、释放资源、按需广播最终 `agent.phase`。`finalizedTaskIds` 使重复收尾幂等。
+- 所有终态路径（完成 / 失败 / 取消 / 超时 / ask-mode 拒绝 / 会话失败 / 核心不可用）走同一入口；`task-control` 的终态（`done | cancelled | failed`）在 `update()` 中保持 sticky，不能被后续事件改回 `running`。HTTP `POST /api/mirror/task-control/:taskId/{pause,resume,cancel}` 对终态任务返回 409 `INVALID_STATE`，任务不存在返回 404 `NOT_FOUND`。
+- share：配额从全局 500 改为每 `tenant+user` 最多 50 条（超限只淘汰该 owner 最旧的分享），默认 TTL 7 天（`MIRROR_SHARE_TTL_MS` 可覆盖），过期 / 撤销记录在读 / 写时清理；新增 `DELETE /api/mirror/share/:id`（仅 owner，公开页立即 404）。
+- connectors：`buildPatchFor()` 不再在 await 期间持有旧 store 写回；OAuth token 刷新后按 connector id 合并进重新读取的最新 store，`add` / `remove` 与刷新写入都受 `withFileLockSync` / `withStoreLock` 保护。
+- 会话级联删除：`DELETE /api/mirror/conversations/:id`（`handleConversationDelete`）清理该会话的 task-control、plans、compaction、receipts、grader、feedback、inbox、library、knowledge 缓存与租户工作区；不删除该会话以外的用户级数据。
+- 验证：`.lead-chrome-test/v66-p1fix-test.mjs`（隔离端口 / 临时数据目录 / fake DSH）。
+
+### v4.10 footer 失败态与迟到错误（v67）
+
+- 任务失败 / 超时 / 取消时，轮次 footer 以 `taskRuns` 为权威状态显示「执行失败」，即使该轮没有步骤、没有 `finalText`、没有来源；`agent.phase` 的非 final `done`（DSH `turn_end`）不再把运行中的轮次提前标成终态；终态之后的迟到 `DSH_ERROR` 被丢弃；footer 的重试可解析到尚未关联的失败 run；run-group 进入失败态。
+- 验证：`.lead-chrome-test/v67-footer-test.mjs`（离线 DOM shim，无网关 / 无浏览器）。**真实页面视觉与点击验收待验证。**
+
+### v4.10 可移植内核与 store-io 加固（v68）
+
+- `mirror-gateway/config.js` 成为路径 / 端口 / 开关的唯一来源：默认值从模块位置推导（仓库根 = `mirror-gateway/` 的上一级），不依赖 cwd；`MIRROR_*` 优先，旧名 `PORT` / `HOST` / `WEB_ROOT` / `DSH_HOME` 在对应新名未设置时兼容。`DSH_HOME` 仅在位于 `MIRROR_ROOT` 内时生效，外部 DSH home 必须用 `MIRROR_DSH_HOME`。
+- `mirror-gateway/kernel.js` 提供 `startKernel(options)`：先把 options 写入环境再动态导入 `server.js`，返回 `server` / `manager` / `bridge` / `approvals` / `tenantRegistry` / `accountStore` / `approvalScopes` / `config` / `url` / `port` / `close()`；`server.js` 保留导入即启动的兼容行为。`MIRROR_SERVE_WEB=0`（或 `serveWeb:false`）为 API-only 模式：`GET /` 返回 404 `WEB_UI_DISABLED`，`GET /api/mirror/health` 的 `webUiEnabled:false`，API / WS / `/share/:id` 仍可用。
+- MCP browser patch 改为模板 `agent-core/mcp-browser.patch.yml`，`agent-runner.js` 每次用 `config.js` 的 `MIRROR_NODE_BIN` / `MIRROR_MCP_BROWSER_SERVER` 渲染到 `$DSH_HOME/tmp/`，运行结束（含失败 / 超时 / 取消）删除。`docker-compose.yml` / `Dockerfile` 改用 `MIRROR_ROOT` / `MIRROR_DATA_DIR` / `MIRROR_WORKSPACES_ROOT` / `MIRROR_WEB_ROOT` 等变量。
+- `mirror-gateway/store-io.js`：`readJsonFile()` 对损坏 JSON 先复制 `<file>.corrupt-<ts>`（保留原文件）再返回空 fallback；`writeJsonFile()` 使用 tmp + fsync + rename（0600、父目录 0700）；`withFileLockSync()` / `withFileLock()` 为跨进程 `O_EXCL` 文件锁，`withProcessMutex()` / `withStoreLock()` 串行化进程内 async RMW。store 写入改用该模块；connectors 在 `MIRROR_CONNECTOR_DIR` 未设置时跟随 `MIRROR_DATA_DIR`（`connectors/doctor.js` 同顺序）。
+- knowledge：缓存默认 TTL 5 分钟、LRU 上限 32 条（`maxCacheEntries`），单文件 256KB、扫描 5000 项、构建超时 3s；artifacts / uploads 响应中的文件路径改为工作区相对路径（`relPath` / `path`），不再暴露宿主绝对路径。
+- scheduler：每个账号最多 50 条排程；已执行或已过期的一次性 `once` 排程从配额中移除。
+- 前端：localStorage 状态按会话拆分（`mioagent.conversation.v1:<conversationId>` 一类键），保存只写当前会话；保留上限统一到 `web/js/state/limits.js`（消息 200 / 任务 30 / 步骤 300 / 思考 120 / runs 80 等）；旧 `muse.mirror.history.v1` 一次性迁移到 per-conversation 快照，迁移成功才删除旧键；sandbox 卡片释放 / 清理按 conversation / task / session 作用域，避免误删其他会话的卡。
+- 验证：`.lead-chrome-test/v68-datap2-test.mjs`（损坏备份、文件锁、连接器目录、once 配额、相对路径、knowledge LRU、deleteAccount tombstone、list 上限）、`v68-frontp2-test.mjs`（per-conversation 存储、limits、history 迁移、capRuns、sandbox 作用域）、`v68-portable-test.mjs`（临时根 / 从别的 cwd 启动 / fake DSH patch / API-only）。**真实跨机器部署与容器内 agent 运行待验证。**
+
+### v4.10 账号删除级联与接线（v69）
+
+- `DELETE /api/mirror/accounts/:userId`（`handleAccountDelete`）：调用方身份（`tenantId` + 当前用户）来自请求头；目标账号来自路径参数。不能删除当前用户（400 `SELF_DELETE`）；成功返回 `{ok:true,userId,removed,cleanup:'done',tombstone,cleanupResult}`。`AccountStore.deleteAccount` 删除密码记录、写 tombstone（`cleanup:'pending'`），再执行级联 cleanup；cleanup 成功标 `done`，失败标 `failed` 并返回 500 `ACCOUNT_CLEANUP_FAILED`（tombstone 可重试）。
+- 级联清理的 JSON 键：`approval-scopes.json`、`memory.json`、`skills.json`、`library.json`、`identity.json`、`goals.json`、`inbox.json`、`usage.json`、`plans.json`、`compaction.json`、`receipts.json`、`feedback.json`、`site-notes.json`、`grader.json`、`task-control.json`、`scheduled.json`、`connectors.json`（`MIRROR_CONNECTOR_DIR` 优先）；`shares.json` 按记录的 `tenantId` / `userId` 删除；同时清理引用该用户 connector id 的 `connector-patches/*.yml` 与 knowledge 内存缓存。当前仓库没有独立的 `device` 持久化 store；账号删除的持久化级联覆盖上述文件与 `scheduled.json`，不关闭内存中的浏览器会话。
+- 文件系统：删除 `<workspacesRoot>/<tenant>/<user>`（逐段 lstat 拒绝 symlink / 非目录，限定在固定根内；uploads / artifacts 位于其下）；对该用户目录与每个 conversation 目录计算 DSH 的 cwd slug（`$DSH_HOME/sessions/<projectKey(cwd)>`）并删除对应 session 目录及其 `storages/session_projcache/sessions/<sessionId>.json`。
+- 前端 `web/js/app.js` 的 `deleteAccount(id)` 在确认后先 `DELETE /api/mirror/accounts/:id`；失败 toast 并保留本地 workspace 以便重试；成功后仍清理本地 workspace / 会话快照，并保持「当前用户不能删除」的守卫。
+- `approval-scopes.js` 改用 `store-io.js` 的 `readJsonFile` / `writeJsonFile`：损坏文件先备份再回退空权限，后续写入不会覆盖备份；`connectors/doctor.js` 的 store 目录顺序改为 `MIRROR_CONNECTOR_DIR` → `MIRROR_DATA_DIR` → `.data`。
+- 验证：`.lead-chrome-test/v69-wiring-test.mjs` **19/19**（账号级联、self-delete 400、keeper / 其他 tenant 数据保留、connector patch、workspace、DSH session slug 与 projcache、approval-scopes 备份、doctor 目录顺序、前端静态接线）。**真实浏览器多用户点击删除账号与跨租户 UI 验收待验证。**
+
+### v4.10 验证状态与待验证
+
+- `node tests/run-all.mjs`：18/18（既有离线套件；本次 v69 运行结果见 `tests/test-results.json`）。
+- v4.10 专项（`.lead-chrome-test/`，均离线 / 隔离端口 / 临时数据目录，尚未并入 `run-all`）：`v66-p1fix-test.mjs` **50/50**、`v67-footer-test.mjs` **6 passed / 0 failed**、`v68-datap2-test.mjs` **28/28**、`v68-frontp2-test.mjs` **12 checks / 0 failed**、`v68-portable-test.mjs` **66/66**、`v69-wiring-test.mjs` **19/19**（2026-12-19 16:52–16:53 +08 实际运行）。
+- **待验证 / 未完成**：① 真实浏览器多用户下的账号删除 / 切换 / 旧 workspace 迁移；② 真实模型下的 footer 失败态与重试视觉验收；③ 真实容器 / 跨机器部署的可移植内核与容器内 agent 运行；④ 账号删除是否应关闭该用户内存中的浏览器会话（当前未做）；⑤ 控制 token 的会话归属校验仍缺失；⑥ 多实例共享 `.data` 的写入并发仍受 P2-16 限制。
 
 ---
 

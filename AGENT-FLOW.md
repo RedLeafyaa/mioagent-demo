@@ -706,3 +706,39 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 - 离线总套件：`node tests/run-all.mjs`（`tests/test-results.json` 记录 2026-12-19 13:33–13:34 +08）→ **18/18 文件通过、0 失败**（断言合计 538，`tests/README.md` 的 487 表未含 `v58-delivery` 51/51）。`v65-flowfix` 报告最终改动后复跑仍为 18/18（31406ms；该次结果未保留到 `tests/test-results.json`）。
 - v4.9 专项（离线 / 隔离端口 / 临时数据；尚未并入 `run-all`）：`v63-datafix-test.mjs` **25/25**、`v63-frontfix-test.mjs` **25 checks / 0 failed**、`v64-approval-test.mjs` **45/45**、`v64-retry-test.mjs` **13/13**、`v65-flowfix-test.mjs` **29/29**（2026-12-19 13:40–13:51 文档代理复核）。
 - **待验证 / 未完成**：① 真实浏览器多用户 UI 下的跨租户数据、旧工作区迁移；② 上下文开关 / 凭证恢复的真实页面点击端到端；③ 真实模型失败后的重试闭环、刷新后的 retry 标记恢复；④ 审批卡真实点击 / 过期 / 多会话并行；⑤ preview 仍非全量逐字 prompt（计划 / 附件 / 静态预算与策略说明）；⑥ 控制 token 的会话归属校验仍缺失（仅广播侧 identity 过滤）；⑦ 多实例共享 `.data` 并发仍受 P2-16 限制。
+
+---
+
+## 28. v4.10 — 统一终态收尾、可移植内核与账号删除级联
+
+### 28.1 统一终态收尾（v66）
+
+- 任务结束不再由各分支各自写状态：`finalizeTask` 统一做任务终态登记、`trackTaskFinish`（task-control 的 `done` / `failed` / `cancelled`）、可选回执、inbox 通知、资源释放与最终广播；`finalizedTaskIds` 让重复收尾幂等。ask-mode 拒绝、会话失败、核心不可用等分支也走同一入口。
+- `task-control` 终态（`done | cancelled | failed`）在 `update()` 中 sticky；HTTP pause / resume / cancel 命中终态返回 409 `INVALID_STATE`，不存在返回 404 `NOT_FOUND`。
+- share 从全局 500 条改为每 `tenant+user` 50 条，默认 TTL 7 天（`MIRROR_SHARE_TTL_MS`），owner 可 `DELETE /api/mirror/share/:id`；过期 / 撤销在读写时清理。
+- connectors 的 `buildPatchFor()` 在 OAuth 刷新 await 后按 connector id 合并到最新 store，不再用旧快照覆盖并发 add / remove。
+- `DELETE /api/mirror/conversations/:id` 级联清理 task-control、plans、compaction、receipts、grader、feedback、inbox、library、knowledge 缓存与租户工作区。
+
+### 28.2 footer 失败态（v67）
+
+- 失败 / 超时 / 取消的轮次以 `taskRuns` 为权威在 footer 显示「执行失败」，即使没有步骤 / `finalText` / 来源；非 final 的 `agent.phase=done` 不提前终结轮次；终态之后的迟到 `DSH_ERROR` 被丢弃；footer 重试可解析到未关联的失败 run。
+
+### 28.3 可移植内核与数据层加固（v68）
+
+- `config.js` 统一路径 / 端口 / 开关（默认值由模块位置推导，不依赖 cwd）；`kernel.js` 的 `startKernel(options)` 先写环境再导入 `server.js`；`MIRROR_SERVE_WEB=0` 为 API-only（`GET /` 404 `WEB_UI_DISABLED`，health `webUiEnabled:false`）。完整 env 表见 `PORTABILITY.md`，嵌入 API 见 `KERNEL.md`。
+- MCP browser patch 改为模板渲染（node / MCP server 路径来自 config），每次运行写临时 patch 并在结束时删除；Docker / Compose 使用 `MIRROR_*` 变量。
+- `store-io.js` 提供损坏 JSON 备份（`.corrupt-<ts>`，保留原文件）、原子写（tmp + fsync + rename，0600）、跨进程文件锁与进程内 async 互斥；connectors 在 `MIRROR_CONNECTOR_DIR` 未设置时跟随 `MIRROR_DATA_DIR`（doctor 同顺序）。
+- knowledge 缓存 TTL 5 分钟、LRU 32 条、单文件 256KB、扫描 5000 项、构建超时 3s；artifacts / uploads 响应只给工作区相对路径；scheduler 每账号 50 条，已执行 / 过期 once 不占配额。
+- 前端 localStorage 按会话拆分（只写当前会话），上限统一到 `limits.js`；旧 `muse.mirror.history.v1` 一次性迁移到 per-conversation 快照；sandbox 卡片释放 / 清理按 conversation / task / session 作用域。
+
+### 28.4 账号删除级联（v69）
+
+- 前端账号管理删除其他用户时，`deleteAccount(id)` 先调用 `DELETE /api/mirror/accounts/:id`；失败 toast 且保留本地 workspace；成功后清理本地 workspace / 会话快照。当前用户不能删除自己的守卫在前端和服务端都存在（服务端 400 `SELF_DELETE`）。
+- 服务端 `handleAccountDelete` 以调用方 `tenantId` + 路径中的 `userId` 组成目标 ctx，调用 `accountStore.deleteAccount(ctx,{cleanup:cleanupAccountData})`：删除密码、写 tombstone，再清理该 owner 在各 JSON store 的键（用户级 + 会话级）、shares、connectors 与其 patch、knowledge 缓存、`<workspacesRoot>/<tenant>/<user>` 工作区，以及该用户各 conversation cwd 对应的 DSH session slug 目录与 projcache 记录。cleanup 失败返回 500 `ACCOUNT_CLEANUP_FAILED`，tombstone 可重试。
+- `approval-scopes.js` 接入 `store-io.js`（损坏先备份、再回退空权限）；`connectors/doctor.js` 的 store 目录按 `MIRROR_CONNECTOR_DIR` → `MIRROR_DATA_DIR` → `.data` 解析。
+
+### 28.5 v4.10 验证与待验证
+
+- 离线总套件：`node tests/run-all.mjs` → **18/18**（既有套件；本次 v69 运行结果见 `tests/test-results.json`）。
+- 专项（`.lead-chrome-test/`，尚未并入 `run-all`）：`v66-p1fix-test.mjs` **50/50**、`v67-footer-test.mjs` **6 passed**、`v68-datap2-test.mjs` **28/28**、`v68-frontp2-test.mjs` **12 checks**、`v68-portable-test.mjs` **66/66**、`v69-wiring-test.mjs`（账号删除 / 备份 / doctor / 前端接线 **19/19**）。以上为 2026-12-19 16:52–16:53 +08 实际运行结果。
+- **待验证**：真实浏览器多用户删除账号 / 切换 / 旧数据迁移；真实模型下的 footer 失败态与重试视觉；真实容器 / 跨机器部署的内核；账号删除是否关闭该用户内存中的浏览器会话（当前未做）；控制 token 的会话归属校验；多实例共享 `.data` 的并发写。

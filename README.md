@@ -5,6 +5,8 @@
 本工程**严格遵守诚实原则**：不伪造票价、余票、房态、酒店价格或任何第三方网站结果；未真实运行的能力一律标注为「待验证」，绝不把降级态显示成「运行中」。只有隔离浏览器中真实观察到的值才会作为结果汇报，并应附带来源 URL、时间与截图等证据。
 
 > 契约与接口形状以 `CONTRACTS.md` 为唯一事实来源；本文只面向最终用户，描述如何启动与验证。
+>
+> **路径与端口（v68-portable）**：本文示例中的 `<仓库根>` 指仓库所在目录；路径默认值由 `mirror-gateway/config.js` 从模块位置推导，不依赖 cwd。`MIRROR_ROOT`、`MIRROR_DATA_DIR`、`MIRROR_WORKSPACES_ROOT`、`MIRROR_PORT`、`MIRROR_HOST`、`MIRROR_SERVE_WEB` 等可覆盖默认值；完整 env 表与独立运行步骤见 `PORTABILITY.md`，可嵌入的 `startKernel()` API 见 `KERNEL.md`。只跑内核（API-only）可用 `MIRROR_SERVE_WEB=0 node <仓库根>/mirror-gateway/kernel.js`。
 
 ### v3.0 通用 Agent 工作方式（重要）
 
@@ -104,7 +106,7 @@
 #### 测试运行
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 node tests/v47-store-regression-test.mjs   # 67/67
 node tests/v47-http-regression-test.mjs    # 54/54（隔离临时端口/数据目录 + fake DSH）
 node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio MCP）
@@ -133,7 +135,7 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 
 #### 测试运行（v4.8）
 
-统一离线入口（在仓库根目录 `/home/aoi/bishe/dockerdemo/` 执行）：
+统一离线入口（在仓库根目录 `<仓库根>/` 执行）：
 
 ```bash
 node tests/run-all.mjs
@@ -177,11 +179,11 @@ node tests/run-all.mjs
 - 操作系统：WSL Ubuntu（本工程在 WSL2 中开发与验证）。
 - Node.js ≥ 24（当前实测 `v24.23.0`）、npm（当前 `11.21.3`）、Python 3（当前 `3.14.4`）。
 - 浏览器运行时二选一：可用 Docker，或本地已安装的 Chromium + Xvfb。
-  - 当前环境已探测到本地 Chromium：`/home/aoi/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`
+  - 本地 Chromium 由 `CHROME_PATH` 或 `MIRROR_PLAYWRIGHT_ROOT` 探测（默认 `~/.cache/ms-playwright`，取 `chromium-*/chrome-linux64/chrome` 最新版；本机实测为 `chromium-1255/chrome-linux64/chrome`）
   - 当前环境已探测到 `xvfb-run`：`/usr/bin/xvfb-run`
-- 独立 DSH：工程内自带安装脚本，会在工作区内准备 `@deepseek-ai/dsh` 运行时，不写宿主 `~/.dsh`，不触碰宿主 DSH 服务。
+- 独立 DSH：工程内自带安装脚本，会在工作区内准备 `@deepseek-ai/dsh` 运行时，不写宿主 `~/.dsh`，不触碰宿主 DSH 服务。DSH 家目录默认 `<MIRROR_ROOT>/dsh-standalone/.dsh-home`，可用 `MIRROR_DSH_HOME` 覆盖（见 `PORTABILITY.md` §2）。
 
-所有缓存、日志、Profile、临时文件都限制在工作区 `/home/aoi/bishe/dockerdemo/` 内。
+缓存、日志、数据、Profile、临时文件的位置由 `MIRROR_ROOT` / `MIRROR_DATA_DIR` / `MIRROR_WORKSPACES_ROOT` / `MIRROR_PROFILE_ROOT` 等配置决定（Profile 默认 `/tmp/muse-profiles`，工作区默认 `<MIRROR_ROOT>/.agent-workspaces`）；完整默认值与覆盖顺序见 `PORTABILITY.md`。
 
 ---
 
@@ -203,12 +205,12 @@ node tests/run-all.mjs
 
 ## 3. 启动命令
 
-在工程根目录 `/home/aoi/bishe/dockerdemo/` 下执行。
+在工程根目录 `<仓库根>/` 下执行。
 
 ### 3.1 镜像网关（默认 `127.0.0.1:8790`）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 node mirror-gateway/server.js
 ```
 
@@ -225,7 +227,7 @@ node mirror-gateway/server.js
 ### 3.2 独立 DSH Web（固定 `127.0.0.1:13080`）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 bash dsh-standalone/scripts/start-dsh.sh --mode preview
 ```
 
@@ -247,7 +249,7 @@ bash dsh-standalone/scripts/install-dsh.sh
 ### 3.3 内部 bridge（固定 `127.0.0.1:18791`）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 bash dsh-standalone/scripts/start-bridge.sh --mode preview
 # 等价：node dsh-standalone/bridge/bridge.js --mode preview
 ```
@@ -280,7 +282,7 @@ bridge 只绑定回环地址；非回环 `BRIDGE_HOST` 会被拒绝。`GET /heal
 配置方式（换用自己的 key 时）：
 
 ```bash
-cd /home/aoi/bishe/dockerdemo/dsh-standalone
+cd <仓库根>/dsh-standalone
 cp config/model.env.example config/model.env
 chmod 600 config/model.env
 # 用编辑器把 config/model.env 中的占位符替换为真实密钥
@@ -297,7 +299,7 @@ chmod 600 config/model.env
 ### 6.5 v3.5 验收（已实跑部分 + 待验证）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 # 1) 语法检查：所有新增 JS（后端 store/agent-runner/server + 前端 markdown/页面组件）
 for f in mirror-gateway/{memory,skills,library,uploads,scheduler,share,connectors}/store.js \
          mirror-gateway/agent-core/agent-runner.js mirror-gateway/server.js \
@@ -374,7 +376,7 @@ curl -sS -H "$U" -H 'Content-Type: application/json' -X POST "$BASE/api/mirror/p
 
    ```bash
    docker info
-   cd /home/aoi/bishe/dockerdemo && bash scripts/check-docker.sh
+   cd <仓库根> && bash scripts/check-docker.sh
    ```
 
 3. 两项都成功后再执行 6.3 构建镜像，并以 `--mode docker` 启动网关 / bridge / DSH。
@@ -392,18 +394,18 @@ WSL 内没有 systemd 时，可用 rootless 方式在无 root 权限下运行 Do
 sudo apt-get update && sudo apt-get install -y uidmap slirp4netns
 
 # 2) 用 rootlesskit 启动 rootless dockerd（示例，按实际路径调整）
-export PATH=/home/aoi/bishe/dockerdemo/.local-docker/bin:$PATH
-mkdir -p /home/aoi/bishe/dockerdemo/.local-docker/run
+export PATH=<仓库根>/.local-docker/bin:$PATH
+mkdir -p <仓库根>/.local-docker/run
 rootlesskit --net=slirp4netns --mtu=65520 \
-  --state-dir=/home/aoi/bishe/dockerdemo/.local-docker/run/rootlesskit \
-  dockerd --data-root=/home/aoi/bishe/dockerdemo/.local-docker/data \
-          --exec-root=/home/aoi/bishe/dockerdemo/.local-docker/exec \
-          --host=unix:///home/aoi/bishe/dockerdemo/.local-docker/run/docker.sock &
+  --state-dir=<仓库根>/.local-docker/run/rootlesskit \
+  dockerd --data-root=<仓库根>/.local-docker/data \
+          --exec-root=<仓库根>/.local-docker/exec \
+          --host=unix://<仓库根>/.local-docker/run/docker.sock &
 
 # 3) 指向该 socket 并验证
-export DOCKER_HOST=unix:///home/aoi/bishe/dockerdemo/.local-docker/run/docker.sock
+export DOCKER_HOST=unix://<仓库根>/.local-docker/run/docker.sock
 docker info
-cd /home/aoi/bishe/dockerdemo && DOCKER_HOST=$DOCKER_HOST bash scripts/check-docker.sh
+cd <仓库根> && DOCKER_HOST=$DOCKER_HOST bash scripts/check-docker.sh
 ```
 
 若 `docker info` 仍失败，请依据 `.local-docker/logs/dockerd-attempt*.log` 中的真实报错定位（常见原因：`/etc/subuid` 未配置、缺少 `slirp4netns`、内核 user namespace 被禁用）。在 Docker 真正可用之前，请继续使用 `local-chrome` / `preview` 模式，不要宣称 Docker 模式已通过。
@@ -425,7 +427,7 @@ cd /home/aoi/bishe/dockerdemo && DOCKER_HOST=$DOCKER_HOST bash scripts/check-doc
 ### 6.2 真机脚本级验收（已实跑通过）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 bash scripts/smoke-test.sh                          # 网关冒烟：health/cases/web 静态资源
 bash dsh-standalone/tests/run-e2e.sh --mode preview # 端到端预览验收：bridge + gateway + 三案例任务编排 + 静态检查
 ```
@@ -435,7 +437,7 @@ bash dsh-standalone/tests/run-e2e.sh --mode preview # 端到端预览验收：br
 ### 6.3 Docker 模式验证（已实跑通过）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo
+cd <仓库根>
 bash scripts/check-docker.sh                        # 确认 docker info 成功
 bash scripts/build-chrome-node.sh                   # 构建 chrome-node 镜像
 bash dsh-standalone/tests/run-e2e.sh --mode docker  # 真实 Docker 验收
@@ -446,8 +448,8 @@ bash dsh-standalone/tests/run-e2e.sh --mode docker  # 真实 Docker 验收
 ### 6.4 独立 DSH 模型连通性自检（已实测）
 
 ```bash
-cd /home/aoi/bishe/dockerdemo/dsh-standalone
-export DSH_HOME=/home/aoi/bishe/dockerdemo/dsh-standalone/.dsh-home
+cd <仓库根>/dsh-standalone
+export DSH_HOME=<仓库根>/dsh-standalone/.dsh-home
 export DSH_TELEMETRY_MODE=DISABLED
 set -a; . config/model.env; set +a
 .dsh-runtime/node_modules/.bin/dsh --profile headless "只回复 OK"
