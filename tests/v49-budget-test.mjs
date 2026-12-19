@@ -106,7 +106,13 @@ process.env.MIRROR_DATA_DIR = storeDir;
   const failed = store.update(ctx, 'v49-store-1', { status: 'failed', summary: 'partial answer' });
   check('store: update status failed accepted', failed.ok === true && failed.item?.status === 'failed', JSON.stringify(failed).slice(0, 200));
   const done = store.update(ctx, 'v49-store-1', { status: 'done' });
-  check('store: update status done still accepted', done.ok === true && done.item?.status === 'done');
+  check('store: terminal status is sticky (failed -> done rejected)',
+    done.ok === false && done.error === 'INVALID_STATE' && done.item?.status === 'failed',
+    JSON.stringify(done).slice(0, 200));
+  store.create(ctx, { taskId: 'v49-store-2', prompt: 'p2' });
+  const doneFresh = store.update(ctx, 'v49-store-2', { status: 'done' });
+  check('store: update status done accepted for a running task',
+    doneFresh.ok === true && doneFresh.item?.status === 'done');
   const invalid = store.update(ctx, 'v49-store-1', { status: 'bogus' });
   check('store: invalid status still rejected', invalid.ok === false && invalid.error === 'INVALID_STATUS');
 }

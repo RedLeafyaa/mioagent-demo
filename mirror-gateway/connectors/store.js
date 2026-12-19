@@ -254,19 +254,32 @@ export class ConnectorStore {
    * v3.5: async, because OAuth tokens may need a refresh.
    */
   async buildPatchFor(ctx) {
-    const store = readStore();
     const key = ownerKey(ctx);
-    const rawList = store.users[key] || [];
-    const connectors = rawList.filter((item) => item.enabled !== false);
+    // v66 (DATA P1-4): take a snapshot for iteration but never write it back.
+    // OAuth refreshes below await the network; meanwhile add()/remove() may
+    // have changed the store. Writing the old snapshot would silently revert
+    // those concurrent writes. Refreshed tokens are merged by connector id
+    // into a freshly read store after the loop.
+    const snapshot = readStore();
+    const rawList = snapshot.users[key] || [];
+    const connectors = rawList
+      .filter((item) => item && item.enabled !== false)
+      .map((item) => ({ ...item, headers: { ...(item.headers || {}) } }));
     if (!connectors.length) return null;
 
     const lines = [];
-    let changed = false;
+    const refreshedTokens = [];
     for (const connector of connectors) {
       let headers = {};
       try {
         headers = await this.effectiveHeaders(connector);
-        if (connector.authType === 'oauth') changed = true;
+        if (connector.authType === 'oauth' && typeof connector.accessToken === 'string' && connector.accessToken) {
+          refreshedTokens.push({
+            id: connector.id,
+            accessToken: connector.accessToken,
+            accessTokenExpiresAtMs: connector.accessTokenExpiresAtMs,
+          });
+        }
       } catch {
         headers = { ...(connector.headers || {}) };
       }
@@ -289,7 +302,34 @@ export class ConnectorStore {
       lines.push('        startupTimeoutMs: 20000');
       lines.push('        failOnStartupError: false');
     }
-    if (changed) writeStore(store);
+    if (refreshedTokens.length) {
+      const latest = readStore();
+      const list = Array.isArray(latest.users[key]) ? latest.users[key] : null;
+      if (list) {
+        const byId = new Map();
+        for (const entry of refreshedTokens) byId.set(entry.id, entry);
+        let changed = false;
+        const merged = list.map((item) => {
+          if (!item || item.authType !== 'oauth') return item;
+          const fresh = byId.get(item.id);
+          if (!fresh) return item;
+          if (
+            item.accessToken === fresh.accessToken
+            && item.accessTokenExpiresAtMs === fresh.accessTokenExpiresAtMs
+          ) return item;
+          changed = true;
+          return {
+            ...item,
+            accessToken: fresh.accessToken,
+            accessTokenExpiresAtMs: fresh.accessTokenExpiresAtMs,
+          };
+        });
+        if (changed) {
+          latest.users[key] = merged;
+          writeStore(latest);
+        }
+      }
+    }
 
     const content = `${lines.join('\n')}\n`;
     const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);

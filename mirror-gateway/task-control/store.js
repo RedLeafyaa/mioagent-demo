@@ -164,6 +164,17 @@ export class TaskControlStore {
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'status') && !STATUSES.has(patch.status)) {
       return { ok: false, error: 'INVALID_STATUS', message: 'status 必须是 running|paused|done|cancelled|failed' };
     }
+    // v66 (P1-4): terminal states are sticky for update() too. The runner's
+    // finish call must never overwrite an already-recorded done/failed/cancelled
+    // outcome (e.g. a cancel that raced a normal completion).
+    if (TERMINAL_STATUSES.has(existing.status)) {
+      return {
+        ok: false,
+        error: 'INVALID_STATE',
+        message: `任务已结束（${existing.status}），无法变更状态`,
+        item: cloneItem(existing),
+      };
+    }
     const next = {
       ...existing,
       ...(patch && typeof patch.status === 'string' ? { status: patch.status } : {}),
@@ -274,6 +285,18 @@ export class TaskControlStore {
     const store = readStore();
     const found = findTask(store, ownerKey(ctx), cleanText(taskId, MAX_ID));
     return found ? cloneItem(found) : null;
+  }
+
+  /** Remove every task-control record for one conversation (session delete). */
+  removeConversation(ctx) {
+    const store = readStore();
+    const key = ownerKey(ctx);
+    if (!(key in store.conversations)) return { ok: true, removed: 0 };
+    const list = store.conversations[key];
+    const removed = Array.isArray(list) ? list.length : 0;
+    delete store.conversations[key];
+    writeStore(store);
+    return { ok: true, removed };
   }
 
   /** Questions still awaiting an answer (answer === null). */

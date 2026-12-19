@@ -574,6 +574,182 @@ function trackTaskFinish(ctx, task, result, finalRecord) {
   } catch { /* ignore */ }
 }
 
+// v66 (P1-3): one terminal path for every task exit. It persists the tenant
+// registry outcome (when not already terminal), updates task-control, writes
+// the receipt, adds the inbox/usage record, revokes pending sandbox approvals,
+// clears in-memory handles/descriptors and emits the final agent.phase event.
+// The per-task guard keeps repeated/concurrent calls idempotent.
+const TASK_RECORD_TERMINAL = new Set(['done', 'error', 'cancelled', 'failed']);
+const TASK_CONTROL_TERMINAL = new Set(['done', 'failed', 'cancelled']);
+const finalizedTaskIds = new Set();
+const MAX_FINALIZED_TASK_IDS = 5000;
+
+function isTerminalTaskRecord(record) {
+  return Boolean(record && TASK_RECORD_TERMINAL.has(record.status));
+}
+
+function markTaskFinalized(taskId) {
+  finalizedTaskIds.add(taskId);
+  if (finalizedTaskIds.size > MAX_FINALIZED_TASK_IDS) {
+    const oldest = finalizedTaskIds.values().next().value;
+    if (oldest !== undefined) finalizedTaskIds.delete(oldest);
+  }
+}
+
+/** Release in-memory task state and any pending sandbox approval for a task. */
+function releaseTaskResources(taskId, { terminate = false, sandboxReason = 'TASK_ENDED' } = {}) {
+  if (typeof taskId !== 'string' || !taskId) return;
+  if (terminate) {
+    try { terminateTaskControl(taskId); } catch { /* best effort */ }
+  }
+  try {
+    const control = taskControlHandles.get(taskId);
+    if (control) control.paused = false;
+    taskControlHandles.delete(taskId);
+  } catch { /* ignore */ }
+  try { agentControllers.delete(taskId); } catch { /* ignore */ }
+  try {
+    cancelPendingSandboxForTask(taskId, { status: 'expired', reason: sandboxReason });
+  } catch (error) {
+    logger.warn('[sandbox] task-end cancel failed', { taskId, error: errorText(error) });
+  }
+  // Belt-and-braces: a legacy ask descriptor must not outlive its task.
+  for (const [requestId, descriptor] of [...pendingSandboxTasks]) {
+    if (descriptor && descriptor.task && descriptor.task.taskId === taskId) {
+      pendingSandboxTasks.delete(requestId);
+    }
+  }
+}
+
+function defaultFinishOptions(result) {
+  return {
+    ok: Boolean(result && result.ok),
+    success: Boolean(result && result.ok),
+    sessionId: result?.sessionId || '',
+    finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+    ...(result?.error ? { error: String(result.error) } : {}),
+  };
+}
+
+function saveTaskReceipt(ctx, task, result, finalRecord, receipt) {
+  const input = receipt === true
+    ? {
+        taskId: task.taskId,
+        conversationId: ctx.conversationId,
+        prompt: task.prompt,
+        status: finalRecord?.status === 'done' && result?.ok ? 'done' : 'error',
+        steps: [],
+        sources: [],
+        finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+        ...(result?.error ? { error: String(result.error) } : {}),
+      }
+    : receipt;
+  if (!input || typeof input !== 'object') return;
+  try {
+    const saved = receiptStore.add(ctx, input);
+    if (saved && saved.ok === false) {
+      logger.warn('[receipt] save rejected', { error: saved.error, message: saved.message });
+    }
+  } catch (error) {
+    logger.warn('[receipt] save failed', { error: errorText(error) });
+  }
+}
+
+function broadcastFinalTaskPhase({
+  ctx,
+  task,
+  result,
+  finalRecord,
+  browserSessionId = null,
+  budgetHit = null,
+  partial = null,
+  code = null,
+  message = null,
+}) {
+  const phase = finalRecord?.status === 'cancelled' ? 'error' : result?.ok ? 'done' : 'error';
+  const payload = {
+    type: 'agent.phase',
+    phase,
+    final: true,
+    taskId: task.taskId,
+    conversationId: ctx.conversationId,
+    sessionId: browserSessionId || null,
+    ...(budgetHit === 'time' ? { budgetHit, partial: partial === true } : {}),
+    ts: new Date().toISOString(),
+  };
+  if (phase === 'error') {
+    payload.code = code || result?.error || 'AGENT_FAILED';
+    payload.message = message || result?.error || 'agent 任务失败';
+  }
+  if (browserSessionId) {
+    try { wsGateway.broadcast(browserSessionId, payload); } catch { /* ignore */ }
+  }
+  try {
+    wsGateway.broadcastControl(ctx.conversationId, payload, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+    });
+  } catch (error) {
+    logger.warn('[tenant] final phase broadcast failed', { taskId: task.taskId, error: errorText(error) });
+  }
+  return payload;
+}
+
+function finalizeTask({
+  ctx,
+  task,
+  result = null,
+  finalRecord = null,
+  finishOptions = null,
+  usage = {},
+  receipt = false,
+  browserSessionId = null,
+  broadcastFinal = false,
+  budgetHit = null,
+  partial = null,
+  terminate = false,
+  code = null,
+  message = null,
+  sandboxReason = 'TASK_ENDED',
+} = {}) {
+  if (!ctx || !task || typeof task.taskId !== 'string' || !task.taskId) return finalRecord || null;
+  const taskId = task.taskId;
+  try {
+    if (finalizedTaskIds.has(taskId)) return tenantRegistry.getOwned(ctx, taskId) || finalRecord || null;
+    let record = finalRecord;
+    const current = tenantRegistry.getOwned(ctx, taskId);
+    if (!isTerminalTaskRecord(record)) {
+      if (current && !isTerminalTaskRecord(current)) {
+        record = tenantRegistry.finish(ctx, taskId, finishOptions || defaultFinishOptions(result)) || current;
+      } else {
+        record = current || record;
+      }
+    }
+    markTaskFinalized(taskId);
+    try {
+      trackTaskFinish(ctx, task, result, record);
+    } catch (error) {
+      logger.warn('[task-control] finalize failed', { taskId, error: errorText(error) });
+    }
+    if (receipt) saveTaskReceipt(ctx, task, result, record, receipt);
+    try {
+      notifyTaskFinished(ctx, task, result, record, usage);
+    } catch (error) {
+      logger.warn('[inbox] finalize notification failed', { taskId, error: errorText(error) });
+    }
+    releaseTaskResources(taskId, { terminate, sandboxReason });
+    if (broadcastFinal) {
+      broadcastFinalTaskPhase({
+        ctx, task, result, finalRecord: record, browserSessionId, budgetHit, partial, code, message,
+      });
+    }
+    return record;
+  } catch (error) {
+    logger.warn('[tenant] finalize task failed', { taskId, error: errorText(error) });
+    return finalRecord || null;
+  }
+}
+
 // v3.5d: account passwords are opt-in. Accounts without a password keep the
 // original X-User-Id demo behaviour; protected accounts require a session.
 const accountStore = new AccountStore();
@@ -1912,28 +2088,39 @@ function startAgentTask(ctx, {
   trackTaskCreate(ctx, taskId, prompt);
   void loadAgentCore().then((core) => {
     if (!core || typeof core.runAgentTask !== 'function') {
-      terminateTaskControl(taskId);
-      tenantRegistry.finish(ctx, taskId, {
-        ok: false,
-        sessionId: dshSessionId || '',
-        error: 'AGENT_CORE_UNAVAILABLE',
-      });
-      trackTaskFinish(ctx, task, { ok: false }, { status: 'error' });
-      wsGateway.broadcastControl(ctx.conversationId, {
-        type: 'agent.phase',
-        phase: 'error',
-        final: true,
-        taskId,
-        conversationId: ctx.conversationId,
+      finalizeTask({
+        ctx,
+        task,
+        result: {
+          ok: false,
+          sessionId: dshSessionId || '',
+          error: 'AGENT_CORE_UNAVAILABLE',
+          finalText: '',
+          events: [],
+        },
+        terminate: true,
+        receipt: true,
+        broadcastFinal: true,
         code: 'AGENT_CORE_UNAVAILABLE',
         message: 'agent-core 尚未就绪，任务无法执行',
-        ts: new Date().toISOString(),
-      }, { tenantId: ctx.tenantId, userId: ctx.userId });
+      });
       return;
     }
     return runTaskInBackground({ task, ctx, core, browserSessionId: null });
   }).catch((error) => {
     logger.error('[tenant] background task failed unexpectedly', { taskId, error: errorText(error) });
+    finalizeTask({
+      ctx,
+      task,
+      result: {
+        ok: false,
+        sessionId: dshSessionId || '',
+        error: `AGENT_CORE_EXCEPTION: ${errorText(error)}`,
+      },
+      terminate: true,
+      receipt: true,
+      broadcastFinal: true,
+    });
   });
   return { task, taskId, dshSessionId };
 }
@@ -2446,32 +2633,36 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     deliveryOnly,
   });
 
-  // v3.8 task-control finish and plan draft persistence (best effort).
-  trackTaskFinish(ctx, task, result, finalRecord);
-  // v52: durable task receipt (best effort; never affects the task outcome).
-  try {
-    const receiptHasPartial = partialOutcome === true
-      || budgetHit === 'time' && (
-        receiptSteps.some((step) => step.status === 'ok')
-        || receiptSources.length > 0
-        || (typeof result?.finalText === 'string' && result.finalText.trim().length > 0)
-      );
-    // The receipt schema has no budgetHit column: budget truncation is recorded
-    // as a timeout-kind diagnosis (partial=true when anything was confirmed or
-    // delivered), while task records carry the exact budgetHit flag.
-    const budgetDiagnosis = budgetHit === 'time'
-      ? {
-          kind: 'timeout',
-          hints: [
-            result?.ok
-              ? '时间预算到点：已切换到只交付模式，用已确认信息给出最终答复（结果可能不完整）。'
-              : '时间预算到点且未能产出最终答复：已保留最后的已确认文本与步骤，任务按超时失败。',
-            '可基于已确认部分人工补充；不建议整任务直接重跑。',
-          ],
-          partial: Boolean(receiptHasPartial),
-        }
-      : undefined;
-    const saved = receiptStore.add(ctx, {
+  // v66 (P1-3): unified terminal path — task-control, receipt, inbox/usage,
+  // pending sandbox revocation, in-memory cleanup and the final agent.phase.
+  const receiptHasPartial = partialOutcome === true
+    || budgetHit === 'time' && (
+      receiptSteps.some((step) => step.status === 'ok')
+      || receiptSources.length > 0
+      || (typeof result?.finalText === 'string' && result.finalText.trim().length > 0)
+    );
+  // The receipt schema has no budgetHit column: budget truncation is recorded
+  // as a timeout-kind diagnosis (partial=true when anything was confirmed or
+  // delivered), while task records carry the exact budgetHit flag.
+  const budgetDiagnosis = budgetHit === 'time'
+    ? {
+        kind: 'timeout',
+        hints: [
+          result?.ok
+            ? '时间预算到点：已切换到只交付模式，用已确认信息给出最终答复（结果可能不完整）。'
+            : '时间预算到点且未能产出最终答复：已保留最后的已确认文本与步骤，任务按超时失败。',
+          '可基于已确认部分人工补充；不建议整任务直接重跑。',
+        ],
+        partial: Boolean(receiptHasPartial),
+      }
+    : undefined;
+  finalizeTask({
+    ctx,
+    task,
+    result,
+    finalRecord,
+    usage: { toolCalls, errors: toolErrors, tokens: { ...taskTokens } },
+    receipt: {
       taskId: task.taskId,
       conversationId: ctx.conversationId,
       prompt: task.prompt,
@@ -2483,13 +2674,12 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       ...(result?.timedOut ? { timedOut: true } : {}),
       ...(result?.error ? { error: result.error } : {}),
       ...(budgetDiagnosis ? { diagnosis: budgetDiagnosis } : {}),
-    });
-    if (saved && saved.ok === false) {
-      logger.warn('[receipt] save rejected', { error: saved.error, message: saved.message });
-    }
-  } catch (error) {
-    logger.warn('[receipt] save failed', { error: errorText(error) });
-  }
+    },
+    browserSessionId,
+    broadcastFinal: !sawTerminal,
+    budgetHit,
+    partial: partialOutcome,
+  });
   // v53: site experience notes (gotchas) from this run, best effort.
   try {
     notesStore.recordFromTask(ctx, {
@@ -2518,13 +2708,6 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     }
   }
 
-  // v3.7: notification inbox + usage metering (best effort, never affects outcome).
-  notifyTaskFinished(ctx, task, result, finalRecord, {
-    toolCalls,
-    errors: toolErrors,
-    tokens: { ...taskTokens },
-  });
-
   // v3.5: keep the final answer in the user's library (kind:'document').
   // Failures here must never affect the task outcome.
   if (typeof result?.finalText === 'string' && result.finalText.trim()) {
@@ -2549,29 +2732,6 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     knowledgeStore.invalidate(ctx);
   } catch (error) {
     logger.warn('[knowledge] invalidate failed', { error: errorText(error) });
-  }
-
-  if (!sawTerminal) {
-    const phase = finalRecord?.status === 'cancelled'
-      ? 'error'
-      : result?.ok
-        ? 'done'
-        : 'error';
-    const payload = {
-      type: 'agent.phase',
-      phase,
-      final: true,
-      taskId: task.taskId,
-      conversationId: ctx.conversationId,
-      sessionId: browserSessionId,
-      ...(budgetHit === 'time' ? { budgetHit, partial: partialOutcome === true } : {}),
-      ts: new Date().toISOString(),
-    };
-    if (phase === 'error') {
-      payload.code = result?.error || 'AGENT_FAILED';
-      payload.message = result?.error || 'agent 任务失败';
-    }
-    broadcastTaskEvent(payload);
   }
 
   // v55: independent post-task grading (fire-and-forget; done tasks only).
@@ -2631,12 +2791,6 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   } catch (error) {
     logger.warn('[sandbox] idle broadcast failed', { taskId: task.taskId, error: errorText(error) });
   }
-  // v44-back: run fully settled; release the live pause handle.
-  try {
-    const control = taskControlHandles.get(task.taskId);
-    if (control) control.paused = false;
-    taskControlHandles.delete(task.taskId);
-  } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -2825,8 +2979,20 @@ function applySandboxApproval(requestId, decision) {
     acquire.resolve({ kind: decision === 'approve' ? 'approved' : 'denied' });
   }
   if (decision === 'approve' && pendingSandboxTasks.has(requestId)) {
+    const pending = pendingSandboxTasks.get(requestId);
     void startApprovedSandboxTask(requestId).catch((error) => {
       logger.error('[sandbox] approve start failed', { requestId, error: errorText(error) });
+      // v66 (P1-3): an unexpected throw must still terminate the task.
+      if (pending && pending.task && pending.ctx) {
+        finalizeTask({
+          ctx: pending.ctx,
+          task: pending.task,
+          result: { ok: false, error: `AGENT_CORE_EXCEPTION: ${errorText(error)}` },
+          terminate: true,
+          receipt: true,
+          broadcastFinal: true,
+        });
+      }
     });
   }
 }
@@ -2925,17 +3091,26 @@ function finishDeniedSandboxTask(requestId) {
   pendingSandboxTasks.delete(requestId);
   if (!descriptor) return;
   const { ctx, task } = descriptor;
-  terminateTaskControl(task.taskId);
   const result = { ok: false, status: 'denied', error: 'USER_DENIED_SANDBOX' };
   sandboxStore.setTaskResult(requestId, result);
-  tenantRegistry.finish(ctx, task.taskId, {
-    ok: false,
-    sessionId: task.dshSessionId || '',
-    finalText: '',
-    error: 'USER_DENIED_SANDBOX：用戶拒絕了瀏覽器沙盒，未啟動瀏覽器，也未產生任何結果。',
+  // v66 (P1-3): denial is a real terminal path (task-control + inbox + receipt
+  // + terminal event), so it goes through the same finalizeTask helper.
+  finalizeTask({
+    ctx,
+    task,
+    result,
+    finishOptions: {
+      ok: false,
+      sessionId: task.dshSessionId || '',
+      finalText: '',
+      error: 'USER_DENIED_SANDBOX：用戶拒絕了瀏覽器沙盒，未啟動瀏覽器，也未產生任何結果。',
+    },
+    terminate: true,
+    receipt: true,
+    broadcastFinal: true,
+    code: 'USER_DENIED_SANDBOX',
+    message: '用戶拒絕了瀏覽器沙盒',
   });
-  // v3.7: a denied task is still a finished (failed) task.
-  notifyTaskFinished(ctx, task, result, { status: 'denied' }, {});
 }
 
 /**
@@ -2948,16 +3123,40 @@ async function startApprovedSandboxTask(requestId) {
   descriptor.started = true;
   const { ctx, task, viewportResult, qualityResult, requestedSessionId } = descriptor;
   const control = sandboxStore.getUnsafe(requestId);
-  if (!control || control.status !== 'approved') return null;
+  if (!control || control.status !== 'approved') {
+    // v66 (P1-3): never strand the descriptor with started=true when the
+    // approval no longer exists; finalize so the task cannot stay 'running'.
+    pendingSandboxTasks.delete(requestId);
+    finalizeTask({
+      ctx,
+      task,
+      result: { ok: false, status: 'failed', error: 'SANDBOX_REQUEST_NOT_APPROVED' },
+      terminate: true,
+      receipt: true,
+      broadcastFinal: true,
+      code: 'SANDBOX_REQUEST_NOT_APPROVED',
+      message: '沙盒審批請求已失效',
+    });
+    return null;
+  }
   // v64 (P1-2): approval may have raced a cancel/finish. Never create a
   // browser session or start a task that is already terminal.
   if (sandboxTaskBlocked(ctx, task.taskId)) {
     pendingSandboxTasks.delete(requestId);
-    terminateTaskControl(task.taskId);
     sandboxStore.setTaskResult(requestId, {
       ok: false,
       status: 'cancelled',
       error: 'TASK_CANCELLED',
+    });
+    finalizeTask({
+      ctx,
+      task,
+      result: { ok: false, status: 'cancelled', error: 'TASK_CANCELLED' },
+      terminate: true,
+      receipt: true,
+      broadcastFinal: true,
+      code: 'TASK_CANCELLED',
+      message: '任务已取消',
     });
     return null;
   }
@@ -2982,24 +3181,26 @@ async function startApprovedSandboxTask(requestId) {
     const mapped = createErrorToHttp(error);
     const message = mapped ? mapped.body.message : errorText(error);
     pendingSandboxTasks.delete(requestId);
-    terminateTaskControl(task.taskId);
     const result = { ok: false, status: 'failed', error: 'SANDBOX_SESSION_FAILED', message };
     sandboxStore.setTaskResult(requestId, result);
-    tenantRegistry.finish(ctx, task.taskId, {
-      ok: false,
-      sessionId: task.dshSessionId || '',
-      finalText: '',
-      error: `SANDBOX_SESSION_FAILED: ${message}`,
-    });
-    wsGateway.broadcast(control.controlSessionId || '', {
-      type: 'agent.phase',
-      phase: 'error',
-      final: true,
-      taskId: task.taskId,
-      conversationId: ctx.conversationId,
+    // v66 (P1-3): route the terminal event to the conversation control channel
+    // (legacy ask tasks have no controlSessionId) and finish task-control/inbox.
+    finalizeTask({
+      ctx,
+      task,
+      result,
+      finishOptions: {
+        ok: false,
+        sessionId: task.dshSessionId || '',
+        finalText: '',
+        error: `SANDBOX_SESSION_FAILED: ${message}`,
+      },
+      browserSessionId: control.controlSessionId || null,
+      terminate: true,
+      receipt: true,
+      broadcastFinal: true,
       code: 'SANDBOX_SESSION_FAILED',
       message,
-      ts: new Date().toISOString(),
     });
     return null;
   }
@@ -3042,28 +3243,41 @@ async function startApprovedSandboxTask(requestId) {
 
   void loadAgentCore().then((core) => {
     if (!core || typeof core.runAgentTask !== 'function') {
-      terminateTaskControl(task.taskId);
-      tenantRegistry.finish(ctx, task.taskId, {
-        ok: false,
-        sessionId: dshSessionId || '',
-        error: 'AGENT_CORE_UNAVAILABLE',
-      });
-      wsGateway.broadcast(session.sessionId, {
-        type: 'agent.phase',
-        phase: 'error',
-        final: true,
-        taskId: task.taskId,
-        conversationId: ctx.conversationId,
-        sessionId: session.sessionId,
+      finalizeTask({
+        ctx,
+        task,
+        result: {
+          ok: false,
+          sessionId: dshSessionId || '',
+          error: 'AGENT_CORE_UNAVAILABLE',
+          finalText: '',
+          events: [],
+        },
+        browserSessionId: session.sessionId,
+        terminate: true,
+        receipt: true,
+        broadcastFinal: true,
         code: 'AGENT_CORE_UNAVAILABLE',
         message: 'agent-core 尚未就绪，任务无法执行',
-        ts: new Date().toISOString(),
       });
       return;
     }
     return runTaskInBackground({ task, ctx, core, browserSessionId: session.sessionId });
   }).catch((error) => {
     logger.error('[tenant] sandbox task failed unexpectedly', { taskId: task.taskId, error: errorText(error) });
+    finalizeTask({
+      ctx,
+      task,
+      result: {
+        ok: false,
+        sessionId: dshSessionId || '',
+        error: `AGENT_CORE_EXCEPTION: ${errorText(error)}`,
+      },
+      browserSessionId: session.sessionId,
+      terminate: true,
+      receipt: true,
+      broadcastFinal: true,
+    });
   });
   return payload;
 }
@@ -4169,7 +4383,21 @@ async function handleShareCreate(req, res) {
   if (!result || result.ok === false) {
     throwStoreError(result, { status: 400, code: 'INVALID_SHARE', message: '無法建立分享' });
   }
-  sendJson(res, 200, { ok: true, id: result.id, url: `/share/${result.id}` });
+  sendJson(res, 200, {
+    ok: true,
+    id: result.id,
+    url: `/share/${result.id}`,
+    ...(result.expiresAt ? { expiresAt: result.expiresAt } : {}),
+  });
+}
+
+async function handleShareRevoke(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const result = shareStore.revoke(ctx, id);
+  if (!result || result.ok === false) {
+    throw new HttpError(404, { ok: false, error: 'SHARE_NOT_FOUND', message: '分享不存在或不属于当前用户' });
+  }
+  sendJson(res, 200, { ok: true, id });
 }
 
 async function handleModelsList(req, res) {
@@ -4232,6 +4460,95 @@ async function handleSharePage(req, res, id) {
     return;
   }
   sendHtml(res, 200, renderSharePage(share));
+}
+
+// v66 (DATA P1-2): delete a conversation's server-side data. The web client
+// keeps its own conversation list in localStorage, so this is the server-side
+// cleanup entry point (and the place future client versions should call).
+async function removeConversationWorkspace(ctx) {
+  try {
+    const { stableWorkspace, getWorkspacesRoot } = await import('./agent-core/agent-runner.js');
+    const root = path.resolve(getWorkspacesRoot());
+    const target = stableWorkspace(ctx.tenantId, ctx.userId, ctx.conversationId);
+    if (!target.startsWith(`${root}${path.sep}`)) return false;
+    let rootStat;
+    try { rootStat = fs.lstatSync(root); } catch { return false; }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+    const parts = path.relative(root, target).split(path.sep).filter(Boolean);
+    if (parts.length !== 3) return false;
+    let current = root;
+    for (const part of parts) {
+      current = path.join(current, part);
+      let stat;
+      try { stat = fs.lstatSync(current); } catch { return false; }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    }
+    fs.rmSync(target, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    logger.warn('[conversation] workspace cleanup failed', { error: errorText(error) });
+    return false;
+  }
+}
+
+async function cleanupConversationData(ctx) {
+  const removed = {
+    taskControl: 0,
+    plans: 0,
+    compaction: false,
+    receipts: 0,
+    grader: 0,
+    feedback: 0,
+    inbox: 0,
+    library: 0,
+    workspace: false,
+  };
+  const conversationId = ctx.conversationId;
+  try {
+    const result = taskControlStore.removeConversation(ctx);
+    removed.taskControl = Number(result?.removed) || 0;
+  } catch (error) {
+    logger.warn('[conversation] task-control cleanup failed', { error: errorText(error) });
+  }
+  try {
+    for (const plan of planStore.list(ctx) || []) {
+      if (plan && plan.id && planStore.remove(ctx, plan.id)?.ok) removed.plans += 1;
+    }
+  } catch (error) {
+    logger.warn('[conversation] plans cleanup failed', { error: errorText(error) });
+  }
+  try {
+    removed.compaction = Boolean(compactionStore.clear(ctx));
+  } catch (error) {
+    logger.warn('[conversation] compaction cleanup failed', { error: errorText(error) });
+  }
+  const removeByConversation = (name, items, remove, keyOf = (item) => item.id) => {
+    try {
+      for (const item of items || []) {
+        if (!item || item.conversationId !== conversationId) continue;
+        const target = keyOf(item);
+        if (target && remove(target)?.ok) removed[name] += 1;
+      }
+    } catch (error) {
+      logger.warn(`[conversation] ${name} cleanup failed`, { error: errorText(error) });
+    }
+  };
+  removeByConversation('receipts', receiptStore.list(ctx), (id) => receiptStore.remove(ctx, id));
+  // Grader records are keyed by taskId (not their own id).
+  removeByConversation('grader', graderStore.list(ctx, { limit: 100000 }),
+    (id) => graderStore.remove(ctx, id), (item) => item.taskId);
+  removeByConversation('feedback', feedbackStore.list(ctx, { limit: 100000 }), (id) => feedbackStore.remove(ctx, id));
+  removeByConversation('inbox', inboxStore.list(ctx), (id) => inboxStore.remove(ctx, id));
+  removeByConversation('library', libraryStore.list(ctx), (id) => libraryStore.remove(ctx, id));
+  try { knowledgeStore.invalidate(ctx); } catch { /* cache only */ }
+  removed.workspace = await removeConversationWorkspace(ctx);
+  return removed;
+}
+
+async function handleConversationDelete(req, res, conversationId) {
+  const ctx = userContextFrom(req, { conversationId });
+  const removed = await cleanupConversationData(ctx);
+  sendJson(res, 200, { ok: true, conversationId: ctx.conversationId, removed });
 }
 
 async function handleSandboxAcquire(req, res) {
@@ -4701,10 +5018,71 @@ async function handleTaskControlAction(req, res, taskId, action) {
   const body = await readJsonBody(req, JSON_BODY_LIMIT);
   const ctx = taskContextFrom(req, body);
   let result;
-  if (action === 'pause') result = taskControlStore.pause(ctx, taskId);
-  else if (action === 'resume') result = taskControlStore.resume(ctx, taskId);
-  else result = taskControlStore.cancel(ctx, taskId);
-  if (!result || !result.ok) return taskControlNotFound(res);
+  if (action === 'pause') {
+    result = taskControlStore.pause(ctx, taskId);
+  } else if (action === 'resume') {
+    result = taskControlStore.resume(ctx, taskId);
+  } else {
+    // v66 (P1-4): cancel must not flip a control record that already ended,
+    // and must not mark the task cancelled when the runner already finished.
+    const current = taskControlStore.get(ctx, taskId);
+    if (!current) return taskControlNotFound(res);
+    if (TASK_CONTROL_TERMINAL.has(current.status)) {
+      return sendJson(res, 409, {
+        ok: false,
+        error: 'INVALID_STATE',
+        message: `任务已结束（${current.status}），无法变更状态`,
+        item: current,
+        status: current.status,
+      });
+    }
+    const registryCancel = (() => {
+      try { return tenantRegistry.cancel(ctx, taskId); } catch { return null; }
+    })();
+    if (registryCancel && registryCancel.ok === false && registryCancel.reason === 'ALREADY_FINISHED') {
+      // Keep the real outcome: mirror it into the control record when needed.
+      try {
+        const finalStatus = registryCancel.status === 'done'
+          ? 'done'
+          : registryCancel.status === 'cancelled'
+            ? 'cancelled'
+            : 'failed';
+        const latest = taskControlStore.get(ctx, taskId);
+        if (latest && !TASK_CONTROL_TERMINAL.has(latest.status)) {
+          taskControlStore.update(ctx, taskId, { status: finalStatus });
+        }
+      } catch { /* best effort */ }
+      const item = taskControlStore.get(ctx, taskId);
+      return sendJson(res, 409, {
+        ok: false,
+        error: 'INVALID_STATE',
+        message: `任务已结束（${registryCancel.status}），无法取消`,
+        ...(item ? { item } : {}),
+        status: registryCancel.status,
+      });
+    }
+    result = taskControlStore.cancel(ctx, taskId);
+  }
+  if (!result || !result.ok) {
+    // v66 (P1-4): INVALID_STATE is a conflict (task ended), only NOT_FOUND is 404.
+    if (result && result.error === 'INVALID_STATE') {
+      return sendJson(res, 409, {
+        ok: false,
+        error: 'INVALID_STATE',
+        message: result.message || '任务已结束，无法变更状态',
+        ...(result.item ? { item: result.item } : {}),
+        ...(result.item?.status ? { status: result.item.status } : {}),
+      });
+    }
+    if (result && result.error && result.error !== 'NOT_FOUND') {
+      return sendJson(res, 400, {
+        ok: false,
+        error: result.error,
+        message: result.message || '任务状态无法变更',
+      });
+    }
+    return taskControlNotFound(res);
+  }
   // v44-back P1-1: pause/resume must actually park/resume the DSH child
   // (SIGSTOP/SIGCONT), not just flip the store record.
   if (action === 'pause') {
@@ -4712,9 +5090,9 @@ async function handleTaskControlAction(req, res, taskId, action) {
   } else if (action === 'resume') {
     applyTaskControl(taskId, false);
   } else {
-    // Cancel: kill a parked/stopped child first, then abort the run.
+    // Cancel: the registry was already marked cancelling above; kill a parked
+    // child, abort the run and revoke pending sandbox approvals.
     terminateTaskControl(taskId);
-    try { tenantRegistry.cancel(ctx, taskId); } catch { /* best effort */ }
     const controller = agentControllers.get(taskId);
     if (controller) {
       try { controller.abort(); } catch { /* ignore */ }
@@ -5599,6 +5977,12 @@ async function handleApi(req, res, pathname, method) {
     if (method === 'POST') return handleSessionsCreate(req, res);
     return methodNotAllowed(res, ['GET', 'POST']);
   }
+  // v66 (DATA P1-2): cascade-delete a conversation's server-side data.
+  const conversationMatch = /^\/api\/mirror\/conversations\/([^/]+)$/.exec(pathname);
+  if (conversationMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleConversationDelete(req, res, decodeParam(conversationMatch[1]));
+  }
   if (pathname === '/api/mirror/compaction') {
     if (method === 'POST') return handleCompact(req, res);
     return methodNotAllowed(res, ['POST']);
@@ -5893,6 +6277,11 @@ async function handleApi(req, res, pathname, method) {
   if (pathname === '/api/mirror/share') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleShareCreate(req, res);
+  }
+  const shareMatch = /^\/api\/mirror\/share\/([^/]+)$/.exec(pathname);
+  if (shareMatch) {
+    if (method !== 'DELETE') return methodNotAllowed(res, ['DELETE']);
+    return handleShareRevoke(req, res, decodeParam(shareMatch[1]));
   }
   if (pathname === '/api/mirror/models') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
