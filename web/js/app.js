@@ -127,6 +127,18 @@ if (!dom.app || !dom.chatView) {
   throw new Error('MioAgent 页面结构缺少必要节点。');
 }
 
+// v74 — dimmed mask behind the narrow-screen right-panel drawer. Clicking it
+// closes the drawer; it is display:none on the >=1280 push layout.
+const workspaceRoot = document.getElementById('workspace');
+const activityBackdrop = el('div', {
+  class: 'v74-activity-backdrop',
+  attrs: { 'aria-hidden': 'true' },
+});
+if (workspaceRoot) {
+  activityBackdrop.addEventListener('click', () => closeActivity());
+  workspaceRoot.append(activityBackdrop);
+}
+
 // v3.0: always use the real gateway. No mock/demo backend path exists.
 const demo = false;
 
@@ -490,7 +502,8 @@ function getLocalSession(sessionId) {
 }
 
 function appendMessage(message) {
-  store.setState((state) => ({ messages: [...state.messages, message].slice(-LIMITS.messages) }));
+  const next = ensureMessageGroupId(message);
+  store.setState((state) => ({ messages: [...state.messages, next].slice(-LIMITS.messages) }));
   scheduleHistorySave();
 }
 
@@ -529,6 +542,39 @@ function clearPendingUser(taskId = '', userMessageId = '') {
       ),
     };
   });
+}
+
+// v74 — deterministic message-group ids.
+// The gateway does not always send a groupId for an answer; derive a stable
+// 20-char id from taskId + messageId + text so the timeline can show the group
+// and the report action has something durable to reference. Synchronous FNV-1a
+// (no async crypto) keeps it safe during streaming and in Node tests.
+function fnv1a32(input, seed = 0x811c9dc5) {
+  const text = String(input == null ? '' : input);
+  let hash = seed >>> 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function messageGroupId(message) {
+  const taskId = sanitizeId(message && message.taskId) || '';
+  const messageId = sanitizeId(message && (message.messageId || message.id)) || '';
+  const text = typeof (message && message.text) === 'string' ? message.text : '';
+  const source = `${taskId}\u0000${messageId}\u0000${text}`;
+  const first = fnv1a32(source, 0x811c9dc5).toString(16).padStart(8, '0');
+  const second = fnv1a32(source, 0x9e3779b9).toString(16).padStart(8, '0');
+  const third = fnv1a32(`${source}\u0000${source.length}`, 0x85ebca6b).toString(16).padStart(8, '0');
+  return `${first}${second}${third}`.slice(0, 20);
+}
+
+/** Agent messages without a backend groupId get the deterministic one. */
+function ensureMessageGroupId(message) {
+  if (!message || typeof message !== 'object' || message.role !== 'agent') return message;
+  if (typeof message.groupId === 'string' && message.groupId) return message;
+  return { ...message, groupId: messageGroupId(message) };
 }
 
 /** Suggested reply chips from an agent message (optional backend field). */
@@ -645,6 +691,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
               : incoming || m.text,
             stream: stream === 'snapshot' ? 'snapshot' : m.stream,
             suggestions: safeSuggestions.length ? safeSuggestions : m.suggestions || [],
+            ...(typeof m.groupId === 'string' && m.groupId ? {} : { groupId: messageGroupId(m) }),
           }
         : m,
     ),
@@ -840,7 +887,7 @@ function promptLogin({ force = false } = {}) {
       try {
         const result = await rawApi.loginAccount(userId, password);
         const token = result && typeof result.token === 'string' ? result.token : '';
-        if (!token) throw new ApiError('登录回应缺少 token。', { code: 'INVALID_RESPONSE' });
+        if (!token) throw new ApiError('登录回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
         identity.setSessionToken(token);
         finish(true);
         toast('已登录。', 'success');
@@ -911,7 +958,7 @@ function openSetPassword() {
   });
   const status = el('p', {
     class: 'sheet-note login-sheet__status',
-    text: '设置后，此账号在未登录时将无法使用对话、记忆与连接器。密码只以哈希形式存在 gateway。',
+    text: '设置后，使用此账号前需要先输入密码。',
   });
   async function submit() {
     const password = passwordInput.value;
@@ -928,7 +975,7 @@ function openSetPassword() {
     try {
       const result = await rawApi.registerAccount(userId, password);
       const token = result && typeof result.token === 'string' ? result.token : '';
-      if (!token) throw new ApiError('设置回应缺少 token。', { code: 'INVALID_RESPONSE' });
+      if (!token) throw new ApiError('设置回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
       identity.setSessionToken(token);
       loginPromptSuppressedFor = '';
       toast('已设置账号密码，并已登录此账号。', 'success');
@@ -1127,7 +1174,7 @@ function sessionFromPayload(payload, label = '浏览器') {
   const sessionId = sanitizeId(payload && payload.sessionId);
   const token = sanitizeToken(payload && payload.token);
   if (!sessionId || !token) {
-    throw new ApiError('浏览器会话回应缺少 sessionId 或 token。', { code: 'INVALID_RESPONSE' });
+    throw new ApiError('浏览器会话信息不完整，请重试。', { code: 'INVALID_RESPONSE' });
   }
   return {
     sessionId,
@@ -1236,7 +1283,7 @@ function conversationStateFor(conversation) {
     emptyConversationState({ title: conversation.title, createdAt: conversation.createdAt });
   seqCounter = Math.max(seqCounter, Number(snapshot.maxSeq || 0) + 1);
   return {
-    messages: snapshot.messages,
+    messages: (snapshot.messages || []).map(ensureMessageGroupId),
     tasks: snapshot.tasks,
     steps: snapshot.steps,
     thinking: snapshot.thinking,
@@ -1420,14 +1467,14 @@ async function syncConversationTasks() {
         ? messages.find((m) => m && m.role === 'user' && m.id === turnKey)
         : null;
       if (!owner || !lastUserId || owner.id !== lastUserId) continue;
-      messages.push({
+      messages.push(ensureMessageGroupId({
         id: uid('m'),
         role: 'agent',
         text: finalText,
         ts: normalizeTimestamp(task.finishedAt || task.updatedAt || task.createdAt, Date.now()),
         seq: nextSeq(),
         taskId: task.taskId,
-      });
+      }));
       knownTexts.add(finalText);
       tasksWithAgentMessage.add(task.taskId);
     }
@@ -1635,7 +1682,7 @@ function switchConversation(conversationId) {
   return true;
 }
 
-function createConversation(rawTitle) {
+function createConversation(rawTitle, seed = null) {
   const state = store.getState();
   if (state.conversations.length >= MAX_CONVERSATIONS) {
     toast(`会话数量已达上限（${MAX_CONVERSATIONS}）。`, 'warn');
@@ -1652,6 +1699,16 @@ function createConversation(rawTitle) {
   resetConversationRuntime();
   conversationEpoch += 1;
   identity.setConversationId(id);
+  // v74: a branched turn seeds the new sub conversation before the switch so
+  // conversationStateFor() hydrates exactly those messages.
+  if (seed && Array.isArray(seed.messages)) {
+    saveConversationState(id, {
+      title,
+      messages: seed.messages,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
   saveWorkspace(identity.getUserId(), { activeId: id, conversations });
   const workspace = loadWorkspace(identity.getUserId());
   const chosen =
@@ -1743,7 +1800,7 @@ async function refreshHealth() {
   } catch (error) {
     const message = describeApiError(error);
     store.setState({ health: null, healthError: message, connection: 'offline', activeSessions: 0 });
-    toast(`无法连接 gateway：${message}`, 'warn');
+    toast(`无法连接服务：${message}`, 'warn');
     return null;
   }
 }
@@ -1904,7 +1961,7 @@ function openSocketFor(sessionId) {
     scheduleReconnect(info);
   });
   socket.on('socketError', () => {
-    if (generation === wsGeneration) updateWs({ error: 'WebSocket 错误，等待连接结果。' });
+    if (generation === wsGeneration) updateWs({ error: '实时连接出错，正在等待重连。' });
   });
   socket.on('latency', (ms) => {
     if (generation === wsGeneration) updateWs({ latencyMs: ms });
@@ -1945,7 +2002,7 @@ async function renewSessionToken(sessionId) {
   try {
     const payload = await api.renewToken(sessionId, session.token);
     const token = sanitizeToken(payload && payload.token);
-    if (!token) throw new ApiError('令牌续期回应缺少 token。', { code: 'INVALID_RESPONSE' });
+    if (!token) throw new ApiError('登录状态续期失败，请重试。', { code: 'INVALID_RESPONSE' });
     updateLocalSession(sessionId, {
       token,
       tokenExpiresAt: typeof payload.tokenExpiresAt === 'string' ? payload.tokenExpiresAt : '',
@@ -1979,9 +2036,9 @@ async function recoverAuth() {
     const token = await renewSessionToken(state.activeSessionId);
     const session = getLocalSession(state.activeSessionId);
     if (session) openSocketFor(state.activeSessionId);
-    if (token) addActivity('info', '已续期访问令牌，正在重连。', { source: 'client' });
+    if (token) addActivity('info', '连接已续期，正在重新连接。', { source: 'client' });
   } catch (error) {
-    updateWs({ state: 'error', error: `令牌续期失败：${describeApiError(error)}` });
+    updateWs({ state: 'error', error: `登录状态续期失败：${describeApiError(error)}` });
   }
 }
 
@@ -2406,7 +2463,7 @@ function handleServerMessage(message) {
       if (!session) break;
       const helloSessionId = sanitizeId(message.sessionId);
       if (helloSessionId && helloSessionId !== session.sessionId) {
-        addActivity('warn', '握手 sessionId 与当前会话不一致。', { source: 'server' });
+        addActivity('warn', '实时画面的会话信息与当前对话不一致。', { source: 'server' });
       }
       const quality = normalizeQuality(message.quality, state.quality.preset);
       updateLocalSession(session.sessionId, {
@@ -2938,7 +2995,7 @@ function handleServerMessage(message) {
 async function createMirrorSession() {
   const state = store.getState();
   if (state.ui.creatingSession) throw new ApiError('正在建立浏览器，请稍候。', { code: 'BUSY' });
-  if (state.connection !== 'online') throw new ApiError('gateway 不可达，无法建立浏览器。', { code: 'GATEWAY_OFFLINE' });
+  if (state.connection !== 'online') throw new ApiError('服务暂时不可用，无法建立浏览器。', { code: 'GATEWAY_OFFLINE' });
   if (state.health && !state.health.browserAvailable) {
     throw new ApiError(
       state.health.reason ? `浏览器不可用：${state.health.reason}` : '浏览器不可用（local-fallback）。',
@@ -3250,7 +3307,7 @@ async function compactContext() {
   const state = store.getState();
   if (state.ui.compacting) return false;
   if (state.connection !== 'online') {
-    toast('gateway 不可达，暂时无法压缩上下文。', 'warn');
+    toast('服务暂时不可用，暂时无法压缩上下文。', 'warn');
     return false;
   }
   if (isAgentRunningState(state)) {
@@ -3312,7 +3369,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     sendOpts = { ...sendOpts, planMode: 'draft' };
   }
   if (state.connection !== 'online') {
-    toast(state.connection === 'offline' ? 'gateway 不可达，暂时无法发送。' : '正在连接 gateway，请稍候。', 'warn');
+    toast(state.connection === 'offline' ? '服务暂时不可用，请稍后再试。' : '正在连接服务，请稍候。', 'warn');
     return false;
   }
   const retryOf = sanitizeId(sendOpts.retryOf) || '';
@@ -3407,7 +3464,13 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
       // v65 (FLOW-REVIEW P0-1): actually send the "本次上下文" switches the
       // user set in the lens; the gateway omits disabled sections from the
       // prompt and the preview uses the same override keys.
-      contextOverrides: contextOverridesForSend(state.ui && state.ui.contextOverrides),
+      // v74: regenerateMessage can pass a one-off override (e.g. memory:false)
+      // without touching the persisted per-conversation switches.
+      contextOverrides: contextOverridesForSend(
+        sendOpts.contextOverrides && typeof sendOpts.contextOverrides === 'object'
+          ? { ...(state.ui && state.ui.contextOverrides), ...sendOpts.contextOverrides }
+          : (state.ui && state.ui.contextOverrides),
+      ),
     };
     if (selectedModel) body.model = selectedModel;
     if (attachments.length) body.attachments = attachments;
@@ -3564,7 +3627,7 @@ async function decideApproval(approvalId, decision, scope) {
   if (approval.risk === 'L2' && finalDecision === 'approve') {
     const ok = await ctx.confirm({
       title: '确认批准 L2 高风险操作？',
-      message: 'Sentinel 对 L2 操作默认拒绝；即使提交批准，也可能被服务端拒绝或要求人工接管。',
+      message: '高风险操作默认会被拒绝；提交批准后仍可能被拒绝或需要你亲自接管。',
       confirmLabel: '仍要提交批准',
       danger: true,
     });
@@ -3750,9 +3813,11 @@ function setView(view) {
 }
 
 function openActivity() {
-  // Desktop already shows the activity list in the right panel — just bring
-  // it to the top instead of stacking a duplicate full-screen page on top.
+  // v74: on desktop the right panel is a push column, not an overlay. Opening
+  // it restores the third grid track (the chat narrows); closing it via the
+  // panel's close button animates the track back to 0px.
   if (isDesktop()) {
+    updateUi({ rightPanelVisible: true });
     const page = dom.desktopActivity.querySelector('.activity-page');
     if (page && typeof page.scrollTo === 'function') {
       page.scrollTo({ top: 0, behavior: 'smooth' });
@@ -3761,12 +3826,21 @@ function openActivity() {
     return;
   }
   store.setState((state) => ({
-    ui: { ...state.ui, activityOpen: true, drawerOpen: false },
+    ui: { ...state.ui, activityOpen: true, drawerOpen: false, rightPanelVisible: true },
     activityUnread: 0,
   }));
 }
 
+/** Always reveal the right panel (used by the "更多" menu and the header pill). */
+function showActivity() {
+  openActivity();
+}
+
 function closeActivity() {
+  if (isDesktop()) {
+    updateUi({ rightPanelVisible: false });
+    return;
+  }
   updateUi({ activityOpen: false });
 }
 
@@ -3912,7 +3986,7 @@ function openMoreMenu() {
   sheet.show({
     title: '更多',
     actions: [
-      { label: '活动与任务', icon: 'activity', onClick: () => openActivity() },
+      { label: '活动与任务', icon: 'activity', onClick: () => showActivity() },
       {
         label: '连接器',
         icon: 'plug',
@@ -4175,7 +4249,7 @@ function openConnectors() {
       const payload = await api.getConnectors();
       renderBuiltin(payload && payload.builtin);
       renderMine(payload && payload.connectors);
-      status.textContent = '连接器设置存放在 gateway（沙箱之外），只对当前账号生效；同一账号的所有对话都可使用，其他账号看不到。';
+      status.textContent = '连接器只对当前账号生效；同一账号的所有对话都可以使用，其他账号看不到。';
     } catch (error) {
       status.textContent = `载入连接器失败：${describeApiError(error)}`;
     }
@@ -4379,7 +4453,7 @@ function buildAccountBlock() {
     list,
     el('p', {
       class: 'sheet-note',
-      text: '每个账号都有自己的主会话与子会话，记忆互不继承。切换时会关闭当前 WebSocket、重置浏览器会话并载入该账号的工作区。',
+      text: '每个账号都有自己独立的会话与记忆，切换后看到的是该账号自己的内容。',
     }),
     addBtn,
     addRow,
@@ -4491,7 +4565,7 @@ function buildMemoryBlock() {
             click: () => {
               void (async () => {
                 if (!id) {
-                  toast('这则记忆没有可删除的 ID。', 'warn');
+                  toast('这条记忆暂时无法删除，请刷新后重试。', 'warn');
                   return;
                 }
                 try {
@@ -4525,7 +4599,7 @@ function buildMemoryBlock() {
       enabledInput.checked = Boolean(memory.enabled);
       instructionsInput.value = typeof memory.customInstructions === 'string' ? memory.customInstructions : '';
       renderMemories(memory.memories);
-      status.textContent = '记忆存放在 gateway，只对当前账号生效；每次任务会自动带入。';
+      status.textContent = '记忆只属于当前账号，每次对话都会自动参考。';
     } catch (error) {
       status.textContent = `载入记忆失败：${describeApiError(error)}`;
     }
@@ -4613,7 +4687,7 @@ function buildApprovalScopesBlock() {
     el('div', { class: 'v37-perms__add' }, siteHostInput, siteModeSelect, addSiteBtn),
     el('p', {
       class: 'v37-perms__hint',
-      text: '输入域名即可（https:// 与路径会自动去掉）；* 表示所有站点。',
+      text: '输入网站域名即可，* 代表所有网站。',
     }),
   );
   const list = el('div', { class: 'v37-perms__list', attrs: { role: 'list' } });
@@ -4725,7 +4799,7 @@ function buildApprovalScopesBlock() {
 
   async function load() {
     if (!available || typeof api.getApprovalScopes !== 'function') {
-      status.textContent = '权限中心接口尚未就绪（api-client 需提供 getApprovalScopes 等方法）。';
+      status.textContent = '权限设置暂时无法加载，请稍后重试。';
       autoInput.disabled = true;
       siteHostInput.disabled = true;
       siteModeSelect.disabled = true;
@@ -4735,7 +4809,7 @@ function buildApprovalScopesBlock() {
     try {
       const payload = await api.getApprovalScopes();
       applyScopes(payload && payload.scopes);
-      status.textContent = '授权仅对当前账号生效，存放在 gateway 中；站点授权与「始终允许」会让后续沙盒申请自动通过。';
+      status.textContent = '这些授权只对当前账号生效；设为「始终允许」的站点以后会自动通过。';
     } catch (error) {
       status.textContent = `载入权限失败：${describeApiError(error)}`;
     }
@@ -4753,6 +4827,141 @@ function buildApprovalScopesBlock() {
   return host;
 }
 
+/** v74 — timeline display preference (shared with chat-stream via ui-prefs).
+    The module is imported lazily so a build that predates it still boots; the
+    three options render immediately and simply use the default until it loads. */
+let timelinePrefsPromise = null;
+function loadTimelinePrefs() {
+  if (!timelinePrefsPromise) {
+    timelinePrefsPromise = import('./state/ui-prefs.js').catch(() => null);
+  }
+  return timelinePrefsPromise;
+}
+
+const TIMELINE_MODE_OPTIONS = Object.freeze([
+  { value: 'collapsed', label: '全部收起', desc: '只看回答，思考与工具过程默认折叠。' },
+  { value: 'current', label: '运行中展开（默认）', desc: '执行时展开，结束后自动收起。' },
+  { value: 'detailed', label: '详细（最新展开）', desc: '最新一轮的思考与工具过程保持展开。' },
+]);
+const DEFAULT_TIMELINE_MODE = 'current';
+
+function buildTimelineModeBlock() {
+  const inputs = new Map();
+  const optionsHost = el('div', {
+    class: 'v74-timeline-mode__options',
+    attrs: { role: 'radiogroup', 'aria-label': '思考与工具显示模式' },
+  });
+  const radioName = `v74-timeline-mode-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const status = el('p', {
+    class: 'v74-timeline-mode__status sheet-note',
+    text: '偏好保存在本机浏览器，下次打开仍会沿用。',
+  });
+  let disposed = false;
+  let prefs = null;
+  let unsubscribe = null;
+  // A click that lands before the lazy import resolves must not be lost.
+  let pendingMode = null;
+
+  function paint(mode) {
+    const value = TIMELINE_MODE_OPTIONS.some((item) => item.value === mode)
+      ? mode
+      : DEFAULT_TIMELINE_MODE;
+    for (const [key, input] of inputs) {
+      input.checked = key === value;
+      const option = input.closest('.v74-timeline-mode__option');
+      if (option && option.classList) option.classList.toggle('is-selected', key === value);
+    }
+  }
+
+  function apply(mode) {
+    if (prefs && typeof prefs.setTimelineMode === 'function') {
+      let next = mode;
+      try {
+        next = prefs.setTimelineMode(mode);
+      } catch {
+        next = mode;
+      }
+      pendingMode = null;
+      paint(typeof next === 'string' ? next : mode);
+      return;
+    }
+    pendingMode = mode;
+    paint(mode);
+  }
+
+  for (const option of TIMELINE_MODE_OPTIONS) {
+    const input = el('input', {
+      type: 'radio',
+      name: radioName,
+      value: option.value,
+      attrs: { 'aria-label': option.label },
+    });
+    input.addEventListener('change', () => {
+      if (input.checked) apply(option.value);
+    });
+    inputs.set(option.value, input);
+    optionsHost.append(
+      el(
+        'label',
+        { class: 'v74-timeline-mode__option' },
+        input,
+        el('span', { class: 'v74-timeline-mode__label', text: option.label }),
+        el('span', { class: 'v74-timeline-mode__desc', text: option.desc }),
+      ),
+    );
+  }
+  paint(DEFAULT_TIMELINE_MODE);
+
+  void loadTimelinePrefs().then((mod) => {
+    if (disposed) return;
+    if (!mod) {
+      status.textContent = '显示偏好暂时不可用，当前使用默认方式。';
+      return;
+    }
+    prefs = mod;
+    try {
+      let current = typeof mod.getTimelineMode === 'function'
+        ? mod.getTimelineMode()
+        : DEFAULT_TIMELINE_MODE;
+      if (pendingMode) {
+        try {
+          current = mod.setTimelineMode(pendingMode);
+        } catch {
+          current = pendingMode;
+        }
+        pendingMode = null;
+      }
+      paint(current);
+      if (typeof mod.onTimelineModeChange === 'function') {
+        unsubscribe = mod.onTimelineModeChange((mode) => {
+          if (!disposed) paint(mode);
+        });
+      }
+    } catch {
+      status.textContent = '显示偏好暂时不可用，当前使用默认方式。';
+    }
+  });
+
+  return {
+    el: el(
+      'div',
+      { class: 'v74-timeline-mode' },
+      el('h3', { class: 'v74-timeline-mode__title', text: '思考/工具显示模式' }),
+      el('p', {
+        class: 'v74-timeline-mode__hint sheet-note',
+        text: '控制对话中思考步骤和工具调用的展开方式。',
+      }),
+      optionsHost,
+      status,
+    ),
+    dispose: () => {
+      disposed = true;
+      if (typeof unsubscribe === 'function') unsubscribe();
+      unsubscribe = null;
+    },
+  };
+}
+
 function openSettings() {
   const nameInput = el('input', {
     type: 'text',
@@ -4760,8 +4969,10 @@ function openSettings() {
     value: store.getState().museName || 'MioAgent',
     attrs: { 'aria-label': 'MioAgent 名称' },
   });
+  const timelineModeBlock = buildTimelineModeBlock();
   sheet.show({
     title: '设置',
+    onClose: () => timelineModeBlock.dispose(),
     content: [
       el(
         'div',
@@ -4769,6 +4980,7 @@ function openSettings() {
         el('label', { text: 'MioAgent 名称' }),
         nameInput,
       ),
+      timelineModeBlock.el,
       buildAccountBlock(),
       el('button', {
         class: 'account-add-btn',
@@ -4959,6 +5171,189 @@ function setInboxUnread(count) {
   store.setState({ inboxUnread: value });
 }
 
+/** v74 — the turn that contains `message`: its user prompt plus the answers
+    before the next user message. Used by branchMessage() to seed a child
+    conversation with a copy of that turn. */
+function buildBranchTurn(message) {
+  const state = store.getState();
+  const messages = Array.isArray(state.messages) ? state.messages : [];
+  const targetId = sanitizeId(message && message.id) || '';
+  const targetMessageId = sanitizeId(message && message.messageId) || '';
+  let index = messages.findIndex((item) => item && item.id === targetId);
+  if (index < 0 && targetMessageId) {
+    index = messages.findIndex(
+      (item) => item && item.role === 'agent' && sanitizeId(item.messageId) === targetMessageId,
+    );
+  }
+  if (index < 0) return null;
+  const target = messages[index];
+  let userIndex = -1;
+  if (target.role === 'user') {
+    userIndex = index;
+  } else if (target.role === 'agent') {
+    const taskId = sanitizeId(target.taskId) || '';
+    let ownerId = '';
+    if (taskId) {
+      const run = (state.taskRuns || {})[taskId];
+      ownerId =
+        sanitizeId(run && run.userMessageId) ||
+        sanitizeId((state.taskTurns || {})[taskId]) ||
+        '';
+    }
+    if (ownerId) {
+      userIndex = messages.findIndex(
+        (item) => item && item.role === 'user' && sanitizeId(item.id) === ownerId,
+      );
+    }
+    if (userIndex < 0) {
+      for (let i = index; i >= 0; i -= 1) {
+        if (messages[i] && messages[i].role === 'user') {
+          userIndex = i;
+          break;
+        }
+      }
+    }
+  }
+  if (userIndex < 0) return null;
+  let end = messages.length;
+  for (let i = userIndex + 1; i < messages.length; i += 1) {
+    if (messages[i] && messages[i].role === 'user') {
+      end = i;
+      break;
+    }
+  }
+  const picked = messages
+    .slice(userIndex, end)
+    .filter((item) => item && (item.role === 'user' || item.role === 'agent'))
+    .map((item) =>
+      ensureMessageGroupId(
+        item.role === 'user' && item.pending ? { ...item, pending: false } : { ...item },
+      ),
+    );
+  if (!picked.length || picked[0].role !== 'user') return null;
+  const userText = typeof picked[0].text === 'string' ? picked[0].text : '';
+  const title = sanitizeConversationTitle(
+    `分支 · ${makeConversationTitle(userText, state.activeCaseId, state.cases)}`,
+  );
+  return { title, messages: picked };
+}
+
+function branchMessage(message) {
+  try {
+    const turn = buildBranchTurn(message);
+    if (!turn) {
+      toast('找不到这条消息所在的对话轮次。', 'warn');
+      return false;
+    }
+    const created = createConversation(turn.title, { messages: turn.messages });
+    if (created) toast('已把这一轮复制到新的子会话。', 'success');
+    return created;
+  } catch (error) {
+    toast(`分支失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+/** v74 — regenerate the answer for the turn containing `message`. With
+    { withoutMemory: true } the retry sends a one-off memory:false override
+    (the gateway's contextOverrides contract); otherwise it is a normal retry. */
+async function regenerateMessage(message, options = {}) {
+  try {
+    const state = store.getState();
+    let taskId = sanitizeId(message && message.taskId) || '';
+    if (!taskId) {
+      const messages = Array.isArray(state.messages) ? state.messages : [];
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const item = messages[i];
+        if (item && item.role === 'agent' && sanitizeId(item.taskId)) {
+          taskId = sanitizeId(item.taskId);
+          break;
+        }
+      }
+    }
+    if (!taskId) {
+      toast('这条回答暂时无法重新生成。', 'warn');
+      return false;
+    }
+    if (options && options.withoutMemory) {
+      const target = resolveRetryTarget(state, taskId);
+      if (!target) {
+        toast('找不到这一轮的问题，无法重新生成。', 'warn');
+        return false;
+      }
+      return await sendPrompt(target.text, null, null, {
+        ...target.opts,
+        contextOverrides: { ...(state.ui && state.ui.contextOverrides), memory: false },
+      });
+    }
+    return await retryRun(taskId);
+  } catch (error) {
+    toast(`重新生成失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+/** v74 — report an answer (message group). The feedback endpoint is the
+    existing submitFeedback route; groupId + hash + excerpt travel with it. */
+async function reportMessage(message, hash) {
+  try {
+    const state = store.getState();
+    const groupId =
+      (typeof (message && message.groupId) === 'string' && message.groupId) ||
+      messageGroupId(message || {});
+    const hashText =
+      typeof hash === 'string' && hash ? hash.slice(0, 128) : groupId;
+    const messageId =
+      sanitizeId(message && (message.messageId || message.id)) || groupId;
+    const excerpt = sanitizeText(
+      typeof (message && message.text) === 'string' ? message.text : '',
+      500,
+    );
+    const conversationId = identity.getConversationId() || state.activeConversationId || '';
+    const taskId = sanitizeId(message && message.taskId) || '';
+    const submit = ctx.api && ctx.api.submitFeedback;
+    if (typeof submit !== 'function') {
+      toast('反馈服务暂时不可用，请稍后再试。', 'warn');
+      return false;
+    }
+    await submit.call(ctx.api, {
+      messageId,
+      conversationId,
+      taskId,
+      rating: 'down',
+      excerpt,
+      groupId,
+      hash: hashText,
+      comment: `举报消息组 ${groupId}（哈希 ${hashText}）`,
+    });
+    toast('已提交举报，我们会查看这条回答。', 'success');
+    return true;
+  } catch (error) {
+    toast(`举报失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+async function copyText(text) {
+  try {
+    const value = String(text == null ? '' : text);
+    if (!value) {
+      toast('没有可复制的内容。', 'warn');
+      return false;
+    }
+    await navigator.clipboard.writeText(value);
+    toast('已复制。', 'success');
+    return true;
+  } catch (error) {
+    toast(`复制失败：${describeApiError(error)}`, 'error');
+    return false;
+  }
+}
+
+async function copyHash(hash) {
+  return copyText(hash);
+}
+
 ctx.actions = {
   setView,
   toggleRail,
@@ -4986,6 +5381,7 @@ ctx.actions = {
   },
   deleteConversation,
   openActivity,
+  showActivity,
   closeActivity,
   openMoreMenu,
   openComposerMenu,
@@ -5092,6 +5488,11 @@ ctx.actions = {
       return false;
     }
   },
+  branchMessage,
+  regenerateMessage,
+  reportMessage,
+  copyHash,
+  copyText,
   editMessage: (message) => {
     try {
       const text = typeof (message && message.text) === 'string' ? message.text : '';
@@ -5310,6 +5711,21 @@ function render(state) {
     workspace.classList.remove('browser-panel-hidden');
     workspace.classList.toggle('rail-collapsed', Boolean(state.ui.railCollapsed));
     workspace.classList.toggle('activity-open', Boolean(state.ui.activityOpen));
+    // Desktop: rightPanelVisible=false collapses the third grid track to 0px
+    // (v74-shell.css); the class also powers the push transition.
+    workspace.classList.toggle(
+      'activity-hidden',
+      isDesktop() && state.ui.rightPanelVisible === false,
+    );
+  }
+  // Keep the rail toggle's accessible name truthful after collapsing.
+  const collapseToggle = document.querySelector('.rail-collapse');
+  if (collapseToggle) {
+    const collapseLabel = state.ui.railCollapsed ? '展开侧栏' : '收窄侧栏';
+    if (collapseToggle.getAttribute('aria-label') !== collapseLabel) {
+      collapseToggle.setAttribute('aria-label', collapseLabel);
+    }
+    if (collapseToggle.title !== collapseLabel) collapseToggle.title = collapseLabel;
   }
 
   for (const [id, node] of Object.entries(pages)) {
@@ -5396,7 +5812,7 @@ function migrateLegacyHistoryIfAny() {
     const result = migrateLegacyHistory(legacy.items);
     if (result.failed === 0) clearLegacyHistory();
     if (result.imported > 0) {
-      addActivity('info', `已迁移 ${result.imported} 条旧版本地历史。`, { source: 'client' });
+      addActivity('info', `已导入 ${result.imported} 条旧对话。`, { source: 'client' });
     }
   } catch (error) {
     console.error('[boot] legacy history migration failed', error);
@@ -5465,7 +5881,7 @@ async function boot() {
 boot().catch((error) => {
   toast(`启动失败：${describeApiError(error)}`, 'error');
   if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
-    dom.boot.querySelector('.boot-screen__text').textContent = '启动失败，请检查 gateway 连接。';
+    dom.boot.querySelector('.boot-screen__text').textContent = '启动失败，请检查网络后重试。';
   }
 });
 
@@ -5477,7 +5893,7 @@ window.addEventListener('mioagent:storage-error', (event) => {
     ? '浏览器本地存储已满，最新对话可能无法保存。请删除部分旧会话或清理站点数据。'
     : '浏览器本地存储不可用，最新对话可能无法保存。';
   toast(message, 'warn');
-  addActivity('warn', `会话快照保存失败：${detail.message || message}`, { source: 'client' });
+  addActivity('warn', `对话保存失败：${detail.message || message}`, { source: 'client' });
 });
 
 // Watchdog: if boot never completes, say so instead of spinning forever.
@@ -5485,7 +5901,7 @@ setTimeout(() => {
   if (store.getState().booted) return;
   if (dom.boot && dom.boot.querySelector('.boot-screen__text')) {
     dom.boot.querySelector('.boot-screen__text').textContent =
-      '启动时间过长，请重新整理页面或检查 gateway。';
+      '启动时间过长，请刷新页面后重试。';
   }
 }, 8000);
 

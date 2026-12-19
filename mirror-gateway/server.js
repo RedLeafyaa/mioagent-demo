@@ -49,7 +49,7 @@ import { TenantRegistry } from './tenant/registry.js';
 // v3.2: task-level browser sandbox gate. The browser is created only after a
 // human approves (sandboxMode:'ask'); the default mode stays fully compatible.
 import { SandboxStore } from './sandbox/index.js';
-import { ConnectorStore, builtinConnectors } from './connectors/store.js';
+import { ConnectorStore } from './connectors/store.js';
 import { diagnoseConnectors } from './connectors/doctor.js';
 // v3.5 personalization / data stores (each isolated by tenant+user).
 import { MemoryStore } from './memory/store.js';
@@ -2301,6 +2301,7 @@ function startAgentTask(ctx, {
   mode = null,
   planMode = null,
   contextOverrides = null,
+  connectorOneTimeIds = [],
 } = {}) {
   const taskId = crypto.randomUUID();
   const controller = new AbortController();
@@ -2318,6 +2319,8 @@ function startAgentTask(ctx, {
   task.model = model || null;
   task.attachments = Array.isArray(attachments) ? attachments : [];
   task.planMode = planMode === 'draft' ? 'draft' : null;
+  // v74: connectors approved "仅此一次" for this task only (never persisted).
+  task.connectorOneTimeIds = Array.isArray(connectorOneTimeIds) ? connectorOneTimeIds : [];
   // v65 (FLOW-REVIEW P0-1): per-send context switches; buildPromptPrefix uses
   // this to omit disabled sections from the prompt actually sent to DSH.
   task.contextOverrides = normalizeContextOverrides(contextOverrides);
@@ -2734,10 +2737,29 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   try {
     let connectorPatchPath = null;
     try {
-      connectorPatchPath = await connectorStore.buildPatchFor(ctx);
+      connectorPatchPath = await connectorStore.buildPatchFor(ctx, {
+        oneTimeConnectorIds: task.connectorOneTimeIds,
+      });
     } catch (error) {
       logger.warn('[connectors] patch build failed', { error: errorText(error) });
     }
+    // v74: system connectors (the browser today) are injected by buildPatchFor.
+    // Suppress agent-runner's default mcp-browser patch when the browser
+    // builtin is disabled or already present in the connector patch. If the
+    // connector patch failed while the browser is enabled, keep the default as
+    // a fallback so a patch-build error never silently removes the browser.
+    const browserBuiltinEnabled = connectorStore.isBuiltinEnabled(ctx, 'local-browser');
+    let browserInjectedByConnectorPatch = false;
+    if (connectorPatchPath && browserBuiltinEnabled) {
+      try {
+        const patchText = fs.readFileSync(connectorPatchPath, 'utf8');
+        browserInjectedByConnectorPatch = /(?:^|\n)\s*-\s*id:\s*mcp-browser\b/.test(patchText)
+          || /serverName:\s*mcp-browser\b/.test(patchText);
+      } catch {
+        browserInjectedByConnectorPatch = false;
+      }
+    }
+    const disableDefaultBrowserPatch = !browserBuiltinEnabled || browserInjectedByConnectorPatch;
     // v4.8: retrieve the user's own history snippets before building the prefix.
     // Best effort: index build failure or slowness must never break the task.
     // v65: a task with knowledge switched off must neither inject nor announce
@@ -2790,6 +2812,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       ...(promptPrefix ? { promptPrefix } : {}),
       ...(modelOverride ? { model: modelOverride } : {}),
       ...(connectorPatchPath ? { connectorPatchPath } : {}),
+      ...(disableDefaultBrowserPatch ? { extraPatchPath: '' } : {}),
       // First turn of a conversation has no real DSH session id yet; CORE
       // rejects unknown ids, so only pass a previously persisted one.
       ...(task.dshSessionId ? { sessionId: task.dshSessionId } : {}),
@@ -3205,6 +3228,22 @@ function sandboxRequestHost(body) {
 }
 
 /**
+ * v74: should a new browser sandbox request skip the approval card?
+ * Two independent sources: the legacy per-account site/auto grants, and the
+ * conversation-scoped "一直允许" grant written by the approval card. The
+ * conversation grant is revoked when the sandbox is reclaimed.
+ */
+function sandboxAutoApproval(ctx, { host } = {}) {
+  if (approvalScopes.hasConversationGrant(ctx, 'sandbox')) {
+    return { autoApproved: true, reason: 'conversation' };
+  }
+  if (approvalScopes.matches(ctx, { host })) {
+    return { autoApproved: true, reason: 'scope' };
+  }
+  return { autoApproved: false, reason: null };
+}
+
+/**
  * v3.7: the part of a manual approval that happens after the HTTP response:
  * resolve a parked MCP acquire and/or start a legacy ask-mode task. Auto
  * approvals reuse this so both paths stay identical.
@@ -3341,13 +3380,13 @@ function finishDeniedSandboxTask(requestId) {
       ok: false,
       sessionId: task.dshSessionId || '',
       finalText: '',
-      error: 'USER_DENIED_SANDBOX：用戶拒絕了瀏覽器沙盒，未啟動瀏覽器，也未產生任何結果。',
+      error: 'USER_DENIED_SANDBOX：用户拒绝了浏览器访问，未启动浏览器，也未产生任何结果。',
     },
     terminate: true,
     receipt: true,
     broadcastFinal: true,
     code: 'USER_DENIED_SANDBOX',
-    message: '用戶拒絕了瀏覽器沙盒',
+    message: '用户拒绝了浏览器访问',
   });
 }
 
@@ -3452,6 +3491,9 @@ async function startApprovedSandboxTask(requestId) {
     viewport: session.viewport,
     quality: session.quality,
   };
+  // v74: remember the owner mapping so closing this session (idle timeout or
+  // manual reclaim) can revoke the conversation's "一直允许" grant.
+  sandboxStore.rememberSession(ctx, session.sessionId);
   sandboxStore.attachSession(requestId, granted);
   pendingSandboxTasks.delete(requestId);
 
@@ -3664,6 +3706,70 @@ async function handleTaskCreate(req, res) {
   if (Array.from(prompt).length > 2000) {
     throw new HttpError(400, { ok: false, error: 'INVALID_PROMPT', message: 'prompt 不能超过 2000 字符' });
   }
+  // v74: per-conversation confirmation for enabled HTTPS MCP connectors. A
+  // task's DSH patch only includes connectors this conversation has allowed.
+  // The first task that would use them gets 409 CONNECTOR_APPROVAL_REQUIRED;
+  // the client retries with connectorApproval {decision, connectorIds}.
+  let connectorOneTimeIds = [];
+  {
+    const pendingConnectors = connectorStore.pendingApprovals(ctx);
+    if (pendingConnectors.length) {
+      const raw = body.connectorApproval
+        && typeof body.connectorApproval === 'object'
+        && !Array.isArray(body.connectorApproval)
+        ? body.connectorApproval
+        : null;
+      const decision = raw && ['once', 'conversation', 'deny'].includes(raw.decision) ? raw.decision : '';
+      if (!raw) {
+        throw new HttpError(409, {
+          ok: false,
+          error: 'CONNECTOR_APPROVAL_REQUIRED',
+          message: '这个对话首次使用你启用的连接器，需要你确认。',
+          conversationId: ctx.conversationId,
+          connectors: pendingConnectors,
+          options: [
+            { value: 'deny', label: '拒绝' },
+            { value: 'once', label: '仅此一次' },
+            { value: 'conversation', label: '本对话始终允许' },
+          ],
+        });
+      }
+      if (!decision) {
+        throw new HttpError(400, {
+          ok: false,
+          error: 'INVALID_CONNECTOR_APPROVAL',
+          message: 'connectorApproval.decision 只能是 deny、once 或 conversation',
+        });
+      }
+      const pendingIds = new Set(pendingConnectors.map((item) => item.id));
+      const requested = Array.isArray(raw.connectorIds)
+        ? raw.connectorIds.filter((id) => typeof id === 'string' && pendingIds.has(id))
+        : [...pendingIds];
+      const ids = [...new Set(requested.length ? requested : [...pendingIds])];
+      if (decision === 'deny') {
+        connectorStore.setConversationApproval(ctx, ids, 'deny');
+      } else if (decision === 'conversation') {
+        connectorStore.setConversationApproval(ctx, ids, 'allow');
+      } else {
+        connectorOneTimeIds = ids;
+      }
+      const remaining = connectorStore.pendingApprovals(ctx, { oneTimeConnectorIds: connectorOneTimeIds });
+      if (remaining.length) {
+        throw new HttpError(409, {
+          ok: false,
+          error: 'CONNECTOR_APPROVAL_REQUIRED',
+          message: '还有连接器需要你确认。',
+          conversationId: ctx.conversationId,
+          connectors: remaining,
+          options: [
+            { value: 'deny', label: '拒绝' },
+            { value: 'once', label: '仅此一次' },
+            { value: 'conversation', label: '本对话始终允许' },
+          ],
+        });
+      }
+    }
+  }
   // v3.7: daily task quota gate + usage metering. Store failures never block
   // the main flow; a genuine quota exhaustion returns 429 QUOTA_EXCEEDED.
   try {
@@ -3788,20 +3894,22 @@ async function handleTaskCreate(req, res) {
     task.model = model;
     task.attachments = attachments;
     task.contextOverrides = contextOverrides;
+    task.connectorOneTimeIds = connectorOneTimeIds;
     // v44-back P1-1: control handle so a paused sandbox-gated task parks on start.
     task.control = createTaskControl(taskId);
     taskControlHandles.set(taskId, task.control);
     agentControllers.set(taskId, controller);
     trackTaskCreate(ctx, taskId, prompt);
     const host = sandboxRequestHost(body);
-    const autoApproved = approvalScopes.matches(ctx, { host });
+    const auto = sandboxAutoApproval(ctx, { host });
+    const autoApproved = auto.autoApproved;
     const request = sandboxStore.create(ctx, {
       taskId,
       reason,
       scope: 'ask',
       host,
       autoApproved,
-      autoApproveReason: autoApproved ? 'scope' : null,
+      autoApproveReason: autoApproved ? auto.reason : null,
       // An existing browser session is reused as the pre-approval control
       // channel only for event delivery; we do not touch it.
       sessionId: null,
@@ -3849,6 +3957,7 @@ async function handleTaskCreate(req, res) {
     mode: info.mode || null,
     planMode,
     contextOverrides,
+    connectorOneTimeIds,
   });
 
   // 202 immediately; the DSH brain runs fully in the background. No
@@ -3931,11 +4040,75 @@ function sandboxGrantPayload(session, { reused = false, requestId = null } = {})
  */
 async function handleConnectorsList(req, res) {
   const ctx = userContextFrom(req, {});
+  const approvals = connectorStore.conversationApprovals(ctx);
+  const connectors = connectorStore.list(ctx).map((item) => ({
+    ...item,
+    conversationApproval: approvals[item.id] || null,
+  }));
   sendJson(res, 200, {
     ok: true,
     userId: ctx.userId,
-    connectors: connectorStore.list(ctx),
-    builtin: builtinConnectors(),
+    conversationId: ctx.conversationId,
+    connectors,
+    // v74: every system connector with this account's enable/disable state.
+    builtin: connectorStore.listBuiltins(ctx),
+    approvals,
+  });
+}
+
+// v74: per-account enable/disable switch for a system connector.
+async function handleConnectorBuiltinToggle(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  if (typeof body.id !== 'string' || !body.id.trim()) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_CONNECTOR_ID', message: 'id 必须是非空字符串' });
+  }
+  if (typeof body.enabled !== 'boolean') {
+    throw new HttpError(400, { ok: false, error: 'INVALID_ENABLED', message: 'enabled 必须是布尔值' });
+  }
+  const result = connectorStore.setBuiltinEnabled(ctx, body.id.trim(), body.enabled);
+  if (!result.ok) {
+    throw new HttpError(result.error === 'BUILTIN_NOT_FOUND' ? 404 : 400, {
+      ok: false,
+      error: result.error || 'INVALID_BUILTIN',
+      message: result.message || '系统连接器设置失败',
+    });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    connector: result.connector,
+    builtin: connectorStore.listBuiltins(ctx),
+  });
+}
+
+// v74: persist a per-conversation allow/deny for HTTPS connectors. The task
+// creation path also accepts `connectorApproval` for a one-shot/this-conversation
+// decision; this endpoint is for the permission-center style callers.
+async function handleConnectorApproval(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const decision = body.decision === 'allow' || body.decision === 'conversation'
+    ? 'allow'
+    : body.decision === 'deny'
+      ? 'deny'
+      : '';
+  if (!decision) {
+    throw new HttpError(400, { ok: false, error: 'INVALID_DECISION', message: 'decision 只能是 allow 或 deny' });
+  }
+  const result = connectorStore.setConversationApproval(ctx, body.connectorIds, decision);
+  if (!result.ok) {
+    throw new HttpError(result.error === 'CONNECTOR_NOT_FOUND' ? 404 : 400, {
+      ok: false,
+      error: result.error || 'CONNECTOR_APPROVAL_FAILED',
+      message: result.message || '连接器授权失败',
+    });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    conversationId: result.conversationId,
+    connectorIds: result.connectorIds,
+    decision: result.decision,
+    approvals: result.approvals,
   });
 }
 
@@ -5032,6 +5205,13 @@ async function cleanupAccountData(ctx) {
   try { connectorIds = connectorIdsForOwner(connectorFile, ctx); } catch { /* best effort */ }
   run('connectors', () => removeOwnerKeysFromStore(connectorFile, 'users', ownerKey, 'connectors'));
   run('connectorPatches', () => removeConnectorPatchesForIds(connectorIds));
+  // v74: system-connector preferences + per-conversation connector approvals.
+  run('connectorBuiltinPrefs', () => removeOwnerKeysFromStore(connectorFile, 'builtinPrefs', ownerKey, 'connectors'));
+  run('connectorApprovals', () => removeOwnerKeysFromStore(connectorFile, 'approvals', ownerKey, 'connectors'));
+  run('approvalScopeConversations', () => {
+    approvalScopes.revokeAllConversations(ctx);
+    return true;
+  });
   // Knowledge indexes are in-memory only; drop this owner's cached entries.
   run('knowledgeCache', () => {
     knowledgeStore.invalidate(ctx);
@@ -5128,14 +5308,15 @@ async function handleSandboxAcquire(req, res) {
       taskId: explicitTaskId,
     });
   }
-  const autoApproved = approvalScopes.matches(ctx, { host });
+  const auto = sandboxAutoApproval(ctx, { host });
+  const autoApproved = auto.autoApproved;
   const request = sandboxStore.create(ctx, {
     taskId: taskId || null,
     reason,
     scope: 'ask',
     host,
     autoApproved,
-    autoApproveReason: autoApproved ? 'scope' : null,
+    autoApproveReason: autoApproved ? auto.reason : null,
   });
   // sandboxStore.create() emits `sandbox.request` via its onChange listener,
   // which sandboxBroadcastEvent delivers to the control channel. No manual
@@ -5168,7 +5349,7 @@ async function handleSandboxAcquire(req, res) {
     throw new HttpError(403, {
       ok: false,
       error: 'SANDBOX_DENIED',
-      message: '用户拒绝了浏览器沙盒申请；请改用非浏览器能力回答，不要编造结果。',
+      message: '用户拒绝了浏览器访问；请勿重试浏览器，改用联网查询等其他可用工具，或如实说明无法访问网页，不要编造结果。',
       requestId: request.requestId,
     });
   }
@@ -5240,7 +5421,7 @@ async function handleSandboxAcquire(req, res) {
   sandboxBroadcastEvent({ type: 'sandbox.ready', status: 'approved' }, request.requestId);
   sendJson(res, 200, {
     ...granted,
-    ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
+    ...(autoApproved ? { autoApproved: true, autoApproveReason: auto.reason || 'scope' } : {}),
   });
 }
 
@@ -5288,14 +5469,15 @@ async function handleSandboxRequest(req, res) {
     throw new HttpError(400, { ok: false, error: 'INVALID_TASK_ID', message: 'taskId 必须非空' });
   }
   const host = sandboxRequestHost(body);
-  const autoApproved = approvalScopes.matches(ctx, { host });
+  const auto = sandboxAutoApproval(ctx, { host });
+  const autoApproved = auto.autoApproved;
   const request = sandboxStore.create(ctx, {
     taskId: body.taskId.trim(),
     reason: body.reason,
     scope: 'ask',
     host,
     autoApproved,
-    autoApproveReason: autoApproved ? 'scope' : null,
+    autoApproveReason: autoApproved ? auto.reason : null,
   });
   // v3.7: no acquire is parked for this endpoint; a scope hit is still
   // recorded through the same store.decide path so status is consistent.
@@ -5304,7 +5486,7 @@ async function handleSandboxRequest(req, res) {
   sendJson(res, 201, {
     ok: true,
     ...current,
-    ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
+    ...(autoApproved ? { autoApproved: true, autoApproveReason: auto.reason || 'scope' } : {}),
   });
 }
 
@@ -5369,15 +5551,20 @@ async function handleSandboxDecide(req, res, requestId, decision) {
     sendJson(res, 409, { ok: false, error: 'SANDBOX_ALREADY_DECIDED' });
     return;
   }
-  // v3.7: remember long-lived grants. A deny is forced to once above, so it
-  // can never create a site/always grant.
+  // v74: "一直允许" is scoped to THIS conversation, and only lasts while its
+  // sandbox lives (the sessionClosed hook revokes it on idle timeout or manual
+  // reclaim). A deny is forced to once above, so it never creates a grant.
+  // `site` stays as a legacy permission-center grant for older callers.
   let grant = null;
   if (decision === 'approve' && scope === 'site') {
     const result = approvalScopes.setSite(ctx, existing.host || '*', 'always');
     if (result.ok) grant = { site: result.host, mode: 'always' };
   } else if (decision === 'approve' && scope === 'always') {
-    approvalScopes.setAutoApproveAll(ctx, true);
-    grant = { autoApproveAll: true };
+    const grantCtx = { ...ctx, conversationId: existing.conversationId || ctx.conversationId };
+    const result = approvalScopes.grantConversation(grantCtx, 'sandbox');
+    if (result.ok) {
+      grant = { conversation: true, conversationId: result.conversationId, scope: 'always' };
+    }
   }
   sendJson(res, 200, { ok: true, ...decided, ...(grant ? { grant } : {}) });
   // Tool-level sandbox.acquire parks an HTTP request awaiting this decision.
@@ -6686,6 +6873,15 @@ async function handleApi(req, res, pathname, method) {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     return handleConnectorsDoctor(req, res);
   }
+  // v74: system connector enable/disable switch + per-conversation approval.
+  if (pathname === '/api/mirror/connectors/builtin') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleConnectorBuiltinToggle(req, res);
+  }
+  if (pathname === '/api/mirror/connectors/approval') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleConnectorApproval(req, res);
+  }
   if (pathname === '/api/mirror/context/preview') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleContextPreview(req, res);
@@ -7041,6 +7237,20 @@ const schedulerTimer = setInterval(() => {
 schedulerTimer.unref?.();
 
 manager.on('sessionClosed', ({ sessionId }) => {
+  // v74: a reclaimed sandbox (idle timeout or user reclaim) invalidates the
+  // conversation's "一直允许" grant; the next browser request must ask again.
+  try {
+    const owner = sandboxStore.ownerForSession(sessionId) || getLocalStateForSession(sessionId);
+    if (owner) {
+      approvalScopes.revokeConversation(
+        { tenantId: owner.tenantId, userId: owner.userId, conversationId: owner.conversationId },
+        'sandbox',
+      );
+    }
+    sandboxStore.forgetSession(sessionId);
+  } catch (error) {
+    logger.warn('[sandbox] grant revoke on session close failed', { sessionId, error: errorText(error) });
+  }
   wsGateway.closeSession(sessionId, 1000, 'session closed');
   for (const [key, value] of taskRoutes) {
     if (value === sessionId) taskRoutes.delete(key);

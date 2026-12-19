@@ -121,6 +121,11 @@ function cloneScope(scope) {
 export class ApprovalScopeStore {
   constructor({ file = STORE_FILE } = {}) {
     this.file = file;
+    // v74: "一直允许" for the browser sandbox is conversation-scoped and lives
+    // only as long as the sandbox that was approved for it. Keeping these in
+    // memory (not in the file) makes a gateway restart drop them too, exactly
+    // like the browser sessions themselves.
+    this.conversationGrants = new Map();
   }
 
   _read() {
@@ -129,6 +134,47 @@ export class ApprovalScopeStore {
 
   _write(store) {
     writeStore(this.file, store);
+  }
+
+  _conversationKey(ctx, kind = 'sandbox') {
+    return `${ownerKey(ctx)}\u0000${String((ctx && ctx.conversationId) || '')}\u0000${kind}`;
+  }
+
+  /**
+   * v74: remember "一直允许" for one conversation + resource kind. The caller
+   * revokes it when the sandbox is reclaimed (idle timeout or manual reclaim).
+   */
+  grantConversation(ctx, kind = 'sandbox') {
+    this.conversationGrants.set(this._conversationKey(ctx, kind), {
+      tenantId: ctx?.tenantId || 'default',
+      userId: ctx?.userId || 'default',
+      conversationId: String(ctx?.conversationId || ''),
+      kind,
+      grantedAtMs: Date.now(),
+    });
+    return { ok: true, conversationId: String(ctx?.conversationId || ''), kind };
+  }
+
+  hasConversationGrant(ctx, kind = 'sandbox') {
+    return this.conversationGrants.has(this._conversationKey(ctx, kind));
+  }
+
+  revokeConversation(ctx, kind = 'sandbox') {
+    const key = this._conversationKey(ctx, kind);
+    const removed = this.conversationGrants.delete(key);
+    return { ok: true, removed, conversationId: String(ctx?.conversationId || ''), kind };
+  }
+
+  /** Account deletion: drop every conversation grant owned by this user. */
+  revokeAllConversations(ctx) {
+    const prefix = `${ownerKey(ctx)}\u0000`;
+    let removed = 0;
+    for (const key of [...this.conversationGrants.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      this.conversationGrants.delete(key);
+      removed += 1;
+    }
+    return removed;
   }
 
   /** @returns {{sites:Object<string,'always'|'never'>,actions:Object,autoApproveAll:boolean}} */

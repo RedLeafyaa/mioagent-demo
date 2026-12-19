@@ -324,6 +324,21 @@ export class SandboxStore {
     if (typeof sessionId === 'string') this.sessionOwners.delete(sessionId);
   }
 
+  /**
+   * v74: who owns a granted browser session? Used when the session closes
+   * (idle timeout or manual reclaim) to revoke that conversation's
+   * "一直允许" sandbox grant.
+   */
+  ownerForSession(sessionId) {
+    const rec = this.sessionOwners.get(String(sessionId || ''));
+    if (!rec) return null;
+    return {
+      tenantId: rec.tenantId,
+      userId: rec.userId,
+      conversationId: rec.conversationId,
+    };
+  }
+
   /** Find the newest live session granted to this owner (validated by caller). */
   findSessionForOwner(ctx) {
     const key = this._owner(ctx);

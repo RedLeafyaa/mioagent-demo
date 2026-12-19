@@ -65,6 +65,7 @@ export function createConnectorsPage(ctx) {
   // --- Lists ----------------------------------------------------------------
   const builtinHost = el('div', { class: 'connector-list' });
   const myHost = el('div', { class: 'connector-list' });
+  const busyBuiltins = new Set();
 
   // --- Form controls --------------------------------------------------------
   const nameInput = el('input', {
@@ -76,8 +77,8 @@ export function createConnectorsPage(ctx) {
   const urlInput = el('input', {
     type: 'url',
     maxlength: 2000,
-    placeholder: 'https://ext-agent-api.trip.com/mcp',
-    attrs: { 'aria-label': 'MCP 服务器网址', autocomplete: 'off', spellcheck: 'false' },
+    placeholder: 'https://example.com/mcp',
+    attrs: { 'aria-label': '连接器网址', autocomplete: 'off', spellcheck: 'false' },
   });
   const headersInput = el('textarea', {
     rows: 3,
@@ -154,7 +155,7 @@ export function createConnectorsPage(ctx) {
           el('h2', { class: 'v35-page__title', text: '连接器' }),
           el('p', {
             class: 'v35-page__subtitle',
-            text: '管理本机 MCP 服务与你的 HTTPS 连接器。',
+            text: '管理智能体能用的工具与连接。',
           }),
         ),
       ),
@@ -162,11 +163,11 @@ export function createConnectorsPage(ctx) {
     ),
     el('div', { class: 'v35-page__scroll' },
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '内置连接器（浏览器 MCP）' }),
+        el('div', { class: 'v35-panel__title', text: '系统连接器' }),
         builtinHost,
       ),
       el('section', { class: 'v35-panel' },
-        el('div', { class: 'v35-panel__title', text: '我的 HTTPS 连接器（此账号）' }),
+        el('div', { class: 'v35-panel__title', text: '我的连接器 · 仅对本账号生效' }),
         myHost,
       ),
       el('section', { class: 'v35-panel' },
@@ -190,16 +191,54 @@ export function createConnectorsPage(ctx) {
   syncAuthFields();
 
   // --- Rendering ------------------------------------------------------------
+  async function toggleBuiltin(item, enabled) {
+    if (busyBuiltins.has(item.id)) return;
+    busyBuiltins.add(item.id);
+    try {
+      // ctx.api is the gateway REST client; `request` is its generic method.
+      await call(ctx, 'request', '/api/mirror/connectors/builtin', {
+        method: 'POST',
+        body: { id: item.id, enabled },
+      });
+      notify(ctx, enabled ? `已启用「${item.name}」。` : `已关闭「${item.name}」。`, 'success');
+      void load(true);
+    } catch (error) {
+      notify(ctx, `设置失败：${errorText(error)}`, 'error');
+    } finally {
+      busyBuiltins.delete(item.id);
+    }
+  }
+
   function renderBuiltin(items) {
     clear(builtinHost);
-    for (const item of items || []) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) {
+      builtinHost.append(el('p', { class: 'connector-empty', text: '暂无系统连接器。' }));
+      return;
+    }
+    for (const item of list) {
+      const enabled = item.enabled !== false;
+      const toggle = el('button', {
+        class: `connector-toggle${enabled ? ' is-on' : ''}`,
+        type: 'button',
+        attrs: {
+          role: 'switch',
+          'aria-checked': enabled ? 'true' : 'false',
+          'aria-label': `${enabled ? '关闭' : '启用'} ${item.name}`,
+          title: enabled ? '点击关闭' : '点击启用',
+        },
+        on: { click: () => { void toggleBuiltin(item, !enabled); } },
+      },
+        el('span', { class: 'connector-toggle__label', text: enabled ? '已启用' : '已关闭' }),
+        el('span', { class: 'connector-toggle__track' }, el('span', { class: 'connector-toggle__thumb' })),
+      );
       builtinHost.append(
-        el('div', { class: 'connector-row' },
+        el('div', { class: 'connector-row connector-row--system' },
           el('div', { class: 'connector-row__main' },
             el('span', { class: 'connector-row__name', text: item.name }),
-            el('span', { class: 'connector-row__url', text: item.description || '本机 MCP 服务' }),
+            el('span', { class: 'connector-row__url', text: item.description || '' }),
           ),
-          el('span', { class: 'connector-row__badge', text: '内建 · 所有账号' }),
+          toggle,
         ),
       );
     }
@@ -210,7 +249,7 @@ export function createConnectorsPage(ctx) {
     try {
       ok = await ctx.confirm({
         title: '删除连接器？',
-        message: `「${item.name}」将不会再被此账号的对话使用。`,
+        message: `「${item.name}」将从你的连接器中移除，之后的对话不再使用它。`,
         confirmLabel: '删除',
         danger: true,
       });
@@ -230,7 +269,7 @@ export function createConnectorsPage(ctx) {
   function renderMine(items) {
     clear(myHost);
     if (!items || !items.length) {
-      myHost.append(el('p', { class: 'connector-empty', text: '尚未加入 HTTPS 连接器。' }));
+      myHost.append(el('p', { class: 'connector-empty', text: '还没有添加自己的连接器。' }));
       return;
     }
     for (const item of items) {
@@ -262,7 +301,7 @@ export function createConnectorsPage(ctx) {
     const name = sanitizeInline(nameInput.value, 60);
     const url = String(urlInput.value || '').trim();
     if (!url) {
-      notify(ctx, '请输入 MCP 服务器网址（https://）。', 'warn');
+      notify(ctx, '请输入连接器网址（https://）。', 'warn');
       return;
     }
     const authType = authSelect.value;
@@ -285,7 +324,7 @@ export function createConnectorsPage(ctx) {
       tokenUrlInput.value = '';
       authSelect.value = 'none';
       syncAuthFields();
-      notify(ctx, '已新增连接器，可用于此账号的所有对话。', 'success');
+      notify(ctx, '已新增连接器。', 'success');
       void load(true);
     } catch (error) {
       notify(ctx, `新增失败：${errorText(error)}`, 'error');
@@ -308,7 +347,7 @@ export function createConnectorsPage(ctx) {
       }
       renderBuiltin(payload && payload.builtin);
       renderMine(payload && payload.connectors);
-      statusNode.textContent = '连接器设置存放在 gateway（沙箱之外），仅对当前账号生效；同一账号的所有对话均可使用，其他账号看不到。';
+      statusNode.textContent = '';
     } catch (error) {
       statusNode.textContent = `载入连接器失败：${errorText(error)}`;
       notify(ctx, `载入连接器失败：${errorText(error)}`, 'error');

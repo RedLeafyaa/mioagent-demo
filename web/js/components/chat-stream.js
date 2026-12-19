@@ -27,6 +27,10 @@ import {
   buildTurns,
   AGENT_RUNNING_PHASES,
 } from '../state/timeline.js';
+// v7.4 — user display mode for the run timeline (collapsed / current /
+// detailed). The settings page writes it; this module only reads it and
+// re-renders when it changes.
+import { getTimelineMode, onTimelineModeChange } from '../state/ui-prefs.js';
 
 const URL_PATTERN = /https?:\/\/[^\s)」』]+/g;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?*。，；：！？]+$/;
@@ -210,7 +214,7 @@ function actionButton(message, { action, icon, label, iconClass, run }) {
     {
       class: 'msg__action',
       type: 'button',
-      dataset: { focusKey: `msg-action:${messageId}:${action}` },
+      dataset: { focusKey: `msg-action:${messageId}:${action}`, action },
       attrs: { title: label, 'aria-label': label },
       on: { click: run },
     },
@@ -219,8 +223,159 @@ function actionButton(message, { action, icon, label, iconClass, run }) {
   );
 }
 
-function agentActions(message) {
+/* --------------------------------------------------------------------------
+   v7.4 — message-group hash, usage and finish time.
+   Everything here is synchronous and dependency-free: no crypto.subtle, so
+   the hash is available on the very first render (and under Node tests).
+   -------------------------------------------------------------------------- */
+
+function hash32(text, seed) {
+  let hash = seed >>> 0;
+  const source = String(text || '');
+  for (let i = 0; i < source.length; i += 1) {
+    hash ^= source.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/** Deterministic 16-hex local fallback: message.id + taskId + text. */
+function localGroupHash(message) {
+  const source = [
+    message && message.id != null ? String(message.id) : '',
+    message && message.taskId != null ? String(message.taskId) : '',
+    message && message.text != null ? String(message.text) : '',
+  ].join('\u0000');
+  const first = hash32(source, 2166136261).toString(16).padStart(8, '0');
+  const second = hash32(`${source.length}:${source}`, 2654435761).toString(16).padStart(8, '0');
+  return `${first}${second}`;
+}
+
+/** Prefer the server-issued groupId; fall back to the local deterministic hash. */
+function messageGroupHash(message) {
+  const groupId = message && message.groupId != null ? String(message.groupId).trim() : '';
+  return groupId || localGroupHash(message);
+}
+
+function tokenNumber(value) {
+  if (value == null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value === 'string') {
+    const match = /(-?\d+(?:\.\d+)?)/.exec(value);
+    if (!match) return null;
+    let number = Number(match[1]);
+    if (!Number.isFinite(number) || number <= 0) return null;
+    if (/k/i.test(value)) number *= 1000;
+    else if (/m/i.test(value)) number *= 1000000;
+    return number;
+  }
+  if (typeof value !== 'object') return null;
+  for (const key of ['total', 'totalTokens', 'total_tokens', 'tokens', 'count', 'used', 'sum']) {
+    if (value[key] != null) {
+      const number = tokenNumber(value[key]);
+      if (number != null) return number;
+    }
+  }
+  const pairs = [
+    ['inputTokens', 'outputTokens'],
+    ['input_tokens', 'output_tokens'],
+    ['promptTokens', 'completionTokens'],
+    ['prompt_tokens', 'completion_tokens'],
+    ['input', 'output'],
+  ];
+  for (const [inputKey, outputKey] of pairs) {
+    const input = tokenNumber(value[inputKey]);
+    const output = tokenNumber(value[outputKey]);
+    if (input != null || output != null) return (input || 0) + (output || 0);
+  }
+  if (value.usage != null) return tokenNumber(value.usage);
+  return null;
+}
+
+function messageTokenCount(message) {
+  if (!message) return null;
+  const tokens = tokenNumber(message.tokens);
+  if (tokens != null) return tokens;
+  return tokenNumber(message.usage);
+}
+
+function formatTokenCount(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return '';
+  if (number >= 1000000) return `${(number / 1000000).toFixed(1)}m tok`;
+  if (number >= 1000) return `${(number / 1000).toFixed(1)}k tok`;
+  return `${Math.round(number)} tok`;
+}
+
+/** HH:MM in the viewer's local clock; empty when finishedAt is unusable. */
+function finishedClock(value) {
+  if (value == null || value === '') return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function copyHashToClipboard(hash, message) {
+  const value = String(hash || '');
+  if (!value) return;
+  const action = ctxActions && (ctxActions.copyHash || ctxActions.copyText);
+  if (typeof action === 'function') {
+    try {
+      const result = action(value);
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+      return;
+    } catch {
+      /* fall through to the browser clipboard */
+    }
+  }
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      const result = navigator.clipboard.writeText(value);
+      if (result && typeof result.catch === 'function') result.catch(() => fallbackCopyHash(value, message));
+      else if (ctxRef && typeof ctxRef.toast === 'function') ctxRef.toast('已复制消息组哈希。', 'success');
+      return;
+    }
+  } catch {
+    /* fall through */
+  }
+  fallbackCopyHash(value, message);
+}
+
+function fallbackCopyHash(value, message) {
+  const copy = ctxActions && ctxActions.copyMessage;
+  if (typeof copy === 'function') {
+    try {
+      const result = copy({ ...(message || {}), text: value });
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  if (ctxRef && typeof ctxRef.toast === 'function') {
+    ctxRef.toast('复制失败，请手动复制消息组哈希。', 'warn');
+  }
+}
+
+function staticAction({ action, icon, text, title, ariaLabel }) {
   return el(
+    'span',
+    {
+      class: `msg__action msg__action--static msg__action--${action}`,
+      dataset: { action },
+      attrs: { title: title || text, 'aria-label': ariaLabel || text },
+    },
+    svgIcon(icon, 13),
+    el('span', { class: 'msg__action-label', text }),
+  );
+}
+
+function agentActions(message) {
+  const row = el(
     'div',
     { class: 'msg__actions', attrs: { role: 'group', 'aria-label': '消息操作' } },
     actionButton(message, {
@@ -254,7 +409,76 @@ function agentActions(message) {
       label: '分享',
       run: () => ctxActions?.shareMessage?.(message),
     }),
+    actionButton(message, {
+      action: 'branch',
+      icon: 'message',
+      label: '分支新对话',
+      run: () => ctxActions?.branchMessage?.(message),
+    }),
+    actionButton(message, {
+      action: 'regenerate',
+      icon: 'refresh',
+      label: '重新生成',
+      run: () => ctxActions?.regenerateMessage?.(message),
+    }),
   );
+
+  const tokenCount = messageTokenCount(message);
+  const usageText = formatTokenCount(tokenCount);
+  if (usageText) {
+    row.append(
+      staticAction({
+        action: 'usage',
+        icon: 'circleDollar',
+        text: `用量 ${usageText}`,
+        title: '本消息用量',
+      }),
+    );
+  }
+
+  const finished = finishedClock(message && message.finishedAt);
+  if (finished) {
+    row.append(
+      staticAction({
+        action: 'end-time',
+        icon: 'clock',
+        text: finished,
+        title: `结束时间 ${finished}`,
+        ariaLabel: `结束时间 ${finished}`,
+      }),
+    );
+  }
+
+  const hash = messageGroupHash(message);
+  const messageId = message && message.id ? String(message.id) : '';
+  row.append(
+    el(
+      'button',
+      {
+        class: 'msg__action msg__action--hash',
+        type: 'button',
+        dataset: { focusKey: `msg-action:${messageId}:hash`, action: 'hash' },
+        attrs: {
+          title: `复制消息组哈希 #${hash}`,
+          'aria-label': `复制消息组哈希 #${hash}`,
+        },
+        on: { click: () => copyHashToClipboard(hash, message) },
+      },
+      svgIcon('fingerprint', 13),
+      el('span', { class: 'msg__action-label', text: `#${hash}` }),
+    ),
+  );
+
+  row.append(
+    actionButton(message, {
+      action: 'report',
+      icon: 'alert-triangle',
+      label: '举报',
+      run: () => ctxActions?.reportMessage?.(message, hash),
+    }),
+  );
+
+  return row;
 }
 
 function userActions(message) {
@@ -1276,6 +1500,18 @@ function deriveChatItems(state) {
     }
   }
 
+  // v7.4 — mark the newest run group and the newest live group. The detailed
+  // mode expands only the newest live group; every older group stays level 1.
+  if (runGroups.length) {
+    runGroups[runGroups.length - 1].isLatestRun = true;
+    for (let i = runGroups.length - 1; i >= 0; i -= 1) {
+      if (runGroups[i].state === 'running') {
+        runGroups[i].isLatestRunning = true;
+        break;
+      }
+    }
+  }
+
   return built;
 }
 
@@ -1501,37 +1737,126 @@ function groupTimingInfo(group) {
   return { startedAt, finishedAt, lastEventAt };
 }
 
-function runGroupTitle(group, run) {
-  const state = group.state;
+/* --------------------------------------------------------------------------
+   v7.4 — running copy in the agent's own words.
+   Priority: current plan todo -> recent thinking -> stage reply -> tool label.
+   Tool names remain only as a fallback, never the primary "正在浏览器工具".
+   -------------------------------------------------------------------------- */
+
+function cleanActivityText(value, limit = 32) {
+  let text = String(value == null ? '' : value)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*_`~]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  const stop = text.search(/[。！？!?；;]\s*/);
+  if (stop > 0) text = text.slice(0, stop);
+  text = text.replace(/^[-•·\d.\s]+/, '').trim();
+  const chars = Array.from(text);
+  if (chars.length > limit) text = `${chars.slice(0, limit).join('')}…`;
+  return text;
+}
+
+function planActivityText(state, taskId) {
+  if (!taskId || !state) return '';
+  const plan = state.plans && typeof state.plans === 'object' ? state.plans[taskId] : null;
+  const todos = Array.isArray(plan && plan.todos) ? plan.todos : [];
+  if (!todos.length) return '';
+  const active = todos.find((item) => item && item.status === 'in_progress');
+  const next = todos.find((item) => item && item.status !== 'completed' && item.status !== 'in_progress');
+  const content = cleanActivityText((active || next || {}).content, 30);
+  if (!content) return '';
+  return /^(正在|在|准备|已)/.test(content) ? content : `正在${content}`;
+}
+
+function recentThinkingActivity(group, state, taskId) {
   const entries = group.entries || [];
-  const hasTools = entries.some((entry) => entry.kind === 'step');
-  const hasThink = entries.some((entry) => entry.kind === 'think');
-  let title;
-  if (state === 'running') {
-    if (run && run.status === 'cancelling') {
-      title = '正在取消';
-    } else {
-      let activeStep = null;
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const entry = entries[i];
-        if (entry && entry.kind === 'step' && entry.payload && entry.payload.status === 'active') {
-          activeStep = entry;
-          break;
-        }
-      }
-      if (activeStep) {
-        title = `正在${toolLabel(activeStep.payload.tool || activeStep.payload.title || '')}`;
-      } else {
-        const last = entries[entries.length - 1];
-        title = last && last.kind === 'think' ? '正在思考' : '正在执行';
-      }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry || entry.kind !== 'think') continue;
+    const text = cleanActivityText(entry.payload && entry.payload.text, 34);
+    if (text) return text;
+  }
+  if (!taskId) return '';
+  const thoughts = Array.isArray(state && state.thinking) ? state.thinking : [];
+  let best = '';
+  let bestSeq = -Infinity;
+  for (const thought of thoughts) {
+    if (!thought || String(thought.taskId || '') !== taskId) continue;
+    const text = cleanActivityText(thought.text, 34);
+    if (!text) continue;
+    const seq = Number(thought.seq) || 0;
+    if (seq >= bestSeq) {
+      bestSeq = seq;
+      best = text;
     }
-  } else if (state === 'failed') {
+  }
+  return best;
+}
+
+function stageReplyActivity(state, taskId) {
+  if (!taskId) return '';
+  const messages = Array.isArray(state && state.messages) ? state.messages : [];
+  let best = '';
+  let bestSeq = -Infinity;
+  for (const message of messages) {
+    if (!message || message.role !== 'agent') continue;
+    if (String(message.taskId || '') !== taskId) continue;
+    const text = cleanActivityText(message.text, 34);
+    if (!text) continue;
+    const seq = Number(message.seq) || 0;
+    if (seq >= bestSeq) {
+      bestSeq = seq;
+      best = text;
+    }
+  }
+  return best;
+}
+
+function latestToolActivity(group) {
+  const entries = group.entries || [];
+  let chosen = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry || entry.kind !== 'step' || !entry.payload) continue;
+    chosen = entry.payload;
+    if (entry.payload.status === 'active') break;
+  }
+  if (!chosen) return '';
+  const label = toolLabel(chosen.tool || chosen.title || '');
+  if (!label) return '';
+  return /^(正在|在|准备|已)/.test(label) ? label : `正在${label}`;
+}
+
+function runGroupActivityText(group, run, state) {
+  if (run && run.status === 'cancelling') return '正在取消';
+  const taskId = group.taskId || '';
+  return (
+    planActivityText(state, taskId) ||
+    recentThinkingActivity(group, state, taskId) ||
+    stageReplyActivity(state, taskId) ||
+    latestToolActivity(group) ||
+    '正在执行'
+  );
+}
+
+function runGroupTitle(group, run, mode = 'current', state = null) {
+  const stateName = group.state;
+  let title;
+  if (stateName === 'running') {
+    if (run && run.status === 'cancelling') {
+      title = mode === 'collapsed' ? '运行中 · 正在取消' : '正在取消';
+    } else {
+      const activity = runGroupActivityText(group, run, state);
+      title = mode === 'collapsed' ? `运行中 · ${activity}` : activity;
+    }
+  } else if (stateName === 'failed') {
     title = run && run.outcome === 'timeout' ? '已超时' : '执行失败';
-  } else if (state === 'cancelled') {
+  } else if (stateName === 'cancelled') {
     title = group.isOldAttempt ? '已中断' : '已取消';
   } else {
-    title = !hasTools && hasThink ? '已完成分析' : '已完成';
+    title = '已完成';
   }
   const attempt = group.attempt;
   if (attempt && attempt.count > 1) title = `第 ${attempt.index + 1} 次尝试 · ${title}`;
@@ -1539,8 +1864,11 @@ function runGroupTitle(group, run) {
 }
 
 // toggleRun in app.js flips the stored boolean, while an unstored key has a
-// state-dependent default (running = expanded). Resolve that mismatch here so
-// a running group can be collapsed on first click without touching app.js.
+// mode-dependent default (v7.4: current/collapsed closed, detailed opens the
+// newest live group). Resolve that mismatch here so the first click always
+// lands on the opposite of what the user is looking at, without touching
+// app.js. A stored value that already equals the desired state is left alone:
+// the mode map above already marks the override for the current mode.
 function toggleRunGroup(key, expanded) {
   const toggle = ctxActions && ctxActions.toggleRun;
   if (typeof toggle !== 'function') return;
@@ -1549,33 +1877,87 @@ function toggleRunGroup(key, expanded) {
       ? ctxState.ui.expandedRuns[key]
       : undefined;
   const desired = !expanded;
-  toggle(key);
-  if (typeof stored !== 'boolean' && !desired) toggle(key);
+  if (typeof stored !== 'boolean') {
+    toggle(key);
+    if (!desired) toggle(key);
+    return;
+  }
+  if (stored !== desired) toggle(key);
+}
+
+function prefersReducedMotion() {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * v7.4 — local expand/collapse for the run group. The store still records the
+ * override via ctxActions.toggleRun (so it survives a re-render), while the
+ * transient class drives the CSS pill-slide + grid-row transition. No JS frame
+ * loop: the browser interpolates transform and grid-template-rows.
+ */
+function applyRunExpanded(groupEl, next, animate) {
+  if (!groupEl) return;
+  const headEl = groupEl.querySelector('.run-group__head');
+  const bodyEl = groupEl.querySelector('.run-group__body');
+  groupEl.classList.toggle('is-open', next);
+  if (groupEl.dataset) groupEl.dataset.expanded = next ? 'true' : 'false';
+  if (headEl) headEl.setAttribute('aria-expanded', String(next));
+  // A 0fr grid row hides the traces visually, but their buttons would stay in
+  // the tab order; `inert` removes the collapsed body from focus and AT.
+  if (bodyEl) {
+    if (next) {
+      if (typeof bodyEl.removeAttribute === 'function') bodyEl.removeAttribute('inert');
+      else bodyEl.inert = false;
+    } else if (typeof bodyEl.setAttribute === 'function') {
+      bodyEl.setAttribute('inert', '');
+    }
+  }
+  if (!animate || prefersReducedMotion()) return;
+  groupEl.classList.remove('is-expanding', 'is-collapsing');
+  groupEl.classList.add(next ? 'is-expanding' : 'is-collapsing');
+  if (typeof setTimeout === 'function') {
+    const timer = setTimeout(() => {
+      groupEl.classList.remove('is-expanding', 'is-collapsing');
+    }, 640);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
 }
 
 function runGroupNode(group, state) {
   const key = group.key || `run:${group.taskId || ''}:${group.seq}`;
   const groupState = group.state || 'done';
+  const mode = getTimelineMode();
   const run =
     group.run ||
     (group.taskId && state && state.taskRuns ? normalizeRunState(state.taskRuns[group.taskId]) : null);
   const expandedRuns = (ctxState && ctxState.ui && ctxState.ui.expandedRuns) || {};
   const hasOverride = Object.prototype.hasOwnProperty.call(expandedRuns, key);
-  // Running groups are expanded by default; finished ones collapse (unless the
-  // user manually overrode that key).
-  const expanded = hasOverride ? Boolean(expandedRuns[key]) : groupState === 'running';
+  const hasModeOverride = hasOverride && expandedRunModes.get(key) === mode;
+  // v7.4 — mode decides the default level-2 state:
+  //   collapsed: never open unless the user opened it;
+  //   current:   level 1 only (header + current action), body closed;
+  //   detailed:  the newest live group opens its body; older ones stay level 1.
+  // An explicit user toggle wins inside the mode where it was made and
+  // survives re-renders; a mode switch starts from the new mode's default.
+  const modeDefaultExpanded =
+    mode === 'detailed' &&
+    groupState === 'running' &&
+    Boolean(group.isLatestRunning || group.isLatestRun);
+  const expanded = hasModeOverride ? Boolean(expandedRuns[key]) : modeDefaultExpanded;
   const bodyId = `run-body-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
   const taskId = group.taskId || groupTaskId(group);
   const entries = group.entries || [];
-  let thinkCount = 0;
-  let toolCount = 0;
-  for (const entry of entries) {
-    if (entry.kind === 'think') thinkCount += 1;
-    else if (entry.kind === 'step') toolCount += 1;
-  }
   const now = Date.now();
   const timing = groupTimingInfo(group);
-  const titleText = runGroupTitle(group, run);
+  const titleText = runGroupTitle(group, run, mode, state);
   const summary = summarizeEntries(entries);
   const detail = activityCountsDetail(entries);
   const durationMs = timing.finishedAt > timing.startedAt && timing.startedAt > 0
@@ -1584,8 +1966,12 @@ function runGroupNode(group, state) {
   const durationText = durationMs > 0 ? formatDurationMs(durationMs) : '';
   const failedError =
     groupState === 'failed' && run ? describeRunErrorText(run.errorCode, run) : '';
+  const titleChars = Array.from(titleText).length;
+  const marquee =
+    mode !== 'collapsed' && groupState === 'running' && titleChars > 20;
+  const marqueeShift = marquee ? -Math.min(220, (titleChars - 20) * 12) : 0;
 
-  // ---- meta: running shows live elapsed + stall hint, terminal shows summary
+  // ---- meta: running shows live elapsed + stall hint, terminal shows duration
   let metaText = '';
   const metaChildren = [];
   if (groupState === 'running') {
@@ -1618,25 +2004,34 @@ function runGroupNode(group, state) {
     metaText = `${startedAt > 0 ? formatElapsedClock(now - startedAt) : ''}${stallText}`;
   } else {
     const parts = [];
-    if (groupState === 'done' && summary) parts.push(summary);
-    if (durationText) parts.push(`共 ${durationText}`);
-    metaText = parts.join(' · ');
+    if (durationText) parts.push(`用时 ${durationText}`);
+    else if (groupState === 'done' && summary) parts.push(summary);
+    metaText = parts.length ? `· ${parts.join(' · ')}` : '';
     metaChildren.push(el('span', { class: 'run-group__meta-text', text: metaText }));
+    // The activity summary is optional and low-key: only shown once the row
+    // is opened, so the collapsed bar stays "已完成 · 用时 12 秒".
+    if (groupState === 'done' && summary && durationText) {
+      metaChildren.push(el('span', { class: 'run-group__summary', text: `· ${summary}` }));
+    }
   }
   const meta = el('span', { class: 'run-group__meta' }, metaChildren);
   if (detail) meta.setAttribute('title', detail);
 
   const ariaBits = [titleText];
   if (groupState === 'done' && summary) ariaBits.push(summary);
-  if (durationText) ariaBits.push(`共 ${durationText}`);
+  if (durationText) ariaBits.push(`用时 ${durationText}`);
   if (failedError) ariaBits.push(failedError);
   const ariaLabel = ariaBits.join('，');
 
   const body = el(
     'div',
-    { class: 'run-group__body', id: bodyId, hidden: !expanded },
-    entries.map((entry) =>
-      entry.kind === 'think' ? thinkingNode(entry.payload) : toolStepNode(entry.payload, groupState),
+    { class: 'run-group__body', id: bodyId, attrs: expanded ? null : { inert: true } },
+    el(
+      'div',
+      { class: 'run-group__body-inner' },
+      entries.map((entry) =>
+        entry.kind === 'think' ? thinkingNode(entry.payload) : toolStepNode(entry.payload, groupState),
+      ),
     ),
   );
   // v3.8 slots host the persistent ask-card / plan-review instances. They are
@@ -1646,6 +2041,7 @@ function runGroupNode(group, state) {
     el('div', { class: 'ask-card-slot', attrs: { 'data-kind': 'ask' } }),
     el('div', { class: 'plan-review-slot', attrs: { 'data-kind': 'plan' } }),
   );
+  let groupEl = null;
   const head = el(
     'button',
     {
@@ -1659,10 +2055,15 @@ function runGroupNode(group, state) {
         title: detail || ariaLabel,
       },
       on: {
-        click: () => toggleRunGroup(key, expanded),
+        click: () => {
+          const open = groupEl ? groupEl.classList.contains('is-open') : expanded;
+          applyRunExpanded(groupEl, !open, true);
+          expandedRunModes.set(key, mode);
+          toggleRunGroup(key, open);
+        },
       },
     },
-    el('span', { class: 'run-group__chev' }, svgIcon(expanded ? 'chevron-down' : 'chevron-right', 13)),
+    el('span', { class: 'run-group__chev' }, svgIcon('chevron-right', 13)),
     groupState === 'running'
       ? el('span', { class: 'run-group__spinner spinner spinner--xs', attrs: { 'aria-hidden': 'true' } })
       : el(
@@ -1673,11 +2074,15 @@ function runGroupNode(group, state) {
           },
           svgIcon(groupState === 'done' ? 'check' : groupState === 'failed' ? 'x' : 'minus', 12),
         ),
-    el('span', {
-      class: 'run-group__title',
-      attrs: { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
-      text: titleText,
-    }),
+    el(
+      'span',
+      {
+        class: 'run-group__title',
+        attrs: { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+        style: marquee ? { '--v74-marquee-shift': `${marqueeShift}px` } : undefined,
+      },
+      el('span', { class: 'run-group__title-text', text: titleText }),
+    ),
     meta,
   );
   // v3.9 — pause/resume sits at the right end of the header row. Only a live,
@@ -1731,16 +2136,29 @@ function runGroupNode(group, state) {
         el('span', { text: failedError }),
       )
     : null;
-  return el(
+  const classes = [
+    'run-group',
+    `is-${groupState}`,
+    groupState === 'running' ? 'is-active' : '',
+    group.isOldAttempt ? 'is-old-attempt' : '',
+    `is-mode-${mode}`,
+    expanded ? 'is-open' : '',
+    marquee ? 'is-marquee' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const section = el(
     'section',
     {
-      class: `run-group is-${groupState}${groupState === 'running' ? ' is-active' : ''}${group.isOldAttempt ? ' is-old-attempt' : ''}`,
+      class: classes,
       dataset: {
         runKey: key,
         taskId: taskId || '',
         runState: groupState,
         startedAt: String(timing.startedAt || 0),
         lastEventAt: String(timing.lastEventAt || 0),
+        timelineMode: mode,
+        expanded: expanded ? 'true' : 'false',
       },
       attrs: { 'aria-label': `执行过程：${titleText}` },
     },
@@ -1749,6 +2167,8 @@ function runGroupNode(group, state) {
     v38Slots,
     body,
   );
+  groupEl = section;
+  return section;
 }
 
 function approvalExpired(approval) {
@@ -2001,6 +2421,10 @@ const receiptRetries = new Map();
 // v5.5 — taskId -> grader card instance (independent acceptance verdict).
 const graderCards = new Map();
 const pausedTasks = new Set();
+// v7.4 — run key -> mode in which the user last toggled it. A manual
+// expansion is honored only inside that mode, so switching to "全部收起"
+// starts collapsed instead of inheriting an open row from another mode.
+const expandedRunModes = new Map();
 
 function groupTaskId(group) {
   for (const entry of group.entries || []) {
@@ -2785,6 +3209,22 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     return taskRunsRenderSame(lastSlices[5], slices[5]);
   }
 
+  // v7.4 — an expand/collapse click updates ui.expandedRuns AND the local DOM
+  // (so the CSS pill-slide/grid transition can run). Rebuilding the stream for
+  // that one slice would destroy the node mid-animation, so treat it like the
+  // liveness-only case: remember the new state, keep the DOM. The next real
+  // event re-renders from the stored override and keeps the same open state.
+  function onlyExpandedRunsChanged(slices) {
+    if (!lastSlices || slices.length !== lastSlices.length) return false;
+    const index = 11;
+    if (slices[index] === lastSlices[index]) return false;
+    for (let i = 0; i < slices.length; i += 1) {
+      if (i === index) continue;
+      if (slices[i] !== lastSlices[i]) return false;
+    }
+    return true;
+  }
+
   function flushPending() {
     rafId = 0;
     const state = pendingState;
@@ -2794,6 +3234,11 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     if (!state) return;
     const slices = slicesOf(state);
     if (!force && slicesUnchanged(slices)) {
+      lastState = state;
+      return;
+    }
+    if (!force && onlyExpandedRunsChanged(slices)) {
+      lastSlices = slices;
       lastState = state;
       return;
     }
@@ -2809,9 +3254,14 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     const focusKey = captureFocusKey(root);
     clear(root);
     for (const item of buildItems(state)) root.append(item.create());
-    // Running bodies follow the newest step inside their own scroll box.
+    // Running bodies follow the newest step inside their own scroll box. v7.4
+    // moves the scroll container inside the grid wrapper, so scroll the inner
+    // element (and only when the group is actually open).
     for (const body of root.querySelectorAll('.run-group.is-running .run-group__body')) {
-      if (!body.hidden) body.scrollTop = body.scrollHeight;
+      const group = body.closest('.run-group');
+      if (group && !group.classList.contains('is-open')) continue;
+      const inner = body.querySelector('.run-group__body-inner') || body;
+      inner.scrollTop = inner.scrollHeight;
     }
     syncV38Cards(state);
     syncArtifactStrip(state);
@@ -2872,6 +3322,15 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       syncRunClocks();
       return;
     }
+    if (!force && onlyExpandedRunsChanged(slices)) {
+      // Expand/collapse is applied locally for the CSS transition; do not
+      // rebuild the node the user just clicked.
+      lastSlices = slices;
+      lastState = state;
+      pendingState = null;
+      pendingForce = false;
+      return;
+    }
     if (!force && typeof requestAnimationFrame === 'function') {
       pendingState = state;
       pendingForce = false;
@@ -2905,6 +3364,12 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     }, 20000);
   }
 
+  // v7.4 — the settings page only calls setTimelineMode(); the stream listens
+  // and re-renders itself, so no shell-side stream wiring is needed.
+  const unsubscribeTimelineMode = onTimelineModeChange(() => {
+    if (lastState) update(lastState, lastState, true);
+  });
+
   function destroy() {
     if (expiryTimer) clearInterval(expiryTimer);
     expiryTimer = null;
@@ -2914,6 +3379,7 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
     rafId = 0;
     clockTargets = [];
+    unsubscribeTimelineMode();
     for (const retry of receiptRetries.values()) {
       if (retry && retry.timer) clearTimeout(retry.timer);
     }

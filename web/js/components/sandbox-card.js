@@ -107,49 +107,37 @@ export function createSandboxCard(request, api) {
     taskId ? el('span', { text: `任务 ${taskId.slice(0, 8)}` }) : null,
     el('span', { text: hostText }),
     el('span', { text: validityText(request) }),
+    el('span', { text: '授权范围：仅此一次 / 本对话' }),
     el('span', { text: '批准后才启动真实 Chromium' }),
   );
 
-  const approveBtn = el(
-    'button',
-    { class: 'sandbox-card__btn sandbox-card__btn--primary', type: 'button' },
-    svgIcon('check', 15),
-    el('span', { text: '批准' }),
-  );
-  // v3.7: approval scope selector. Defaults to 'once' (this request only);
-  // the backend validates all four values and remembers site/always grants.
-  const scopeSelect = el('select', {
-    class: 'sandbox-card__scope',
-    attrs: { 'aria-label': '批准作用域' },
-  });
-  for (const [value, label] of [
-    ['once', '本次'],
-    ['task', '本任务'],
-    ['site', '本站点始终'],
-    ['always', '始终允许'],
-  ]) {
-    const option = document.createElement('option');
-    option.value = value;
-    // A wildcard request has no site to remember: never turn "本站点始终"
-    // into an all-sites permanent grant by accident.
-    if (value === 'site' && hostValue === '*') {
-      option.disabled = true;
-      option.textContent = '本站点始终（未绑定站点，不可用）';
-    } else {
-      option.textContent = label;
-    }
-    scopeSelect.appendChild(option);
-  }
-  const scopeWrap = el('span', { class: 'sandbox-card__scope-wrap' }, scopeSelect);
+  // v74: exactly three user-facing choices. "一直允许" is conversation-scoped
+  // and stops working when this sandbox is reclaimed (idle timeout / reclaim).
   const denyBtn = el(
     'button',
     { class: 'sandbox-card__btn sandbox-card__btn--danger', type: 'button' },
     svgIcon('x', 15),
     el('span', { text: '拒绝' }),
   );
+  const onceBtn = el(
+    'button',
+    { class: 'sandbox-card__btn sandbox-card__btn--primary', type: 'button' },
+    svgIcon('check', 15),
+    el('span', { text: '仅此一次' }),
+  );
+  const alwaysBtn = el(
+    'button',
+    { class: 'sandbox-card__btn sandbox-card__btn--ghost', type: 'button' },
+    svgIcon('shield', 15),
+    el('span', { text: '一直允许' }),
+  );
+  const scopeNote = el('p', {
+    class: 'sandbox-card__scope-note',
+    text: '「仅此一次」只批准本次请求；「一直允许」仅在本对话内有效，沙盒回收后需重新确认。',
+  });
   const status = el('p', { class: 'sandbox-card__status', text: '等待你的决定…', attrs: { role: 'status' } });
-  const actions = el('div', { class: 'sandbox-card__actions' }, approveBtn, scopeWrap, denyBtn);
-  card.append(head, reasonText, meta, actions, status);
+  const actions = el('div', { class: 'sandbox-card__actions' }, denyBtn, onceBtn, alwaysBtn);
+  card.append(head, reasonText, meta, scopeNote, actions, status);
 
   let submitting = false;
   let settled = false;
@@ -159,8 +147,7 @@ export function createSandboxCard(request, api) {
   function setBusy(text) {
     submitting = true;
     status.textContent = text;
-    for (const btn of [approveBtn, denyBtn]) btn.disabled = true;
-    scopeSelect.disabled = true;
+    for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = true;
   }
   function destroy() {
     if (removed) return;
@@ -177,8 +164,7 @@ export function createSandboxCard(request, api) {
     if (settled) return;
     settled = true;
     submitting = false;
-    for (const btn of [approveBtn, denyBtn]) btn.disabled = true;
-    scopeSelect.disabled = true;
+    for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = true;
     card.classList.add(`is-${kind}`);
     if (kind === 'approved') {
       status.textContent = '已批准 · 正在启动隔离浏览器…';
@@ -186,7 +172,7 @@ export function createSandboxCard(request, api) {
       // Remove it from the stream/active map; the browser card takes over.
       setTimeout(removeCard, 0);
     } else if (kind === 'denied') {
-      status.textContent = '已拒绝 · 未启动浏览器，也不会伪造结果。';
+      status.textContent = '已拒绝 · 未启动浏览器，已告知智能体改用其他方式。';
     } else if (kind === 'expired') {
       // v64 (FLOW-REVIEW #2): expiry is not a user denial and must say so.
       status.textContent = '已过期 · 未执行任何操作；需要时可重新发起任务。';
@@ -201,10 +187,9 @@ export function createSandboxCard(request, api) {
     try {
       const body = {};
       if (decision === 'approve') {
-        body.scope = scope;
-        // v3.7: the site scope needs the host the grant applies to. The WS
-        // broadcast may omit a URL, so fall back to the '*' wildcard.
-        if (scope === 'site') body.host = requestHost(request);
+        // v74: 'once' = this request only; 'always' = this conversation only
+        // (the gateway revokes it when the sandbox is reclaimed).
+        body.scope = scope === 'always' ? 'always' : 'once';
       }
       const payload =
         decision === 'approve'
@@ -253,13 +238,13 @@ export function createSandboxCard(request, api) {
       }
       submitting = false;
       status.textContent = `提交失败：${error && error.message ? error.message : '未知错误'}，可重试。`;
-      for (const btn of [approveBtn, denyBtn]) btn.disabled = false;
-      scopeSelect.disabled = false;
+      for (const btn of [denyBtn, onceBtn, alwaysBtn]) btn.disabled = false;
     }
   }
 
-  approveBtn.addEventListener('click', () => decide('approve', scopeSelect.value || 'once'));
   denyBtn.addEventListener('click', () => decide('deny', 'once'));
+  onceBtn.addEventListener('click', () => decide('approve', 'once'));
+  alwaysBtn.addEventListener('click', () => decide('approve', 'always'));
 
   offEvent = onSandboxEvent((event) => {
     if (!event || event.requestId !== requestId || settled) return;
