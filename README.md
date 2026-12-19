@@ -153,10 +153,11 @@ node tests/run-all.mjs
 3. **控制通道按身份隔离、凭证不再经控制广播**：同一 `conversationId` 下，不同 tenant / user 不会再收到彼此的 agent 事件、`sandbox.request` 或 `sandbox.ready`；`sandbox.ready` 的控制广播已剔除浏览器 token / sessionId / wsPath，凭证仍由 `POST /api/mirror/sandbox/acquire` 响应与 `GET /api/mirror/sandbox/:id` 返回。**注意**：control token 仍可为任意 conversationId 领取（未加会话归属校验，只过滤事件投递）；前端改为通过 `GET /api/mirror/sandbox/:id` 取凭证的接线见下。
 4. **失败可以重试**：失败 / 超时 / 取消（或显示 done 但没有回答）的轮次，在轮次收尾行与失败回执诊断区出现「重试」；重试复用原提问气泡（不重复提问），以同一提问发起新任务；当前有任务运行时重试排队、不打断当前任务；多次尝试在收尾行显示「第 N 次尝试」。**服务端当前不读取 `retryOf`**，重试在网关侧是普通新任务，轮次关联只存在于前端状态与请求 body。验证：`.lead-chrome-test/v64-retry-test.mjs` 13/13。
 5. **回答不再互相覆盖，界面不再卡在运行中**：同一会话连续任务的 agent 回答不再因 `m0` 冲突覆盖（`messageId` 恒带 taskId，前端匹配同时看 taskId）；同实体事件补字段（如 `sandbox.ready` 带上会话凭证）不会被去重误杀，双通道重复事件会被丢弃；刷新 / 网关重启后，服务端任务列表里已不存在的本地“运行中”任务会收敛为失败（`TASK_STATE_UNAVAILABLE`）而不是永久转圈；本地存储写满时 toast 提示；任务运行态（含 `running` / `cancelling`）在 composer 与聊天流统一。验证：`.lead-chrome-test/v63-frontfix-test.mjs` 25 项 / 0 失败。
-6. **上下文开关与凭证获取（v65-flowfix）**：（见本节末尾；以落地代码为准）
-7. **消息归属 / 事件去重 / 终态收敛的服务端依据**：agent `chat.message` 的 `messageId` 现为 `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`，不再退化；前端新增 `web/js/state/dedup.js`（type + taskId + entityId + 完整 payload 哈希，60 秒窗口，切会话/切用户清空）。
+6. **上下文开关真实生效（v65-flowfix）**：输入区「本次上下文」里按段关闭（压缩摘要、身份、记忆、自定义指令、技能、相关资料、目标、站点经验、偏好参考、附件）现在真的影响发送——`POST /api/mirror/tasks` 带 `contextOverrides`，gateway 的 `buildPromptPrefix` 直接跳过被关闭的段，关闭「相关资料」时连检索与 `knowledge.applied` 事件也不发生；同一套开关也用于 `POST /api/mirror/context/preview`，被关闭的段返回空文本并标 `injected:false` / `reason:'disabled'`。开关按会话保存在浏览器 localStorage，boot / 切换会话 / 切换用户时重新加载。预览仍不是全部 prompt 的逐字拷贝（`[计划]` / `[附件]` / 静态预算与策略说明仍有差异）。验证：`.lead-chrome-test/v65-flowfix-test.mjs` 29/29（含 fake DSH 捕获真实 stdin）。
+7. **审批凭证改为审批后按需获取**：`sandbox.ready` 控制事件不再携带会话凭证后，前端在收到 `requestId` 时用 `GET /api/mirror/sandbox/:id` 拉取刚获批的 `sessionId` / `token` / `wsPath` 并注册浏览器会话，最多重试 4 次（0/350/800/1600ms）；期间切换用户或会话会放弃注册，请求已拒绝 / 过期 / 取消则停止重试，失败会 toast 提示。验证：同上 29/29（`GET` 返回与 acquire 一致的凭证）。
+8. **消息归属 / 事件去重 / 终态收敛的服务端依据**：agent `chat.message` 的 `messageId` 现为 `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`，不再退化；前端新增 `web/js/state/dedup.js`（type + taskId + entityId + 完整 payload 哈希，60 秒窗口，切会话/切用户清空）。刷新后 `retryOf` / `retryAttempt` 也会随消息、任务与 taskRuns 快照保留。
 
-**v4.9 待验证 / 边界**：真实浏览器多用户界面下的跨租户数据与账号切换、旧工作区数据迁移体验**待验证**；真实模型失败后的端到端重试、刷新后的重试标记**待验证**；审批卡真实点击 / 过期 / 多会话并行**待验证**；控制 token 的会话归属校验仍缺失（只做了广播侧身份过滤）；多实例共享 `.data` 的写入并发仍受 P2-16 限制。
+**v4.9 待验证 / 边界**：真实浏览器多用户界面下的跨租户数据与账号切换、旧工作区数据迁移体验**待验证**；真实模型失败后的端到端重试、刷新后的尝试标记恢复**待验证**；审批卡真实点击 / 过期 / 多会话并行**待验证**；上下文开关与凭证获取的真实浏览器页面点击**待验证**；preview 仍非全量逐字 prompt（计划 / 附件 / 静态预算与策略说明）；控制 token 的会话归属校验仍缺失（只做了广播侧身份过滤）；多实例共享 `.data` 的写入并发仍受 P2-16 限制。
 
 #### 测试运行（v4.9）
 
@@ -165,8 +166,9 @@ node tests/run-all.mjs
   - `node .lead-chrome-test/v63-datafix-test.mjs` → **25/25**（工作区租户隔离、`.`/`..` 拒绝、0600/0700、symlink 拒绝、knowledge 标记 legacy）；
   - `node .lead-chrome-test/v63-frontfix-test.mjs` → **25 checks / 0 failed**（messageId、终态不降级、去重、footer、run 收敛、存储事件、sandbox 对账）；
   - `node .lead-chrome-test/v64-approval-test.mjs` → **45/45**（控制通道 identity 隔离、控制广播无 token、待审批撤销、MCP `MUSE_TASK_ID`、审批卡语义）；
-  - `node .lead-chrome-test/v64-retry-test.mjs` → **13/13**（重试闭环）。
-- 上述 v4.9 专项于 2026-12-19 13:40–13:41 由文档代理复核执行（不重启 `:8790`、不改产品代码）。
+  - `node .lead-chrome-test/v64-retry-test.mjs` → **13/13**（重试闭环）；
+  - `node .lead-chrome-test/v65-flowfix-test.mjs` → **29/29**（上下文开关进入真实 stdin、preview overrides、`GET /api/mirror/sandbox/:id` 凭证、retry 快照字段）。
+- 上述 v4.9 专项于 2026-12-19 13:40–13:51 由文档代理复核执行（不重启 `:8790`、不改产品代码）。`v65-flowfix` 另报告最终改动后 `tests/run-all.mjs` 复跑 18/18（31406ms）。
 
 ---
 

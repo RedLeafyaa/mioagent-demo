@@ -482,7 +482,7 @@ browser_click / browser_fill {ref?, revision?, by? / selector? / text?...}
 
 ## 27. v4.9 — 租户工作区、控制通道隔离、审批撤销、上下文开关与重试闭环
 
-事实来源：`mirror-gateway/agent-core/agent-runner.js`、`mirror-gateway/tenant/user-context.js`、`mirror-gateway/knowledge/store.js`、`mirror-gateway/uploads/store.js`、`mirror-gateway/artifacts/store.js`、`mirror-gateway/ws-server.js`、`mirror-gateway/sandbox/sandbox-store.js`、`mirror-gateway/server.js`、`mirror-gateway/agent-core/event-stream.js`、`dsh-standalone/mcp-browser/client.js`、`web/js/app.js`、`web/js/state/{dedup,timeline,conversations}.js`、`web/js/components/{sandbox-card,chat-stream,receipt-card,composer,context-lens}.js`、`web/css/v64-retry.css`、`CODE-AUDIT-3*.md`、`FLOW-REVIEW.md`、`tests/test-results.json`、`.lead-chrome-test/v63-*` / `v64-*`。实现注释 / 测试中本批亦标为 v63 / v64 / v6.4；提交 `0245140` / `d74c09a` / `7afd4c4`，`v65-flowfix` 补上下文开关与凭证获取。
+事实来源：`mirror-gateway/agent-core/agent-runner.js`、`mirror-gateway/tenant/user-context.js`、`mirror-gateway/knowledge/store.js`、`mirror-gateway/uploads/store.js`、`mirror-gateway/artifacts/store.js`、`mirror-gateway/ws-server.js`、`mirror-gateway/sandbox/sandbox-store.js`、`mirror-gateway/server.js`、`mirror-gateway/agent-core/event-stream.js`、`dsh-standalone/mcp-browser/client.js`、`web/js/app.js`、`web/js/state/{dedup,timeline,conversations}.js`、`web/js/components/{sandbox-card,chat-stream,receipt-card,composer,context-lens}.js`、`web/css/v64-retry.css`、`CODE-AUDIT-3*.md`、`FLOW-REVIEW.md`、`tests/test-results.json`、`.lead-chrome-test/v63-*` / `v64-*` / `v65-flowfix-test.mjs`。实现注释 / 测试中本批亦标为 v63 / v64 / v6.4 / v65；提交 `0245140` / `d74c09a` / `7afd4c4` / `52acfec`，`v65-flowfix` 补上下文开关与凭证获取。
 
 ### 27.1 请求身份 → 租户工作区（租户化 + 穿越防护）
 
@@ -535,7 +535,7 @@ sandbox 事件：
 
 1. **只修了广播过滤，未加会话归属校验**：`POST /api/mirror/sandbox/control` 仍按请求的 `conversationId` 签发 token，`resolveControlIdentity` 仍不核对“该 conversation 属于此身份”；A 为 B 的 conversationId 领 token 后收不到 B 的事件，但仍能建立该控制连接（无事件可收）。
 2. 凭证形状：`sandboxGrantPayload` = `{ok, sessionId, wsPath, token, tokenExpiresAt, runtime, mode, viewport, quality, status, reused, sandboxRequestId?}`；`publicView` = `{requestId, taskId, reason, host, autoApproved, autoApproveReason, status, scope, decisionScope, createdAt, updatedAt, decidedAt, expiresAt, ttlMs, cancelReason, sessionId, wsPath, token, runtime, viewport, quality, controlSessionId, controlWsPath, controlToken, taskResult, taskPayload}`。
-3. 控制通道广播的 `sandbox.ready` 因此不再携带可用凭证——前端凭证获取见 §27.5（v65-flowfix；落地前 `onSandboxReady` 仍按旧形状读取 WS 里的 sessionId/token，**待验证**）。
+3. 控制通道广播的 `sandbox.ready` 因此不再携带可用凭证——前端在 v65-flowfix 中改为由 `requestId` 调 `GET /api/mirror/sandbox/:id` 取回凭证并注册会话（见 §27.5；真实浏览器 UI 端到端**待验证**）。
 4. 验证：`v64-approval-test.mjs` **45/45**（A/B 共用 conversationId 互不可见；`sandbox.ready` 控制报文无 token/sessionId/wsPath 且不含实际 token 值；acquire 响应仍含 token）。
 
 ### 27.3 沙盒待审批请求撤销与 v61 恢复（含 MUSE_TASK_ID）
@@ -598,7 +598,50 @@ createSandboxCard(request, api)
 
 ### 27.5 上下文开关（contextOverrides）与凭证获取（v65-flowfix）
 
-> （本小节在 `v65-flowfix` 落地后按实际代码补全；落地前以 v4.8 节与代码为准。）
+```
+设置 → 本次上下文（context-lens）
+  → 切换开关：overrides {key:false} → localStorage
+       mioagent.contextLens.overrides.v1:<conversationId>（只存 false 项）
+  → ctx.actions.saveContextOverrides(overrides, {conversationId, taskId})
+       → app.js 更新 ui.contextOverrides + 同 key 持久化
+  → 预览：previewContext({conversationId, overrides, prompt?, planMode?, model?})
+       → POST /api/mirror/context/preview
+       → contextOverridesFromBody：overrides 或 contextOverrides（contextOverrides 优先）
+       → normalizeContextOverrides：白名单 + 别名，仅 boolean
+       → sections 增加 compaction / notes / preferences
+       → 被关闭段保留段位：text:''、count:0、items 省略、injected:false、reason:'disabled'
+       → chars / totals.usedChars 按过滤后重算
+  → 发送：sendPrompt body 的 contextOverrides = 10 个 key 的显式 true/false
+       → handleTaskCreate → task.contextOverrides / startAgentTask({contextOverrides})
+       → buildPromptPrefix 跳过 disabled 段：
+            compaction→[上下文压缩记录]、identity→[身份]、goals→[目标]、
+            memory→[使用者記憶]、instructions→[自訂指令]、skills→[技能]、
+            attachments→[附件]、knowledge→[相关资料]、notes→[站点经验]、
+            preferences→[偏好参考]
+       → knowledge=false：不检索资料、knowledgeHits=[]、不广播 knowledge.applied
+       → DSH stdin = 过滤后的 prefix + 用户 prompt
+  ← 每会话开关在 boot / 切换会话 / 切换用户 / 新建会话重新加载；删除会话时移除 key
+
+sandbox.ready（v64 起控制通道报文不带凭证）
+  → app.js onSandboxReady：
+       有 sessionId + token（MirrorSocket / 旧事件）→ registerSandboxSessionFromPayload
+       否则取 requestId → resolveSandboxReadyCredentials(requestId)
+  → resolveSandboxReadyCredentials：
+       → api.getSandboxRequest(requestId) = GET /api/mirror/sandbox/:requestId
+       → 重试 [0, 350, 800, 1600] ms
+       → approved 且有 sessionId+token → registerSandboxSessionFromPayload
+             → registerSession + 打开 MirrorSocket + refreshSessions/refreshHealth
+       → status denied/expired/cancelled → 提前停止
+       → 期间 userId / conversationId 变化 → 放弃（不串凭证）
+       → 同一 requestId 单飞；最终失败 → activity error + toast
+  → ctx.actions.resolveSandboxReady(requestId)
+  → browser-viewport.js 的 sandbox.ready：无凭证且带 requestId 时调用同一 action
+```
+
+1. 服务端 `contextOverrides` 与 preview 的字段 / 白名单 / 别名见 `CONTRACTS.md` v4.9 节；`plan` / `budget` / `hint` 不是可开关段（`budget` / `hint` 在 preview 中仍按静态文本返回）。
+2. 被关闭段在 preview 与真实 stdin 中一致（`v65-flowfix-test.mjs` 用 fake DSH 捕获 stdin 断言）；**preview 仍不是全量逐字 prompt**：`[计划]` / `[计划模式：草稿]` 不在 preview、`[附件]` 固定空、`budget` / `hint` 为静态摘录（与真实 prompt 长度 / 文案有差异）。
+3. 凭证：`GET /api/mirror/sandbox/:id` 返回 `{ok:true, ...publicView}`（owner-scoped；批准后才含 `sessionId` / `token` / `wsPath`）；`api-client.js` 未改动（`createTask` 透传 body，`previewContext` / `getSandboxRequest` 已有）。**真实浏览器页面点击开关 / 凭证恢复的 UI 端到端待验证。**
+4. 验证：`v65-flowfix-test.mjs` **29/29**（retry 快照字段 3 项、前端静态接线 5 项、隔离网关 + fake DSH：preview overrides / 关开任务 stdin / GET 凭证 / 会话清理）。
 
 ### 27.6 重试闭环（retryOf / retryAttempt）
 
@@ -642,7 +685,7 @@ createSandboxCard(request, api)
     key = type | taskId | entityId | FNV-1a(stableSerialize(payload，ts 规范化))
     entityId：messageId/eventId/stepId/requestId，或 agent.phase→phase:<phase>、
               error→error:<code>、activity.log→log:<ts>
-    window 60s；切会话 / 切用户 / 切用户 reset()
+    window 60s；切会话 / 切用户时 reset()
 任务注册与终态：
   sendPrompt → POST 返回后才 registerRun
       已 terminal 的 run 不降级（除非 {force:true}），仅补缺失字段
@@ -660,6 +703,6 @@ createSandboxCard(request, api)
 
 ### 27.8 v4.9 测试运行与待验证
 
-- 离线总套件：`node tests/run-all.mjs`（2026-12-19 13:33–13:34 +08）→ **18/18 文件通过、0 失败**（`tests/test-results.json`；断言合计 538，`tests/README.md` 的 487 表未含 `v58-delivery` 51/51）。
-- v4.9 专项（离线 / 隔离端口 / 临时数据；尚未并入 `run-all`）：`v63-datafix-test.mjs` **25/25**、`v63-frontfix-test.mjs` **25 checks / 0 failed**、`v64-approval-test.mjs` **45/45**、`v64-retry-test.mjs` **13/13**（2026-12-19 13:40–13:41 文档代理复核）。
-- **待验证 / 未完成**：① 真实浏览器多用户 UI 下的跨租户数据、旧工作区迁移；② `v65-flowfix` 上下文开关与凭证获取；③ 真实模型失败后的重试闭环、刷新后的 retry 标记；④ 审批卡真实点击 / 过期 / 多会话并行；⑤ 控制 token 的会话归属校验仍缺失（仅广播侧 identity 过滤）；⑥ 多实例共享 `.data` 并发仍受 P2-16 限制。
+- 离线总套件：`node tests/run-all.mjs`（`tests/test-results.json` 记录 2026-12-19 13:33–13:34 +08）→ **18/18 文件通过、0 失败**（断言合计 538，`tests/README.md` 的 487 表未含 `v58-delivery` 51/51）。`v65-flowfix` 报告最终改动后复跑仍为 18/18（31406ms；该次结果未保留到 `tests/test-results.json`）。
+- v4.9 专项（离线 / 隔离端口 / 临时数据；尚未并入 `run-all`）：`v63-datafix-test.mjs` **25/25**、`v63-frontfix-test.mjs` **25 checks / 0 failed**、`v64-approval-test.mjs` **45/45**、`v64-retry-test.mjs` **13/13**、`v65-flowfix-test.mjs` **29/29**（2026-12-19 13:40–13:51 文档代理复核）。
+- **待验证 / 未完成**：① 真实浏览器多用户 UI 下的跨租户数据、旧工作区迁移；② 上下文开关 / 凭证恢复的真实页面点击端到端；③ 真实模型失败后的重试闭环、刷新后的 retry 标记恢复；④ 审批卡真实点击 / 过期 / 多会话并行；⑤ preview 仍非全量逐字 prompt（计划 / 附件 / 静态预算与策略说明）；⑥ 控制 token 的会话归属校验仍缺失（仅广播侧 identity 过滤）；⑦ 多实例共享 `.data` 并发仍受 P2-16 限制。
