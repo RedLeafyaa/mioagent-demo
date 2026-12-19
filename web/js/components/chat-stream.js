@@ -513,6 +513,32 @@ export function resolveRetryTarget(state, taskId) {
       userMessageId = String(best.id || '');
     }
   }
+  if (!prompt) {
+    // v67: a task that failed before emitting any event may also have lost its
+    // turn link. Attribute the last user message only when the run cannot
+    // belong to an older turn (single user message, or it started after it).
+    const messages = Array.isArray(s.messages) ? s.messages : [];
+    const userMessages = messages.filter(
+      (message) =>
+        message &&
+        message.role === 'user' &&
+        typeof message.text === 'string' &&
+        message.text.trim(),
+    );
+    const lastUser = userMessages[userMessages.length - 1] || null;
+    if (lastUser && lastUser.pending !== true) {
+      const owns = String((targetRun && targetRun.userMessageId) || turns[targetId] || '');
+      const startedAt = Number(targetRun && targetRun.startedAt) || 0;
+      const lastTs = Number(lastUser.ts) || 0;
+      const unambiguous =
+        userMessages.length === 1 ||
+        (startedAt > 0 && lastTs > 0 && startedAt >= lastTs - 1000);
+      if (!owns && unambiguous) {
+        prompt = lastUser.text.trim();
+        userMessageId = String(lastUser.id || '');
+      }
+    }
+  }
   if (!prompt) return null;
 
   // Attempt count for this turn (includes the failed attempt being retried):
@@ -649,14 +675,18 @@ export async function performRetryRun({
 function normalizeRunState(run) {
   if (!run || typeof run !== 'object') return null;
   const status = String(run.status || '');
+  const hay = `${run.errorCode || ''} ${run.errorText || ''}`;
   let terminal = Boolean(run.terminal) || status === 'done' || status === 'error';
   let outcome = run.outcome ? String(run.outcome) : '';
   if (!outcome) {
     if (status === 'done') outcome = 'done';
-    else if (status === 'error') {
-      const hay = `${run.errorCode || ''} ${run.errorText || ''}`;
-      outcome = /timeout|timed[_\s-]?out|超时/i.test(hay) ? 'timeout' : 'failed';
-    }
+    else if (status === 'error') outcome = /timeout|timed[_\s-]?out|超时/i.test(hay) ? 'timeout' : 'failed';
+  }
+  // v67: an explicit error status is authoritative. A stale/optimistic
+  // `outcome:'done'` must never render a failed task as 「已完成」 just because
+  // no answer text or steps exist.
+  if (status === 'error' && outcome === 'done') {
+    outcome = /timeout|timed[_\s-]?out|超时/i.test(hay) ? 'timeout' : 'failed';
   }
   if (outcome === 'done' || outcome === 'failed' || outcome === 'cancelled' || outcome === 'timeout') {
     terminal = true;
@@ -822,6 +852,49 @@ function deriveGroupState(group, run) {
     else state = 'done';
   }
   return state;
+}
+
+/**
+ * v67: find a terminal task run for the last user turn when the explicit
+ * turn link (taskRuns[taskId].userMessageId / taskTurns[taskId]) is missing.
+ * A failed task can end before emitting any step/answer, and older snapshots
+ * (or synthetic state) may have lost the ownership fields; the footer must
+ * still report 「执行失败」 from taskRuns, never fall back to 「已完成」.
+ */
+function findUnownedFooterRun({ runs, taskTurns, messages, lastUser, state }) {
+  if (!lastUser) return null;
+  // A brand-new prompt still being prepared owns no finished task yet.
+  if (lastUser.pending === true) return null;
+  const turns = taskTurns && typeof taskTurns === 'object' ? taskTurns : {};
+  const activeId = state && state.activeTaskId ? String(state.activeTaskId) : '';
+  if (activeId && runs[activeId]) {
+    const run = runs[activeId];
+    if (!(run.userMessageId || turns[activeId])) return { taskId: activeId, run };
+  }
+  const userMessages = (Array.isArray(messages) ? messages : []).filter(
+    (message) => message && message.role === 'user',
+  );
+  const lastUserTs = Number(lastUser.ts) || 0;
+  const candidates = [];
+  for (const [taskId, run] of Object.entries(runs)) {
+    if (!run) continue;
+    if (String(run.userMessageId || turns[taskId] || '')) continue;
+    const startedAt = Number(run.startedAt) || 0;
+    // With several user turns, only attribute an unowned run that clearly
+    // started at/after the last user message (never steal an older task).
+    if (
+      userMessages.length > 1 &&
+      !(startedAt > 0 && lastUserTs > 0 && startedAt >= lastUserTs - 1000)
+    ) {
+      continue;
+    }
+    candidates.push({ taskId, run });
+  }
+  if (!candidates.length) return null;
+  candidates.sort(
+    (a, b) => (Number(b.run.startedAt) || 0) - (Number(a.run.startedAt) || 0),
+  );
+  return candidates[0];
 }
 
 /**
@@ -1989,12 +2062,30 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         if (taskId && run) runs[String(taskId)] = run;
       }
     }
+    const lastUser = [...messages].reverse().find((message) => message && message.role === 'user');
+    const lastUserSeq = lastUser ? sequenceOf(lastUser.seq) : 0;
+    const turnId = lastUser && lastUser.id ? String(lastUser.id) : '';
     const phaseRunning = RUNNING_PHASES.includes(state.agentPhase);
     const groupsRunning = built.some((item) => item.type === 'run' && item.group.state === 'running');
     const runsLive = Object.values(runs).some((run) => run && !run.terminal);
-    const busy = phaseRunning || groupsRunning || runsLive;
-    const lastUser = [...messages].reverse().find((message) => message && message.role === 'user');
-    const lastUserSeq = lastUser ? sequenceOf(lastUser.seq) : 0;
+    // v67: the footer/run-group state is authoritative from taskRuns. When the
+    // last turn owns a terminal run, a stale global agentPhase (e.g. a missed
+    // terminal WS frame) must not hide the failed footer.
+    let latest = null;
+    if (lastUser && turnId) {
+      for (const [taskId, run] of Object.entries(runs)) {
+        const turnKey = String(run.userMessageId || taskTurns[taskId] || '');
+        if (turnKey !== turnId) continue;
+        if (!latest || (Number(run.startedAt) || 0) >= (Number(latest.run.startedAt) || 0)) {
+          latest = { taskId, run };
+        }
+      }
+    }
+    if (lastUser && !latest) {
+      latest = findUnownedFooterRun({ runs, taskTurns, messages, lastUser, state });
+    }
+    const latestTerminal = Boolean(latest && latest.run.terminal);
+    const busy = groupsRunning || runsLive || (phaseRunning && !latestTerminal);
     const hasAgentAfterLastUser = lastUser
       ? messages.some(
           (message) =>
@@ -2009,17 +2100,6 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     );
     let footerAdded = false;
     if (lastUser && !busy) {
-      const turnId = lastUser.id ? String(lastUser.id) : '';
-      let latest = null;
-      if (turnId) {
-        for (const [taskId, run] of Object.entries(runs)) {
-          const turnKey = String(run.userMessageId || taskTurns[taskId] || '');
-          if (turnKey !== turnId) continue;
-          if (!latest || (Number(run.startedAt) || 0) >= (Number(latest.run.startedAt) || 0)) {
-            latest = { taskId, run };
-          }
-        }
-      }
       if (latest && latest.run.terminal) {
         const outcome = latest.run.outcome || 'done';
         const label =

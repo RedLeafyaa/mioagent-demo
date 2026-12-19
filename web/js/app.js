@@ -83,6 +83,7 @@ import {
   cancelRun,
   touchRun,
   phaseTargetsActive,
+  errorTargetsTerminalTask,
   upsertStep,
   AGENT_RUNNING_PHASES,
   messageMatchesAgentKey,
@@ -2361,14 +2362,19 @@ function handleServerMessage(message) {
       // Once a run is terminal (local cancel, done, failed), late events for
       // it — terminal or not — never touch the global phase again.
       const lateTerminal = Boolean(prevRun && prevRun.terminal);
+      // v67: a non-final `done` is DSH's per-turn `status.turn_end` mapped by
+      // CORE; it is not the end of the task attempt. Only an explicit final
+      // done or an error phase may finish the global phase / flush the queue.
+      const isFinal = message.final === true;
+      const endsTask = phase === 'error' || (phase === 'done' && isFinal);
       const runPatch = applyPhaseEvent(state, message, now);
       const nextPatch = { ...runPatch };
-      if (ownsGlobal && !lateTerminal) {
+      if (ownsGlobal && !lateTerminal && !(phase === 'done' && !isFinal)) {
         nextPatch.agentPhase = phase;
         nextPatch.phaseLabel = sanitizeInline(message.label, 120) || labels[phase];
       }
       if (Object.keys(nextPatch).length) store.setState(nextPatch);
-      if (ownsGlobal && !lateTerminal && (phase === 'done' || phase === 'error' || message.final === true)) {
+      if (ownsGlobal && !lateTerminal && endsTask) {
         clearPendingUser();
         void flushPendingPrompt();
         // v44: a finished task may have produced deliverables.
@@ -2741,9 +2747,26 @@ function handleServerMessage(message) {
       const code = sanitizeInline(message.code, 80);
       const text = sanitizeText(message.message, 800) || '实时通道返回错误。';
       const recoverable = RECOVERABLE_WS_ERROR_CODES.has(code);
-      addActivity(recoverable ? 'warn' : 'error', `实时错误${code ? `（${code}）` : ''}：${text}`, {
-        source: 'server',
-      });
+      const rawTaskId = sanitizeId(message.taskId);
+      const targetTaskId = rawTaskId || sanitizeId(state.activeTaskId);
+      // v67: a late teardown error for a task that already ended (cancel/done/
+      // fail) is not a new failure. Keep it as a debug-only activity; no red
+      // system message and no toast. This also absorbs the gateway's duplicate
+      // re-emission of the same DSH error.
+      if (errorTargetsTerminalTask(state, message)) {
+        addActivity(
+          'debug',
+          `已忽略已结束任务的迟到错误${targetTaskId ? `（${shortId(targetTaskId, 8)}）` : ''}${code ? `：${code}` : ''}：${text}`,
+          { source: 'server', meta: { taskId: targetTaskId || null, late: true } },
+        );
+        if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
+        break;
+      }
+      addActivity(
+        recoverable ? 'warn' : 'error',
+        `实时错误${code ? `（${code}）` : ''}：${text}`,
+        { source: 'server', ...(targetTaskId ? { meta: { taskId: targetTaskId } } : {}) },
+      );
       if (recoverable) {
         // Transient gateway back-pressure: keep the user's task running.
         // No toast, no "任务失败" system message, no agentPhase flip.
@@ -2753,9 +2776,7 @@ function handleServerMessage(message) {
       // v60: write the failure onto the owning task run (by taskId, falling
       // back to the active task). Only the active task may flip global phase;
       // a run that already reached a terminal state keeps its outcome.
-      const rawTaskId = sanitizeId(message.taskId);
       const ownsGlobal = phaseTargetsActive(state, message);
-      const targetTaskId = rawTaskId || sanitizeId(state.activeTaskId);
       const prevRun = targetTaskId ? (state.taskRuns || {})[targetTaskId] : null;
       const lateTerminal = Boolean(prevRun && prevRun.terminal);
       if (targetTaskId) {

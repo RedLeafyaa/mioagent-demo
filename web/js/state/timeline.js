@@ -125,6 +125,19 @@ function turnsOf(current) {
   return {};
 }
 
+/** v67: is this taskRun already in a terminal state? */
+function isTerminalRun(run) {
+  if (!run || typeof run !== 'object') return false;
+  if (run.terminal === true) return true;
+  if (run.status === 'done' || run.status === 'error') return true;
+  return (
+    run.outcome === 'done' ||
+    run.outcome === 'failed' ||
+    run.outcome === 'cancelled' ||
+    run.outcome === 'timeout'
+  );
+}
+
 /** A fresh queued run (submission time). */
 export function createRun(taskId, userMessageId = '', now = Date.now()) {
   const id = String(taskId == null ? '' : taskId);
@@ -383,8 +396,18 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
   const runs = runsOf(current);
   const prev = runs[taskId];
   const label = sanitizeInline(msg.label, 120) || PHASE_LABELS[phase] || '';
+  const isFinal = msg.final === true;
+  // v67: CORE maps DSH's per-turn `status.turn_end` to agent.phase done
+  // WITHOUT final:true. That ends one turn, not the task attempt. Terminalizing
+  // here made a later DSH process failure (DSH_EXIT_1) stick as 「已完成」.
+  // Only an explicit final done (or a real error phase) ends the run.
+  if (phase === 'done' && !isFinal) {
+    if (!prev || isTerminalRun(prev)) return {};
+    const merged = patchRun({ taskRuns: { ...runs, [taskId]: prev } }, taskId, { lastEventAt: at }, at);
+    return { taskRuns: capRuns({ ...runs, [taskId]: merged }) };
+  }
   let patch = null;
-  if (phase === 'done' || (msg.final === true && phase !== 'error' && !PHASE_TO_STATUS[phase])) {
+  if ((phase === 'done' && isFinal) || (isFinal && phase !== 'error' && !PHASE_TO_STATUS[phase])) {
     patch = {
       terminal: true,
       outcome: 'done',
@@ -432,6 +455,25 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
   return result;
 }
 
+/**
+ * v67: does an `error` WS event belong to a task whose run is already terminal?
+ * app.js uses this to drop late teardown errors (e.g. DSH's "flush on a closed
+ * handle" after a cancel) instead of showing a red system message + toast.
+ */
+export function errorTargetsTerminalTask(current, message) {
+  const msg = message && typeof message === 'object' ? message : {};
+  const taskId =
+    sanitizeId(msg.taskId, 200) ||
+    sanitizeId(current && current.activeTaskId, 200);
+  if (!taskId) return false;
+  const runs =
+    current && typeof current === 'object' && current.taskRuns && typeof current.taskRuns === 'object'
+      ? current.taskRuns
+      : {};
+  const run = runs[taskId];
+  return isTerminalRun(run);
+}
+
 /** error WS branch reducer: per-task terminal failed run. */
 export function applyErrorEvent(current, message, now = Date.now()) {
   const msg = message && typeof message === 'object' ? message : {};
@@ -440,6 +482,9 @@ export function applyErrorEvent(current, message, now = Date.now()) {
   if (!taskId) return {};
   const runs = runsOf(current);
   const prev = runs[taskId];
+  // v67: a terminal run (cancelled/done/failed) must not be rewritten by a
+  // late error event; the caller drops it as a debug-only note.
+  if (isTerminalRun(prev)) return {};
   const base = prev || {
     ...createRun(taskId, sanitizeId(turnsOf(current)[taskId], 200) || '', at),
     outcome: null,
