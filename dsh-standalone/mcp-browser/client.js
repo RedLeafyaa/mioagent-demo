@@ -79,6 +79,12 @@ const IDENTITY_HEADERS = Object.freeze({
   ...(process.env.MUSE_CONVERSATION_ID ? { 'X-Conversation-Id': process.env.MUSE_CONVERSATION_ID } : {}),
 });
 
+// v64 (P1-2): the task this MCP child belongs to. The gateway revokes pending
+// sandbox approvals when the task ends/cancels, so acquire must carry it.
+const MUSE_TASK_ID = typeof process.env.MUSE_TASK_ID === 'string'
+  ? process.env.MUSE_TASK_ID.trim()
+  : '';
+
 export function rememberSession(sessionId, token) {
   if (typeof sessionId === 'string' && sessionId) {
     sessionTokens.set(sessionId, typeof token === 'string' ? token : '');
@@ -240,6 +246,7 @@ export async function openSession({ viewport, quality } = {}) {
   // that honors it would navigate twice.
   if (viewport !== undefined) body.viewport = viewport;
   if (quality !== undefined) body.quality = quality;
+  if (MUSE_TASK_ID) body.taskId = MUSE_TASK_ID;
 
   const data = await request('POST', '/api/mirror/sandbox/acquire', {
     body,

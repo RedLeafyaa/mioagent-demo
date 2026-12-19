@@ -9,7 +9,7 @@
 
 import crypto from 'node:crypto';
 
-const TERMINAL = new Set(['approved', 'denied', 'expired']);
+const TERMINAL = new Set(['approved', 'denied', 'expired', 'cancelled']);
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
 function nowMs() {
@@ -166,7 +166,7 @@ export class SandboxStore {
    * task start, transient page state). Expired records are lazily expired and
    * omitted, and only the public view is ever returned.
    */
-  listPending(ctx) {
+  listPending(ctx, { isTaskActive = null } = {}) {
     const key = this._owner(ctx || {});
     const ids = this.byOwner.get(key);
     if (!ids || !ids.length) return [];
@@ -177,10 +177,45 @@ export class SandboxStore {
       if (record.status !== 'pending') continue;
       this._expireIfNeeded(record);
       if (record.status !== 'pending') continue;
+      // v64 (P1-2): a pending request whose task already ended (or was
+      // cancelled) must never be resurrected as an approval card. The store
+      // itself is task-agnostic, so callers pass an activity predicate.
+      if (typeof isTaskActive === 'function') {
+        let active = true;
+        try {
+          active = isTaskActive(record.taskId, record) !== false;
+        } catch {
+          active = false;
+        }
+        if (!active) continue;
+      }
       pending.push(record);
     }
     pending.sort((a, b) => a.createdAtMs - b.createdAtMs);
     return pending.map((record) => this.publicView(record));
+  }
+
+  /**
+   * v64 (P1-2): cancel/expire every still-pending request bound to taskId.
+   * Called when a task reaches a terminal state (done/failed/cancelled/timeout)
+   * so an old approval card cannot outlive the task it belongs to. Returns the
+   * public views of the records that were transitioned.
+   */
+  cancelPendingByTask(taskId, { status = 'expired', reason = 'TASK_ENDED' } = {}) {
+    if (typeof taskId !== 'string' || !taskId) return [];
+    const next = status === 'cancelled' ? 'cancelled' : 'expired';
+    const changed = [];
+    for (const record of this.byId.values()) {
+      if (record.taskId !== taskId) continue;
+      if (record.status !== 'pending') continue;
+      record.status = next;
+      record.decidedAtMs = nowMs();
+      record.updatedAt = new Date(record.decidedAtMs).toISOString();
+      record.cancelReason = String(reason || 'TASK_ENDED').slice(0, 80);
+      this._emitChange(record, next === 'cancelled' ? 'sandbox.cancelled' : 'sandbox.expired');
+      changed.push(this.publicView(record));
+    }
+    return changed;
   }
 
   /** Find the most recent approved request for a task (for release events). */
@@ -330,6 +365,12 @@ export class SandboxStore {
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       decidedAt: record.decidedAtMs ? new Date(record.decidedAtMs).toISOString() : null,
+      // v64: the UI renders the approval validity window from these fields.
+      expiresAt: Number.isFinite(record.createdAtMs)
+        ? new Date(record.createdAtMs + this.ttlMs).toISOString()
+        : null,
+      ttlMs: this.ttlMs,
+      cancelReason: record.cancelReason || null,
       sessionId: record.sessionId,
       wsPath: record.wsPath,
       token: record.token,

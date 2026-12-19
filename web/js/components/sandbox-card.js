@@ -9,6 +9,33 @@ import { el, svgIcon } from '../utils/dom.js';
 import { onSandboxRequest, onSandboxEvent, emitSandboxEvent } from '../net/api-client.js';
 
 const MAX_REASON = 500;
+const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+/** v64: welcome the request's validity window for display. */
+function requestExpiryMs(request) {
+  const explicit = request && typeof request.expiresAt === 'string'
+    ? Date.parse(request.expiresAt)
+    : NaN;
+  if (Number.isFinite(explicit)) return explicit;
+  const created = request && typeof request.createdAt === 'string'
+    ? Date.parse(request.createdAt)
+    : NaN;
+  const ttl = request && Number.isFinite(Number(request.ttlMs)) && Number(request.ttlMs) > 0
+    ? Number(request.ttlMs)
+    : DEFAULT_APPROVAL_TTL_MS;
+  return Number.isFinite(created) ? created + ttl : Date.now() + ttl;
+}
+
+function validityText(request) {
+  const expiresAt = requestExpiryMs(request);
+  const ttl = request && Number.isFinite(Number(request.ttlMs)) && Number(request.ttlMs) > 0
+    ? Number(request.ttlMs)
+    : DEFAULT_APPROVAL_TTL_MS;
+  const minutes = Math.max(1, Math.round(ttl / 60000));
+  const date = new Date(expiresAt);
+  const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  return `有效期 ${minutes} 分钟 · 有效至 ${clock}`;
+}
 
 function host() {
   return document.getElementById('stream-slot') || document.getElementById('chat-inner') || document.body;
@@ -64,10 +91,18 @@ export function createSandboxCard(request, api) {
   const head = el('div', { class: 'sandbox-card__head' }, kicker, title);
 
   const reasonText = el('p', { class: 'sandbox-card__reason', text: `原因：${reason}` });
+  // v64 (FLOW-REVIEW #2): an approval card must state the target site and how
+  // long the request stays valid before the user grants anything.
+  const hostValue = requestHost(request);
+  const hostText = hostValue === '*'
+    ? '目标站点：未绑定站点（*）'
+    : `目标站点：${hostValue}`;
   const meta = el(
     'div',
     { class: 'sandbox-card__meta' },
     taskId ? el('span', { text: `任务 ${taskId.slice(0, 8)}` }) : null,
+    el('span', { text: hostText }),
+    el('span', { text: validityText(request) }),
     el('span', { text: '批准后才启动真实 Chromium' }),
   );
 
@@ -91,7 +126,14 @@ export function createSandboxCard(request, api) {
   ]) {
     const option = document.createElement('option');
     option.value = value;
-    option.textContent = label;
+    // A wildcard request has no site to remember: never turn "本站点始终"
+    // into an all-sites permanent grant by accident.
+    if (value === 'site' && hostValue === '*') {
+      option.disabled = true;
+      option.textContent = '本站点始终（未绑定站点，不可用）';
+    } else {
+      option.textContent = label;
+    }
     scopeSelect.appendChild(option);
   }
   const scopeWrap = el('span', { class: 'sandbox-card__scope-wrap' }, scopeSelect);
@@ -107,6 +149,8 @@ export function createSandboxCard(request, api) {
 
   let submitting = false;
   let settled = false;
+  let removed = false;
+  let offEvent = () => {};
 
   function setBusy(text) {
     submitting = true;
@@ -114,7 +158,19 @@ export function createSandboxCard(request, api) {
     for (const btn of [approveBtn, denyBtn]) btn.disabled = true;
     scopeSelect.disabled = true;
   }
+  function destroy() {
+    if (removed) return;
+    removed = true;
+    try { offEvent(); } catch { /* ignore */ }
+    if (card.parentNode) card.parentNode.removeChild(card);
+  }
+  function removeCard() {
+    destroy();
+    const registered = activeCards.get(requestId);
+    if (registered && registered.el === card) activeCards.delete(requestId);
+  }
   function settle(kind) {
+    if (settled) return;
     settled = true;
     submitting = false;
     for (const btn of [approveBtn, denyBtn]) btn.disabled = true;
@@ -122,8 +178,14 @@ export function createSandboxCard(request, api) {
     card.classList.add(`is-${kind}`);
     if (kind === 'approved') {
       status.textContent = '已批准 · 正在启动隔离浏览器…';
+      // v64: once approved, the pending approval card is no longer needed.
+      // Remove it from the stream/active map; the browser card takes over.
+      setTimeout(removeCard, 0);
     } else if (kind === 'denied') {
       status.textContent = '已拒绝 · 未启动浏览器，也不会伪造结果。';
+    } else if (kind === 'expired') {
+      // v64 (FLOW-REVIEW #2): expiry is not a user denial and must say so.
+      status.textContent = '已过期 · 未执行任何操作；需要时可重新发起任务。';
     } else {
       status.textContent = '该申请已失效。';
     }
@@ -157,15 +219,32 @@ export function createSandboxCard(request, api) {
     } catch (error) {
       // 409/404 means it was already decided elsewhere; treat as settled.
       if (error && (error.status === 409 || error.status === 404 || error.code === 'SANDBOX_ALREADY_DECIDED')) {
+        let current = null;
         try {
-          const current = await api.getSandboxRequest(requestId);
-          if (current && current.status === 'approved') {
-            settle('approved');
-            return; // authoritative ready arrives over WS
-          }
+          current = await api.getSandboxRequest(requestId);
         } catch { /* fall through */ }
+        if (current && current.status === 'approved') {
+          settle('approved');
+          return; // authoritative ready arrives over WS
+        }
+        if (current && (current.status === 'expired' || current.status === 'cancelled')) {
+          settle('expired');
+          emitSandboxEvent({
+            type: 'sandbox.expired',
+            requestId,
+            taskId,
+            status: current.status,
+            payload: current,
+          });
+          return;
+        }
         settle('denied');
-        emitSandboxEvent({ type: 'sandbox.denied', requestId, taskId, status: 'denied' });
+        emitSandboxEvent({
+          type: 'sandbox.denied',
+          requestId,
+          taskId,
+          status: current && current.status ? current.status : 'denied',
+        });
         return;
       }
       submitting = false;
@@ -178,16 +257,19 @@ export function createSandboxCard(request, api) {
   approveBtn.addEventListener('click', () => decide('approve', scopeSelect.value || 'once'));
   denyBtn.addEventListener('click', () => decide('deny', 'once'));
 
-  const offEvent = onSandboxEvent((event) => {
+  offEvent = onSandboxEvent((event) => {
     if (!event || event.requestId !== requestId || settled) return;
     if (event.type === 'sandbox.ready' || event.status === 'approved') settle('approved');
-    else if (event.type === 'sandbox.denied' || event.status === 'denied' || event.status === 'expired') settle('denied');
+    else if (event.type === 'sandbox.denied' || event.status === 'denied') settle('denied');
+    else if (
+      event.type === 'sandbox.expired'
+      || event.type === 'sandbox.cancelled'
+      || event.status === 'expired'
+      || event.status === 'cancelled'
+    ) {
+      settle('expired');
+    }
   });
-
-  function destroy() {
-    offEvent();
-    if (card.parentNode) card.parentNode.removeChild(card);
-  }
 
   return { el: card, requestId, taskId, destroy, settle, isSettled: () => settled };
 }

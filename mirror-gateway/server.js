@@ -474,7 +474,10 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId 
           ts: new Date().toISOString(),
         };
         try {
-          wsGateway.broadcastControl(ctx?.conversationId, event);
+          wsGateway.broadcastControl(ctx?.conversationId, event, {
+            tenantId: ctx?.tenantId,
+            userId: ctx?.userId,
+          });
           if (browserSessionId) wsGateway.broadcast(browserSessionId, event);
         } catch (error) {
           logger.warn('[grader] auto-grade broadcast failed', { taskId, error: errorText(error) });
@@ -507,7 +510,11 @@ function notifyTaskFinished(ctx, task, result, finalRecord, usage = {}) {
     });
     // Broadcast so an open inbox page refreshes immediately.
     if (wsGateway && ctx && ctx.conversationId) {
-      wsGateway.broadcastControl(ctx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+      wsGateway.broadcastControl(
+        ctx.conversationId,
+        { type: 'inbox.item', ts: new Date().toISOString() },
+        { tenantId: ctx.tenantId, userId: ctx.userId },
+      );
     }
   } catch (error) {
     logger.warn('[inbox] task-finished notification failed', { error: errorText(error) });
@@ -532,6 +539,14 @@ function trackTaskCreate(ctx, taskId, prompt) {
 }
 
 function trackTaskFinish(ctx, task, result, finalRecord) {
+  // v64 (P1-2): a finished task must not leave a live approval request behind.
+  // This covers done/failed/cancelled/timeout; explicit cancel paths also call
+  // the helper immediately so the UI reacts before the abort settles.
+  try {
+    cancelPendingSandboxForTask(task.taskId, { status: 'expired', reason: 'TASK_ENDED' });
+  } catch (error) {
+    logger.warn('[sandbox] task-end cancel failed', { taskId: task?.taskId, error: errorText(error) });
+  }
   try {
     if (finalRecord && finalRecord.status === 'cancelled') {
       taskControlStore.cancel(ctx, task.taskId);
@@ -1817,7 +1832,7 @@ function startAgentTask(ctx, { prompt, model = null, attachments = [], mode = nu
         code: 'AGENT_CORE_UNAVAILABLE',
         message: 'agent-core 尚未就绪，任务无法执行',
         ts: new Date().toISOString(),
-      });
+      }, { tenantId: ctx.tenantId, userId: ctx.userId });
       return;
     }
     return runTaskInBackground({ task, ctx, core, browserSessionId: null });
@@ -1908,7 +1923,11 @@ async function runSchedulerTick() {
             conversationId: ctx.conversationId,
           });
           if (scheduled && scheduled.ok && wsGateway) {
-            wsGateway.broadcastControl(ctx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+            wsGateway.broadcastControl(
+              ctx.conversationId,
+              { type: 'inbox.item', ts: new Date().toISOString() },
+              { tenantId: ctx.tenantId, userId: ctx.userId },
+            );
           }
         } catch (error) {
           logger.warn('[inbox] scheduled notification failed', { error: errorText(error) });
@@ -2040,7 +2059,10 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     // Always mirror agent events onto the conversation control channel so a
     // browser-less auto task can still render chat/thinking/tool steps. When a
     // MirrorSocket also exists the UI de-dupes by messageId/sequence.
-    wsGateway.broadcastControl(ctx.conversationId, event);
+    wsGateway.broadcastControl(ctx.conversationId, event, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+    });
   };
   const started = new Date().toISOString();
   // Short-lived token for the MCP child to drive an already-created browser
@@ -2275,6 +2297,9 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
         MUSE_USER_ID: ctx.userId,
         MUSE_TENANT_ID: ctx.tenantId,
         MUSE_CONVERSATION_ID: ctx.conversationId || 'default',
+        // v64 (P1-2): the MCP child binds sandbox.acquire to this task so its
+        // pending request is revoked when the task ends or is cancelled.
+        MUSE_TASK_ID: task.taskId,
         ...(browserSessionId ? { MUSE_BROWSER_SESSION_ID: browserSessionId } : {}),
         ...(typeof browserToken === 'string' && browserToken ? { MUSE_BROWSER_SESSION_TOKEN: browserToken } : {}),
       },
@@ -2383,7 +2408,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
           planText: created.planText, steps: created.steps || [],
           status: created.status, conversationId: ctx.conversationId,
           ts: new Date().toISOString(),
-        });
+        }, { tenantId: ctx.tenantId, userId: ctx.userId });
       }
     } catch (error) {
       logger.warn('[plans] draft save failed', { error: errorText(error) });
@@ -2487,10 +2512,15 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
         sandboxBroadcastEvent(event, sandboxRequest.requestId);
       } else {
         // Tool-level sandbox (no pre-created task request): deliver on the
-        // conversation control channel and the live MirrorSocket.
-        wsGateway.broadcastControl(ctx.conversationId, {
+        // conversation control channel and the live MirrorSocket. The control
+        // wire is owner-scoped and carries no credentials (v64 P0-2).
+        const controlEvent = redactSandboxControlEvent({
           ...event,
           ...sandboxStore.publicView(sandboxRequest || {}),
+        });
+        wsGateway.broadcastControl(ctx.conversationId, controlEvent, {
+          tenantId: ctx.tenantId,
+          userId: ctx.userId,
         });
         wsGateway.broadcast(liveSession.sessionId, event);
       }
@@ -2510,6 +2540,107 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
 // v3.2 task-level sandbox gate
 // ---------------------------------------------------------------------------
 
+const SANDBOX_TASK_TERMINAL = new Set(['done', 'error', 'failed', 'cancelled']);
+
+/** True when a task has ended / was cancelled and can no longer own a sandbox. */
+function sandboxTaskBlocked(ctx, taskId) {
+  if (typeof taskId !== 'string' || !taskId) return false;
+  let record = null;
+  try {
+    record = tenantRegistry.getOwned(ctx, taskId);
+  } catch {
+    record = null;
+  }
+  if (!record) return false;
+  if (record.cancelRequested === true) return true;
+  if (record.status === 'cancelling') return true;
+  return SANDBOX_TASK_TERMINAL.has(record.status);
+}
+
+/** Activity predicate for listPending(): only requests of live tasks show up. */
+function sandboxTaskIsActive(ctx, taskId) {
+  if (typeof taskId !== 'string' || !taskId) return true;
+  let record = null;
+  try {
+    record = tenantRegistry.get(ctx, taskId);
+  } catch {
+    record = null;
+  }
+  if (!record) return false;
+  if (record.cancelRequested === true) return false;
+  if (record.status === 'cancelling') return false;
+  return !SANDBOX_TASK_TERMINAL.has(record.status);
+}
+
+/**
+ * v64 (P1-2): drop every pending sandbox request belonging to a task and wake
+ * the parked MCP acquire with a denial so openSession() fails fast instead of
+ * waiting for the 5-minute TTL.
+ */
+function cancelPendingSandboxForTask(taskId, options = {}) {
+  if (typeof taskId !== 'string' || !taskId) return 0;
+  let changed = 0;
+  const expired = sandboxStore.cancelPendingByTask(taskId, options);
+  changed = expired.length;
+  for (const request of expired) {
+    const acquire = pendingAcquires.get(request.requestId);
+    if (!acquire) continue;
+    try { clearTimeout(acquire.timer); } catch { /* ignore */ }
+    pendingAcquires.delete(request.requestId);
+    try { acquire.resolve({ kind: 'denied' }); } catch { /* ignore */ }
+  }
+  // Drop any legacy ask-mode descriptor even if its request had already left
+  // the pending state (belt-and-braces against a descriptor leak).
+  for (const [requestId, descriptor] of [...pendingSandboxTasks]) {
+    if (descriptor && descriptor.task && descriptor.task.taskId === taskId) {
+      pendingSandboxTasks.delete(requestId);
+    }
+  }
+  return changed;
+}
+
+/** Fallback task binding from the conversation identity when env taskId is absent. */
+function latestRunningTaskIdForConversation(ctx) {
+  try {
+    const tasks = tenantRegistry.list(ctx, {
+      conversationId: ctx.conversationId,
+      includeLog: false,
+    });
+    for (let i = tasks.length - 1; i >= 0; i -= 1) {
+      const task = tasks[i];
+      if (task && task.status === 'running') return task.taskId;
+    }
+  } catch { /* best effort */ }
+  return null;
+}
+
+// v64 (P0-2): token/sessionId must never reach the conversation control channel;
+// the token is only returned by acquire / GET sandbox request responses.
+const SANDBOX_CONTROL_REDACTED_KEYS = new Set([
+  'token',
+  'sessionToken',
+  'sessionId',
+  'browserSessionId',
+  'wsPath',
+  'controlToken',
+  'controlSessionId',
+  'controlWsPath',
+  'tokenExpiresAt',
+  // Internal echo of the acquire response; the UI uses request ids only.
+  'taskPayload',
+]);
+
+function redactSandboxControlEvent(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 6) return value;
+  if (Array.isArray(value)) return value.map((item) => redactSandboxControlEvent(item, depth + 1));
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (SANDBOX_CONTROL_REDACTED_KEYS.has(key)) continue;
+    out[key] = item && typeof item === 'object' ? redactSandboxControlEvent(item, depth + 1) : item;
+  }
+  return out;
+}
+
 function sandboxBroadcastEvent(event, requestId) {
   const record = sandboxStore.getUnsafe(requestId);
   if (!record) return;
@@ -2526,7 +2657,13 @@ function sandboxBroadcastEvent(event, requestId) {
   }
   // Conversation-scoped control channel: this is the primary delivery path for
   // tool-level sandbox requests, which happen before any MirrorSocket exists.
-  wsGateway.broadcastControl(record.conversationId, wire);
+  // v64 (P0-2): only the owner's connection may receive it, and credentials
+  // (token/sessionId/wsPath) are stripped from the control wire.
+  const controlWire = redactSandboxControlEvent(wire);
+  wsGateway.broadcastControl(record.conversationId, controlWire, {
+    tenantId: record.tenantId,
+    userId: record.userId,
+  });
   if (payload.sessionId) {
     wsGateway.broadcast(payload.sessionId, wire);
   } else if (payload.controlSessionId) {
@@ -2666,10 +2803,21 @@ sandboxStore.onChange((request, eventType) => {
   } else if (eventType === 'sandbox.expired') {
     sandboxBroadcastEvent({ type: 'sandbox.denied', status: 'expired', reason: 'sandbox request expired' }, requestId);
     finishDeniedSandboxTask(requestId);
+  } else if (eventType === 'sandbox.cancelled') {
+    sandboxBroadcastEvent({ type: 'sandbox.denied', status: 'cancelled', reason: 'task ended' }, requestId);
+    finishDeniedSandboxTask(requestId);
   }
 });
 
 function finishDeniedSandboxTask(requestId) {
+  // v64 (P1-2): wake a parked MCP acquire with a denial as soon as its request
+  // is denied/expired/cancelled, so openSession() does not hang until TTL.
+  const acquire = pendingAcquires.get(requestId);
+  if (acquire) {
+    try { clearTimeout(acquire.timer); } catch { /* ignore */ }
+    pendingAcquires.delete(requestId);
+    try { acquire.resolve({ kind: 'denied' }); } catch { /* ignore */ }
+  }
   const descriptor = pendingSandboxTasks.get(requestId);
   pendingSandboxTasks.delete(requestId);
   if (!descriptor) return;
@@ -2698,6 +2846,18 @@ async function startApprovedSandboxTask(requestId) {
   const { ctx, task, viewportResult, qualityResult, requestedSessionId } = descriptor;
   const control = sandboxStore.getUnsafe(requestId);
   if (!control || control.status !== 'approved') return null;
+  // v64 (P1-2): approval may have raced a cancel/finish. Never create a
+  // browser session or start a task that is already terminal.
+  if (sandboxTaskBlocked(ctx, task.taskId)) {
+    pendingSandboxTasks.delete(requestId);
+    terminateTaskControl(task.taskId);
+    sandboxStore.setTaskResult(requestId, {
+      ok: false,
+      status: 'cancelled',
+      error: 'TASK_CANCELLED',
+    });
+    return null;
+  }
 
   let session = null;
   try {
@@ -2718,6 +2878,7 @@ async function startApprovedSandboxTask(requestId) {
   } catch (error) {
     const mapped = createErrorToHttp(error);
     const message = mapped ? mapped.body.message : errorText(error);
+    pendingSandboxTasks.delete(requestId);
     terminateTaskControl(task.taskId);
     const result = { ok: false, status: 'failed', error: 'SANDBOX_SESSION_FAILED', message };
     sandboxStore.setTaskResult(requestId, result);
@@ -3027,7 +3188,7 @@ async function handleTaskCreate(req, res) {
       if (wsGateway) {
         wsGateway.broadcastControl(ctx.conversationId, {
           type: 'compaction.started', method: 'auto', ts: new Date().toISOString(),
-        });
+        }, { tenantId: ctx.tenantId, userId: ctx.userId });
       }
     } catch (error) {
       logger.warn('[compaction] auto trigger failed', { error: errorText(error) });
@@ -3933,9 +4094,22 @@ async function handleSandboxAcquire(req, res) {
       ? body.reason.trim().slice(0, 500)
       : 'agent 需要访问网页来完成这个任务';
   const host = sandboxRequestHost(body);
+  // v64 (P1-2): bind the request to the task that owns this browser call.
+  // The MCP child sends MUSE_TASK_ID as body.taskId; when an older child omits
+  // it, fall back to the conversation's currently running task (side channel).
+  const explicitTaskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
+  const taskId = explicitTaskId || latestRunningTaskIdForConversation(ctx);
+  if (explicitTaskId && sandboxTaskBlocked(ctx, explicitTaskId)) {
+    throw new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法再申请浏览器沙盒',
+      taskId: explicitTaskId,
+    });
+  }
   const autoApproved = approvalScopes.matches(ctx, { host });
   const request = sandboxStore.create(ctx, {
-    taskId: typeof body.taskId === 'string' ? body.taskId : null,
+    taskId: taskId || null,
     reason,
     scope: 'ask',
     host,
@@ -3982,6 +4156,24 @@ async function handleSandboxAcquire(req, res) {
       ok: false,
       error: 'SANDBOX_REQUEST_EXPIRED',
       message: '浏览器沙盒申请超时（5 分钟未获批准）；请改用非浏览器能力回答。',
+      requestId: request.requestId,
+    });
+  }
+
+  // v64 (P1-2): re-check the task after the wait. A cancel/finish that raced
+  // the approval must never create an orphan browser session.
+  if (sandboxTaskBlocked(ctx, taskId)) {
+    sandboxStore.cancelPendingByTask(taskId, { status: 'cancelled', reason: 'TASK_CANCELLED' });
+    sandboxStore.setTaskResult(request.requestId, {
+      ok: false,
+      status: 'cancelled',
+      error: 'TASK_CANCELLED',
+    });
+    throw new HttpError(409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法创建浏览器会话',
+      taskId,
       requestId: request.requestId,
     });
   }
@@ -4113,7 +4305,10 @@ async function handleSandboxGet(req, res, requestId) {
 async function handleSandboxPendingList(req, res, url) {
   const queryConv = url && url.searchParams ? url.searchParams.get('conversationId') : null;
   const ctx = userContextFrom(req, queryConv ? { conversationId: queryConv } : {});
-  const items = sandboxStore.listPending(ctx);
+  // v64 (P1-2): never resurrect a pending request whose task already ended.
+  const items = sandboxStore.listPending(ctx, {
+    isTaskActive: (taskId) => sandboxTaskIsActive(ctx, taskId),
+  });
   sendJson(res, 200, { ok: true, items });
 }
 
@@ -4133,6 +4328,19 @@ async function handleSandboxDecide(req, res, requestId, decision) {
   }
   if (existing.status !== 'pending') {
     sendJson(res, 409, { ok: false, error: 'SANDBOX_ALREADY_DECIDED', ...existing });
+    return;
+  }
+  // v64 (P1-2): an approval for an already-cancelled/finished task must fail
+  // (409) without creating a browser session or starting the task again.
+  if (decision === 'approve' && existing.taskId && sandboxTaskBlocked(ctx, existing.taskId)) {
+    sandboxStore.expire(requestId);
+    const current = sandboxStore.get(ctx, requestId) || existing;
+    sendJson(res, 409, {
+      ok: false,
+      error: 'SANDBOX_TASK_FINISHED',
+      message: '任务已结束或已取消，无法再批准该申请',
+      ...current,
+    });
     return;
   }
   const decided = sandboxStore.decide(ctx, requestId, decision, { scope });
@@ -4264,6 +4472,13 @@ async function handleAgentCancel(req, res) {
   }
   // v44-back: wake and kill a parked (SIGSTOPped) DSH child on cancel too.
   terminateTaskControl(taskId);
+  // v64 (P1-2): revoke pending sandbox approvals immediately so v61 polling
+  // cannot resurrect a ghost card and a parked acquire fails fast.
+  try {
+    cancelPendingSandboxForTask(taskId, { status: 'expired', reason: 'TASK_CANCELLED' });
+  } catch (error) {
+    logger.warn('[sandbox] cancel cleanup failed', { taskId, error: errorText(error) });
+  }
   const record = tenantRegistry.getOwned(ctx, taskId);
   if (record) {
     const conversationId = record.conversationId || ctx.conversationId;
@@ -4281,7 +4496,10 @@ async function handleAgentCancel(req, res) {
     // the conversation control channel (same path the agent.phase running frame
     // uses via broadcastTaskEvent) so the UI can show "正在取消".
     try {
-      wsGateway.broadcastControl(conversationId, phaseEvent);
+      wsGateway.broadcastControl(conversationId, phaseEvent, {
+        tenantId: record.tenantId || ctx.tenantId,
+        userId: record.userId || ctx.userId,
+      });
     } catch (error) {
       logger.warn('[task] cancelling broadcast failed', { error: errorText(error) });
     }
@@ -4334,9 +4552,16 @@ async function handleTaskControlAction(req, res, taskId, action) {
   } else {
     // Cancel: kill a parked/stopped child first, then abort the run.
     terminateTaskControl(taskId);
+    try { tenantRegistry.cancel(ctx, taskId); } catch { /* best effort */ }
     const controller = agentControllers.get(taskId);
     if (controller) {
       try { controller.abort(); } catch { /* ignore */ }
+    }
+    // v64 (P1-2): task-control cancel must revoke pending sandbox approvals too.
+    try {
+      cancelPendingSandboxForTask(taskId, { status: 'expired', reason: 'TASK_CANCELLED' });
+    } catch (error) {
+      logger.warn('[sandbox] cancel cleanup failed', { taskId, error: errorText(error) });
     }
   }
   return sendJson(res, 200, { ok: true, item: result.item });
@@ -4364,7 +4589,7 @@ async function handleTaskControlAsk(req, res, taskId) {
       conversationId: ctx.conversationId,
       questions: [question],
       ts: new Date().toISOString(),
-    });
+    }, { tenantId: ctx.tenantId, userId: ctx.userId });
   }
   return sendJson(res, 200, { ok: true, questionId });
 }
@@ -4975,7 +5200,11 @@ async function handleInternalEvents(req, res) {
           taskId: data.taskId || envelope.taskId || '',
         });
         if (added && added.ok && wsGateway) {
-          wsGateway.broadcastControl(inboxCtx.conversationId, { type: 'inbox.item', ts: new Date().toISOString() });
+          wsGateway.broadcastControl(
+            inboxCtx.conversationId,
+            { type: 'inbox.item', ts: new Date().toISOString() },
+            { tenantId: inboxCtx.tenantId, userId: inboxCtx.userId },
+          );
         }
       } catch (error) {
         logger.warn('[inbox] approval notification failed', { error: errorText(error) });

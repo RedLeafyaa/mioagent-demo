@@ -911,12 +911,29 @@ export function createWsGateway({
     return connectionsBySession.get(sessionId)?.size || 0;
   }
 
-  /** Broadcast to every authenticated control connection of a conversation. */
-  function broadcastControl(conversationId, event) {
+  /**
+   * Broadcast to authenticated control connections of a conversation owned by
+   * the SAME tenant+user. v64 (P0-2): conversationId alone is caller-chosen and
+   * not an authorization boundary, so every event must carry (or pass) its
+   * owner identity; a connection whose identity differs never receives it.
+   */
+  function broadcastControl(conversationId, event, identity = null) {
     if (!conversationId) return 0;
+    const tenantId = identity?.tenantId ?? event?.tenantId;
+    const userId = identity?.userId ?? event?.userId;
+    // Fail closed: an un-attributed control event must not fan out to anyone.
+    if (typeof tenantId !== 'string' || !tenantId || typeof userId !== 'string' || !userId) {
+      logger.warn('[ws] control broadcast rejected without owner identity', {
+        conversationId,
+        type: event?.type || null,
+      });
+      return 0;
+    }
     let delivered = 0;
     for (const state of controlConnections) {
       if (state.closed || state.conversationId !== conversationId) continue;
+      const owner = state.identity || {};
+      if (owner.tenantId !== tenantId || owner.userId !== userId) continue;
       if (state.conn.sendJson(event)) delivered += 1;
     }
     return delivered;
