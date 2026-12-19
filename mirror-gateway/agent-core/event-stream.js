@@ -66,6 +66,68 @@ function nowTs() {
   return new Date().toISOString();
 }
 
+/* --------------------------------------------------------------------------
+   v70 (P2-7): tool_call / tool_result correlation when DSH omits callId.
+   Both events must land on the SAME task.step row. The old fallback generated
+   a timestamp-based id separately for the call and the result, producing two
+   rows.
+   We now prefer, in order: an explicit callId, a turn/step key, and finally a
+   per-task FIFO of pending call ids (a result without callId consumes the
+   oldest pending call). The queue is tiny and bounded; it only exists for
+   malformed/partial DSH events.
+   -------------------------------------------------------------------------- */
+let toolFallbackSeq = 0;
+const pendingToolStepIds = new Map();
+
+function fallbackToolStepId(event, ctx, role) {
+  const explicit =
+    cleanString(event.callId, 200) ||
+    cleanString(event.stepId, 200) ||
+    cleanString(event.toolCallId, 200) ||
+    cleanString(ctx.stepId, 200) ||
+    cleanString(ctx.toolCallId, 200);
+  const taskKey = cleanString(ctx.taskId || event.taskId, 200) || 'agent-task';
+  let queue = pendingToolStepIds.get(taskKey);
+  if (role === 'result') {
+    if (explicit) {
+      if (queue) {
+        const index = queue.indexOf(explicit);
+        if (index !== -1) queue.splice(index, 1);
+      }
+      return explicit;
+    }
+    if (queue && queue.length) return queue.shift();
+  }
+  let id = explicit;
+  if (!id) {
+    const turn = event.turn !== undefined && event.turn !== null ? event.turn : ctx.turn;
+    const step = event.step !== undefined && event.step !== null ? event.step : ctx.step;
+    if (turn !== undefined && turn !== null && step !== undefined && step !== null) {
+      id = `call:t${cleanString(turn, 40)}:s${cleanString(step, 40)}`;
+    } else if (step !== undefined && step !== null) {
+      id = `call:step-${cleanString(step, 40)}`;
+    } else {
+      toolFallbackSeq += 1;
+      id = `call:auto-${toolFallbackSeq}`;
+    }
+  }
+  if (role === 'call') {
+    if (!queue) {
+      queue = [];
+      pendingToolStepIds.set(taskKey, queue);
+    }
+    queue.push(id);
+    if (queue.length > 50) queue.shift();
+  }
+  return id;
+}
+
+/** Test helper: clear the tool_call/tool_result correlation queue. */
+export function resetToolCallCorrelation() {
+  toolFallbackSeq = 0;
+  pendingToolStepIds.clear();
+}
+
 /** Map DSH status.phase to the CONTRACTS agent.phase vocabulary. */
 function phaseFromStatus(status) {
   switch (status) {
@@ -142,7 +204,7 @@ export function normalizeEvent(event, ctx = {}) {
       return {
         type: 'task.step',
         taskId: taskId || 'agent-task',
-        stepId: cleanString(event.callId, 200) || `call-${ts}`,
+        stepId: fallbackToolStepId(event, ctx, 'call'),
         title: tool,
         status: 'active',
         detail,
@@ -157,7 +219,7 @@ export function normalizeEvent(event, ctx = {}) {
       return {
         type: 'task.step',
         taskId: taskId || 'agent-task',
-        stepId: cleanString(event.callId, 200) || `call-${ts}`,
+        stepId: fallbackToolStepId(event, ctx, 'result'),
         title: ok ? 'tool result' : 'tool error',
         status: ok ? 'done' : 'failed',
         detail,

@@ -34,6 +34,9 @@ import {
 } from '../utils/sanitize.js';
 import { LIMITS } from './limits.js';
 
+// Exported for the pure timeline tests (v60/v63/v70). Production app.js and
+// chat-stream.js consume the reducers below; RUN_TERMINAL_STATUSES is also
+// used by isTerminalRun, RUN_ACTIVE_STATUSES by applyServerTasks/buildTurns.
 export const RUN_TERMINAL_STATUSES = ['done', 'error'];
 export const RUN_ACTIVE_STATUSES = [
   'queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
@@ -159,7 +162,7 @@ function turnsOf(current) {
 function isTerminalRun(run) {
   if (!run || typeof run !== 'object') return false;
   if (run.terminal === true) return true;
-  if (run.status === 'done' || run.status === 'error') return true;
+  if (RUN_TERMINAL_STATUSES.includes(run.status)) return true;
   return (
     run.outcome === 'done' ||
     run.outcome === 'failed' ||
@@ -244,8 +247,14 @@ export function patchRun(current, taskId, patch = {}, now = Date.now()) {
 
 /**
  * Register a newly submitted task attempt. Returns a state patch with both
- * taskRuns and taskTurns. Any other non-terminal run is closed as cancelled
- * (only the newest attempt may be running).
+ * taskRuns and taskTurns.
+ *
+ * v70 (P2-6): registration NEVER cancels other runs. The gateway allows more
+ * than one active task per conversation (another tab, or a server-side race),
+ * and a local submit is not an explicit cancel for them. Each active task keeps
+ * its own non-terminal run and its own turn ownership. Only cancelTask /
+ * interjectPrompt may write a terminal cancelled run (and only after the
+ * gateway accepted the cancel, see beginCancel/cancelRun).
  */
 export function registerRun(current, taskId, userMessageId = '', now = Date.now(), extra = {}) {
   const id = sanitizeId(taskId, 200) || '';
@@ -285,26 +294,6 @@ export function registerRun(current, taskId, userMessageId = '', now = Date.now(
     return patch;
   }
 
-  const closedTaskIds = [];
-  for (const key of Object.keys(runs)) {
-    if (key === id) continue;
-    const other = runs[key];
-    if (other && !other.terminal) {
-      runs[key] = patchRun({ taskRuns: runs }, key, {
-        terminal: true,
-        outcome: 'cancelled',
-        finishedAt: at,
-        lastEventAt: at,
-        label: '已中断',
-      }, at);
-      closedTaskIds.push(key);
-    }
-  }
-  let stepsOut;
-  for (const closedId of closedTaskIds) {
-    const interrupted = interruptStepsFor(stepsOut || (state.steps), closedId, at);
-    if (interrupted.changed) stepsOut = interrupted.steps;
-  }
   const base = prev ? prev : createRun(id, userKey, at);
   const { force: _force, ...extraRest } = options;
   const merged = {
@@ -322,9 +311,7 @@ export function registerRun(current, taskId, userMessageId = '', now = Date.now(
   runs[id] = merged;
   if (merged.userMessageId) turns[id] = merged.userMessageId;
   const capped = capTimeline(runs, turns);
-  const patch = { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns };
-  if (stepsOut) patch.steps = stepsOut;
-  return patch;
+  return { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns };
 }
 
 /** Whether a message's phase update may drive the global agentPhase. */
@@ -623,17 +610,94 @@ export function interruptActiveSteps(steps, taskId, now = Date.now()) {
 }
 
 /**
+ * v70 (P2-1): a cancel request is not a terminal state yet. While the
+ * gateway is handling it the run stays non-terminal in `cancelling`, so a
+ * failed cancel can roll back instead of lying that the task stopped.
+ * Never touches an already-terminal run.
+ */
+export function beginCancel(current, taskId, now = Date.now()) {
+  const id = sanitizeId(taskId, 200);
+  if (!id) return {};
+  const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const runs = runsOf(current);
+  const prev = runs[id];
+  if (!prev || isTerminalRun(prev)) return {};
+  const merged = patchRun(
+    { taskRuns: { ...runs, [id]: prev } },
+    id,
+    {
+      status: 'cancelling',
+      label: '正在取消',
+      terminal: false,
+      outcome: null,
+      finishedAt: null,
+      cancelConfirmed: false,
+      lastEventAt: at,
+    },
+    at,
+  );
+  const capped = capTimeline({ ...runs, [id]: merged }, turnsOf(current));
+  const result = { taskRuns: capped.taskRuns };
+  if (capped.dropped.length) result.taskTurns = capped.taskTurns;
+  return result;
+}
+
+/**
+ * v70 (P2-1): roll a still-cancelling run back to a live state after the
+ * gateway rejected the cancel (or the server still reports it active). A
+ * terminal run is never resurrected; a server-confirmed cancel stays put.
+ */
+export function rollbackCancel(current, taskId, status = 'running', now = Date.now()) {
+  const id = sanitizeId(taskId, 200);
+  if (!id) return {};
+  const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const runs = runsOf(current);
+  const prev = runs[id];
+  if (!prev) return {};
+  if (prev.terminal) return {};
+  if (prev.status !== 'cancelling' && prev.cancelRequested !== true) return {};
+  const nextStatus = RUN_ACTIVE_STATUSES.includes(status) && status !== 'cancelling'
+    ? status
+    : 'running';
+  const merged = patchRun(
+    { taskRuns: { ...runs, [id]: prev } },
+    id,
+    {
+      status: nextStatus,
+      label: '',
+      terminal: false,
+      outcome: null,
+      finishedAt: null,
+      cancelConfirmed: false,
+      lastEventAt: at,
+    },
+    at,
+  );
+  const capped = capTimeline({ ...runs, [id]: merged }, turnsOf(current));
+  const result = { taskRuns: capped.taskRuns };
+  if (capped.dropped.length) result.taskTurns = capped.taskTurns;
+  return result;
+}
+
+/**
  * Cancel the current task locally: terminal + outcome 'cancelled' + interrupt
  * in-flight steps. Sticky: an already-terminal run keeps its outcome.
- * Returns a state patch ({ taskRuns, steps? }).
+ *
+ * v70 (P2-1): callers should only write this AFTER `cancelAgent` resolved (or
+ * the gateway reported the task terminal). Pass `{ confirmed: true }` so a
+ * later task-list sync keeps the terminal cancelled state while the gateway
+ * reports `cancelling`; an unconfirmed local cancel is rolled back if the
+ * server still reports the task running.
+ * Returns a state patch ({ taskRuns, taskTurns?, steps? }).
  */
-export function cancelRun(current, taskId, now = Date.now()) {
+export function cancelRun(current, taskId, now = Date.now(), options = {}) {
   const id = sanitizeId(taskId, 200);
   if (!id) return {};
   const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   const runs = runsOf(current);
   const prev = runs[id];
   const base = prev || createRun(id, sanitizeId(turnsOf(current)[id], 200) || '', at);
+  const confirmed = Boolean(options && options.confirmed === true);
   const merged = patchRun(
     { taskRuns: { ...runs, [id]: base } },
     id,
@@ -644,6 +708,7 @@ export function cancelRun(current, taskId, now = Date.now()) {
       label: '已取消',
       finishedAt: at,
       lastEventAt: at,
+      ...(confirmed ? { cancelConfirmed: true } : {}),
     },
     at,
   );
@@ -656,20 +721,44 @@ export function cancelRun(current, taskId, now = Date.now()) {
 }
 
 function pickUserMessageId(messages, task, startedAt) {
-  const list = (Array.isArray(messages) ? messages : []).filter(
+  // v70 (P2-6): prefer an explicit server-provided owner, then use the most
+  // recent user message that is STRICTLY older than the task's creation time.
+  // No ±1s window and no "last user message" fallback: guessing would attach
+  // a task from another tab to an unrelated old turn. When the task carries a
+  // prompt, the local user message must match it (a pending local message is
+  // the only safe fallback if the text was sanitized/truncated). No owner -> ''.
+  const explicit = sanitizeId(
+    task && (task.userMessageId || task.userMsgId || task.turnUserMessageId),
+    200,
+  );
+  if (explicit) return explicit;
+  const all = (Array.isArray(messages) ? messages : []).filter(
     (m) => m && m.role === 'user' && typeof m.id === 'string' && m.id,
   );
+  if (!all.length) return '';
+  const prompt = typeof (task && task.prompt) === 'string' ? task.prompt.trim() : '';
+  const matchesPrompt = (m) => !prompt || String(m.text || '').trim() === prompt;
+  let list = all.filter(matchesPrompt);
+  if (prompt && !list.length) {
+    // A local just-sent message may have been sanitized/truncated; only an
+    // explicitly pending local message is safe to adopt. Old finished user
+    // messages from another tab must never be adopted.
+    list = all.filter((m) => m.pending === true);
+  }
   if (!list.length) return '';
   const createdMs = fixTime(task && task.createdAt) || fixTime(task && task.startedAt) || startedAt;
   if (createdMs) {
     let best = '';
+    let bestTs = -Infinity;
     for (const m of list) {
       const ts = fixTime(m.ts);
-      if (!ts || ts <= createdMs + 1000) best = m.id;
+      if (!ts || ts >= createdMs) continue;
+      if (ts > bestTs) { bestTs = ts; best = m.id; }
     }
     if (best) return best;
   }
-  // Fallback: last user message before the task's first related event.
+  // Fallback: last user message before the task's first related event (legacy
+  // snapshots that carry no timestamps). Still never guesses a LATER turn.
   const taskId = sanitizeId(task && task.taskId, 200);
   let firstSeq = Infinity;
   if (taskId) {
@@ -689,7 +778,54 @@ function pickUserMessageId(messages, task, startedAt) {
     }
     if (best) return best;
   }
-  return list[list.length - 1].id;
+  return '';
+}
+
+/**
+ * v70 (P2-7): an event that arrives after its task's turn has moved on must
+ * sort INSIDE that task's existing turn, not at the end of the transcript.
+ * Returns a seq between the owning user message and the next user message
+ * (fractional, after the turn's latest entry), or null when the task has no
+ * explicit turn ownership — callers must then append normally instead of
+ * guessing an old turn.
+ */
+export function seqForTaskTurn(current, taskId) {
+  const id = sanitizeId(taskId, 200);
+  if (!id) return null;
+  const state = current && typeof current === 'object' ? current : {};
+  const uid =
+    sanitizeId(turnsOf(state)[id], 200) ||
+    sanitizeId((runsOf(state)[id] && runsOf(state)[id].userMessageId) || '', 200);
+  if (!uid) return null;
+  const messages = Array.isArray(state.messages) ? state.messages : [];
+  const owner = messages.find((m) => m && m.role === 'user' && m.id === uid);
+  if (!owner) return null;
+  const ownerSeq = Number(owner.seq);
+  if (!Number.isFinite(ownerSeq)) return null;
+  let nextUserSeq = Infinity;
+  for (const m of messages) {
+    if (!m || m.role !== 'user' || m.id === uid) continue;
+    const seq = Number(m.seq);
+    if (Number.isFinite(seq) && seq > ownerSeq && seq < nextUserSeq) nextUserSeq = seq;
+  }
+  let maxSeq = ownerSeq;
+  const consider = (items) => {
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || typeof item !== 'object') continue;
+      const seq = Number(item.seq);
+      if (!Number.isFinite(seq) || seq <= ownerSeq || seq >= nextUserSeq) continue;
+      if (seq > maxSeq) maxSeq = seq;
+    }
+  };
+  consider(messages);
+  consider(state.thinking);
+  consider(state.steps);
+  consider(state.approvals);
+  let candidate = maxSeq + 0.001;
+  if (Number.isFinite(nextUserSeq) && candidate >= nextUserSeq) {
+    candidate = maxSeq < nextUserSeq ? (maxSeq + nextUserSeq) / 2 : ownerSeq + 0.0005;
+  }
+  return candidate;
 }
 
 function mapServerTaskStatus(status) {
@@ -719,6 +855,17 @@ function serverOutcome(status, task) {
  * already-terminal local runs keep their outcome (sticky). Active server tasks
  * update a non-terminal run's status. Also interrupts active steps of terminal
  * tasks. Returns { taskRuns?, taskTurns?, steps? } or {} when nothing applies.
+ *
+ * v70 (P2-1/P2-6):
+ *  - ALL active server tasks are processed; each keeps its own non-terminal
+ *    run (the caller must not collapse them to one `runningTask`).
+ *  - A locally cancelled run is NOT permanently sticky against the gateway:
+ *    when the server still reports the task active, the run is reconciled to
+ *    the server state (running/queued/...), or to a non-terminal `cancelling`
+ *    while the server is cancelling. Only a cancel the gateway confirmed
+ *    (`cancelConfirmed`) stays terminal while the server reports cancelling.
+ *  - Turn ownership is never guessed from a nearby user message; see
+ *    pickUserMessageId. Missing ownership stays '' (orphan turn).
  */
 export function applyServerTasks(current, tasks, now = Date.now()) {
   const state = current || {};
@@ -735,7 +882,7 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
     const taskId = sanitizeId(task.taskId, 200) || sanitizeId(task.id, 200);
     if (!taskId) continue;
     const status = sanitizeInline(task.status, 40) || '';
-    const active = ['queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(status);
+    const active = RUN_ACTIVE_STATUSES.includes(status);
     const outcome = serverOutcome(status, task);
     const terminal = Boolean(outcome);
     if (!active && !terminal) continue;
@@ -745,7 +892,11 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
     const finishedAt = terminal
       ? fixTime(task.finishedAt) || updatedAt || (prev && prev.finishedAt) || at
       : null;
-    let userMessageId = sanitizeId(turns[taskId], 200) || (prev && prev.userMessageId) || '';
+    let userMessageId =
+      sanitizeId(task.userMessageId, 200) ||
+      sanitizeId(turns[taskId], 200) ||
+      (prev && prev.userMessageId) ||
+      '';
     if (!userMessageId) userMessageId = pickUserMessageId(messages, task, startedAt);
     if (userMessageId && turns[taskId] !== userMessageId) {
       turns[taskId] = userMessageId;
@@ -776,8 +927,34 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
       runs[taskId] = run;
       runsChanged = true;
     } else if (prev.terminal) {
-      // Local terminal wins (sticky); only backfill missing turn ownership.
-      if (!prev.userMessageId && userMessageId) {
+      const localCancel = prev.outcome === 'cancelled';
+      if (active && localCancel) {
+        // P2-1: reconcile a local cancel against the gateway's real state.
+        if (status === 'cancelling' && prev.cancelConfirmed === true) {
+          // The gateway accepted the cancel and is still winding down.
+          if (!prev.userMessageId && userMessageId) {
+            runs[taskId] = { ...prev, userMessageId };
+            runsChanged = true;
+          }
+        } else {
+          const nextStatus = status === 'cancelling' ? 'cancelling' : mapServerTaskStatus(status);
+          runs[taskId] = {
+            ...prev,
+            status: nextStatus,
+            outcome: null,
+            terminal: false,
+            finishedAt: null,
+            label: nextStatus === 'cancelling' ? '正在取消' : '',
+            errorCode: '',
+            errorText: '',
+            cancelConfirmed: false,
+            lastEventAt: updatedAt || at,
+            ...(userMessageId ? { userMessageId } : {}),
+          };
+          runsChanged = true;
+        }
+      } else if (!prev.userMessageId && userMessageId) {
+        // Local terminal wins (sticky); only backfill missing turn ownership.
         runs[taskId] = { ...prev, userMessageId };
         runsChanged = true;
       }
@@ -857,12 +1034,11 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
   if (runsChanged) {
     const capped = capTimeline(runs, turns);
     patch.taskRuns = capped.taskRuns;
-    if (capped.dropped.length) {
-      patch.taskTurns = capped.taskTurns;
-      return Object.assign(patch, stepsOut ? { steps: stepsOut } : {});
-    }
+    if (capped.dropped.length) patch.taskTurns = capped.taskTurns;
+    else if (turnsChanged) patch.taskTurns = turns;
+  } else if (turnsChanged) {
+    patch.taskTurns = turns;
   }
-  if (turnsChanged) patch.taskTurns = turns;
   if (stepsOut) patch.steps = stepsOut;
   return patch;
 }
@@ -1058,12 +1234,16 @@ function turnStatusOf(run) {
 }
 
 /**
- * P1 skeleton: group state into turns keyed by userMessageId.
+ * v70 (P2-10): group state into turns keyed by userMessageId. This is the
+ * per-turn model the chat UI can build footers from; it is exercised by
+ * tests/v70-chat-timeline-test.mjs.
  * Each turn: {
  *   key, userMessageId, userMessage, taskIds, attempts: [{ taskId, run, index }],
  *   entries: [{ seq, kind, payload, taskId }], status, outcome, errorCode,
  *   errorText, startedAt, finishedAt, durationMs, run (latest attempt)
  * }
+ * A task without taskTurns/run.userMessageId ownership becomes its own turn
+ * keyed `task:<taskId>` with userMessageId '' — never an older user turn.
  * Turn status: queued/planning/running/browsing/awaiting_approval/cancelling/
  * done/failed/cancelled/timeout. Events are sorted by seq and never reorder
  * turns by late event time.
@@ -1109,23 +1289,14 @@ export function buildTurns(state) {
     return best;
   }
 
-  function turnForTask(taskId, seq) {
+  function turnForTask(taskId) {
     if (!taskId) return null;
+    // v70 (P2-6): ownership comes ONLY from taskTurns / run.userMessageId.
+    // No seq-based or ±1s time-based guess: an unowned task (e.g. started in
+    // another tab) gets its own `task:<id>` turn with userMessageId '' instead
+    // of being attached to an unrelated old user message.
     const uid = sanitizeId(turnsMap[taskId], 200) || sanitizeId(runs[taskId] && runs[taskId].userMessageId, 200);
     if (uid && turnByUser.has(uid)) return turnByUser.get(uid);
-    if (Number.isFinite(Number(seq))) {
-      const prior = lastUserBeforeSeq(seq);
-      if (prior) return turnByUser.get(prior.id);
-    }
-    const run = runs[taskId];
-    if (run && Number.isFinite(Number(run.startedAt))) {
-      let best = null;
-      for (const m of userMessages) {
-        const ts = Number(m.ts) || 0;
-        if (ts && ts <= Number(run.startedAt) + 1000) best = m;
-      }
-      if (best) return turnByUser.get(best.id);
-    }
     if (!orphanTurns.has(taskId)) {
       const turn = {
         key: `task:${taskId}`,
@@ -1149,20 +1320,6 @@ export function buildTurns(state) {
     return orphanTurns.get(taskId);
   }
 
-  function firstEventSeqForTask(taskId) {
-    let first = Infinity;
-    const consider = (item) => {
-      if (!item || item.taskId !== taskId) return;
-      const seq = Number(item.seq);
-      if (Number.isFinite(seq) && seq < first) first = seq;
-    };
-    for (const m of messages) consider(m);
-    for (const t of Array.isArray(s.thinking) ? s.thinking : []) consider(t);
-    for (const st of Array.isArray(s.steps) ? s.steps : []) consider(st);
-    for (const a of Array.isArray(s.approvals) ? s.approvals : []) consider(a);
-    return first;
-  }
-
   // Attach attempts in start-time order.
   const taskIds = Object.keys(runs).sort((a, b) => {
     const sa = Number(runs[a] && runs[a].startedAt) || 0;
@@ -1172,7 +1329,7 @@ export function buildTurns(state) {
   for (const taskId of taskIds) {
     const run = runs[taskId];
     if (!run) continue;
-    const turn = turnForTask(taskId, firstEventSeqForTask(taskId));
+    const turn = turnForTask(taskId);
     if (!turn) continue;
     if (!turn.taskIds.includes(taskId)) turn.taskIds.push(taskId);
     turn.attempts.push({ taskId, run, index: turn.attempts.length + 1 });
@@ -1196,7 +1353,7 @@ export function buildTurns(state) {
   for (const entry of raw) {
     const payload = entry.payload || {};
     const taskId = sanitizeId(payload.taskId, 200) || '';
-    let turn = taskId ? turnForTask(taskId, entry.seq) : null;
+    let turn = taskId ? turnForTask(taskId) : null;
     if (!turn) {
       const prior = lastUserBeforeSeq(entry.seq);
       turn = prior ? turnByUser.get(prior.id) : null;

@@ -24,6 +24,7 @@ import {
   summarizeActivity as timelineSummarizeActivity,
   formatDuration as timelineFormatDuration,
   describeRunError as timelineDescribeRunError,
+  buildTurns,
   AGENT_RUNNING_PHASES,
 } from '../state/timeline.js';
 
@@ -694,6 +695,19 @@ function normalizeRunState(run) {
   return { ...run, status, terminal, outcome: outcome || null };
 }
 
+/**
+ * v70 (P2-3): card visibility follows only this task's own run. A stale
+ * global agentPhase/activeTaskId can no longer hide receipts or grades.
+ */
+function taskRunIsLive(state, taskId) {
+  const id = String(taskId || '');
+  if (!id) return false;
+  const runs =
+    state && state.taskRuns && typeof state.taskRuns === 'object' ? state.taskRuns : {};
+  const run = normalizeRunState(runs[id]);
+  return Boolean(run && !run.terminal);
+}
+
 function fallbackFormatDuration(ms) {
   const total = Number(ms);
   if (!Number.isFinite(total) || total < 0) return '';
@@ -855,53 +869,12 @@ function deriveGroupState(group, run) {
 }
 
 /**
- * v67: find a terminal task run for the last user turn when the explicit
- * turn link (taskRuns[taskId].userMessageId / taskTurns[taskId]) is missing.
- * A failed task can end before emitting any step/answer, and older snapshots
- * (or synthetic state) may have lost the ownership fields; the footer must
- * still report 「执行失败」 from taskRuns, never fall back to 「已完成」.
- */
-function findUnownedFooterRun({ runs, taskTurns, messages, lastUser, state }) {
-  if (!lastUser) return null;
-  // A brand-new prompt still being prepared owns no finished task yet.
-  if (lastUser.pending === true) return null;
-  const turns = taskTurns && typeof taskTurns === 'object' ? taskTurns : {};
-  const activeId = state && state.activeTaskId ? String(state.activeTaskId) : '';
-  if (activeId && runs[activeId]) {
-    const run = runs[activeId];
-    if (!(run.userMessageId || turns[activeId])) return { taskId: activeId, run };
-  }
-  const userMessages = (Array.isArray(messages) ? messages : []).filter(
-    (message) => message && message.role === 'user',
-  );
-  const lastUserTs = Number(lastUser.ts) || 0;
-  const candidates = [];
-  for (const [taskId, run] of Object.entries(runs)) {
-    if (!run) continue;
-    if (String(run.userMessageId || turns[taskId] || '')) continue;
-    const startedAt = Number(run.startedAt) || 0;
-    // With several user turns, only attribute an unowned run that clearly
-    // started at/after the last user message (never steal an older task).
-    if (
-      userMessages.length > 1 &&
-      !(startedAt > 0 && lastUserTs > 0 && startedAt >= lastUserTs - 1000)
-    ) {
-      continue;
-    }
-    candidates.push({ taskId, run });
-  }
-  if (!candidates.length) return null;
-  candidates.sort(
-    (a, b) => (Number(b.run.startedAt) || 0) - (Number(a.run.startedAt) || 0),
-  );
-  return candidates[0];
-}
-
-/**
  * Build the ordered chat items from state, replacing the old "split on every
  * message" grouping with turn/task-aware run groups.
- *   - thinking/steps belong to the turn recorded in taskTurns (legacy fallback:
- *     the nearest preceding user message);
+ *   - task-owned thinking/steps/messages belong to the turn recorded in
+ *     taskTurns / taskRuns.userMessageId; a missing link never guesses the
+ *     nearest user message (it stays an orphan). Only task-less legacy data
+ *     falls back to the nearest preceding user message;
  *   - a group never spans two taskIds; a non-empty agent reply, approval, or
  *     user message closes the current group;
  *   - only the trailing, still-open group of a live taskRun can be running.
@@ -956,9 +929,37 @@ function deriveChatItems(state) {
       return payload.id ? String(payload.id) : '';
     }
     const taskId = payload && payload.taskId ? String(payload.taskId) : '';
-    if (taskId && taskTurns[taskId]) return String(taskTurns[taskId]);
-    if (taskId && runs[taskId] && runs[taskId].userMessageId) return String(runs[taskId].userMessageId);
+    if (taskId) {
+      // v70 (P2-6/P2-7): task-owned entries use explicit ownership only. A
+      // missing link stays orphan (turnKey '') instead of being guessed onto
+      // the nearest user message — another tab's task must not land in an old
+      // local turn. Only task-less legacy data uses fallbackTurn below.
+      if (taskTurns[taskId]) return String(taskTurns[taskId]);
+      if (runs[taskId] && runs[taskId].userMessageId) return String(runs[taskId].userMessageId);
+      return '';
+    }
     return fallbackTurn(seq);
+  }
+
+  // v70 (P2-7): seq of the last non-empty agent answer for this task (or, for
+  // task-less legacy answers, for its turn). A process event after this seq is
+  // "late" and must never open a new group after the final answer.
+  function lastAgentReplySeq(taskId, turnKey) {
+    let taskSeq = -Infinity;
+    let turnSeq = -Infinity;
+    for (const message of messages) {
+      if (!message || message.role !== 'agent') continue;
+      if (!String(message.text || '').trim()) continue;
+      const seq = sequenceOf(message.seq);
+      const mtid = message.taskId ? String(message.taskId) : '';
+      if (mtid) {
+        if (mtid === taskId && seq > taskSeq) taskSeq = seq;
+      } else if (turnKey) {
+        const key = turnForEntry('message', message, seq);
+        if (key === turnKey && seq > turnSeq) turnSeq = seq;
+      }
+    }
+    return Math.max(taskSeq, turnSeq);
   }
 
   const raw = [];
@@ -1006,8 +1007,31 @@ function deriveChatItems(state) {
     if (entry.kind === 'think' || entry.kind === 'step') {
       const payload = entry.payload || {};
       const tid = payload.taskId ? String(payload.taskId) : '';
-      // Late event for an older turn/task: keep it with its own task's last
-      // group instead of splitting the currently streaming group.
+      // v70 (P2-7): a late process event for a terminal task (or a run whose
+      // state was pruned) folds into that task's last group no matter what is
+      // currently streaming; with no existing group it is hidden. A task is
+      // late when it arrives after the task's last agent answer or after the
+      // run's terminal timestamp. Events before the final answer still form
+      // normal split groups (a mid-process stage reply is not "late").
+      if (tid) {
+        const run = runs[tid] || null;
+        const taskTerminal = !run || Boolean(run.terminal);
+        if (taskTerminal) {
+          const lastReply = lastAgentReplySeq(tid, entry.turnKey || '');
+          const payloadTs = Number(payload.ts) || 0;
+          const finishedAt = run ? Number(run.finishedAt) || 0 : 0;
+          const lateByTime =
+            Boolean(run && run.terminal) && finishedAt > 0 && payloadTs > finishedAt;
+          const lateByReply = lastReply > -Infinity && entry.seq > lastReply;
+          if (lateByTime || lateByReply) {
+            const target = lastGroupItemForTask(tid);
+            if (target) target.entries.push(entry);
+            continue;
+          }
+        }
+      }
+      // Late event for an older live turn/task: keep it with its own task's
+      // last group instead of splitting the currently streaming group.
       if (current && tid && current.taskId && current.taskId !== tid) {
         const currentTurn = current.turnKey || '';
         const entryTurn = entry.turnKey || '';
@@ -1026,40 +1050,6 @@ function deriveChatItems(state) {
           current.turnKey && entry.turnKey && current.turnKey !== entry.turnKey,
         );
         if (taskChanged || turnChanged) closeCurrent();
-      }
-      // Trailing orphan thought after a terminal task / final reply: fold it
-      // into that turn's last process group (or drop it) — never a new group.
-      // A thought that starts the turn's process (before any reply) still
-      // forms the normal group ("已完成分析" once the task ends).
-      if (!current && entry.kind === 'think' && tid) {
-        const run = runs[tid] || null;
-        const terminalLike = run ? run.terminal : !RUNNING_PHASES.includes(state && state.agentPhase);
-        if (terminalLike) {
-          let replyBefore = false;
-          for (let i = built.length - 1; i >= 0; i -= 1) {
-            const item = built[i];
-            if (item.type === 'run') continue;
-            if (item.type === 'message' && item.payload) {
-              if (item.payload.role === 'user') break;
-              if (item.payload.role === 'agent' && String(item.payload.text || '').trim()) {
-                replyBefore = true;
-                break;
-              }
-            }
-            if (item.type === 'approval') {
-              replyBefore = true;
-              break;
-            }
-          }
-          if (replyBefore) {
-            const target = lastGroupItemForTask(tid);
-            if (target) {
-              target.entries.push(entry);
-              target.orphanMerged = true;
-            }
-            continue;
-          }
-        }
       }
       if (!current) {
         current = {
@@ -1088,6 +1078,58 @@ function deriveChatItems(state) {
   }
   // The trailing group stays open until a boundary/terminal state closes it.
   // (closing it here would make every last group look finished)
+
+  // ---- v70 (P2-7): keep late items inside their own turn ------------------
+  // Agent messages/approvals/groups carry a taskId whose turn is known from
+  // taskTurns/taskRuns. Move them back into that turn's block so a late
+  // message never renders after a later user message. Items without a known
+  // turn keep their arrival position (explicit legacy task-less data).
+  {
+    const userOrder = [];
+    const userItems = new Map();
+    for (const item of built) {
+      if (item.type === 'message' && item.payload && item.payload.role === 'user') {
+        const rawKey = item.turnKey || (item.payload.id ? String(item.payload.id) : '');
+        const key = rawKey || `__user_${userOrder.length}`;
+        if (!item.turnKey) item.turnKey = key;
+        userOrder.push(key);
+        userItems.set(key, item);
+      }
+    }
+    if (userOrder.length) {
+      const known = new Set(userOrder);
+      const pre = [];
+      const buckets = new Map();
+      const bucketFor = (key) => {
+        if (!buckets.has(key)) buckets.set(key, []);
+        return buckets.get(key);
+      };
+      let currentKey = '';
+      for (const item of built) {
+        if (item.type === 'message' && item.payload && item.payload.role === 'user') {
+          currentKey = item.turnKey || currentKey;
+          continue;
+        }
+        let home = '';
+        if (item.type === 'message' || item.type === 'approval') home = item.turnKey || '';
+        else if (item.type === 'run') home = (item.group && item.group.turnKey) || '';
+        if (home && known.has(home)) {
+          bucketFor(home).push(item);
+        } else if (currentKey) {
+          bucketFor(currentKey).push(item);
+        } else {
+          pre.push(item);
+        }
+      }
+      built.length = 0;
+      built.push(...pre);
+      for (const key of userOrder) {
+        const userItem = userItems.get(key);
+        if (userItem) built.push(userItem);
+        built.push(...(buckets.get(key) || []));
+      }
+    }
+  }
 
   // ---- stable keys + task metadata ---------------------------------------
   const runGroups = [];
@@ -1194,11 +1236,17 @@ function deriveChatItems(state) {
     group.state = deriveGroupState(group, run);
   }
 
-  // Legacy fallback: only the single last, task-less run group may be active,
-  // only while agentPhase says running and no activeTaskId owns the stream.
-  const runningPhase = RUNNING_PHASES.includes(state && state.agentPhase);
-  const activeTaskId = runningPhase && state && state.activeTaskId ? String(state.activeTaskId) : '';
-  if (runningPhase && !activeTaskId) {
+  // Legacy fallback: only an explicit pre-timeline snapshot (no taskRuns and
+  // no taskTurns at all) may use the global phase to mark the single last
+  // task-less group running. Any state with run data is governed solely by
+  // taskRuns, so a stale agentPhase can never make a group look live.
+  // AGENT_RUNNING_PHASES is the same exported set as timeline/app and
+  // deliberately excludes human_control (the human is driving the browser).
+  const legacySnapshot =
+    Object.keys(runs).length === 0 && Object.keys(taskTurns).length === 0;
+  const runningPhase =
+    legacySnapshot && AGENT_RUNNING_PHASES.includes(state && state.agentPhase);
+  if (runningPhase) {
     let lastRunIndex = -1;
     for (let i = built.length - 1; i >= 0; i -= 1) {
       if (built[i].type === 'run') {
@@ -1952,7 +2000,6 @@ const receiptCards = new Map();
 const receiptRetries = new Map();
 // v5.5 — taskId -> grader card instance (independent acceptance verdict).
 const graderCards = new Map();
-const RUNNING_PHASES = AGENT_RUNNING_PHASES;
 const pausedTasks = new Set();
 
 function groupTaskId(group) {
@@ -1968,6 +2015,62 @@ function v38Cards() {
   if (!planReview && ctxRef) planReview = createPlanReview(ctxRef);
   if (!artifactStrip && ctxRef) artifactStrip = createArtifactStrip(ctxRef);
   return { askCard, planReview, artifactStrip };
+}
+
+/**
+ * v70 (P2-4): one quiet 12px footer per turn. The retry action is read at
+ * click time so a re-render can never hold a stale closure. Status/outcome
+ * come only from taskRuns (never the global agentPhase).
+ */
+function makeTurnFooterItem({ taskId, kind, parts, retryable, turnKey, seq, noreply = false }) {
+  return {
+    seq,
+    create: () => {
+      const classes = ['turn-footer', `is-${kind}`];
+      if (noreply && kind !== 'noreply') classes.push('is-noreply');
+      const footer = el(
+        'div',
+        {
+          class: classes.join(' '),
+          attrs: { role: 'status', 'aria-live': 'polite' },
+          dataset: { turnFooter: kind, taskId: taskId || '', turnKey: turnKey || '' },
+        },
+        el('span', { class: 'turn-footer__text', text: parts.join(' · ') }),
+      );
+      if (retryable && taskId) {
+        footer.append(
+          el(
+            'button',
+            {
+              class: 'turn-footer__retry',
+              type: 'button',
+              dataset: {
+                focusKey: `turn-retry:${taskId}`,
+                action: 'retry-run',
+                taskId,
+              },
+              attrs: { title: '重试本轮任务', 'aria-label': '重试本轮任务' },
+              on: {
+                click: () => {
+                  const retry = ctxActions?.retryRun || ctxActions?.retryTask;
+                  if (typeof retry !== 'function') return;
+                  try {
+                    const result = retry(taskId);
+                    if (result && typeof result.catch === 'function') result.catch(() => {});
+                  } catch {
+                    /* the retry action reports its own errors */
+                  }
+                },
+              },
+            },
+            svgIcon('refresh', 12),
+            el('span', { class: 'turn-footer__retry-label', text: '重试' }),
+          ),
+        );
+      }
+      return footer;
+    },
+  };
 }
 
 export function createChatStream(ctx, { scrollRoot } = {}) {
@@ -2049,26 +2152,54 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         }
         if (plan && plan.taskId && !renderedPlanTasks.has(plan.taskId)) {
           renderedPlanTasks.add(plan.taskId);
-          items.push({ seq: group.seq - 0.5, create: () => planCardNode(plan) });
+          items.push({
+            seq: group.seq - 0.5,
+            create: () => planCardNode(plan),
+            turnKey: group.turnKey || '',
+            taskId: plan.taskId || group.taskId || '',
+          });
         }
-        items.push({ seq: group.seq, create: () => {
-          const node = runGroupNode(group, state);
-          node.__v38Group = group;
-          return node;
-        } });
+        items.push({
+          seq: group.seq,
+          create: () => {
+            const node = runGroupNode(group, state);
+            node.__v38Group = group;
+            return node;
+          },
+          turnKey: group.turnKey || '',
+          taskId: group.taskId || '',
+        });
       } else if (item.type === 'message') {
-        items.push({ seq: item.seq, create: () => messageNode(item.payload, state) });
+        const taskId = item.payload && item.payload.taskId ? String(item.payload.taskId) : '';
+        items.push({
+          seq: item.seq,
+          create: () => messageNode(item.payload, state),
+          turnKey: item.turnKey || '',
+          taskId,
+        });
       } else if (item.type === 'approval') {
-        items.push({ seq: item.seq, create: () => approvalNode(item.payload, state) });
+        const taskId = item.payload && item.payload.taskId ? String(item.payload.taskId) : '';
+        items.push({
+          seq: item.seq,
+          create: () => approvalNode(item.payload, state),
+          turnKey: item.turnKey || '',
+          taskId,
+        });
       } else {
-        items.push({ seq: item.seq, create: () => null });
+        items.push({
+          seq: item.seq,
+          create: () => null,
+          turnKey: item.turnKey || '',
+          taskId: '',
+        });
       }
     }
 
-    // ---- final-turn footer / completed-without-answer ---------------------
+    // ---- v70 (P2-4): one footer per turn, grouped by buildTurns -----------
+    // Runs are normalized first so legacy status-only rows (terminal flag
+    // missing) still produce a correct footer. No branch here reads the
+    // global agentPhase or activeTaskId.
     const messages = Array.isArray(state.messages) ? state.messages : [];
-    const taskTurns =
-      state.taskTurns && typeof state.taskTurns === 'object' ? state.taskTurns : {};
     const runs = {};
     if (state.taskRuns && typeof state.taskRuns === 'object') {
       for (const [taskId, rawRun] of Object.entries(state.taskRuns)) {
@@ -2076,46 +2207,127 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
         if (taskId && run) runs[String(taskId)] = run;
       }
     }
-    const lastUser = [...messages].reverse().find((message) => message && message.role === 'user');
-    const lastUserSeq = lastUser ? sequenceOf(lastUser.seq) : 0;
-    const turnId = lastUser && lastUser.id ? String(lastUser.id) : '';
-    const phaseRunning = RUNNING_PHASES.includes(state.agentPhase);
-    const groupsRunning = built.some((item) => item.type === 'run' && item.group.state === 'running');
-    const runsLive = Object.values(runs).some((run) => run && !run.terminal);
-    // v67: the footer/run-group state is authoritative from taskRuns. When the
-    // last turn owns a terminal run, a stale global agentPhase (e.g. a missed
-    // terminal WS frame) must not hide the failed footer.
-    let latest = null;
-    if (lastUser && turnId) {
-      for (const [taskId, run] of Object.entries(runs)) {
-        const turnKey = String(run.userMessageId || taskTurns[taskId] || '');
-        if (turnKey !== turnId) continue;
-        if (!latest || (Number(run.startedAt) || 0) >= (Number(latest.run.startedAt) || 0)) {
-          latest = { taskId, run };
+    const taskTurns =
+      state.taskTurns && typeof state.taskTurns === 'object' ? state.taskTurns : {};
+    const turns =
+      typeof buildTurns === 'function'
+        ? buildTurns({ ...state, taskRuns: runs, taskTurns })
+        : [];
+
+    function attemptsOfTurn(turn) {
+      const out = [];
+      if (turn && Array.isArray(turn.attempts)) {
+        for (const attempt of turn.attempts) {
+          const taskId = attempt && attempt.taskId ? String(attempt.taskId) : '';
+          const run = attempt && attempt.run ? attempt.run : taskId ? runs[taskId] : null;
+          if (taskId && run) out.push({ taskId, run });
         }
       }
+      if (!out.length && turn && Array.isArray(turn.taskIds)) {
+        for (const taskId of turn.taskIds) {
+          const id = String(taskId);
+          if (runs[id]) out.push({ taskId: id, run: runs[id] });
+        }
+      }
+      if (!out.length && turn && turn.run && turn.run.taskId && runs[String(turn.run.taskId)]) {
+        const id = String(turn.run.taskId);
+        out.push({ taskId: id, run: runs[id] });
+      }
+      out.sort(
+        (a, b) =>
+          (Number(a.run.startedAt) || 0) - (Number(b.run.startedAt) || 0) ||
+          String(a.taskId).localeCompare(String(b.taskId)),
+      );
+      return out;
     }
-    if (lastUser && !latest) {
-      latest = findUnownedFooterRun({ runs, taskTurns, messages, lastUser, state });
+
+    function taskIdsOfTurn(turn, attempts) {
+      const ids = new Set();
+      for (const attempt of attempts) ids.add(attempt.taskId);
+      if (turn && turn.run && turn.run.taskId) ids.add(String(turn.run.taskId));
+      if (turn && Array.isArray(turn.taskIds)) {
+        for (const taskId of turn.taskIds) ids.add(String(taskId));
+      }
+      return ids;
     }
-    const latestTerminal = Boolean(latest && latest.run.terminal);
-    const busy = groupsRunning || runsLive || (phaseRunning && !latestTerminal);
-    const hasAgentAfterLastUser = lastUser
-      ? messages.some(
-          (message) =>
-            message &&
-            message.role === 'agent' &&
-            String(message.text || '').trim() &&
-            sequenceOf(message.seq) > lastUserSeq,
-        )
-      : false;
-    const hasAnyAgent = messages.some(
-      (message) => message && message.role === 'agent' && !message.pending && String(message.text || '').trim(),
-    );
+
+    function findAnchorIndex(turnKey, taskIds) {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const item = items[i];
+        if (turnKey && item.turnKey === turnKey) return i;
+        if (item.taskId && taskIds.has(item.taskId)) return i;
+      }
+      return -1;
+    }
+
+    const legacyRunningTurnKeys = new Set();
+    for (const item of built) {
+      if (
+        item.type === 'run' &&
+        item.group &&
+        item.group.state === 'running' &&
+        !item.group.taskId
+      ) {
+        legacyRunningTurnKeys.add(item.group.turnKey || '');
+      }
+    }
+
+    const turnInfos = [];
+    for (const turn of turns) {
+      if (!turn) continue;
+      const attempts = attemptsOfTurn(turn);
+      const turnKey = String(
+        turn.key || turn.userMessageId || (turn.userMessage && turn.userMessage.id) || '',
+      );
+      const taskIds = taskIdsOfTurn(turn, attempts);
+      const userMessage =
+        turn.userMessage ||
+        (turn.userMessageId
+          ? messages.find(
+              (message) =>
+                message &&
+                message.role === 'user' &&
+                String(message.id) === String(turn.userMessageId),
+            )
+          : null);
+      const live =
+        attempts.some((attempt) => attempt.run && !attempt.run.terminal) ||
+        (!attempts.length && legacyRunningTurnKeys.has(turnKey));
+      let anchorIndex = findAnchorIndex(turnKey, taskIds);
+      if (anchorIndex < 0 && !userMessage && attempts.length) {
+        // Orphan task turn (no local user message, e.g. a task started in
+        // another tab): keep its footer visible at the end of the stream
+        // rather than guessing which user turn it belongs to. A negative
+        // anchor (-1) means "before index 0" for an empty stream.
+        anchorIndex = items.length - 1;
+      }
+      turnInfos.push({
+        turn,
+        attempts,
+        turnKey,
+        taskIds,
+        userMessage,
+        live,
+        anchorIndex,
+      });
+    }
+
+    const insertions = [];
     let footerAdded = false;
-    if (lastUser && !busy) {
-      if (latest && latest.run.terminal) {
-        const outcome = latest.run.outcome || 'done';
+    let anyLiveTurn = false;
+    for (const info of turnInfos) {
+      if (info.live) {
+        anyLiveTurn = true;
+        continue;
+      }
+      if (info.anchorIndex < 0 && !info.attempts.length) continue;
+      const { turn, attempts, turnKey, userMessage } = info;
+      const anchorSeq = Number(items[info.anchorIndex] && items[info.anchorIndex].seq) || 0;
+      const latestAttempt = attempts[attempts.length - 1] || null;
+      const run = latestAttempt ? latestAttempt.run : null;
+      let footerItem = null;
+      if (run) {
+        const outcome = run.outcome || (run.status === 'error' ? 'failed' : 'done');
         const label =
           outcome === 'failed'
             ? '执行失败'
@@ -2124,113 +2336,120 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
               : outcome === 'cancelled'
                 ? '已取消'
                 : '已完成';
-        const startedAt = Number(latest.run.startedAt) || 0;
-        const finishedAt = Number(latest.run.finishedAt) || 0;
+        const startedAt = Number(run.startedAt) || 0;
+        const finishedAt = Number(run.finishedAt) || 0;
         const duration =
-          startedAt > 0 && finishedAt > startedAt ? formatDurationMs(finishedAt - startedAt) : '';
+          startedAt > 0 && finishedAt > startedAt
+            ? formatDurationMs(finishedAt - startedAt)
+            : '';
         const parts = [label];
         if (duration) parts.push(`用时 ${duration}`);
         // v63 (P1-7): taskId-based evidence first; the seq rule is a legacy fallback.
         const noAnswer =
-          outcome === 'done' &&
-          !turnHasAgentAnswer({ messages, runs, taskTurns, latest, lastUser });
+          outcome === 'done' && userMessage
+            ? !turnHasAgentAnswer({
+                messages,
+                runs,
+                taskTurns,
+                latest: { taskId: latestAttempt.taskId, run },
+                lastUser: userMessage,
+              })
+            : false;
         if (noAnswer) parts.push('本轮未生成回答');
         if (outcome === 'failed' || outcome === 'timeout') {
-          const reason = describeRunErrorText(latest.run.errorCode, latest.run);
+          const reason = describeRunErrorText(run.errorCode, run);
           if (reason) parts.push(reason);
         }
         // v6.4 (P0-3): show the attempt count in the turn footer as well.
-        let attemptCount = 0;
-        for (const [tid, run] of Object.entries(runs)) {
-          const key = String(run.userMessageId || taskTurns[tid] || '');
-          if (key && key === turnId) attemptCount += 1;
-        }
-        if (attemptCount > 1) parts.push(`第 ${attemptCount} 次尝试`);
-        const kind = outcome === 'failed' || outcome === 'timeout' ? 'failed' : outcome;
+        if (attempts.length > 1) parts.push(`第 ${attempts.length} 次尝试`);
+        const kind =
+          outcome === 'failed' || outcome === 'timeout'
+            ? 'failed'
+            : outcome === 'cancelled'
+              ? 'cancelled'
+              : 'done';
         const retryable =
           outcome === 'failed' ||
           outcome === 'timeout' ||
           outcome === 'cancelled' ||
           noAnswer;
-        items.push({
-          seq: Number.MAX_SAFE_INTEGER - 1,
-          create: () => {
-            const footer = el(
-              'div',
-              {
-                class: `turn-footer is-${kind}`,
-                attrs: { role: 'status', 'aria-live': 'polite' },
-                dataset: { turnFooter: kind, taskId: latest.taskId },
-              },
-              el('span', { class: 'turn-footer__text', text: parts.join(' · ') }),
-            );
-            if (retryable) {
-              footer.append(
-                el(
-                  'button',
-                  {
-                    class: 'turn-footer__retry',
-                    type: 'button',
-                    dataset: {
-                      focusKey: `turn-retry:${latest.taskId}`,
-                      action: 'retry-run',
-                      taskId: latest.taskId,
-                    },
-                    attrs: { title: '重试本轮任务', 'aria-label': '重试本轮任务' },
-                    on: {
-                      click: () => {
-                        const retry = ctxActions?.retryRun || ctxActions?.retryTask;
-                        if (typeof retry !== 'function') return;
-                        try {
-                          const result = retry(latest.taskId);
-                          if (result && typeof result.catch === 'function') result.catch(() => {});
-                        } catch {
-                          /* the retry action reports its own errors */
-                        }
-                      },
-                    },
-                  },
-                  svgIcon('refresh', 12),
-                  el('span', { class: 'turn-footer__retry-label', text: '重试' }),
-                ),
-              );
-            }
-            return footer;
-          },
+        footerItem = makeTurnFooterItem({
+          taskId: latestAttempt.taskId,
+          kind,
+          parts,
+          retryable,
+          turnKey,
+          seq: anchorSeq + 0.01,
+          noreply: noAnswer,
         });
-        footerAdded = true;
-      } else if (!turnId || !latest) {
-        // Legacy snapshot (no taskRuns): still avoid a blank "process finished"
-        // screen when the last turn produced activity but no answer.
-        const lastMessage = messages[messages.length - 1];
-        const lastIsAgent = lastMessage && lastMessage.role === 'agent' && String(lastMessage.text || '').trim();
-        const hasActivityAfterUser =
-          (state.steps || []).some((step) => step && sequenceOf(step.seq) > lastUserSeq) ||
-          (state.thinking || []).some((thought) => thought && sequenceOf(thought.seq) > lastUserSeq);
-        if (!hasAgentAfterLastUser && !lastIsAgent && !lastUser.pending && hasActivityAfterUser) {
-          items.push({
-            seq: Number.MAX_SAFE_INTEGER - 1,
-            create: () =>
-              el(
-                'div',
-                { class: 'turn-footer is-noreply', attrs: { role: 'status', 'aria-live': 'polite' } },
-                el('span', { class: 'turn-footer__text', text: '本轮未生成回答' }),
-              ),
+      } else if (userMessage && userMessage.pending !== true) {
+        // Legacy snapshot (no taskRuns): keep the "process finished without
+        // an answer" hint per turn, independent of the global phase.
+        const entries = Array.isArray(turn.entries) ? turn.entries : [];
+        const hasAnswer = entries.some(
+          (entry) =>
+            entry &&
+            entry.kind === 'message' &&
+            entry.payload &&
+            entry.payload.role === 'agent' &&
+            String(entry.payload.text || '').trim(),
+        );
+        const hasActivity = entries.some(
+          (entry) =>
+            entry &&
+            (entry.kind === 'step' ||
+              entry.kind === 'think' ||
+              (entry.kind === 'message' &&
+                entry.payload &&
+                entry.payload.role === 'agent' &&
+                String(entry.payload.text || '').trim())),
+        );
+        if (hasActivity && !hasAnswer) {
+          footerItem = makeTurnFooterItem({
+            taskId: '',
+            kind: 'noreply',
+            parts: ['本轮未生成回答'],
+            retryable: false,
+            turnKey,
+            seq: anchorSeq + 0.01,
+            noreply: true,
           });
-          footerAdded = true;
         }
       }
+      if (footerItem) {
+        insertions.push({ index: info.anchorIndex, item: footerItem, order: insertions.length });
+        footerAdded = true;
+      }
+    }
+
+    // Insert per-turn footers after each turn's last item. Descending index
+    // keeps earlier positions stable; equal indices keep turn order.
+    insertions.sort((a, b) => b.index - a.index || b.order - a.order);
+    for (const insertion of insertions) {
+      items.splice(insertion.index + 1, 0, insertion.item);
     }
 
     // Demoted global "结束": only a quiet conversation-end marker when there
     // is no per-turn footer and the stream does not end on a user message.
+    const anyLiveGroup = built.some(
+      (item) => item.type === 'run' && item.group && item.group.state === 'running',
+    );
+    const anyLive = anyLiveTurn || anyLiveGroup;
     const lastMessage = messages[messages.length - 1];
     const lastIsUser = lastMessage && lastMessage.role === 'user';
-    if (hasAnyAgent && !busy && !footerAdded && !lastIsUser) {
+    const hasAnyAgent = messages.some(
+      (message) =>
+        message &&
+        message.role === 'agent' &&
+        !message.pending &&
+        String(message.text || '').trim(),
+    );
+    if (hasAnyAgent && !anyLive && !footerAdded && !lastIsUser) {
       items.push({
         seq: Number.MAX_SAFE_INTEGER,
-        create: () => el('div', { class: 'stream-end', attrs: { 'aria-label': '结束' } },
-          el('span', { text: '结束' })),
+        create: () =>
+          el('div', { class: 'stream-end', attrs: { 'aria-label': '结束' } },
+            el('span', { text: '结束' })),
       });
     }
     return items;
@@ -2376,14 +2595,13 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     if (!ctxRef) return;
     const slots = Array.from(root.querySelectorAll('.receipt-card-slot'));
     const conversationId = receiptConversationId(state);
-    const runningTaskId =
-      state && RUNNING_PHASES.includes(state.agentPhase) ? String(state.activeTaskId || '') : '';
     const keep = new Set();
     for (const slot of slots) {
       const taskId = String(slot.getAttribute('data-task-id') || '');
       if (!taskId) continue;
       keep.add(taskId);
-      if (runningTaskId && taskId === runningTaskId) {
+      // v70 (P2-3): hide the receipt only while this task's own run is live.
+      if (taskRunIsLive(state, taskId)) {
         const busyCard = receiptCards.get(taskId);
         if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
         continue;
@@ -2414,8 +2632,6 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     const slots = Array.from(root.querySelectorAll('.grader-card-slot'));
     const grades =
       state && state.grades && typeof state.grades === 'object' ? state.grades : {};
-    const runningTaskId =
-      state && RUNNING_PHASES.includes(state.agentPhase) ? String(state.activeTaskId || '') : '';
     const conversationId =
       state && typeof state.activeConversationId === 'string' && state.activeConversationId
         ? state.activeConversationId
@@ -2425,8 +2641,9 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       const taskId = String(slot.getAttribute('data-task-id') || '');
       if (!taskId) continue;
       keep.add(taskId);
-      // Wait until the task is over; the grader only runs on completed tasks.
-      if (runningTaskId && taskId === runningTaskId) {
+      // Wait until this task's own run is over; the grader only runs on
+      // completed tasks. v70 (P2-3): read taskRuns, not the global phase.
+      if (taskRunIsLive(state, taskId)) {
         const busyCard = graderCards.get(taskId);
         if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
         continue;

@@ -82,12 +82,16 @@ import {
   applyServerTasks,
   applyThinkingItem,
   normalizeThinkingItem,
+  beginCancel,
+  rollbackCancel,
   cancelRun,
   touchRun,
+  seqForTaskTurn,
   phaseTargetsActive,
   errorTargetsTerminalTask,
   upsertStep,
   AGENT_RUNNING_PHASES,
+  RUN_ACTIVE_STATUSES,
   messageMatchesAgentKey,
 } from './state/timeline.js';
 // v63 — server-event dedupe (pure, testable): key includes taskId + full-payload
@@ -489,16 +493,38 @@ function appendMessage(message) {
   scheduleHistorySave();
 }
 
-/** Clear the still-sending marker on the last user message. */
-function clearPendingUser() {
-  // Clear every pending user marker in the active conversation. Do not depend
-  // on pendingUserEcho: it is nulled as soon as the task POST succeeds, long
-  // before the agent's chat.message / agent.phase=done arrives.
+/**
+ * Clear the still-sending marker for ONE task turn.
+ * v70 (P2-6): clearing every pending user message broke multi-task/multi-tab
+ * attribution — a late event for task A removed the pending marker of task B.
+ * Resolve the turn from taskTurns/taskRuns and only clear that user message.
+ * Without an owner (legacy event, or a POST that failed before a taskId was
+ * known) only the newest pending user message is cleared.
+ */
+function clearPendingUser(taskId = '', userMessageId = '') {
+  const id = sanitizeId(taskId);
+  const explicit = sanitizeId(userMessageId);
   store.setState((current) => {
-    if (!current.messages.some((m) => m.role === 'user' && m.pending)) return {};
+    let target = explicit;
+    if (!target && id) {
+      target =
+        sanitizeId((current.taskTurns || {})[id]) ||
+        sanitizeId(((current.taskRuns || {})[id] || {}).userMessageId);
+    }
+    const messages = Array.isArray(current.messages) ? current.messages : [];
+    let index = -1;
+    if (target) {
+      index = messages.findIndex((m) => m && m.role === 'user' && m.pending && m.id === target);
+    } else {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i];
+        if (m && m.role === 'user' && m.pending) { index = i; break; }
+      }
+    }
+    if (index === -1) return {};
     return {
-      messages: current.messages.map((m) =>
-        m.role === 'user' && m.pending ? { ...m, pending: false } : m,
+      messages: messages.map((m, i) =>
+        i === index ? { ...m, pending: false } : m,
       ),
     };
   });
@@ -568,6 +594,14 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
   // v5.1: tag the bubble with its task so chat-stream can look up the
   // knowledge.applied hits for this exact run.
   const safeTaskId = sanitizeId(taskId) || state.activeTaskId || '';
+  // v70 (P2-7): a late message for an already-terminal task belongs to that
+  // task's old turn. Insert its seq inside that turn (between the owning user
+  // message and the next user message) instead of appending it at the bottom.
+  const safeRun = safeTaskId ? (state.taskRuns || {})[safeTaskId] : null;
+  const lateSeq = safeTaskId && safeRun && safeRun.terminal
+    ? seqForTaskTurn(state, safeTaskId)
+    : null;
+  const messageSeq = Number.isFinite(lateSeq) ? lateSeq : nextSeq();
   if (!id) {
     appendMessage({
       id: uid('m'),
@@ -576,7 +610,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
       text: incoming || addition,
       suggestions: safeSuggestions,
       ts: normalizeTimestamp(ts, Date.now()),
-      seq: nextSeq(),
+      seq: messageSeq,
     });
     return;
   }
@@ -595,7 +629,7 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
       stream: stream === 'snapshot' ? 'snapshot' : 'stream',
       suggestions: safeSuggestions,
       ts: normalizeTimestamp(ts, Date.now()),
-      seq: nextSeq(),
+      seq: messageSeq,
     });
     return;
   }
@@ -1358,13 +1392,13 @@ async function syncConversationTasks() {
     );
     const lastUser = [...messages].reverse().find((m) => m && m.role === 'user');
     const lastUserId = lastUser && lastUser.id ? String(lastUser.id) : '';
-    let runningTask = null;
-    const ACTIVE_SERVER_STATUSES = [
-      'queued', 'planning', 'running', 'browsing', 'awaiting_approval', 'cancelling',
-    ];
+    // v70 (P2-6): keep EVERY active server task, not only the last one. Each
+    // one gets its own non-terminal run in applyServerTasks; the global
+    // activeTaskId/agentPhase below only decides which one the composer shows.
+    const activeTasks = [];
     for (const task of payload.tasks) {
       if (!task || typeof task.taskId !== 'string') continue;
-      if (ACTIVE_SERVER_STATUSES.includes(task.status)) runningTask = task;
+      if (RUN_ACTIVE_STATUSES.includes(task.status)) activeTasks.push(task);
       // v63 (P1-3): cap like applyAgentMessage so a >12000-char answer can
       // never be re-appended on every sync.
       const finalText =
@@ -1379,18 +1413,12 @@ async function syncConversationTasks() {
       // the end chronologically correct. No guess -> no backfill.
       const run = localRuns[task.taskId];
       const turnKey = String((run && run.userMessageId) || localTurns[task.taskId] || '');
-      let owner = turnKey
+      // v70 (P2-6): ownership must be explicit (run.userMessageId /
+      // taskTurns). A prompt-text match is only a guess and could attach a
+      // task started in another tab to this tab's old user turn.
+      const owner = turnKey
         ? messages.find((m) => m && m.role === 'user' && m.id === turnKey)
         : null;
-      if (!owner && typeof task.prompt === 'string' && task.prompt.trim()) {
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          const m = messages[i];
-          if (m && m.role === 'user' && String(m.text || '').trim() === task.prompt.trim()) {
-            owner = m;
-            break;
-          }
-        }
-      }
       if (!owner || !lastUserId || owner.id !== lastUserId) continue;
       messages.push({
         id: uid('m'),
@@ -1415,31 +1443,57 @@ async function syncConversationTasks() {
     if (Object.keys(seedPatch).length) store.setState(seedPatch);
     syncTaskStatusesFromServer(payload.tasks);
     const seeded = store.getState();
-    const activeRun = seeded.activeTaskId ? (seeded.taskRuns || {})[seeded.activeTaskId] : null;
-    const activeFinished = Boolean(activeRun && activeRun.terminal);
+    const currentRun = seeded.activeTaskId ? (seeded.taskRuns || {})[seeded.activeTaskId] : null;
+    const currentLive = Boolean(currentRun && !currentRun.terminal);
     // v63 (P1-8): after applyServerTasks converged stale local runs, no
     // non-terminal run may remain for a non-running conversation.
     const anyLiveRun = Object.values(seeded.taskRuns || {}).some(
       (run) => run && typeof run === 'object' && !run.terminal,
     );
-    if (runningTask && (!isAgentRunningState(seeded) || activeFinished)) {
-      const run = (seeded.taskRuns || {})[runningTask.taskId];
+    // Prefer an active server task whose local run is still live (a sticky
+    // terminal run must not be presented as running).
+    const liveActiveTasks = activeTasks.filter((task) => {
+      const run = (seeded.taskRuns || {})[task.taskId];
+      return Boolean(run && !run.terminal);
+    });
+    const latestActive = liveActiveTasks
+      .slice()
+      .sort((a, b) => {
+        const ta = Date.parse(a.startedAt || a.createdAt || '') || 0;
+        const tb = Date.parse(b.startedAt || b.createdAt || '') || 0;
+        return tb - ta;
+      })[0] || null;
+    if (activeTasks.length && !currentLive && latestActive) {
+      // No live focused task but the gateway still runs at least one: focus
+      // the newest active task. All other active tasks keep their own runs.
+      const run = (seeded.taskRuns || {})[latestActive.taskId];
       const restoredPhase =
-        run && !run.terminal && ['planning', 'running', 'browsing', 'awaiting_approval', 'cancelling'].includes(run.status)
+        run && !run.terminal && AGENT_RUNNING_PHASES.includes(run.status)
           ? run.status
           : 'planning';
       store.setState({
-        activeTaskId: runningTask.taskId,
+        activeTaskId: latestActive.taskId,
         agentPhase: restoredPhase,
         phaseLabel:
           restoredPhase === 'planning'
             ? 'MioAgent 正在运行（后台恢复）'
             : (run && run.label) || 'MioAgent 正在运行（后台恢复）',
       });
-    } else if (!runningTask && isAgentRunningState(seeded) && (activeFinished || !anyLiveRun)) {
-      // The gateway says nothing is running and the seeded/active run is
-      // terminal (or no live run remains after convergence): a late/missed
-      // terminal event must not leave the global phase stuck.
+    } else if (activeTasks.length && currentLive) {
+      // Keep the focused live task; repair a global phase that a late event
+      // from another task may have flipped (e.g. running while cancelling).
+      const desired = AGENT_RUNNING_PHASES.includes(currentRun.status)
+        ? currentRun.status
+        : 'planning';
+      if (seeded.agentPhase !== desired) {
+        store.setState({
+          agentPhase: desired,
+          phaseLabel: currentRun.label || (desired === 'planning' ? 'MioAgent 正在回复' : ''),
+        });
+      }
+    } else if (!anyLiveRun && isAgentRunningState(seeded)) {
+      // No local run is live any more: a late/missed terminal event must not
+      // leave the global phase stuck as running.
       store.setState({ agentPhase: 'idle', phaseLabel: '' });
       // v61: same cleanup as a normal task end.
       cleanupPendingSandboxCards();
@@ -2450,7 +2504,7 @@ function handleServerMessage(message) {
         if (taskStatus) updateTaskStatus(targetTaskId, taskStatus);
       }
       if (ownsGlobal && !lateTerminal && endsTask) {
-        clearPendingUser();
+        clearPendingUser(targetTaskId);
         void flushPendingPrompt();
         // v44: a finished task may have produced deliverables.
         void refreshConversationArtifacts();
@@ -2656,7 +2710,9 @@ function handleServerMessage(message) {
       const delta = sanitizeText(message.delta, 12000);
       if (!text && !delta) break;
       if (role === 'agent') {
-        clearPendingUser();
+        const msgTaskId = sanitizeId(message.taskId) || sanitizeId(state.activeTaskId);
+        // Only the pending marker of THIS task's turn is cleared (P2-6).
+        clearPendingUser(msgTaskId);
         applyAgentMessage({
           messageId: message.messageId || message.id,
           text,
@@ -2667,11 +2723,8 @@ function handleServerMessage(message) {
           taskId: message.taskId,
         });
         // v60: any agent message counts as liveness for its task run.
-        {
-          const msgTaskId = sanitizeId(message.taskId) || sanitizeId(state.activeTaskId);
-          if (msgTaskId) {
-            store.setState((current) => touchRun(current, msgTaskId, {}, Date.now()));
-          }
+        if (msgTaskId) {
+          store.setState((current) => touchRun(current, msgTaskId, {}, Date.now()));
         }
         break;
       }
@@ -2864,7 +2917,7 @@ function handleServerMessage(message) {
       }
       if (targetTaskId && !lateTerminal) updateTaskStatus(targetTaskId, 'error');
       if (ownsGlobal && !lateTerminal) {
-        clearPendingUser();
+        clearPendingUser(targetTaskId);
         store.setState({ agentPhase: 'error', phaseLabel: text });
         cleanupPendingSandboxCards(targetTaskId);
       }
@@ -3021,38 +3074,158 @@ async function flushPendingPrompt() {
   }
 }
 
+/** Map a terminal/non-terminal run to the activity page's task status. */
+function taskDisplayStatusForRun(run) {
+  if (!run || typeof run !== 'object') return '';
+  if (run.terminal) {
+    if (run.outcome === 'cancelled') return 'cancelled';
+    if (run.outcome === 'failed' || run.outcome === 'timeout') return 'error';
+    return 'done';
+  }
+  return run.status || '';
+}
+
+/**
+ * v70 (P2-1): after a rejected cancel, ask the gateway for the truth.
+ * Returns { terminal, run }. applyServerTasks also rolls back a locally
+ * cancelled run when the server still reports it active.
+ */
+async function reconcileCancelWithServer(taskId) {
+  const conversationId = store.getState().activeConversationId;
+  if (!conversationId || store.getState().connection !== 'online') {
+    return { terminal: false, run: (store.getState().taskRuns || {})[taskId] || null };
+  }
+  try {
+    const payload = await api.listTasks(conversationId);
+    if (!payload || !Array.isArray(payload.tasks)) {
+      return { terminal: false, run: (store.getState().taskRuns || {})[taskId] || null };
+    }
+    if (store.getState().activeConversationId !== conversationId) {
+      return { terminal: false, run: (store.getState().taskRuns || {})[taskId] || null };
+    }
+    const patch = applyServerTasks(store.getState(), payload.tasks, Date.now());
+    if (Object.keys(patch).length) store.setState(patch);
+    syncTaskStatusesFromServer(payload.tasks);
+    const run = (store.getState().taskRuns || {})[taskId] || null;
+    return { terminal: Boolean(run && run.terminal), run };
+  } catch {
+    return { terminal: false, run: (store.getState().taskRuns || {})[taskId] || null };
+  }
+}
+
+/**
+ * v70 (P2-1): cancelAgent failed. Roll the run back to the live state the
+ * user was in (never leave it stuck at `cancelling`), toast the honest
+ * message, then reconcile with the gateway so a task that actually ended is
+ * still marked terminal.
+ */
+async function handleCancelFailure(taskId, previousStatus) {
+  const now = Date.now();
+  store.setState((current) => {
+    const patch = rollbackCancel(current, taskId, previousStatus, now);
+    const next = { ...patch };
+    if (current.activeTaskId === taskId) {
+      next.agentPhase = previousStatus;
+      next.phaseLabel = '取消失败，任务仍在运行';
+    }
+    return next;
+  });
+  const rolled = (store.getState().taskRuns || {})[taskId] || null;
+  if (rolled && rolled.terminal) {
+    // The task finished while the cancel request was in flight.
+    if (store.getState().activeTaskId === taskId) {
+      store.setState({ agentPhase: 'idle', phaseLabel: rolled.label || '任务已结束' });
+    }
+    updateTaskStatus(taskId, taskDisplayStatusForRun(rolled));
+    clearPendingUser(taskId);
+    cleanupPendingSandboxCards(taskId);
+    toast('任务已结束。', 'info');
+    return { terminal: true, run: rolled };
+  }
+  if (rolled) updateTaskStatus(taskId, rolled.status);
+  addActivity('warn', '取消失败，任务仍在运行。', { source: 'client' });
+  const { terminal, run } = await reconcileCancelWithServer(taskId);
+  if (run) {
+    updateTaskStatus(taskId, taskDisplayStatusForRun(run));
+    if (terminal) {
+      if (store.getState().activeTaskId === taskId) {
+        store.setState({
+          agentPhase: 'idle',
+          phaseLabel: run.outcome === 'cancelled' ? '已停止' : (run.label || '任务已结束'),
+        });
+      }
+      clearPendingUser(taskId);
+      cleanupPendingSandboxCards(taskId);
+      void flushPendingPrompt();
+    } else if (store.getState().activeTaskId === taskId) {
+      const phase = AGENT_RUNNING_PHASES.includes(run.status) ? run.status : 'running';
+      store.setState({ agentPhase: phase, phaseLabel: run.label || '取消失败，任务仍在运行' });
+    }
+  }
+  if (terminal) toast('任务已结束。', 'info');
+  else toast('取消失败，任务仍在运行', 'error');
+  return { terminal, run };
+}
+
 async function interjectPrompt(text, caseId, ideaId, opts = {}) {
   const state = store.getState();
   const taskId = state.activeTaskId;
   pendingInterject = { text, caseId, ideaId, opts, at: Date.now() };
   addActivity('info', '用户插话：将中断当前任务并立即发送。', { source: 'client' });
   if (taskId) {
-    // v60: the old run is cancelled immediately (terminal + outcome
-    // 'cancelled', in-flight steps interrupted). Late server terminal events
-    // for it must not block the new prompt or revive the old run.
-    const now = Date.now();
-    store.setState((current) => ({
-      ...cancelRun(current, taskId, now),
-      agentPhase: 'idle',
-      phaseLabel: '',
-    }));
-    updateTaskStatus(taskId, 'cancelled');
-    // v61: the interrupted task can no longer consume its approval card.
-    cleanupPendingSandboxCards(taskId);
-    try {
-      await api.cancelAgent(taskId);
-    } catch {
-      /* task may have finished before the cancel arrived */
+    const run = (state.taskRuns || {})[taskId];
+    if (run && run.terminal) {
+      // The old task is already finished; nothing to cancel remotely.
+      if (store.getState().activeTaskId === taskId && isAgentRunningState(store.getState())) {
+        store.setState({ agentPhase: 'idle', phaseLabel: '' });
+      }
+      cleanupPendingSandboxCards(taskId);
+    } else {
+      // v70 (P2-1): show "正在取消" (non-terminal) while the gateway handles
+      // the request. Only a successful cancelAgent writes terminal cancelled.
+      const previousStatus =
+        run && AGENT_RUNNING_PHASES.includes(run.status) && run.status !== 'cancelling'
+          ? run.status
+          : 'running';
+      const now = Date.now();
+      store.setState((current) => ({
+        ...beginCancel(current, taskId, now),
+        ...(current.activeTaskId === taskId ? { agentPhase: 'cancelling', phaseLabel: '正在取消' } : {}),
+      }));
+      updateTaskStatus(taskId, 'cancelling');
+      try {
+        await api.cancelAgent(taskId);
+        const at = Date.now();
+        store.setState((current) => {
+          const patch = cancelRun(current, taskId, at, { confirmed: true });
+          return current.activeTaskId === taskId
+            ? { ...patch, agentPhase: 'idle', phaseLabel: '' }
+            : patch;
+        });
+        const settled = (store.getState().taskRuns || {})[taskId];
+        updateTaskStatus(taskId, taskDisplayStatusForRun(settled) || 'cancelled');
+        clearPendingUser(taskId);
+        // v61: the interrupted task can no longer consume its approval card.
+        cleanupPendingSandboxCards(taskId);
+      } catch {
+        const result = await handleCancelFailure(taskId, previousStatus);
+        if (!result.terminal) {
+          // The old task is still running. Never send over it and never
+          // silently auto-send later: drop the pending interjection and let
+          // the composer keep the user's text for a manual retry.
+          pendingInterject = null;
+          return false;
+        }
+      }
     }
   }
   setTimeout(() => {
     if (pendingInterject && !isAgentRunningState(store.getState())) void flushPendingPrompt();
   }, 500);
+  // v70: the old 5s timer forced agentPhase idle and could send over a task
+  // whose cancel failed. Only retry when the composer is genuinely idle.
   setTimeout(() => {
-    if (pendingInterject) {
-      store.setState({ agentPhase: 'idle', phaseLabel: '' });
-      void flushPendingPrompt();
-    }
+    if (pendingInterject && !isAgentRunningState(store.getState())) void flushPendingPrompt();
   }, 5000);
   return true;
 }
@@ -3312,7 +3485,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     // was not set yet), so run the same end-of-task cleanup here.
     const settledRun = (store.getState().taskRuns || {})[taskId];
     if (settledRun && settledRun.terminal) {
-      clearPendingUser();
+      clearPendingUser(taskId);
       // Defer until updateUi({ sending: false }) runs in `finally`, otherwise
       // flushPendingPrompt would see ui.sending and bail out.
       setTimeout(() => { void flushPendingPrompt(); }, 0);
@@ -3344,7 +3517,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
     return true;
   } catch (error) {
     if (epoch !== conversationEpoch) return false;
-    clearPendingUser();
+    clearPendingUser('', userMsgId);
     const message = describeApiError(error);
     addSystemMessage(`任务未提交：${message}`, 'error');
     addActivity('error', `提交任务失败：${message}`, { source: 'client', meta: apiErrorMeta(error) });
@@ -4654,28 +4827,52 @@ async function cancelTask() {
   const state = store.getState();
   const taskId = state.activeTaskId;
   pendingInterject = null;
-  clearPendingUser();
-  // v60: mark the run terminal/cancelled locally right away and interrupt
-  // in-flight steps; a late server done/error terminal must not override it.
-  const now = Date.now();
-  store.setState((current) => ({
-    ...(taskId ? cancelRun(current, taskId, now) : {}),
-    agentPhase: 'idle',
-    phaseLabel: '已停止',
-  }));
-  if (taskId) updateTaskStatus(taskId, 'cancelled');
-  addActivity('info', '用户按下停止，已中断当前任务。', { source: 'client' });
-  // v61: the task is over; a still-undecided approval card is stale.
-  cleanupPendingSandboxCards(taskId);
-  if (taskId) {
-    try {
-      await api.cancelAgent(taskId);
-    } catch {
-      /* task may already be finished */
-    }
+  if (!taskId) {
+    clearPendingUser();
+    return;
   }
-  toast('已停止当前任务。', 'info');
-  setTimeout(() => { void flushPendingPrompt(); }, 300);
+  const run = (state.taskRuns || {})[taskId];
+  if (run && run.terminal) {
+    // Already terminal: nothing to cancel on the server. Clear only this
+    // task's pending marker (P2-6).
+    clearPendingUser(taskId);
+    cleanupPendingSandboxCards(taskId);
+    return;
+  }
+  const previousStatus =
+    run && AGENT_RUNNING_PHASES.includes(run.status) && run.status !== 'cancelling'
+      ? run.status
+      : 'running';
+  const now = Date.now();
+  // v70 (P2-1): enter the non-terminal `cancelling` state while the gateway
+  // handles the request. Do NOT write terminal cancelled yet.
+  store.setState((current) => ({
+    ...beginCancel(current, taskId, now),
+    ...(current.activeTaskId === taskId ? { agentPhase: 'cancelling', phaseLabel: '正在取消' } : {}),
+  }));
+  updateTaskStatus(taskId, 'cancelling');
+  addActivity('info', '用户按下停止，正在取消当前任务。', { source: 'client' });
+  try {
+    await api.cancelAgent(taskId);
+    const at = Date.now();
+    store.setState((current) => {
+      const patch = cancelRun(current, taskId, at, { confirmed: true });
+      return current.activeTaskId === taskId
+        ? { ...patch, agentPhase: 'idle', phaseLabel: '已停止' }
+        : patch;
+    });
+    const settled = (store.getState().taskRuns || {})[taskId];
+    updateTaskStatus(taskId, taskDisplayStatusForRun(settled) || 'cancelled');
+    clearPendingUser(taskId);
+    // v61: the task is over; a still-undecided approval card is stale.
+    cleanupPendingSandboxCards(taskId);
+    addActivity('info', '已停止当前任务。', { source: 'client' });
+    toast('已停止当前任务。', 'info');
+    setTimeout(() => { void flushPendingPrompt(); }, 300);
+  } catch (error) {
+    const result = await handleCancelFailure(taskId, previousStatus);
+    if (result.terminal) setTimeout(() => { void flushPendingPrompt(); }, 300);
+  }
 }
 
 function toggleThinking(thoughtId) {

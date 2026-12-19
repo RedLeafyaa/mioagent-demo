@@ -312,7 +312,13 @@ function normalizeMessage(raw, counter) {
     role,
     text,
     ts: normalizeTimestamp(raw.ts, Date.now()),
-    seq: Number.isInteger(raw.seq) ? raw.seq : counter.next++,
+    // v70 (P2-7): late events for an old turn get a fractional seq that
+    // sorts inside that turn; keep finite numbers instead of replacing them
+    // with an end-of-transcript counter on reload.
+    seq: raw.seq !== null && raw.seq !== undefined && raw.seq !== ''
+      && Number.isFinite(Number(raw.seq))
+      ? Number(raw.seq)
+      : counter.next++,
     ...(kind ? { kind } : {}),
     ...(role === 'agent' && suggestions.length ? { suggestions } : {}),
   };
@@ -421,7 +427,9 @@ function normalizeActivity(raw) {
 }
 
 function bump(counter, item) {
-  if (item && Number.isInteger(item.seq) && item.seq > counter.max) counter.max = item.seq;
+  if (!item) return;
+  const seq = Number(item.seq);
+  if (Number.isFinite(seq) && seq > counter.max) counter.max = seq;
 }
 
 /**
@@ -475,6 +483,9 @@ function normalizeTaskRuns(raw) {
       errorCode: sanitizeInline(value.errorCode, 80) || '',
       errorText: sanitizeText(value.errorText, 500) || '',
       currentStepId: sanitizeId(value.currentStepId) || '',
+      // v70 (P2-1): a gateway-confirmed cancel survives reload so a later
+      // task-list sync does not roll it back while the server says cancelling.
+      ...(value.cancelConfirmed === true ? { cancelConfirmed: true } : {}),
       ...(retryOf ? { retryOf } : {}),
       ...(retryAttempt ? { retryAttempt } : {}),
     };
