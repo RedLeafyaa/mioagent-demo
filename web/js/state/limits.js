@@ -32,4 +32,4 @@ export const LIMITS = Object.freeze({
   legacyHistoryItems: 20,
 });
 
-export default LIMITS;
+// v73: the default export was removed — every importer uses the named LIMITS.

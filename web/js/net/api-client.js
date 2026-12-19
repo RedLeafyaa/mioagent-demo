@@ -444,9 +444,9 @@ export function createApiClient({
       return request(`/api/mirror/knowledge/read?${params.toString()}`);
     },
 
-    knowledgeStats() {
-      return request('/api/mirror/knowledge/stats');
-    },
+    // v73: knowledgeStats() removed — no UI caller. The gateway route
+    // GET /api/mirror/knowledge/stats remains for scripts/tests and can be
+    // reached through request() if the library page later shows index stats.
 
     // v3.5 — uploads, models, share
     uploadFile(body) {
@@ -594,19 +594,9 @@ export function createApiClient({
       });
     },
 
-    cancelTaskV2(taskId) {
-      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/cancel`, {
-        method: 'POST',
-        body: {},
-      });
-    },
-
-    askTaskQuestion(taskId, body) {
-      return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/ask`, {
-        method: 'POST',
-        body,
-      });
-    },
+    // v73: cancelTaskV2() and askTaskQuestion() removed — no caller. Cancel
+    // goes through cancelAgent(); task questions are server-initiated and the
+    // UI only answers them (answerQuestion). Both gateway routes remain.
 
     answerQuestion(taskId, questionId, answer) {
       return request(`/api/mirror/task-control/${encodeURIComponent(taskId)}/answer`, {
@@ -652,48 +642,21 @@ export function createApiClient({
       return request(`/api/mirror/receipts/${encodeURIComponent(String(id ?? ''))}`);
     },
 
-    removeReceipt(id) {
-      return request(`/api/mirror/receipts/${encodeURIComponent(String(id ?? ''))}`, {
-        method: 'DELETE',
-      });
-    },
-
     submitFeedback(body) {
       return request('/api/mirror/feedback', { method: 'POST', body });
     },
 
-    listFeedback({ limit } = {}) {
-      const query =
-        limit !== undefined && limit !== null && String(limit) !== ''
-          ? `?limit=${encodeURIComponent(String(limit))}`
-          : '';
-      return request(`/api/mirror/feedback${query}`);
-    },
-
-    feedbackSummary() {
-      return request('/api/mirror/feedback/summary');
-    },
+    // v73: removeReceipt() removed — receipt cards are read-only in the UI
+    // and the DELETE route is exercised directly by the gateway tests.
+    // v73: listFeedback()/feedbackSummary() removed — feedback is write-only
+    // from the UI (submitFeedback); the summary is consumed server-side as
+    // the prompt's [偏好参考] hints, never rendered by the client.
 
     // v55 — independent rubric grader results (outside-sandbox verdicts).
-    listGrades({ limit } = {}) {
-      const query =
-        limit !== undefined && limit !== null && String(limit) !== ''
-          ? `?limit=${encodeURIComponent(String(limit))}`
-          : '';
-      return request(`/api/mirror/grader/tasks${query}`);
-    },
-
+    // v73: listGrades()/runGrader() removed — grading is started server-side
+    // (auto-grade after task finish); the client only reads getGrade().
     getGrade(taskId) {
       return request(`/api/mirror/grader/tasks/${encodeURIComponent(String(taskId ?? ''))}`);
-    },
-
-    runGrader(body) {
-      return request('/api/mirror/grader/run', {
-        method: 'POST',
-        body: body && typeof body === 'object' ? body : {},
-        // Grader runs an independent model session (default timeout 90s).
-        timeoutMs: 100000,
-      });
     },
   };
   bootSandboxUi(apiMethods);

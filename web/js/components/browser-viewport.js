@@ -30,6 +30,15 @@ function hostFromUrl(raw) {
   }
 }
 
+/**
+ * v73: update() runs on every store notification, but most text chips do not
+ * change. Setting textContent to the same string still replaces the text node
+ * in a real DOM, so guard the write.
+ */
+function setText(node, value) {
+  if (node && node.textContent !== value) node.textContent = value;
+}
+
 function qualityPercent(quality) {
   if (!quality) return 70;
   if (quality.preset === 'custom') {
@@ -791,7 +800,7 @@ export function createBrowserCard(ctx) {
     const health = state.health;
     const runtime = (session && session.runtime) || (health && health.mode) || '';
     modeChip.hidden = !runtime || runtime === 'local-fallback';
-    if (runtime) modeChip.textContent = runtime;
+    if (runtime) setText(modeChip, runtime);
     livePill.hidden = !(session && state.ws.state === 'open' && hasAnyFrame);
 
     // v43: Muse-like status — wait → browsing host → done. The text is the
@@ -829,7 +838,10 @@ export function createBrowserCard(ctx) {
     const qualityDisabled = !session || state.ws.state !== 'open';
     const currentPreset = state.quality ? state.quality.preset : 'normal';
     for (const [preset, button] of qualityButtons) {
-      button.setAttribute('aria-checked', String(preset === currentPreset));
+      const checked = String(preset === currentPreset);
+      if (button.getAttribute('aria-checked') !== checked) {
+        button.setAttribute('aria-checked', checked);
+      }
       button.disabled = qualityDisabled;
     }
     const percent = qualityPercent(state.quality);
@@ -839,7 +851,7 @@ export function createBrowserCard(ctx) {
     range.disabled = qualityDisabled;
     range.style.setProperty('--range-fill', `${percent}%`);
     const presetLabel = currentPreset === 'custom' ? 'Custom' : QUALITY_LABEL[currentPreset] || 'Mid';
-    qualityValue.textContent = `${presetLabel} · ${percent}%`;
+    setText(qualityValue, `${presetLabel} · ${percent}%`);
 
     const browserUnavailable = Boolean(health && health.browserAvailable === false);
     cloneBtn.disabled = Boolean(
@@ -848,11 +860,14 @@ export function createBrowserCard(ctx) {
         browserUnavailable,
     );
     destroyBtn.disabled = !session || state.ui.destroying;
-    controlLabel.textContent = state.ui.controlPending
-      ? '切换中…'
-      : state.owner === 'human'
-        ? '交回 MioAgent'
-        : '接管浏览器';
+    setText(
+      controlLabel,
+      state.ui.controlPending
+        ? '切换中…'
+        : state.owner === 'human'
+          ? '交回 MioAgent'
+          : '接管浏览器',
+    );
     controlBtn.disabled = !session || state.ui.controlPending || state.connection !== 'online';
     captureBtn.disabled = !session || !hasAnyFrame || state.ui.capturePending;
 
@@ -883,7 +898,7 @@ export function createBrowserCard(ctx) {
     switchSelect.disabled = state.localSessions.length < 2 || state.ui.switching || state.connection !== 'online';
 
     errorLine.hidden = !state.ui.browserError;
-    errorLine.textContent = state.ui.browserError || '';
+    setText(errorLine, state.ui.browserError || '');
 
     const openDisabled = Boolean(
       state.ui.creatingSession ||
@@ -891,22 +906,22 @@ export function createBrowserCard(ctx) {
         (!session && browserUnavailable),
     );
     openBtn.disabled = openDisabled;
-    openLabel.textContent = state.ui.creatingSession ? '建立中…' : '打开浏览器';
+    setText(openLabel, state.ui.creatingSession ? '建立中…' : '打开浏览器');
 
     // hud
     for (const hud of [hudTL, hudBL, hudBR]) hud.hidden = !hasAnyFrame;
-    ownerChip.textContent = state.owner === 'human' ? '你正在接管' : 'MioAgent 控制中';
+    setText(ownerChip, state.owner === 'human' ? '你正在接管' : 'MioAgent 控制中');
     ownerChip.classList.toggle('hud-chip--agent', state.owner !== 'human');
     ownerChip.classList.toggle('hud-chip--human', state.owner === 'human');
     if (hasAnyFrame) {
       const info = state.frame && state.frame.seq ? state.frame : lastFrameInfo;
       if (info && info.width && info.height) {
-        frameChip.textContent = `${info.width}×${info.height} · #${info.seq || info.frameSeq || 0}`;
+        setText(frameChip, `${info.width}×${info.height} · #${info.seq || info.frameSeq || 0}`);
       } else {
-        frameChip.textContent = '等待画面';
+        setText(frameChip, '等待画面');
       }
     }
-    hintChip.textContent = state.owner === 'human' ? '点击画面后可直接操作' : '接管后可操作';
+    setText(hintChip, state.owner === 'human' ? '点击画面后可直接操作' : '接管后可操作');
 
     // empty state
     const info = hasAnyFrame ? null : emptyInfo(state, session);

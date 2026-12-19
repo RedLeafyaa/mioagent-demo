@@ -10,66 +10,11 @@
     />
     <title>MioAgent</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="./css/tokens.css" />
-    <link rel="stylesheet" href="./css/layout.css" />
-    <link rel="stylesheet" href="./css/components.css" />
-    <link rel="stylesheet" href="./css/viewport.css" />
-    <link rel="stylesheet" href="./css/drawer.css" />
-    <link rel="stylesheet" href="./css/desktop.css" />
-    <link rel="stylesheet" href="./css/v31.css" />
-    <link rel="stylesheet" href="./css/v32.css" />
-    <link rel="stylesheet" href="./css/sandbox.css" />
-    <link rel="stylesheet" href="./css/v35.css" />
-    <link rel="stylesheet" href="./css/v35b.css" />
-    <link rel="stylesheet" href="./css/v35c.css" />
-    <link rel="stylesheet" href="./css/v35d.css" />
-    <link rel="stylesheet" href="./css/v35-skin.css" />
-    <link rel="stylesheet" href="./css/v35-avatar.css" />
-    <link rel="stylesheet" href="./css/v35-layout.css" />
-    <link rel="stylesheet" href="./css/v36.css" />
-    <link rel="stylesheet" href="./css/v36b.css" />
-    <link rel="stylesheet" href="./css/v37.css" />
-    <!-- v3.7: usage / identity / inbox / artifacts styles. -->
-    <link rel="stylesheet" href="./css/v37b.css" />
-    <link rel="stylesheet" href="./css/v37c.css" />
-    <link rel="stylesheet" href="./css/v37d.css" />
-    <link rel="stylesheet" href="./css/v37e.css" />
-    <!-- v3.8: in-task control / plan draft review. -->
-    <link rel="stylesheet" href="./css/v38-control.css" />
-    <link rel="stylesheet" href="./css/v38-plan.css" />
-    <link rel="stylesheet" href="./css/v39-connectors.css" />
-    <link rel="stylesheet" href="./css/v39-pause.css" />
-    <link rel="stylesheet" href="./css/v40-mobile.css" />
-    <link rel="stylesheet" href="./css/v40-contrast.css" />
-    <link rel="stylesheet" href="./css/v40-align.css" />
-    <link rel="stylesheet" href="./css/v41-toast.css" />
-    <!-- v4.2-compact: slash-command menu and compaction status. -->
-    <link rel="stylesheet" href="./css/v42-compact.css" />
-    <link rel="stylesheet" href="./css/v42-images.css" />
-    <link rel="stylesheet" href="./css/v42-tabs.css" />
-    <link rel="stylesheet" href="./css/v42-soft.css" />
-    <link rel="stylesheet" href="./css/v43-browsercard.css" />
-    <link rel="stylesheet" href="./css/v44-fixes.css" />
-    <link rel="stylesheet" href="./css/v45-perms.css" />
-    <link rel="stylesheet" href="./css/v47-knowledge.css" />
-    <!-- v5.1: knowledge.applied 参考资料 chip row under agent bubbles. -->
-    <link rel="stylesheet" href="./css/v51-knowledge-chip.css" />
-    <!-- v5.1: context lens sheet + task receipt card. -->
-    <link rel="stylesheet" href="./css/v51-context.css" />
-    <link rel="stylesheet" href="./css/v51-receipt.css" />
-    <link rel="stylesheet" href="./css/v51-polish.css" />
-    <!-- v5.3: Plan Mode entry + receipt/context wiring polish. -->
-    <link rel="stylesheet" href="./css/v53-front.css" />
-    <!-- v5.3: usage token/cache block, then final CSS-only polish (keep last). -->
-    <link rel="stylesheet" href="./css/v53-usage.css" />
-    <link rel="stylesheet" href="./css/v53-polish.css" />
-    <!-- v5.5: independent grader verdict card under agent bubbles. -->
-    <link rel="stylesheet" href="./css/v55-grader.css" />
-    <link rel="stylesheet" href="./css/v57-failreceipt.css" />
-    <link rel="stylesheet" href="./css/v57-chat-timeline.css" />
-    <link rel="stylesheet" href="./css/v64-retry.css" />
-    <!-- v7.0: one footer per turn (P2-4); status/retry styles stay in v57/v64. -->
-    <link rel="stylesheet" href="./css/v70-turns.css" />
+    <!-- v73-assets: one bundled stylesheet instead of 51 <link> requests.
+         Source order lives in web/css/all.manifest.json; rebuild with
+         `node scripts/bundle-web.mjs` (or run it with --watch). If the bundle
+         is stale, the gateway serves the sources concatenated in that order. -->
+    <link rel="stylesheet" href="./css/all.css" />
   </head>
   <body>
     <noscript>

@@ -3,6 +3,8 @@
    userId comes from ?user=<id> or localStorage; every API request carries it.
    ========================================================================== */
 
+import { localId } from './ids.js';
+
 const USER_ID_KEY = 'muse.mirror.userId.v3';
 const TENANT_ID_KEY = 'muse.mirror.tenantId.v3';
 const CONVERSATION_ID_KEY = 'muse.mirror.conversationId.v3';
@@ -25,17 +27,6 @@ function cleanToken(value) {
   const text = value.trim();
   if (!text || !SAFE_TOKEN.test(text)) return '';
   return text;
-}
-
-function generateId(prefix) {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return `${prefix}-${crypto.randomUUID()}`;
-    }
-  } catch {
-    /* fall through */
-  }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function cleanId(value, prefix) {
@@ -97,9 +88,9 @@ export function createIdentity({
     ? new URLSearchParams(locationImpl.search)
     : new URLSearchParams('');
 
-  userId = cleanId(params.get('user'), 'user') || read(USER_ID_KEY) || generateId('user');
+  userId = cleanId(params.get('user'), 'user') || read(USER_ID_KEY) || localId('user');
   tenantId = cleanId(params.get('tenant'), 'tenant') || read(TENANT_ID_KEY) || 'default';
-  conversationId = cleanId(params.get('conversation'), 'conv') || read(CONVERSATION_ID_KEY) || generateId('conv');
+  conversationId = cleanId(params.get('conversation'), 'conv') || read(CONVERSATION_ID_KEY) || localId('conv');
 
   write(USER_ID_KEY, userId);
   write(TENANT_ID_KEY, tenantId);
@@ -107,7 +98,7 @@ export function createIdentity({
   sessionToken = cleanToken(readSessionToken());
 
   function setConversationId(next) {
-    conversationId = cleanId(next, 'conv') || generateId('conv');
+    conversationId = cleanId(next, 'conv') || localId('conv');
     write(CONVERSATION_ID_KEY, conversationId);
     return conversationId;
   }
@@ -123,7 +114,7 @@ export function createIdentity({
     const id = cleanId(next, 'user');
     if (!id || id === userId) return userId;
     userId = id;
-    conversationId = generateId('conv');
+    conversationId = localId('conv');
     write(USER_ID_KEY, userId);
     write(CONVERSATION_ID_KEY, conversationId);
     // A login token is bound to one (tenant, user): never carry it across a switch.
@@ -150,7 +141,7 @@ export function createIdentity({
     clearSessionToken: () => setSessionToken(''),
     setConversationId,
     switchUser,
-    newConversation: () => setConversationId(generateId('conv')),
+    newConversation: () => setConversationId(localId('conv')),
     headers: () => {
       const headers = {
         'X-User-Id': userId,

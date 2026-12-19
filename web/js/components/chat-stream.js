@@ -2082,6 +2082,19 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
   let lastCounts = null;
   let expiryTimer = null;
   let clockTimer = null;
+  // v73: cache the live-timer DOM targets at rebuild time. The 1s tick used to
+  // re-run querySelectorAll('[data-run-elapsed]') over the whole stream (plus
+  // closest/querySelector per node) every second, which grows with the
+  // conversation length. The nodes only change on update(), so cache them.
+  let clockTargets = [];
+  // v73: coalesce same-frame updates. Multiple store notifications per task
+  // event (message + run touch + phase) used to rebuild the whole stream once
+  // each. Non-forced updates now render on the next animation frame; forced
+  // updates (clicks) still render synchronously, and environments without
+  // requestAnimationFrame keep the old synchronous behaviour.
+  let pendingState = null;
+  let pendingForce = false;
+  let rafId = 0;
   const expiredSeen = new Set();
 
   function startClock() {
@@ -2094,30 +2107,55 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     clockTimer = null;
   }
 
+  // Rebuild the clock target cache after the stream DOM is rebuilt. Reads the
+  // static taskId/startedAt attributes once instead of on every 1s tick.
+  function refreshClockTargets() {
+    const targets = [];
+    for (const node of root.querySelectorAll('[data-run-elapsed]')) {
+      const groupEl = node.closest('.run-group');
+      targets.push({
+        node,
+        taskId: node.getAttribute('data-task-id') || '',
+        startedAt: Number(node.getAttribute('data-started-at')) || 0,
+        groupEl,
+        stallNode: groupEl ? groupEl.querySelector('[data-run-stall]') : null,
+      });
+    }
+    clockTargets = targets;
+  }
+
   // 1s UI-only tick: updates elapsed text + stall hint in place, never calls
   // update() (which would rebuild DOM, drop focus and reset scroll/expansion).
+  // v73: iterate the cached targets and only touch textContent when the text
+  // actually changed (setting textContent re-creates the text node in a real
+  // DOM). Query cost no longer grows with the rest of the stream.
   function syncRunClocks() {
     if (!lastState) return;
-    const now = Date.now();
-    const elapsedNodes = root.querySelectorAll('[data-run-elapsed]');
-    if (!elapsedNodes.length) {
+    if (!clockTargets.length) {
       stopClock();
       return;
     }
+    const now = Date.now();
     const runs =
       lastState.taskRuns && typeof lastState.taskRuns === 'object' ? lastState.taskRuns : {};
-    for (const node of elapsedNodes) {
-      const taskId = node.getAttribute('data-task-id') || '';
-      const run = taskId ? normalizeRunState(runs[taskId]) : null;
+    const normalized = new Map();
+    for (const target of clockTargets) {
+      let run = null;
+      if (target.taskId) {
+        if (!normalized.has(target.taskId)) {
+          normalized.set(target.taskId, normalizeRunState(runs[target.taskId]));
+        }
+        run = normalized.get(target.taskId);
+      }
       if (run && run.terminal) continue; // terminal groups lose their live timer
-      const startedAt =
-        Number(run && run.startedAt) || Number(node.getAttribute('data-started-at')) || 0;
+      const startedAt = Number(run && run.startedAt) || target.startedAt;
       if (!startedAt) continue;
       const elapsed = Math.max(0, now - startedAt);
-      node.textContent = formatElapsedClock(elapsed);
-      const groupEl = node.closest('.run-group');
+      const elapsedText = formatElapsedClock(elapsed);
+      if (target.node.textContent !== elapsedText) target.node.textContent = elapsedText;
+      const groupEl = target.groupEl;
       if (!groupEl) continue;
-      const stallNode = groupEl.querySelector('[data-run-stall]');
+      const stallNode = target.stallNode;
       if (stallNode) {
         const lastEventAt =
           Number(run && run.lastEventAt) ||
@@ -2664,37 +2702,107 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     }
   }
 
-  function update(state, prev, force = false) {
-    ctxActions = ctx.actions;
-    ctxState = state;
-    const slices = [
-      state.messages.map((m) => `${m.id}:${m.taskId || ''}:${m.text}:${m.pending ? 'p' : ''}:${(m.suggestions || []).join(',')}`).join('|'),
+  // v73: compare slice references instead of re-serializing them. Every store
+  // updater in the app replaces the slices it changes (new array/object
+  // reference) and leaves the others untouched, so reference equality is both
+  // cheaper and sufficient. The previous implementation ran JSON.stringify on
+  // taskRuns/taskTurns/plans/... and built full message/step/thinking strings
+  // on EVERY store notification — including activity/health/session updates
+  // that cannot change the stream.
+  function slicesOf(state) {
+    const ui = state.ui || {};
+    return [
+      state.messages,
       state.tasks,
-      JSON.stringify(state.plans || {}),
-      state.steps.map((x) => `${x.stepId}:${x.taskId || ''}:${x.status}:${x.inputDetail}:${x.resultDetail}:${x.seq}`).join('|'),
-      (state.thinking || []).map((x) => `${x.thoughtId}:${x.taskId || ''}:${x.text}:${x.seq}`).join('|'),
-      JSON.stringify(state.taskRuns || {}),
-      JSON.stringify(state.taskTurns || {}),
+      state.plans,
+      state.steps,
+      state.thinking,
+      state.taskRuns,
+      state.taskTurns,
       state.approvals,
-      state.ui.collapsedTasks,
-      state.ui.expandedThinking,
-      state.ui.collapsedTools,
-      state.ui.expandedRuns,
+      ui.collapsedTasks,
+      ui.expandedThinking,
+      ui.collapsedTools,
+      ui.expandedRuns,
       state.owner,
-      JSON.stringify(state.questions || {}),
-      JSON.stringify(state.planReviews || {}),
-      JSON.stringify(state.artifacts || []),
-      JSON.stringify(state.knowledgeApplied || {}),
-      JSON.stringify(state.grades || {}),
+      state.questions,
+      state.planReviews,
+      state.artifacts,
+      state.knowledgeApplied,
+      state.grades,
       state.agentPhase,
       state.activeTaskId,
     ];
-    const unchanged = lastSlices && slices.every((value, index) => value === lastSlices[index]);
-    if (unchanged && !force) {
+  }
+
+  function slicesUnchanged(slices) {
+    if (!lastSlices || slices.length !== lastSlices.length) return false;
+    for (let i = 0; i < slices.length; i += 1) {
+      if (slices[i] !== lastSlices[i]) return false;
+    }
+    return true;
+  }
+
+  // v73: every agent message / thinking event calls touchRun(), which only
+  // bumps taskRuns[taskId].lastEventAt. That field drives the live stall hint
+  // (refreshed by the 1s clock tick), not any node built by buildItems(), so
+  // a lastEventAt-only change must not rebuild the whole stream. Compare all
+  // other fields of the run objects; any real change still forces a rebuild.
+  function runRenderSame(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+      if (key === 'lastEventAt') continue;
+      if (a[key] !== b[key]) return false;
+    }
+    return true;
+  }
+
+  function taskRunsRenderSame(a, b) {
+    if (a === b) return true;
+    const prev = a && typeof a === 'object' ? a : {};
+    const next = b && typeof b === 'object' ? b : {};
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(next);
+    if (prevKeys.length !== nextKeys.length) return false;
+    for (const key of nextKeys) {
+      if (!Object.prototype.hasOwnProperty.call(prev, key)) return false;
+      if (!runRenderSame(prev[key], next[key])) return false;
+    }
+    return true;
+  }
+
+  function onlyTaskRunsLivenessChanged(slices) {
+    if (!lastSlices || slices.length !== lastSlices.length) return false;
+    if (slices[5] === lastSlices[5]) return false;
+    for (let i = 0; i < slices.length; i += 1) {
+      if (i === 5) continue;
+      if (slices[i] !== lastSlices[i]) return false;
+    }
+    return taskRunsRenderSame(lastSlices[5], slices[5]);
+  }
+
+  function flushPending() {
+    rafId = 0;
+    const state = pendingState;
+    const force = pendingForce;
+    pendingState = null;
+    pendingForce = false;
+    if (!state) return;
+    const slices = slicesOf(state);
+    if (!force && slicesUnchanged(slices)) {
       lastState = state;
       return;
     }
+    renderNow(state, slices);
+  }
 
+  function renderNow(state, slices) {
+    ctxActions = ctx.actions;
+    ctxState = state;
     const wasNearBottom = scrollRoot
       ? scrollRoot.scrollHeight - scrollRoot.scrollTop - scrollRoot.clientHeight < 180
       : false;
@@ -2711,8 +2819,10 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     syncGraderCards(state);
     restoreFocusKey(root, focusKey);
     lastState = state;
+    lastSlices = slices;
+    refreshClockTargets();
     syncRunClocks();
-    if (root.querySelector('[data-run-elapsed]')) startClock();
+    if (clockTargets.length) startClock();
     else stopClock();
 
     let forceScroll = false;
@@ -2739,8 +2849,43 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
       steps: (state.steps || []).length,
       thinking: (state.thinking || []).length,
     };
-    lastSlices = slices;
-    lastState = state;
+  }
+
+  function update(state, prev, force = false) {
+    ctxActions = ctx.actions;
+    ctxState = state;
+    const slices = slicesOf(state);
+    if (!force && slicesUnchanged(slices)) {
+      lastState = state;
+      // A newer no-op state supersedes any older deferred rebuild.
+      pendingState = null;
+      pendingForce = false;
+      return;
+    }
+    if (!force && onlyTaskRunsLivenessChanged(slices)) {
+      // Liveness-only change: keep the DOM, just let the clock refresh the
+      // stall hint/classes from the newer lastEventAt.
+      lastSlices = slices;
+      lastState = state;
+      pendingState = null;
+      pendingForce = false;
+      syncRunClocks();
+      return;
+    }
+    if (!force && typeof requestAnimationFrame === 'function') {
+      pendingState = state;
+      pendingForce = false;
+      if (!rafId) rafId = requestAnimationFrame(flushPending);
+      return;
+    }
+    // Forced (click) updates and environments without rAF render now.
+    pendingState = null;
+    pendingForce = false;
+    if (rafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = 0;
+    renderNow(state, slices);
   }
 
   if (typeof setInterval === 'function') {
@@ -2764,6 +2909,11 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     if (expiryTimer) clearInterval(expiryTimer);
     expiryTimer = null;
     stopClock();
+    pendingState = null;
+    pendingForce = false;
+    if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+    rafId = 0;
+    clockTargets = [];
     for (const retry of receiptRetries.values()) {
       if (retry && retry.timer) clearTimeout(retry.timer);
     }

@@ -17,13 +17,16 @@ import {
   normalizeTimestamp,
 } from '../utils/sanitize.js';
 import { LIMITS } from './limits.js';
+import { localId } from './ids.js';
 
 // v68 (P1-9): the workspace key is an INDEX only. Every conversation snapshot
 // lives under its own key (`mioagent.state.<conversationId>`) so saving one
 // conversation never re-serializes every other conversation and a full
 // localStorage no longer loses the newest conversation silently.
 export const WORKSPACE_KEY = 'mioagent.workspace.v1';
-export const STATE_KEY_PREFIX = 'mioagent.state.';
+// v73: internal detail — only stateStorageKey() uses the prefix; no module
+// imports this constant directly (tests import stateStorageKey instead).
+const STATE_KEY_PREFIX = 'mioagent.state.';
 const MAX_CONVERSATIONS = LIMITS.conversations;
 
 export function stateStorageKey(conversationId) {
@@ -36,17 +39,6 @@ function storage() {
   } catch {
     return null;
   }
-}
-
-function localId(prefix) {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return `${prefix}-${crypto.randomUUID()}`;
-    }
-  } catch {
-    /* ignore */
-  }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 /**

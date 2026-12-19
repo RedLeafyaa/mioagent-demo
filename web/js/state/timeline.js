@@ -90,13 +90,13 @@ const PHASE_TO_STATUS = {
 
 const MAX_RUNS = LIMITS.runs;
 
+/**
+ * v73: delegate to the shared timestamp normalizer instead of keeping a
+ * second parser. Missing/unknown values stay 0 (never "now"); seconds and ISO
+ * strings are accepted like everywhere else in the state layer.
+ */
 function fixTime(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
-  if (typeof value === 'string' && value.trim()) {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return 0;
+  return normalizeTimestamp(value, 0);
 }
 
 function terminalStatusFor(outcome) {

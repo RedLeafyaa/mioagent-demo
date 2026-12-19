@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { config as mirrorConfig } from './config.js';
 import { CASE_IDS, casesResponse } from './cases.js';
@@ -910,6 +911,152 @@ async function realWebRoot() {
   return realWebRootCache;
 }
 
+// v73-assets: on-the-fly gzip for the static web tree. Compression is opt-in
+// per request via Accept-Encoding, cached by (path, size, mtime) so a warm
+// asset is never recompressed, and the ETag carries the representation so a
+// gzip body can never be revalidated against an identity body (and vice versa).
+const STATIC_GZIP_MIN_BYTES = 1024;
+const STATIC_GZIP_LEVEL = 6;
+const STATIC_GZIP_EXTENSIONS = new Set([
+  '.html', '.htm', '.css', '.js', '.mjs', '.json', '.map', '.svg', '.txt', '.xml', '.wasm',
+]);
+const STATIC_GZIP_CACHE_MAX_ENTRIES = 256;
+const STATIC_GZIP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const staticGzipCache = new Map();
+let staticGzipCacheBytes = 0;
+
+// v73-assets: the ordered CSS source list lives in web/css/all.manifest.json.
+// If a source is newer than the generated web/css/all.css, serve a fresh
+// concatenation of the sources instead of the stale bundle; this makes
+// editing web/css/*.css take effect immediately without a rebuild.
+const CSS_BUNDLE_URL_PATH = 'css/all.css';
+const CSS_BUNDLE_MANIFEST_NAME = 'all.manifest.json';
+let cssBundleStaleWarnedAt = 0;
+
+function requestAcceptsGzip(req) {
+  const header = req.headers['accept-encoding'];
+  if (typeof header !== 'string' || !header.trim()) return false;
+  let gzipQ = null;
+  let wildcardQ = null;
+  for (const part of header.split(',')) {
+    const [rawName, ...rawParams] = part.trim().split(';');
+    const name = rawName.trim().toLowerCase();
+    if (!name) continue;
+    let q = 1;
+    for (const rawParam of rawParams) {
+      const param = rawParam.trim();
+      if (!param.toLowerCase().startsWith('q=')) continue;
+      const parsed = Number(param.slice(2));
+      if (Number.isFinite(parsed)) q = parsed;
+    }
+    if (name === 'gzip' || name === 'x-gzip') gzipQ = gzipQ === null ? q : Math.max(gzipQ, q);
+    else if (name === '*') wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q);
+  }
+  if (gzipQ !== null) return gzipQ > 0;
+  return wildcardQ !== null && wildcardQ > 0;
+}
+
+function cachedGzipBuffer(cacheKey, loadSource) {
+  const cached = staticGzipCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU position.
+    staticGzipCache.delete(cacheKey);
+    staticGzipCache.set(cacheKey, cached);
+    return cached;
+  }
+  let source;
+  try {
+    source = loadSource();
+  } catch (error) {
+    logger.warn('[static] gzip source read failed', error?.message || String(error));
+    return null;
+  }
+  if (!source || source.length < STATIC_GZIP_MIN_BYTES) return null;
+  let body;
+  try {
+    body = zlib.gzipSync(source, { level: STATIC_GZIP_LEVEL });
+  } catch (error) {
+    logger.warn('[static] gzip failed', error?.message || String(error));
+    return null;
+  }
+  // If compression does not pay off, keep serving the identity body.
+  if (body.length >= source.length) return null;
+  staticGzipCache.set(cacheKey, body);
+  staticGzipCacheBytes += body.length;
+  while (
+    staticGzipCache.size > STATIC_GZIP_CACHE_MAX_ENTRIES ||
+    staticGzipCacheBytes > STATIC_GZIP_CACHE_MAX_BYTES
+  ) {
+    const oldest = staticGzipCache.keys().next();
+    if (oldest.done) break;
+    const oldestBody = staticGzipCache.get(oldest.value);
+    staticGzipCache.delete(oldest.value);
+    staticGzipCacheBytes -= oldestBody?.length || 0;
+  }
+  return body;
+}
+
+function readStaleCssBundle(realPath) {
+  const dir = path.dirname(realPath);
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(dir, CSS_BUNDLE_MANIFEST_NAME), 'utf8'));
+  } catch {
+    return null;
+  }
+  const order = Array.isArray(manifest?.order) ? manifest.order : [];
+  const sources = Array.isArray(manifest?.sources) ? manifest.sources : [];
+  if (order.length === 0) return null;
+  const byFile = new Map();
+  for (const source of sources) {
+    if (typeof source?.file === 'string') byFile.set(path.basename(source.file), source);
+  }
+  let stale = sources.length !== order.length;
+  if (!stale) {
+    for (const rawName of order) {
+      const name = typeof rawName === 'string' ? path.basename(rawName) : '';
+      if (!name || name !== rawName) {
+        stale = true;
+        break;
+      }
+      const source = byFile.get(name);
+      if (!source) {
+        stale = true;
+        break;
+      }
+      try {
+        const st = fs.statSync(path.join(dir, name));
+        if (!st.isFile() || st.size !== source.size || Math.floor(st.mtimeMs) !== source.mtimeMs) {
+          stale = true;
+          break;
+        }
+      } catch {
+        stale = true;
+        break;
+      }
+    }
+  }
+  if (!stale) return null;
+  let combined = typeof manifest.banner === 'string' && manifest.banner ? `${manifest.banner}\n` : '';
+  for (const rawName of order) {
+    const name = typeof rawName === 'string' ? path.basename(rawName) : '';
+    if (!name || name !== rawName) continue;
+    try {
+      combined += fs.readFileSync(path.join(dir, name), 'utf8');
+      if (combined && !combined.endsWith('\n')) combined += '\n';
+    } catch {
+      // A deleted source is simply skipped; remaining sources still apply.
+    }
+  }
+  if (!combined) return null;
+  const now = Date.now();
+  if (now - cssBundleStaleWarnedAt > 30_000) {
+    cssBundleStaleWarnedAt = now;
+    logger.warn('[static] web/css/all.css is stale; serving sources concatenated from the manifest (run `node scripts/bundle-web.mjs`)');
+  }
+  return Buffer.from(combined, 'utf8');
+}
+
 async function serveStatic(req, res, pathname) {
   const method = req.method || 'GET';
   if (!SERVE_WEB) {
@@ -985,11 +1132,39 @@ async function serveStatic(req, res, pathname) {
 
   const ext = path.extname(real).toLowerCase();
   const type = MIME_TYPES[ext] || 'application/octet-stream';
+  // v73-assets: if web/css/all.css is older than its sources, concatenate the
+  // sources from the manifest on the fly (see readStaleCssBundle) instead of
+  // serving stale styles.
+  const realRelative = path.relative(root, real).split(path.sep).join('/');
+  const cssBundleBuffer = realRelative === CSS_BUNDLE_URL_PATH
+    ? readStaleCssBundle(real)
+    : null;
+  const baseLength = cssBundleBuffer ? cssBundleBuffer.length : stat.size;
+  const compressible = STATIC_GZIP_EXTENSIONS.has(ext) && baseLength >= STATIC_GZIP_MIN_BYTES;
+  let baseTag;
+  if (cssBundleBuffer) {
+    const digest = crypto.createHash('sha256').update(cssBundleBuffer).digest('hex').slice(0, 16);
+    baseTag = `dyn-${baseLength.toString(16)}-${digest}`;
+  } else {
+    baseTag = `${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}`;
+  }
+  let gzipBody = null;
+  if (compressible && requestAcceptsGzip(req)) {
+    gzipBody = cssBundleBuffer
+      ? cachedGzipBuffer(`dyn:${baseTag}`, () => cssBundleBuffer)
+      : cachedGzipBuffer(
+          `file:${real}:${stat.size}:${Math.floor(stat.mtimeMs)}`,
+          () => fs.readFileSync(real),
+        );
+  }
   // v71-perf: cheap revalidation. Cache-Control stays `no-cache` (the web tree
   // has no content-hashed filenames, so a stale 200 would be wrong), but a
   // matching If-None-Match now returns 304 with no body instead of re-sending
   // the whole asset on every page load.
-  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  // v73-assets: the ETag names the representation (`-gzip`) so a compressed
+  // and an identity body never share a validator; Vary keeps caches honest.
+  const etag = `W/"${baseTag}${gzipBody ? '-gzip' : ''}"`;
+  const vary = compressible ? 'Accept-Encoding' : null;
   const ifNoneMatch = req.headers['if-none-match'];
   if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').some((tag) => {
     const candidate = tag.trim();
@@ -1000,20 +1175,31 @@ async function serveStatic(req, res, pathname) {
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
+      ...(vary ? { Vary: vary } : {}),
     });
     res.end();
     return;
   }
   res.writeHead(200, {
     'Content-Type': type,
-    'Content-Length': stat.size,
+    'Content-Length': gzipBody ? gzipBody.length : baseLength,
     'ETag': etag,
     'Cache-Control': 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
+    ...(vary ? { Vary: vary } : {}),
+    ...(gzipBody ? { 'Content-Encoding': 'gzip' } : {}),
   });
   if (method === 'HEAD') {
     res.end();
+    return;
+  }
+  if (gzipBody) {
+    res.end(gzipBody);
+    return;
+  }
+  if (cssBundleBuffer) {
+    res.end(cssBundleBuffer);
     return;
   }
   const stream = fs.createReadStream(real);

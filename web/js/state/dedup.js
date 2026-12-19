@@ -15,7 +15,9 @@
 
 import { sanitizeId, sanitizeInline, normalizeTimestamp } from '../utils/sanitize.js';
 
-export const SERVER_EVENT_DEDUP_WINDOW_MS = 60000;
+// v73: internal default (no external importer); still used by the factory and
+// as the fallback for an invalid windowMs option.
+const SERVER_EVENT_DEDUP_WINDOW_MS = 60000;
 
 const ID_FIELDS = ['messageId', 'eventId', 'stepId', 'requestId'];
 

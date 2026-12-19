@@ -14,11 +14,13 @@ import {
   normalizeTimestamp,
 } from '../utils/sanitize.js';
 import { LIMITS } from './limits.js';
+import { localId } from './ids.js';
 
 // v68 (P2-10): legacy history is READ-ONLY migration input now. The app no
 // longer writes it; after importing it into per-conversation snapshots the key
 // is removed (see clearLegacyHistory + migrateLegacyHistory in app.js).
-export const HISTORY_KEY = 'muse.mirror.history.v1';
+// v73: the key is private to this migration module; nothing imports it.
+const HISTORY_KEY = 'muse.mirror.history.v1';
 const MAX_HISTORY = LIMITS.legacyHistoryItems;
 
 function storageAvailable() {
@@ -30,17 +32,6 @@ function storageAvailable() {
   } catch {
     return false;
   }
-}
-
-function localId(prefix) {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return `${prefix}-${crypto.randomUUID()}`;
-    }
-  } catch {
-    /* ignore */
-  }
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 function normalizeMessage(raw, counter) {
@@ -66,13 +57,12 @@ function normalizeTask(raw, counter) {
   if (!raw || typeof raw !== 'object') return null;
   const taskId = sanitizeId(raw.taskId);
   if (!taskId) return null;
+  // v73: only fields consumed by migrateLegacyHistory() ->
+  // normalizeConversationState() are kept. The old mode/preview/demo/caseId
+  // fields were always dropped by that normalizer (history is migration-only).
   return {
     taskId,
     title: sanitizeInline(raw.title, 160) || '历史任务',
-    mode: raw.mode === 'preview' ? 'preview' : 'docker',
-    preview: raw.preview === true,
-    demo: raw.demo === true,
-    caseId: sanitizeId(raw.caseId) || null,
     createdAt: normalizeTimestamp(raw.createdAt, Date.now()),
     seq: Number.isInteger(raw.seq) ? raw.seq : counter.next++,
   };
@@ -89,7 +79,7 @@ function normalizeStep(raw) {
     title: sanitizeText(raw.title, 300) || '步骤',
     status: sanitizeStepStatus(raw.status),
     detail: sanitizeText(raw.detail, 2000),
-    preview: raw.preview === true,
+    // v73: `preview` was dropped by normalizeConversationState().
     ts: normalizeTimestamp(raw.ts, Date.now()),
   };
 }
@@ -126,7 +116,8 @@ function normalizeHistoryItem(raw) {
   return {
     id: sanitizeId(raw.id) || localId('conv'),
     title,
-    caseId: sanitizeId(raw.caseId) || null,
+    // v73: `caseId` was dropped by normalizeConversationState() (migration
+    // imports messages/tasks/steps only; the active case is not preserved).
     createdAt: normalizeTimestamp(raw.createdAt, Date.now()),
     updatedAt: normalizeTimestamp(raw.updatedAt, Date.now()),
     messages,
@@ -137,7 +128,9 @@ function normalizeHistoryItem(raw) {
 
 export function loadHistory() {
   if (!storageAvailable()) {
-    return { items: [], storage: 'unavailable', maxSeq: 0 };
+    // v73: the unused `storage: 'unavailable'|'ok'` field was removed; the
+    // only consumer (app.js) reads items + maxSeq.
+    return { items: [], maxSeq: 0 };
   }
   let parsed = null;
   try {
@@ -161,7 +154,7 @@ export function loadHistory() {
       if (Number.isInteger(task.seq) && task.seq > maxSeq) maxSeq = task.seq;
     }
   }
-  return { items, storage: 'ok', maxSeq };
+  return { items, maxSeq };
 }
 
 /**
