@@ -429,7 +429,18 @@ function graderCallModel(ctx) {
 // v55: after a task finishes NORMALLY, grade it once in the background. The
 // grader is independent of the task run: never await it, never let it change
 // the final answer, and never grade failed / timed-out / cancelled tasks.
-function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId }) {
+function graderTraceSummary(steps, sources) {
+  const lines = [];
+  const urls = Array.isArray(sources) ? sources.map((item) => item && item.url).filter(Boolean) : [];
+  if (urls.length) lines.push(`已打开网页: ${urls.join(', ')}`);
+  const toolList = Array.isArray(steps)
+    ? steps.map((item) => `${item && item.tool ? item.tool : 'tool'}${item && item.status === 'error' ? '(失败)' : ''}`)
+    : [];
+  if (toolList.length) lines.push(`工具调用: ${toolList.join(', ')}`);
+  return lines.join('\n').slice(0, 2000);
+}
+
+function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId, traceSummary = '' }) {
   try {
     if (!autoGradeEnabled()) return;
     if (!result || result.ok !== true) return;
@@ -451,8 +462,17 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId 
           prompt,
           finalText,
           callModel: graderCallModel(ctx),
+          ...(typeof traceSummary === 'string' && traceSummary ? { traceSummary } : {}),
           ...(typeof task.model === 'string' && task.model ? { model: task.model } : {}),
         });
+        // v75: record why an auto-grade ended up ungraded (model timeout, bad
+        // output, grader run failed) instead of silently storing success:null.
+        if (!grade || grade.ok === false || grade.success === null) {
+          logger.warn('[grader] auto-grade ungraded', {
+            taskId,
+            error: (grade && (grade.error || grade.errorMessage)) || 'UNKNOWN',
+          });
+        }
         const saved = graderStore.add(ctx, {
           taskId,
           conversationId: ctx?.conversationId || '',
@@ -483,6 +503,7 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId 
                 injectionDetected: stored.injectionDetected,
               }
             : {}),
+          ...(grade && grade.ok === false ? { ungradedReason: grade.error || 'UNKNOWN' } : {}),
           grade: stored,
           ts: new Date().toISOString(),
         };
@@ -2996,7 +3017,16 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   }
 
   // v55: independent post-task grading (fire-and-forget; done tasks only).
-  autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId });
+  // v75: hand the grader a tool/URL trace so it can verify browser evidence
+  // (and the current time is pinned in the rubric prompt by run-grader).
+  autoGradeTaskIfDone({
+    task,
+    ctx,
+    result,
+    finalRecord,
+    browserSessionId,
+    traceSummary: graderTraceSummary(receiptSteps, receiptSources),
+  });
 
   logger.info('[tenant] task finished', {
     taskId: task.taskId,
