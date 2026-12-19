@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { MemoryStore } from '../memory/store.js';
 import { SkillStore } from '../skills/store.js';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,24 +33,15 @@ function charCount(value) {
 }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'identity',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'identity' });
 }
 
 function ownerKey(ctx) {
@@ -148,14 +140,16 @@ export class IdentityStore {
    * @returns {{ok:true,identity:object}|{ok:false,error:string,message:string}}
    */
   set(ctx, patch) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const result = applyPatch(store.users[key], patch);
-    if (!result.ok) return result;
-    const next = { ...result.identity, updatedAt: nowIso() };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, identity: cloneIdentity(next) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const result = applyPatch(store.users[key], patch);
+      if (!result.ok) return result;
+      const next = { ...result.identity, updatedAt: nowIso() };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, identity: cloneIdentity(next) };
+    }, { label: 'identity' });
   }
 
   /**
@@ -163,12 +157,14 @@ export class IdentityStore {
    * @returns {{ok:true,identity:object}}
    */
   reset(ctx) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const next = { ...emptyIdentity(), updatedAt: nowIso() };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, identity: cloneIdentity(next) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const next = { ...emptyIdentity(), updatedAt: nowIso() };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, identity: cloneIdentity(next) };
+    }, { label: 'identity' });
   }
 
   /**

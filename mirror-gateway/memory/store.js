@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,24 +22,15 @@ function nowIso() { return new Date().toISOString(); }
 function newId() { return crypto.randomBytes(6).toString('hex'); }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'memory',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'memory' });
 }
 
 function ownerKey(ctx) {
@@ -104,21 +96,23 @@ export class MemoryStore {
    * @returns {{enabled:boolean,customInstructions:string,memories:Array}} saved memory
    */
   set(ctx, patch = {}) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const next = sanitizeMemory(store.users[key]);
-    if (patch && typeof patch === 'object') {
-      if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
-      if (typeof patch.customInstructions === 'string') {
-        next.customInstructions = patch.customInstructions.slice(0, MAX_CUSTOM_INSTRUCTIONS);
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const next = sanitizeMemory(store.users[key]);
+      if (patch && typeof patch === 'object') {
+        if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+        if (typeof patch.customInstructions === 'string') {
+          next.customInstructions = patch.customInstructions.slice(0, MAX_CUSTOM_INSTRUCTIONS);
+        }
+        if (Array.isArray(patch.memories)) {
+          next.memories = sanitizeMemory({ memories: patch.memories }).memories;
+        }
       }
-      if (Array.isArray(patch.memories)) {
-        next.memories = sanitizeMemory({ memories: patch.memories }).memories;
-      }
-    }
-    store.users[key] = next;
-    writeStore(store);
-    return cloneMemory(next);
+      store.users[key] = next;
+      writeStore(store);
+      return cloneMemory(next);
+    }, { label: 'memory' });
   }
 
   /**
@@ -126,23 +120,25 @@ export class MemoryStore {
    * @returns {{ok:boolean,memory:object,error?:string,message?:string}}
    */
   addItem(ctx, text) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const memory = sanitizeMemory(store.users[key]);
-    const clean = typeof text === 'string' ? text.trim().slice(0, MAX_ITEM_TEXT) : '';
-    if (!clean) {
-      return { ok: false, error: 'EMPTY_TEXT', message: '記憶內容不能為空', memory: cloneMemory(memory) };
-    }
-    if (memory.memories.some((item) => item.text === clean)) {
-      return { ok: false, error: 'DUPLICATE', message: '這條記憶已存在', memory: cloneMemory(memory) };
-    }
-    if (memory.memories.length >= MAX_ITEMS) {
-      return { ok: false, error: 'TOO_MANY', message: `最多 ${MAX_ITEMS} 條記憶`, memory: cloneMemory(memory) };
-    }
-    memory.memories.push({ id: newId(), text: clean, createdAt: nowIso() });
-    store.users[key] = memory;
-    writeStore(store);
-    return { ok: true, memory: cloneMemory(memory) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const memory = sanitizeMemory(store.users[key]);
+      const clean = typeof text === 'string' ? text.trim().slice(0, MAX_ITEM_TEXT) : '';
+      if (!clean) {
+        return { ok: false, error: 'EMPTY_TEXT', message: '記憶內容不能為空', memory: cloneMemory(memory) };
+      }
+      if (memory.memories.some((item) => item.text === clean)) {
+        return { ok: false, error: 'DUPLICATE', message: '這條記憶已存在', memory: cloneMemory(memory) };
+      }
+      if (memory.memories.length >= MAX_ITEMS) {
+        return { ok: false, error: 'TOO_MANY', message: `最多 ${MAX_ITEMS} 條記憶`, memory: cloneMemory(memory) };
+      }
+      memory.memories.push({ id: newId(), text: clean, createdAt: nowIso() });
+      store.users[key] = memory;
+      writeStore(store);
+      return { ok: true, memory: cloneMemory(memory) };
+    }, { label: 'memory' });
   }
 
   /**
@@ -150,18 +146,20 @@ export class MemoryStore {
    * @returns {{ok:boolean,memory:object,error?:string,message?:string}}
    */
   removeItem(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const memory = sanitizeMemory(store.users[key]);
-    const target = typeof id === 'string' ? id : '';
-    const next = memory.memories.filter((item) => item.id !== target);
-    if (!target || next.length === memory.memories.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '找不到這條記憶', memory: cloneMemory(memory) };
-    }
-    memory.memories = next;
-    store.users[key] = memory;
-    writeStore(store);
-    return { ok: true, memory: cloneMemory(memory) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const memory = sanitizeMemory(store.users[key]);
+      const target = typeof id === 'string' ? id : '';
+      const next = memory.memories.filter((item) => item.id !== target);
+      if (!target || next.length === memory.memories.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到這條記憶', memory: cloneMemory(memory) };
+      }
+      memory.memories = next;
+      store.users[key] = memory;
+      writeStore(store);
+      return { ok: true, memory: cloneMemory(memory) };
+    }, { label: 'memory' });
   }
 }
 

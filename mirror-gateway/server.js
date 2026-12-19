@@ -7,6 +7,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { config as mirrorConfig } from './config.js';
 import { CASE_IDS, casesResponse } from './cases.js';
 import { runLocateAction, runFindAction, runClickAction, runFillAction } from './page-locator.js';
 import { startDockerProbe, stopDockerProbe } from './docker-probe.js';
@@ -90,12 +91,16 @@ if (!Number.isFinite(NODE_MAJOR) || NODE_MAJOR < 24) {
   logger.warn(`[gateway] Node.js >= 24 is required by the contract; current is ${process.versions.node}`);
 }
 
-const PORT = Number(process.env.MIRROR_PORT || process.env.PORT || 8790);
-const HOST = process.env.MIRROR_HOST || process.env.HOST || '127.0.0.1';
-const WEB_ROOT = path.resolve(process.env.WEB_ROOT || path.join(__dirname, '..', 'web'));
-const BRIDGE_TOKEN = process.env.MIRROR_BRIDGE_TOKEN || '';
+// v68-portable: paths/ports come from config.js (MIRROR_ROOT + MIRROR_* env,
+// with the legacy PORT/HOST/WEB_ROOT names still accepted). The product shell
+// (web/) is optional: MIRROR_SERVE_WEB=0 boots an API-only kernel.
+const PORT = mirrorConfig.port;
+const HOST = mirrorConfig.host;
+const WEB_ROOT = mirrorConfig.webRoot;
+const SERVE_WEB = mirrorConfig.serveWeb;
+const BRIDGE_TOKEN = mirrorConfig.bridgeToken;
 const JSON_BODY_LIMIT = 64 * 1024;
-const INTERNAL_TOKEN = process.env.MIRROR_INTERNAL_TOKEN || BRIDGE_TOKEN || '';
+const INTERNAL_TOKEN = mirrorConfig.internalToken;
 const INTERNAL_MAX_BODY = 256 * 1024;
 const EVAL_MAX_CHARS = 8000;
 const SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024;
@@ -133,10 +138,10 @@ const DATA_FILE_NAMES = new Set([
 ]);
 
 function tightenDataDirPermissions() {
-  const dataDir = path.resolve(process.env.MIRROR_DATA_DIR || path.join(__dirname, '.data'));
+  const dataDir = mirrorConfig.dataDir;
   const dirs = [dataDir];
-  if (process.env.MIRROR_CONNECTOR_DIR) {
-    const connectorDir = path.resolve(process.env.MIRROR_CONNECTOR_DIR);
+  if (mirrorConfig.connectorDir) {
+    const connectorDir = mirrorConfig.connectorDir;
     if (connectorDir !== dataDir) dirs.push(connectorDir);
   }
   for (const dir of dirs) {
@@ -368,8 +373,7 @@ tightenDataDirPermissions();
 // launches an extra grader DSH run, which races with the test's capture and
 // timing assertions. On-demand grading (/api/mirror/grader/run) is unaffected.
 function autoGradeEnabled() {
-  const raw = String(process.env.MIRROR_AUTO_GRADE ?? '').trim().toLowerCase();
-  return !['0', 'false', 'off', 'no'].includes(raw);
+  return mirrorConfig.autoGrade;
 }
 
 /**
@@ -900,6 +904,14 @@ async function realWebRoot() {
 
 async function serveStatic(req, res, pathname) {
   const method = req.method || 'GET';
+  if (!SERVE_WEB) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'WEB_UI_DISABLED',
+      message: '静态前端已禁用（MIRROR_SERVE_WEB=0）；内核只提供 API',
+    });
+    return;
+  }
   if (method !== 'GET' && method !== 'HEAD') {
     methodNotAllowed(res, ['GET', 'HEAD']);
     return;
@@ -1007,6 +1019,7 @@ async function handleHealth(req, res) {
     activeSessions: manager.listSessions().length,
     maxSessions: manager.maxSessions,
     dshReady,
+    webUiEnabled: SERVE_WEB,
     timestamp: new Date().toISOString(),
   });
 }
@@ -2273,15 +2286,13 @@ function receiptNavigateTitle(raw) {
 // v58-delivery: budget passed to the runner so the soft deadline (delivery-only
 // switch) fires at ~85% of the hard timeout. MIRROR_TASK_TIMEOUT_MS is shared
 // with agent-runner's default; tests may shorten it.
-const DELIVERY_DEFAULT_TIMEOUT_MS = 600_000;
-const DELIVERY_SOFT_DEADLINE_RATIO = 0.85;
+const DELIVERY_DEFAULT_TIMEOUT_MS = mirrorConfig.taskTimeoutMs;
+const DELIVERY_SOFT_DEADLINE_RATIO = mirrorConfig.softDeadlineRatio;
 function taskBudgetTimeoutMs() {
-  const n = Number(process.env.MIRROR_TASK_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DELIVERY_DEFAULT_TIMEOUT_MS;
+  return DELIVERY_DEFAULT_TIMEOUT_MS;
 }
 function taskBudgetSoftDeadlineMs(timeoutMs) {
-  const raw = Number(process.env.MIRROR_SOFT_DEADLINE_RATIO);
-  const ratio = Number.isFinite(raw) && raw > 0.5 && raw < 1 ? raw : DELIVERY_SOFT_DEADLINE_RATIO;
+  const ratio = DELIVERY_SOFT_DEADLINE_RATIO;
   return Math.max(1, Math.min(timeoutMs - 1, Math.floor(timeoutMs * ratio)));
 }
 // Normalize the runner's budget outcome into the shape the task record, task
@@ -6581,14 +6592,26 @@ manager
   .init()
   .catch((error) => logger.error('[gateway] manager init failed', error));
 
-if (!fs.existsSync(WEB_ROOT)) {
+if (mirrorConfig.ignoredDshHome) {
+  logger.warn('[gateway] ignoring DSH_HOME outside MIRROR_ROOT (use MIRROR_DSH_HOME to override)', {
+    ignored: mirrorConfig.ignoredDshHome,
+    using: mirrorConfig.dshHome,
+  });
+}
+if (!SERVE_WEB) {
+  logger.info('[gateway] static web UI disabled (MIRROR_SERVE_WEB=0); API-only kernel');
+} else if (!fs.existsSync(WEB_ROOT)) {
   logger.warn('[gateway] web root not found; static requests will 404 until web/ exists', { webRoot: WEB_ROOT });
 }
 
 server.listen(PORT, HOST, () => {
   logger.info('[gateway] listening', {
     url: `http://${HOST}:${PORT}`,
-    webRoot: WEB_ROOT,
+    webRoot: SERVE_WEB ? WEB_ROOT : null,
+    serveWeb: SERVE_WEB,
+    root: mirrorConfig.root,
+    dataDir: mirrorConfig.dataDir,
+    workspacesRoot: mirrorConfig.workspacesRoot,
     bridge: bridge.configured ? bridge.baseUrl : 'disabled',
     node: process.versions.node,
   });

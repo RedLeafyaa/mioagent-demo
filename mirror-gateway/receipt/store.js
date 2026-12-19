@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,23 +60,18 @@ function textField(value, max) {
 }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object' && !Array.isArray(parsed.users)) {
-      return parsed;
-    }
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'receipt',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(
+      value && typeof value === 'object' && value.users && typeof value.users === 'object'
+      && !Array.isArray(value.users),
+    ),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'receipt' });
 }
 
 function ownerKey(ctx) {
@@ -288,6 +284,29 @@ export class ReceiptStore {
     if (!task) {
       return { ok: false, error: 'INVALID_TASK', message: '需要 taskId' };
     }
+    return withFileLockSync(STORE_FILE, () => this._addLocked(ctx, {
+      taskId, conversationId, prompt, status, steps, sources, finalText,
+      diagnosis, error, timedOut, partial,
+    }), { label: 'receipt' });
+  }
+
+  _addLocked(ctx, {
+    taskId,
+    conversationId,
+    prompt,
+    status,
+    steps,
+    sources,
+    finalText,
+    diagnosis,
+    error,
+    timedOut,
+    partial,
+  } = {}) {
+    const task = clipTrim(taskId, RECEIPT_LIMITS.taskId);
+    if (!task) {
+      return { ok: false, error: 'INVALID_TASK', message: '需要 taskId' };
+    }
     const store = readStore();
     const key = ownerKey(ctx);
     const list = Array.isArray(store.users[key]) ? store.users[key] : [];
@@ -378,14 +397,16 @@ export class ReceiptStore {
 
   remove(ctx, id) {
     const target = typeof id === 'string' ? id : '';
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const next = list.filter((item) => item && item.id !== target);
-    if (!target || next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const next = list.filter((item) => item && item.id !== target);
+      if (!target || next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true };
+    }, { label: 'receipt' });
   }
 }
 

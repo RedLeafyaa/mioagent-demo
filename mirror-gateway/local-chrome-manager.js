@@ -20,9 +20,9 @@ import { validateQuality, validateViewport } from './quality.js';
 import { validateUrl } from './input-validator.js';
 import { SessionCreateError, SessionLimitError, SessionNotFoundError } from './container-manager.js';
 import { logger } from './logger.js';
+import { getConfig } from './config.js';
 
 const execFileAsync = promisify(execFile);
-const PLAYWRIGHT_ROOT = '/home/aoi/.cache/ms-playwright';
 const DEFAULT_PROFILE_ROOT = '/tmp/muse-profiles';
 const DEFAULT_DISPLAY_MIN = 100;
 const DEFAULT_DISPLAY_MAX = 199;
@@ -49,15 +49,15 @@ function isExecutableFile(file) {
   }
 }
 
-function findPlaywrightChrome() {
+function findPlaywrightChrome(playwrightRoot = getConfig().playwrightRoot) {
   try {
-    const entries = fs.readdirSync(PLAYWRIGHT_ROOT, { withFileTypes: true });
+    const entries = fs.readdirSync(playwrightRoot, { withFileTypes: true });
     const candidates = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const match = /^chromium-(\d+)$/.exec(entry.name);
       if (!match) continue;
-      const full = path.join(PLAYWRIGHT_ROOT, entry.name, 'chrome-linux64', 'chrome');
+      const full = path.join(playwrightRoot, entry.name, 'chrome-linux64', 'chrome');
       if (!isExecutableFile(full)) continue;
       let mtime = 0;
       try {
@@ -98,7 +98,9 @@ export function detectLocalChrome({ force = false } = {}) {
   }
   let chromePath = null;
   let reason = null;
-  const envPath = process.env.CHROME_PATH;
+  // v68-portable: CHROME_PATH / MIRROR_PLAYWRIGHT_ROOT come from config.js.
+  const cfg = getConfig();
+  const envPath = cfg.chromePath;
   if (envPath && envPath.trim()) {
     const candidate = path.resolve(envPath.trim());
     if (isExecutableFile(candidate)) {
@@ -108,7 +110,7 @@ export function detectLocalChrome({ force = false } = {}) {
       logger.warn('[local-chrome] CHROME_PATH is not executable', { path: candidate });
     }
   }
-  if (!chromePath) chromePath = findPlaywrightChrome();
+  if (!chromePath) chromePath = findPlaywrightChrome(cfg.playwrightRoot);
   if (!chromePath) {
     chromePath = findInPath(['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']);
   }

@@ -26,12 +26,22 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
+      # v68-portable: 网关读取 MIRROR_ROOT / MIRROR_DATA_DIR / MIRROR_* 等；
+      # 旧的 HOST/PORT/WEB_ROOT 仍被 config.js 兼容，但这里统一用新名字。
       # 容器内必须监听 0.0.0.0，宿主侧由 ports 限制为 127.0.0.1。
-      # 若 B 的网关使用其他环境变量名，由组长联调时对齐；默认端口与契约一致（8790）。
-      HOST: "0.0.0.0"
-      PORT: "${GATEWAY_PORT:-8790}"
-      # 静态前端目录（B 的 Dockerfile 默认也是 /app/web）；由 ./web:/app/web:ro 提供。
-      WEB_ROOT: "/app/web"
+      MIRROR_ROOT: "/app"
+      MIRROR_DATA_DIR: "/data"
+      MIRROR_WORKSPACES_ROOT: "/data/workspaces"
+      MIRROR_HOST: "0.0.0.0"
+      MIRROR_PORT: "${GATEWAY_PORT:-8790}"
+      # 静态前端目录可选：由 ./web:/app/web:ro 提供；不挂载时仍可启动 API
+      # （可设 MIRROR_SERVE_WEB=0 只跑内核，或保留 1 让静态请求诚实 404）。
+      MIRROR_WEB_ROOT: "/app/web"
+      MIRROR_SERVE_WEB: "${MIRROR_SERVE_WEB:-1}"
+      # DSH 运行时不在镜像构建上下文内：默认指向 /app/dsh-standalone/...；
+      # 需要容器内跑 agent 时把宿主 dsh-standalone 挂到该路径或显式覆盖
+      # MIRROR_DSH_BIN / MIRROR_DSH_HOME / MIRROR_MODEL_ENV。
+      MIRROR_NODE_BIN: "node"
       TZ: "Asia/Shanghai"
       # 容器内的 127.0.0.1 是网关自己；宿主上的 bridge 通过 host-gateway 访问。
       # 未验证：muse_internal 是 internal: true，可能没有默认路由；extra_hosts 的 host-gateway
@@ -53,9 +63,11 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      # 前端静态资源（D 维护）。镜像构建上下文只有 ./mirror-gateway，/app/web 在镜像内为空；
-      # 必须只读挂载工作区 web/，否则容器化后静态页 404。
+      # 前端静态资源（可选）。镜像构建上下文只有 ./mirror-gateway，/app/web 在镜像内为空；
+      # 需要产品壳时只读挂载工作区 web/，不挂载时内核仍可只提供 API。
       - ./web:/app/web:ro
+      # 网关数据（stores）与 agent 工作区持久化在 /data。
+      - gateway-data:/data
       # 高权限挂载：B 的网关需要 docker CLI 访问宿主 daemon 才能创建 chrome 克隆容器。
       # 网关只绑定回环 8790 且仅接入 muse_internal；若改由 C 的 bridge 统一调度可移除此挂载。
       - /var/run/docker.sock:/var/run/docker.sock
@@ -121,3 +133,4 @@ networks:
 
 volumes:
   chrome-profile-data:
+  gateway-data:

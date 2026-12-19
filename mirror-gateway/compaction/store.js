@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,23 +34,15 @@ function ownerKey(ctx) {
 }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, entries: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'compaction',
+    fallback: () => ({ version: 1, entries: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.entries && typeof value.entries === 'object' && !Array.isArray(value.entries)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'compaction' });
 }
 
 function cleanText(value, limit) {
@@ -82,13 +75,15 @@ export class CompactionStore {
   save(ctx, entry) {
     const normalized = normalizeEntry(entry);
     if (!normalized) return null;
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const previous = Array.isArray(store.entries[key]) ? store.entries[key] : [];
-    const entries = [normalized, ...previous.filter((item) => normalizeEntry(item))].slice(0, MAX_ENTRIES);
-    store.entries[key] = entries.map(normalizeEntry).filter(Boolean);
-    writeStore(store);
-    return normalized;
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const previous = Array.isArray(store.entries[key]) ? store.entries[key] : [];
+      const entries = [normalized, ...previous.filter((item) => normalizeEntry(item))].slice(0, MAX_ENTRIES);
+      store.entries[key] = entries.map(normalizeEntry).filter(Boolean);
+      writeStore(store);
+      return normalized;
+    }, { label: 'compaction' });
   }
 
   /** @returns {object|null} the most recent checkpoint for this conversation */
@@ -124,12 +119,14 @@ export class CompactionStore {
 
   /** Remove all checkpoints for one conversation (e.g. on deletion). */
   clear(ctx) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    if (!(key in store.entries)) return false;
-    delete store.entries[key];
-    writeStore(store);
-    return true;
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      if (!(key in store.entries)) return false;
+      delete store.entries[key];
+      writeStore(store);
+      return true;
+    }, { label: 'compaction' });
   }
 }
 

@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,24 +44,15 @@ function nowIso() { return new Date().toISOString(); }
 function newId() { return crypto.randomBytes(6).toString('hex'); }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'grader',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'grader' });
 }
 
 function ownerKey(ctx) {
@@ -306,28 +298,30 @@ export class GraderStore {
     if (!taskId) {
       return { ok: false, error: 'MISSING_TASK_ID', message: 'taskId 不能为空' };
     }
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const now = nowIso();
-    const fields = buildFields(input);
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const now = nowIso();
+      const fields = buildFields(input);
 
-    const existing = list.find((entry) => entry.taskId === taskId);
-    let entry;
-    let created;
-    if (existing) {
-      entry = { ...existing, ...fields, updatedAt: now };
-      Object.assign(existing, entry);
-      created = false;
-    } else {
-      entry = { id: newId(), taskId, ...fields, createdAt: now, updatedAt: now };
-      list.push(entry);
-      created = true;
-    }
-    while (list.length > MAX_ITEMS) list.shift(); // drop oldest by insertion order
-    store.users[key] = list;
-    writeStore(store);
-    return { ok: true, created, grade: cloneEntry(entry) };
+      const existing = list.find((entry) => entry.taskId === taskId);
+      let entry;
+      let created;
+      if (existing) {
+        entry = { ...existing, ...fields, updatedAt: now };
+        Object.assign(existing, entry);
+        created = false;
+      } else {
+        entry = { id: newId(), taskId, ...fields, createdAt: now, updatedAt: now };
+        list.push(entry);
+        created = true;
+      }
+      while (list.length > MAX_ITEMS) list.shift(); // drop oldest by insertion order
+      store.users[key] = list;
+      writeStore(store);
+      return { ok: true, created, grade: cloneEntry(entry) };
+    }, { label: 'grader' });
   }
 
   /**
@@ -360,16 +354,18 @@ export class GraderStore {
   remove(ctx, taskId) {
     const id = cleanId(taskId);
     if (!id) return { ok: false, error: 'MISSING_TASK_ID', message: 'taskId 不能为空' };
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const next = list.filter((entry) => entry.taskId !== id);
-    if (next.length === list.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '找不到这条验收结果' };
-    }
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, removed: id };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const next = list.filter((entry) => entry.taskId !== id);
+      if (next.length === list.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这条验收结果' };
+      }
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, removed: id };
+    }, { label: 'grader' });
   }
 }
 

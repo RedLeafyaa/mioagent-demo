@@ -9,10 +9,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import {
+  readJsonFile,
+  writeJsonFile,
+  withFileLockSync,
+  withStoreLock,
+} from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(process.env.MIRROR_CONNECTOR_DIR || path.join(__dirname, '..', '.data'));
+// v68 (DATA P2-3): MIRROR_CONNECTOR_DIR stays supported for existing
+// deployments, but when it is unset the connectors (and their patches) follow
+// MIRROR_DATA_DIR like every other store instead of always landing in .data.
+const DATA_DIR = path.resolve(
+  process.env.MIRROR_CONNECTOR_DIR
+  || process.env.MIRROR_DATA_DIR
+  || path.join(__dirname, '..', '.data'),
+);
 const STORE_FILE = path.join(DATA_DIR, 'connectors.json');
 const PATCH_DIR = path.join(DATA_DIR, 'connector-patches');
 
@@ -32,28 +45,19 @@ const BUILTIN_CONNECTORS = Object.freeze([
 function nowIso() { return new Date().toISOString(); }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'connectors',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'connectors' });
 }
 
 function ownerKey(ctx) {
-  return `${ctx.tenantId || 'default'}\u0000${ctx.userId || 'default'}`;
+  return `${ctx?.tenantId || 'default'}\u0000${ctx?.userId || 'default'}`;
 }
 
 function parseHttpsUrl(raw) {
@@ -188,40 +192,44 @@ export class ConnectorStore {
       };
     }
 
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    if (list.length >= 12) return { ok: false, error: 'TOO_MANY_CONNECTORS', message: '每個帳號最多 12 個連接器' };
-    if (list.some((item) => item.url === parsed.url)) {
-      return { ok: false, error: 'DUPLICATE_CONNECTOR', message: '此連接器網址已存在' };
-    }
-    const id = crypto.randomBytes(6).toString('hex');
-    const record = {
-      id,
-      name: title,
-      url: parsed.url,
-      kind: 'https',
-      enabled: true,
-      authType: type,
-      headers: checkedHeaders.headers,
-      ...stored,
-      createdAt: nowIso(),
-      updatedAt: nowIso(),
-    };
-    store.users[key] = [...list, record];
-    writeStore(store);
-    return { ok: true, connector: publicConnector(record) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      if (list.length >= 12) return { ok: false, error: 'TOO_MANY_CONNECTORS', message: '每個帳號最多 12 個連接器' };
+      if (list.some((item) => item.url === parsed.url)) {
+        return { ok: false, error: 'DUPLICATE_CONNECTOR', message: '此連接器網址已存在' };
+      }
+      const id = crypto.randomBytes(6).toString('hex');
+      const record = {
+        id,
+        name: title,
+        url: parsed.url,
+        kind: 'https',
+        enabled: true,
+        authType: type,
+        headers: checkedHeaders.headers,
+        ...stored,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      store.users[key] = [...list, record];
+      writeStore(store);
+      return { ok: true, connector: publicConnector(record) };
+    }, { label: 'connectors' });
   }
 
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    const next = list.filter((item) => item.id !== id);
-    if (next.length === list.length) return { ok: false, error: 'NOT_FOUND', message: '連接器不存在' };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, id };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      const next = list.filter((item) => item.id !== id);
+      if (next.length === list.length) return { ok: false, error: 'NOT_FOUND', message: '連接器不存在' };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, id };
+    }, { label: 'connectors' });
   }
 
   /** Build the effective header map for one connector, refreshing OAuth tokens. */
@@ -303,32 +311,37 @@ export class ConnectorStore {
       lines.push('        failOnStartupError: false');
     }
     if (refreshedTokens.length) {
-      const latest = readStore();
-      const list = Array.isArray(latest.users[key]) ? latest.users[key] : null;
-      if (list) {
-        const byId = new Map();
-        for (const entry of refreshedTokens) byId.set(entry.id, entry);
-        let changed = false;
-        const merged = list.map((item) => {
-          if (!item || item.authType !== 'oauth') return item;
-          const fresh = byId.get(item.id);
-          if (!fresh) return item;
-          if (
-            item.accessToken === fresh.accessToken
-            && item.accessTokenExpiresAtMs === fresh.accessTokenExpiresAtMs
-          ) return item;
-          changed = true;
-          return {
-            ...item,
-            accessToken: fresh.accessToken,
-            accessTokenExpiresAtMs: fresh.accessTokenExpiresAtMs,
-          };
-        });
-        if (changed) {
-          latest.users[key] = merged;
-          writeStore(latest);
+      // v68 (DATA P2-2): the read-modify-write below happens after awaited
+      // network calls, so it needs both the in-process queue and the file lock
+      // to avoid racing add()/remove() in this or another process.
+      await withStoreLock(STORE_FILE, () => {
+        const latest = readStore();
+        const list = Array.isArray(latest.users[key]) ? latest.users[key] : null;
+        if (list) {
+          const byId = new Map();
+          for (const entry of refreshedTokens) byId.set(entry.id, entry);
+          let changed = false;
+          const merged = list.map((item) => {
+            if (!item || item.authType !== 'oauth') return item;
+            const fresh = byId.get(item.id);
+            if (!fresh) return item;
+            if (
+              item.accessToken === fresh.accessToken
+              && item.accessTokenExpiresAtMs === fresh.accessTokenExpiresAtMs
+            ) return item;
+            changed = true;
+            return {
+              ...item,
+              accessToken: fresh.accessToken,
+              accessTokenExpiresAtMs: fresh.accessTokenExpiresAtMs,
+            };
+          });
+          if (changed) {
+            latest.users[key] = merged;
+            writeStore(latest);
+          }
         }
-      }
+      }, { label: 'connectors' });
     }
 
     const content = `${lines.join('\n')}\n`;

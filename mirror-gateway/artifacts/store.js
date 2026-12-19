@@ -137,7 +137,7 @@ export class ArtifactStore {
    * List artifact files in the conversation workspace.
    *
    * @param {{userId?:string,conversationId?:string,tenantId?:string}} ctx
-   * @returns {Array<{id:string,name:string,relPath:string,path:string,size:number,mtime:number,kind:string}>}
+   * @returns {Array<{id:string,name:string,relPath:string,size:number,mtime:number,kind:string}>}
    */
   list(ctx) {
     const workspace = workspaceOf(ctx);
@@ -150,7 +150,8 @@ export class ArtifactStore {
         id: idOf(relPath),
         name,
         relPath,
-        path: absolute,
+        // v68 (DATA P2-5): do not expose the host absolute path in the API
+        // response. Callers use relPath for download/delete.
         size: Number.isFinite(stat.size) ? stat.size : 0,
         mtime: Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0,
         kind: kindOf(name),

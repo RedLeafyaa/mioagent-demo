@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,24 +35,15 @@ function ownerKey(ctx) {
 }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'library',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'library' });
 }
 
 /** Cut to `max` code points without splitting a surrogate pair. */
@@ -99,7 +91,10 @@ export class LibraryStore {
     const store = readStore();
     const items = store.users[ownerKey(ctx)] || [];
     const filtered = wanted ? items.filter((item) => item && item.kind === wanted) : items;
-    return filtered.map(publicItem);
+    // v68 (DATA P2-9): add() caps at MAX_ITEMS; list() must honour the same
+    // contract even when old/externally-written data exceeds it.
+    const bounded = filtered.length > MAX_ITEMS ? filtered.slice(filtered.length - MAX_ITEMS) : filtered;
+    return bounded.map(publicItem);
   }
 
   /**
@@ -141,15 +136,17 @@ export class LibraryStore {
       conversationId,
     };
 
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    list.push(record);
-    // 每人最多 200 条：超出丢最旧。
-    const trimmed = list.length > MAX_ITEMS ? list.slice(list.length - MAX_ITEMS) : list;
-    store.users[key] = trimmed;
-    writeStore(store);
-    return { ok: true, item: publicItem(record) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      list.push(record);
+      // 每人最多 200 条：超出丢最旧。
+      const trimmed = list.length > MAX_ITEMS ? list.slice(list.length - MAX_ITEMS) : list;
+      store.users[key] = trimmed;
+      writeStore(store);
+      return { ok: true, item: publicItem(record) };
+    }, { label: 'library' });
   }
 
   /**
@@ -157,16 +154,18 @@ export class LibraryStore {
    */
   remove(ctx, id) {
     const target = typeof id === 'string' ? id : '';
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    const next = list.filter((item) => item && item.id !== target);
-    if (!target || next.length === list.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '媒體庫項目不存在' };
-    }
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, id: target };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      const next = list.filter((item) => item && item.id !== target);
+      if (!target || next.length === list.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '媒體庫項目不存在' };
+      }
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, id: target };
+    }, { label: 'library' });
   }
 }
 

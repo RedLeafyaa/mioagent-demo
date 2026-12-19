@@ -1,12 +1,16 @@
+# v68-portable TEMPLATE. agent-runner.js renders this per run with the paths
+# from config.js (MIRROR_ROOT / MIRROR_NODE_BIN / MIRROR_MCP_BROWSER_SERVER) and
+# passes the generated file to `--patch`; the rendered copy is deleted after
+# the run. Do not hard-code user-home or /opt/... paths here.
 - insert:
     - id: mcp-browser
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: mcp-browser
         transport: stdio
-        command: /opt/node-v24.23.0-linux-x64/bin/node
+        command: @@MIRROR_NODE_BIN@@
         args:
-          - /home/aoi/bishe/dockerdemo/dsh-standalone/mcp-browser/server.js
+          - @@MIRROR_MCP_BROWSER_SERVER@@
         env:
           # MUSE_* survives DSH's subprocess env scrubbing (only DSH_* is dropped).
           # These carry the gateway's already-created browser session so the

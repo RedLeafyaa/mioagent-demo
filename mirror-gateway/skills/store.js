@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,24 +28,15 @@ function charCount(value) {
 }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'skills',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'skills' });
 }
 
 function ownerKey(ctx) {
@@ -109,29 +101,31 @@ export class SkillStore {
       return { ok: false, error: 'INSTRUCTIONS_TOO_LONG', message: `技能指令最多 ${MAX_INSTRUCTIONS_CHARS} 字` };
     }
 
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = listFor(store, key);
-    if (list.length >= MAX_SKILLS) {
-      return { ok: false, error: 'TOO_MANY_SKILLS', message: `最多 ${MAX_SKILLS} 個技能` };
-    }
-    const folded = name.toLowerCase();
-    if (list.some((skill) => skill.name.toLowerCase() === folded)) {
-      return { ok: false, error: 'DUPLICATE_NAME', message: '已有同名技能' };
-    }
-    const now = nowIso();
-    const skill = {
-      id: newId(),
-      name,
-      description,
-      instructions,
-      createdAt: now,
-      updatedAt: now,
-    };
-    list.push(skill);
-    store.users[key] = list;
-    writeStore(store);
-    return { ok: true, skill: { ...skill } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = listFor(store, key);
+      if (list.length >= MAX_SKILLS) {
+        return { ok: false, error: 'TOO_MANY_SKILLS', message: `最多 ${MAX_SKILLS} 個技能` };
+      }
+      const folded = name.toLowerCase();
+      if (list.some((skill) => skill.name.toLowerCase() === folded)) {
+        return { ok: false, error: 'DUPLICATE_NAME', message: '已有同名技能' };
+      }
+      const now = nowIso();
+      const skill = {
+        id: newId(),
+        name,
+        description,
+        instructions,
+        createdAt: now,
+        updatedAt: now,
+      };
+      list.push(skill);
+      store.users[key] = list;
+      writeStore(store);
+      return { ok: true, skill: { ...skill } };
+    }, { label: 'skills' });
   }
 
   /**
@@ -140,17 +134,19 @@ export class SkillStore {
    * @returns {{ok:true}|{ok:false,error:string,message?:string}}
    */
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = listFor(store, key);
-    const target = typeof id === 'string' ? id : '';
-    const next = list.filter((skill) => skill.id !== target);
-    if (!target || next.length === list.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '找不到這個技能' };
-    }
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = listFor(store, key);
+      const target = typeof id === 'string' ? id : '';
+      const next = list.filter((skill) => skill.id !== target);
+      if (!target || next.length === list.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到這個技能' };
+      }
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true };
+    }, { label: 'skills' });
   }
 }
 

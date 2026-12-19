@@ -83,6 +83,8 @@ export class UploadStore {
   /**
    * @param {{name?:string,mime?:string,dataBase64?:string}} input
    * @returns {{ok:true,file:{id:string,name:string,mime:string,size:number,path:string,relPath:string}}|{ok:false,error:string,message:string}}
+   *   `path` and `relPath` are both workspace-relative (`uploads/...`), never
+   *   a host absolute path (v68 P2-5).
    */
   save(ctx, { name, mime, dataBase64 } = {}) {
     if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
@@ -153,6 +155,12 @@ export class UploadStore {
       return { ok: false, error: 'WRITE_FAILED', message: '寫入檔案失敗' };
     }
 
+    // v68 (DATA P2-5): never return the host absolute path to API clients.
+    // `relPath` is workspace-relative (`uploads/<id>-<name>`); `path` is kept
+    // for the existing web attachment flow but is now the same relative path,
+    // so no `/home/...` or drive-letter path can leak. Callers that need an
+    // absolute path must resolve it server-side from the ctx workspace.
+    const relPath = path.relative(workspace, filePath).split(path.sep).join('/');
     return {
       ok: true,
       file: {
@@ -162,8 +170,8 @@ export class UploadStore {
         mime: sniffed ? sniffed.mime : declaredMime,
         kind: sniffed ? 'image' : 'file',
         size: buffer.length,
-        path: filePath,
-        relPath: path.relative(workspace, filePath),
+        path: relPath,
+        relPath,
       },
     };
   }

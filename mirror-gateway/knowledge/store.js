@@ -41,7 +41,14 @@ const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 // `<project>/.agent-workspaces` is the fixed root shared with agent-runner.
 // Tenant-scoped workspaces live at `.agent-workspaces/<tenant>/<user>/...`;
 // legacy (pre-tenant) workspaces live at `.agent-workspaces/<user>/...`.
-const DEFAULT_WORKSPACES_ROOT = path.resolve(getWorkspacesRoot());
+// v68 (DATA P2-3): honour the portable workspace override so a relocated
+// workspace root is scanned here too; it must match agent-runner's own root
+// (config.js owns MIRROR_WORKSPACES_ROOT; the legacy DIR alias is accepted).
+const DEFAULT_WORKSPACES_ROOT = path.resolve(
+  process.env.MIRROR_WORKSPACES_ROOT
+  || process.env.MIRROR_WORKSPACES_DIR
+  || getWorkspacesRoot(),
+);
 
 /** Tunable defaults (all overridable through the constructor for tests). */
 export const DEFAULTS = Object.freeze({
@@ -60,6 +67,9 @@ export const DEFAULTS = Object.freeze({
   buildTimeoutMs: 3000,
   maxQueryChars: 2000,
   maxQueryTokens: 48,
+  // v68 (DATA P2-6): bound the number of cached per-conversation indexes so
+  // long-running gateways do not retain every historical conversation forever.
+  maxCacheEntries: 32,
 });
 
 const ALLOWED_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.tsv', '.json', '.log', '.yml', '.yaml']);
@@ -390,6 +400,8 @@ export class KnowledgeStore {
       ? opts.legacyTenant : 'default';
     this.legacyMarker = typeof opts.legacyMarker === 'string' && opts.legacyMarker
       ? opts.legacyMarker : '.legacy-workspace';
+    this.maxCacheEntries = Number.isFinite(opts.maxCacheEntries) && opts.maxCacheEntries > 0
+      ? Math.trunc(opts.maxCacheEntries) : DEFAULTS.maxCacheEntries;
 
     /** @type {Map<string, object>} cacheKey -> index entry */
     this.cache = new Map();
@@ -447,8 +459,14 @@ export class KnowledgeStore {
   async _ensureIndex(ctx) {
     const owner = ownerKey(ctx);
     const key = cacheKey(ctx);
+    this._sweepCache(Date.now());
     const cached = this.cache.get(key);
-    if (cached && Date.now() - cached.builtAt < this.ttlMs) return cached;
+    if (cached && Date.now() - cached.builtAt < this.ttlMs) {
+      // Refresh LRU position (Map keeps insertion order).
+      this.cache.delete(key);
+      this.cache.set(key, cached);
+      return cached;
+    }
 
     const pending = this.building.get(key);
     if (pending) return pending;
@@ -460,7 +478,9 @@ export class KnowledgeStore {
         const generation = this.generations.get(owner) || 0;
         entry = await this._buildWithTimeout(ctx);
         if ((this.generations.get(owner) || 0) === generation) {
+          this.cache.delete(key);
           this.cache.set(key, entry);
+          this._evictCache();
           return entry;
         }
       }
@@ -472,6 +492,22 @@ export class KnowledgeStore {
     });
     this.building.set(key, promise);
     return promise;
+  }
+
+  /** Drop cache entries whose TTL has elapsed (v68 P2-6 active sweep). */
+  _sweepCache(now = Date.now()) {
+    for (const [key, entry] of this.cache) {
+      if (!entry || now - entry.builtAt >= this.ttlMs) this.cache.delete(key);
+    }
+  }
+
+  /** Enforce the LRU entry cap by dropping the least recently used keys. */
+  _evictCache() {
+    while (this.cache.size > this.maxCacheEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
   }
 
   /** Build with the total wall-clock budget; never throws. */

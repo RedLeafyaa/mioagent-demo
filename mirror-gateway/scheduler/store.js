@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,25 +19,45 @@ const MAX_ITEMS = 50;
 function nowMs() { return Date.now(); }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') return parsed;
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'scheduler',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'scheduler' });
 }
 
 function ownerKey(ctx) {
-  return `${ctx.tenantId || 'default'}\u0000${ctx.userId || 'default'}`;
+  return `${ctx?.tenantId || 'default'}\u0000${ctx?.userId || 'default'}`;
+}
+
+// A due once schedule is kept for a short grace period so the 30s ticker can
+// still execute it; only executed (disabled) or long-expired one-shots are
+// reclaimed from the quota.
+const ONCE_EXPIRY_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * v68 (DATA P2-4): executed or already-expired once schedules must not hold
+ * the 50-item quota forever. They are dropped from the list (the run result is
+ * still observable via task history); recurring schedules are untouched.
+ */
+function pruneOnce(list, nowMsValue) {
+  let changed = false;
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item !== 'object') { changed = true; continue; }
+    const schedule = item.schedule;
+    if (schedule && schedule.type === 'once') {
+      const at = Date.parse(item.nextRunAt || '');
+      const expired = Number.isFinite(at) && at <= nowMsValue - ONCE_EXPIRY_GRACE_MS;
+      if (item.enabled === false || expired) { changed = true; continue; }
+    }
+    out.push(item);
+  }
+  return { list: out, changed };
 }
 
 /** UTC ms -> wall-clock parts in +08:00. */
@@ -135,54 +156,65 @@ export class SchedulerStore {
     const normalized = normalizeSchedule(schedule);
     if (!normalized.ok) return { ok: false, error: 'INVALID_SCHEDULE', message: normalized.message };
 
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    if (list.length >= MAX_ITEMS) {
-      return { ok: false, error: 'TOO_MANY_SCHEDULED', message: `每個帳號最多 ${MAX_ITEMS} 個排定任務` };
-    }
-    const now = nowMs();
-    const next = computeNextRun(normalized.schedule, now);
-    const item = {
-      id: crypto.randomBytes(6).toString('hex'),
-      prompt: text,
-      schedule: normalized.schedule,
-      enabled: true,
-      conversationId: typeof conversationId === 'string' && conversationId ? conversationId : '',
-      createdAt: new Date(now).toISOString(),
-      lastRunAt: null,
-      nextRunAt: next ? new Date(next).toISOString() : null,
-    };
-    store.users[key] = [...list, item];
-    writeStore(store);
-    return { ok: true, item: { ...item } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const now = nowMs();
+      const pruned = pruneOnce(store.users[key], now);
+      const list = pruned.list;
+      if (list.length >= MAX_ITEMS) {
+        if (pruned.changed) {
+          store.users[key] = list;
+          writeStore(store);
+        }
+        return { ok: false, error: 'TOO_MANY_SCHEDULED', message: `每個帳號最多 ${MAX_ITEMS} 個排定任務` };
+      }
+      const next = computeNextRun(normalized.schedule, now);
+      const item = {
+        id: crypto.randomBytes(6).toString('hex'),
+        prompt: text,
+        schedule: normalized.schedule,
+        enabled: true,
+        conversationId: typeof conversationId === 'string' && conversationId ? conversationId : '',
+        createdAt: new Date(now).toISOString(),
+        lastRunAt: null,
+        nextRunAt: next ? new Date(next).toISOString() : null,
+      };
+      store.users[key] = [...list, item];
+      writeStore(store);
+      return { ok: true, item: { ...item } };
+    }, { label: 'scheduler' });
   }
 
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    const next = list.filter((item) => item.id !== id);
-    if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      const next = list.filter((item) => item.id !== id);
+      if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true };
+    }, { label: 'scheduler' });
   }
 
   setEnabled(ctx, id, enabled) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    const index = list.findIndex((item) => item.id === id);
-    if (index === -1) return { ok: false, error: 'NOT_FOUND' };
-    const item = { ...list[index], enabled: Boolean(enabled) };
-    if (item.enabled) {
-      const next = computeNextRun(item.schedule, nowMs());
-      item.nextRunAt = next ? new Date(next).toISOString() : null;
-    }
-    store.users[key] = list.map((entry, i) => (i === index ? item : entry));
-    writeStore(store);
-    return { ok: true, item: { ...item } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      const index = list.findIndex((item) => item.id === id);
+      if (index === -1) return { ok: false, error: 'NOT_FOUND' };
+      const item = { ...list[index], enabled: Boolean(enabled) };
+      if (item.enabled) {
+        const next = computeNextRun(item.schedule, nowMs());
+        item.nextRunAt = next ? new Date(next).toISOString() : null;
+      }
+      store.users[key] = list.map((entry, i) => (i === index ? item : entry));
+      writeStore(store);
+      return { ok: true, item: { ...item } };
+    }, { label: 'scheduler' });
   }
 
   /** All due items across users (used by the gateway ticker). */
@@ -208,23 +240,33 @@ export class SchedulerStore {
     return out;
   }
 
-  /** Record a run and advance the schedule (once items are disabled). */
+  /**
+   * Record a run and advance the schedule. A `once` schedule is removed after
+   * it runs (v68 P2-4) so executed one-shots stop consuming the 50-item quota.
+   */
   markRun(ctx, id, nextRunAtIso) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = store.users[key] || [];
-    const index = list.findIndex((item) => item.id === id);
-    if (index === -1) return { ok: false, error: 'NOT_FOUND' };
-    const current = list[index];
-    const item = {
-      ...current,
-      lastRunAt: new Date(nowMs()).toISOString(),
-      nextRunAt: nextRunAtIso || null,
-    };
-    if (current.schedule && current.schedule.type === 'once') item.enabled = false;
-    store.users[key] = list.map((entry, i) => (i === index ? item : entry));
-    writeStore(store);
-    return { ok: true, item: { ...item } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = store.users[key] || [];
+      const index = list.findIndex((item) => item.id === id);
+      if (index === -1) return { ok: false, error: 'NOT_FOUND' };
+      const current = list[index];
+      const item = {
+        ...current,
+        lastRunAt: new Date(nowMs()).toISOString(),
+        nextRunAt: nextRunAtIso || null,
+      };
+      if (current.schedule && current.schedule.type === 'once') {
+        item.enabled = false;
+        store.users[key] = list.filter((entry, i) => i !== index);
+        writeStore(store);
+        return { ok: true, item: { ...item }, removed: true };
+      }
+      store.users[key] = list.map((entry, i) => (i === index ? item : entry));
+      writeStore(store);
+      return { ok: true, item: { ...item } };
+    }, { label: 'scheduler' });
   }
 }
 

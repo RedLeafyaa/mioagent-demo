@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,21 +25,15 @@ const SHARE_TTL_MS = (() => {
 })();
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') return parsed;
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, items: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'share',
+    fallback: () => ({ version: 1, items: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.items && typeof value.items === 'object' && !Array.isArray(value.items)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'share' });
 }
 
 function cleanText(value, max) {
@@ -94,51 +89,57 @@ export class ShareStore {
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + SHARE_TTL_MS).toISOString(),
     };
-    const store = readStore();
-    purgeDead(store, now.getTime());
-    // Per-owner quota: only this owner's oldest shares are evicted. Another
-    // tenant/user's links can never be dropped by this account's activity.
-    const owner = shareOwnerKey(record);
-    const ownedIds = Object.keys(store.items)
-      .filter((itemId) => shareOwnerKey(store.items[itemId]) === owner)
-      .sort((a, b) => Date.parse(store.items[a].createdAt) - Date.parse(store.items[b].createdAt));
-    if (ownedIds.length >= MAX_SHARES_PER_OWNER) {
-      ownedIds
-        .slice(0, ownedIds.length - (MAX_SHARES_PER_OWNER - 1))
-        .forEach((oldId) => delete store.items[oldId]);
-    }
-    store.items[id] = record;
-    writeStore(store);
-    return { ok: true, id, createdAt: record.createdAt, expiresAt: record.expiresAt };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      purgeDead(store, now.getTime());
+      // Per-owner quota: only this owner's oldest shares are evicted. Another
+      // tenant/user's links can never be dropped by this account's activity.
+      const owner = shareOwnerKey(record);
+      const ownedIds = Object.keys(store.items)
+        .filter((itemId) => shareOwnerKey(store.items[itemId]) === owner)
+        .sort((a, b) => Date.parse(store.items[a].createdAt) - Date.parse(store.items[b].createdAt));
+      if (ownedIds.length >= MAX_SHARES_PER_OWNER) {
+        ownedIds
+          .slice(0, ownedIds.length - (MAX_SHARES_PER_OWNER - 1))
+          .forEach((oldId) => delete store.items[oldId]);
+      }
+      store.items[id] = record;
+      writeStore(store);
+      return { ok: true, id, createdAt: record.createdAt, expiresAt: record.expiresAt };
+    }, { label: 'share' });
   }
 
   get(id) {
-    const store = readStore();
-    const atMs = Date.now();
-    const target = String(id || '');
-    const record = store.items[target];
-    if (isLive(record, atMs)) return { ...record };
-    // Expired/revoked (or missing): purge the target and any other dead shares.
-    const removed = purgeDead(store, atMs);
-    if (removed > 0) {
-      try { writeStore(store); } catch { /* best effort */ }
-    }
-    return null;
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const atMs = Date.now();
+      const target = String(id || '');
+      const record = store.items[target];
+      if (isLive(record, atMs)) return { ...record };
+      // Expired/revoked (or missing): purge the target and any other dead shares.
+      const removed = purgeDead(store, atMs);
+      if (removed > 0) {
+        try { writeStore(store); } catch { /* best effort */ }
+      }
+      return null;
+    }, { label: 'share' });
   }
 
   /** Owner-only revocation: the public link becomes a 404 immediately. */
   revoke(ctx, id) {
-    const store = readStore();
-    const target = String(id || '');
-    const record = store.items[target];
-    if (!record) return { ok: false, error: 'NOT_FOUND' };
-    if (shareOwnerKey(record) !== shareOwnerKey({ tenantId: ctx?.tenantId, userId: ctx?.userId })) {
-      // Do not reveal whether another user's share id exists.
-      return { ok: false, error: 'NOT_FOUND' };
-    }
-    delete store.items[target];
-    writeStore(store);
-    return { ok: true, id: target };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const target = String(id || '');
+      const record = store.items[target];
+      if (!record) return { ok: false, error: 'NOT_FOUND' };
+      if (shareOwnerKey(record) !== shareOwnerKey({ tenantId: ctx?.tenantId, userId: ctx?.userId })) {
+        // Do not reveal whether another user's share id exists.
+        return { ok: false, error: 'NOT_FOUND' };
+      }
+      delete store.items[target];
+      writeStore(store);
+      return { ok: true, id: target };
+    }, { label: 'share' });
   }
 }
 

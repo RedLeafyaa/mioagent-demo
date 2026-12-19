@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,24 +123,18 @@ function ownerKey(ctx) {
 }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object' && !Array.isArray(parsed.users)) {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'usage',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(
+      value && typeof value === 'object' && value.users && typeof value.users === 'object'
+      && !Array.isArray(value.users),
+    ),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'usage' });
 }
 
 /** Fetch (or create in memory) one user's record inside an already-read store. */
@@ -222,6 +217,10 @@ export class UsageStore {
    * @returns {{ok:true,date:string,day:object,totals:object}}
    */
   record(ctx, delta = {}) {
+    return withFileLockSync(STORE_FILE, () => this._recordLocked(ctx, delta), { label: 'usage' });
+  }
+
+  _recordLocked(ctx, delta = {}) {
     const add = normalizeCounters(delta);
     const date = shanghaiDate();
     const key = ownerKey(ctx);
@@ -302,12 +301,14 @@ export class UsageStore {
    * @param {{tenantId?:string,userId?:string}} ctx
    */
   reset(ctx) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    if (!store.users[key]) return { ok: true, cleared: false };
-    delete store.users[key];
-    writeStore(store);
-    return { ok: true, cleared: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      if (!store.users[key]) return { ok: true, cleared: false };
+      delete store.users[key];
+      writeStore(store);
+      return { ok: true, cleared: true };
+    }, { label: 'usage' });
   }
 }
 

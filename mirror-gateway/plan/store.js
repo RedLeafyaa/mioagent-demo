@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,27 +22,18 @@ const STATUSES = new Set(['draft', 'approved', 'rejected']);
 function nowIso() { return new Date().toISOString(); }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'plan',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  // v44-back P2-16: every public method is a synchronous read-modify-write
-  // under a single Node event loop turn, so one gateway process cannot
-  // interleave two updates; multi-process sharing of MIRROR_DATA_DIR would
-  // still need an OS file lock (known limitation, unchanged).
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  // v68 (DATA P2-2): every public mutator holds withFileLockSync(STORE_FILE)
+  // around its read-modify-write, so a second process sharing
+  // MIRROR_DATA_DIR cannot interleave between the read and this atomic write.
+  writeJsonFile(STORE_FILE, store, { label: 'plan' });
 }
 
 /** tenant\0user\0conversationId — plans are scoped to a conversation. */
@@ -87,6 +79,10 @@ function normalizePlan(raw) {
 export class PlanStore {
   /** Create a draft plan. Returns the created record (never throws). */
   create(ctx, { taskId, planText, steps } = {}) {
+    return withFileLockSync(STORE_FILE, () => this._createLocked(ctx, { taskId, planText, steps }), { label: 'plan' });
+  }
+
+  _createLocked(ctx, { taskId, planText, steps } = {}) {
     const text = typeof planText === 'string' ? planText.trim() : '';
     if (!text) return { ok: false, error: 'INVALID_PLAN', message: '需要计划内容' };
     if (Array.from(text).length > MAX_PLAN_TEXT) {
@@ -117,6 +113,10 @@ export class PlanStore {
    * machine so an approved/rejected plan can never start a second task).
    */
   approve(ctx, id, { editedPlanText } = {}) {
+    return withFileLockSync(STORE_FILE, () => this._approveLocked(ctx, id, { editedPlanText }), { label: 'plan' });
+  }
+
+  _approveLocked(ctx, id, { editedPlanText } = {}) {
     const store = readStore();
     const key = ownerKey(ctx);
     const list = Array.isArray(store.users[key]) ? store.users[key] : [];
@@ -141,6 +141,10 @@ export class PlanStore {
    * only a draft can be rejected; otherwise { ok:false, error:'INVALID_STATE' }.
    */
   reject(ctx, id) {
+    return withFileLockSync(STORE_FILE, () => this._rejectLocked(ctx, id), { label: 'plan' });
+  }
+
+  _rejectLocked(ctx, id) {
     const store = readStore();
     const key = ownerKey(ctx);
     const list = Array.isArray(store.users[key]) ? store.users[key] : [];
@@ -181,14 +185,16 @@ export class PlanStore {
 
   /** Delete a plan; returns { ok:false, error:'NOT_FOUND' } when absent. */
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const next = list.filter((item) => !item || item.id !== id);
-    if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const next = list.filter((item) => !item || item.id !== id);
+      if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true };
+    }, { label: 'plan' });
   }
 }
 

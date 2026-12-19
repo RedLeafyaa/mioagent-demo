@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,24 +27,15 @@ function nowIso() { return new Date().toISOString(); }
 function newId() { return crypto.randomBytes(8).toString('hex'); }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'feedback',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'feedback' });
 }
 
 function ownerKey(ctx) {
@@ -166,36 +158,38 @@ export class FeedbackStore {
     if (rating !== 'up' && rating !== 'down') {
       return { ok: false, error: 'INVALID_RATING', message: "rating 必須是 'up' 或 'down'" };
     }
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const now = nowIso();
-    const fields = {
-      conversationId: cleanId(input?.conversationId),
-      taskId: cleanId(input?.taskId),
-      rating,
-      excerpt: cleanText(input?.excerpt, MAX_EXCERPT),
-      comment: cleanText(input?.comment, MAX_COMMENT),
-      updatedAt: now,
-    };
-    const existing = list.find((entry) => entry.messageId === messageId);
-    let entry;
-    let created;
-    if (existing) {
-      // Overwrite the old feedback but keep id/createdAt stable, so remove(id)
-      // and list ordering stay consistent across re-ratings.
-      entry = { ...existing, ...fields };
-      Object.assign(existing, entry);
-      created = false;
-    } else {
-      entry = { id: newId(), messageId, ...fields, createdAt: now };
-      list.push(entry);
-      created = true;
-    }
-    while (list.length > MAX_ITEMS) list.shift(); // drop oldest by insertion order
-    store.users[key] = list;
-    writeStore(store);
-    return { ok: true, created, feedback: cloneEntry(entry) };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const now = nowIso();
+      const fields = {
+        conversationId: cleanId(input?.conversationId),
+        taskId: cleanId(input?.taskId),
+        rating,
+        excerpt: cleanText(input?.excerpt, MAX_EXCERPT),
+        comment: cleanText(input?.comment, MAX_COMMENT),
+        updatedAt: now,
+      };
+      const existing = list.find((entry) => entry.messageId === messageId);
+      let entry;
+      let created;
+      if (existing) {
+        // Overwrite the old feedback but keep id/createdAt stable, so remove(id)
+        // and list ordering stay consistent across re-ratings.
+        entry = { ...existing, ...fields };
+        Object.assign(existing, entry);
+        created = false;
+      } else {
+        entry = { id: newId(), messageId, ...fields, createdAt: now };
+        list.push(entry);
+        created = true;
+      }
+      while (list.length > MAX_ITEMS) list.shift(); // drop oldest by insertion order
+      store.users[key] = list;
+      writeStore(store);
+      return { ok: true, created, feedback: cloneEntry(entry) };
+    }, { label: 'feedback' });
   }
 
   /**
@@ -240,17 +234,19 @@ export class FeedbackStore {
 
   /** Remove one feedback entry by id. */
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const target = typeof id === 'string' ? id : '';
-    const next = list.filter((entry) => entry.id !== target);
-    if (!target || next.length === list.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '找不到這條反饋' };
-    }
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true, removed: target };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const target = typeof id === 'string' ? id : '';
+      const next = list.filter((entry) => entry.id !== target);
+      if (!target || next.length === list.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到這條反饋' };
+      }
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true, removed: target };
+    }, { label: 'feedback' });
   }
 
   /**

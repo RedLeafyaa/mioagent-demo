@@ -10,6 +10,7 @@
 |---|---|
 | `agent-runner.js` | spawn DSH headless（`--profile headless --json`），stdin 传任务，收集 NDJSON 事件，`onEvent` 逐条回传，cwd/env/session 隔离，超时与 `AbortSignal` 取消 |
 | `event-stream.js` | 把 DSH 事件规范化成 gateway WS 协议事件（CONTRACTS §5.3），字段截断/清洗 |
+| `mcp-browser.patch.yml` | MCP browser 的 `--patch` **模板**；`@@MIRROR_NODE_BIN@@` / `@@MIRROR_MCP_BROWSER_SERVER@@` 在运行时由 `agent-runner.js` 用 `config.js` 的值渲染到临时文件（运行结束删除） |
 | `index.js` | 统一导出 |
 
 ## 接口
@@ -81,22 +82,43 @@ const wsEvent = normalizeEvent(raw, {
 MCP browser server（由另一子代理实现）以 stdio MCP 提供 `mcp__mcp-browser__browser_search` 等工具。DSH 通过 `--patch` overlay 加载 `dsh-mcp-client` 配置：
 
 ```js
+// 默认即可：不传 extraPatchPath 时 agent-runner 会读取 mcp-browser.patch.yml
+// 模板，用 config.js 的 MIRROR_NODE_BIN / MIRROR_MCP_BROWSER_SERVER 渲染出
+// 本次运行的临时 patch 并传给 --patch（结束后删除）。
 await runAgentTask({
   prompt, userId, conversationId,
-  extraPatchPath: '/home/aoi/bishe/dockerdemo/dsh-standalone/config/mcp-browser.patch.yml',
   permissionMode: 'workspace-write',
   approvalPolicy: 'never', // 无人值守；需要 HITL 时用 'ask' 但 headless 无审批响应通道
 });
+// 需要自定义 overlay 时显式传路径；'' 表示禁用默认 MCP patch。
+// await runAgentTask({ ..., extraPatchPath: '/abs/path/overlay.yml' });
 ```
 
-agent-core 只负责把 overlay 路径作为 `--patch` 参数透传；overlay 内容由 MCP 子代理维护。DSH 工具调用会通过 NDJSON 的 `tool_call`/`tool_result` 事件流式回传。
+agent-core 只负责把 overlay 路径作为 `--patch` 参数透传；默认模板由 agent-core 维护，内容中的 node / MCP server 路径来自 `config.js`。DSH 工具调用会通过 NDJSON 的 `tool_call`/`tool_result` 事件流式回传。
+
+### 可移植路径（v68-portable）
+
+所有路径由 `mirror-gateway/config.js` 决定，默认从模块位置推导仓库根（`MIRROR_ROOT`），不再有用户主目录或 `/opt/node-...` 的硬编码：
+
+| 环境变量 | 默认 | 用途 |
+|---|---|---|
+| `MIRROR_ROOT` | `<仓库根>`（由 `config.js` 位置推导） | 默认路径的根 |
+| `MIRROR_DSH_HOME` / `DSH_HOME` | `<root>/dsh-standalone/.dsh-home` | DSH 家目录、sessions、临时 patch |
+| `MIRROR_DSH_BIN` | `<root>/dsh-standalone/.dsh-runtime/node_modules/.bin/dsh` | DSH 可执行文件（测试可指向 fake DSH） |
+| `MIRROR_MODEL_ENV` | `<root>/dsh-standalone/config/model.env` | 模型密钥 / baseURL 文件 |
+| `MIRROR_MCP_BROWSER_SERVER` | `<root>/dsh-standalone/mcp-browser/server.js` | 生成的 MCP patch 里的 server 路径 |
+| `MIRROR_NODE_BIN` | `process.execPath` | 生成的 MCP patch 里的 node 路径 |
+| `MIRROR_WORKSPACES_ROOT` | `<root>/.agent-workspaces` | 每租户/用户/会话的工作区根 |
+| `MIRROR_TASK_TIMEOUT_MS` | `600000` | 默认硬超时 |
+
+`renderMcpBrowserPatch()` 可用于检查模板渲染结果；完整 env 表与独立运行步骤见仓库根 `PORTABILITY.md`，嵌入 API 见 `KERNEL.md`。
 
 ## 多用户 / 多沙箱隔离
 
-1. **身份隔离**：`userId + conversationId` 决定工作目录 `<repo>/.agent-workspaces/<userId>/<conversationId>/`，路径段经过白名单清洗（只允许 `[A-Za-z0-9._-]`），防目录穿越。每次 spawn 的 cwd 就是该目录，`--add-dir` 只授权这一个目录（不授权整个项目根目录）。
+1. **身份隔离**：`tenantId + userId + conversationId` 决定工作目录 `<MIRROR_WORKSPACES_ROOT>/<tenant>/<user>/<conversation>/`（默认根为 `<root>/.agent-workspaces`），路径段经过白名单清洗（只允许 `[A-Za-z0-9._-]`），防目录穿越。每次 spawn 的 cwd 就是该目录，`--add-dir` 只授权这一个目录（不授权整个项目根目录）。
 2. **会话隔离**：DSH `--session-id` 只在 id 真实存在于 `$DSH_HOME/sessions` 或 projcache 时才传入；首轮不带该参数，DSH 生成 `session-<uuid>`，调用方保存返回的 `sessionId` 并在后续轮次传回即可续接记忆。不同用户/对话使用不同 cwd，DSH 的 session 采用 cwd 绑定，天然不能跨用户串话。
-3. **环境隔离**：强制 `DSH_HOME` 指向工作区内独立 home，`DSH_TELEMETRY_MODE=DISABLED`，`npm_config_cache` 指向工作区缓存；密钥仅从 `config/model.env` 读取并注入子进程 env，不进日志、不回传。
-4. **资源隔离**：单任务默认 180s 硬超时；`AbortSignal` 取消会 SIGTERM→1s 后 SIGKILL 子进程；事件数组上限 5000 条，stderr 上限 8KB。
+3. **环境隔离**：`DSH_HOME` 默认指向工作区内独立 home（`MIRROR_DSH_HOME` 可显式覆盖；`DSH_HOME` 旧名仅接受 `MIRROR_ROOT` 内的路径，避免继承宿主 `~/.dsh`），`DSH_TELEMETRY_MODE=DISABLED`，`npm_config_cache` 指向工作区缓存；密钥仅从 `MIRROR_MODEL_ENV`（默认 `dsh-standalone/config/model.env`）读取并注入子进程 env，不进日志、不回传。
+4. **资源隔离**：单任务默认 600s 硬超时（`MIRROR_TASK_TIMEOUT_MS` 可覆盖）；`AbortSignal` 取消会 SIGTERM→1s 后 SIGKILL 子进程；事件数组上限 5000 条，stderr 上限 8KB。
 
 ## 自检记录
 

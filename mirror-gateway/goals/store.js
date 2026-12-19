@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,24 +28,15 @@ function nowIso() { return new Date().toISOString(); }
 function newId() { return crypto.randomBytes(6).toString('hex'); }
 
 function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing or corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'goals',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'goals' });
 }
 
 function ownerKey(ctx) {
@@ -148,6 +140,10 @@ export class GoalStore {
    * @returns {{ok:boolean,item:object,error?:string,message?:string}}
    */
   add(ctx, input) {
+    return withFileLockSync(STORE_FILE, () => this._addLocked(ctx, input), { label: 'goals' });
+  }
+
+  _addLocked(ctx, input) {
     const store = readStore();
     const key = ownerKey(ctx);
     const items = goalsOf(store, ctx);
@@ -194,6 +190,10 @@ export class GoalStore {
    * @returns {{ok:boolean,item:object,error?:string,message?:string}}
    */
   update(ctx, id, patch) {
+    return withFileLockSync(STORE_FILE, () => this._updateLocked(ctx, id, patch), { label: 'goals' });
+  }
+
+  _updateLocked(ctx, id, patch) {
     const store = readStore();
     const key = ownerKey(ctx);
     const items = goalsOf(store, ctx);
@@ -249,6 +249,10 @@ export class GoalStore {
 
   /** Remove one goal by id. @returns {{ok:boolean,error?:string,message?:string}} */
   remove(ctx, id) {
+    return withFileLockSync(STORE_FILE, () => this._removeLocked(ctx, id), { label: 'goals' });
+  }
+
+  _removeLocked(ctx, id) {
     const store = readStore();
     const key = ownerKey(ctx);
     const items = goalsOf(store, ctx);

@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -182,30 +183,18 @@ export class NotesStore {
   }
 
   _readStore() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (parsed && typeof parsed === 'object'
-        && parsed.users && typeof parsed.users === 'object' && !Array.isArray(parsed.users)) {
-        return { version: 1, users: parsed.users };
-      }
-    } catch { /* missing or corrupt -> fresh */ }
-    return { version: 1, users: {} };
+    return readJsonFile(this.file, {
+      label: 'notes',
+      fallback: () => ({ version: 1, users: {} }),
+      validate: (value) => Boolean(
+        value && typeof value === 'object'
+        && value.users && typeof value.users === 'object' && !Array.isArray(value.users),
+      ),
+    });
   }
 
   _writeStore(store) {
-    const dir = path.dirname(this.file);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
-    const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-      try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-      fs.renameSync(tmp, this.file);
-      try { fs.chmodSync(this.file, 0o600); } catch { /* best effort */ }
-    } catch (error) {
-      try { fs.unlinkSync(tmp); } catch { /* best effort */ }
-      throw error;
-    }
+    writeJsonFile(this.file, store, { label: 'notes' });
   }
 
   /** Sanitised notes for one owner, oldest first. */
@@ -233,36 +222,38 @@ export class NotesStore {
     if (noteText.length > NOTES_LIMITS.maxNoteChars) {
       return { ok: false, error: 'NOTE_TOO_LONG', message: `站點經驗最多 ${NOTES_LIMITS.maxNoteChars} 字` };
     }
-    const store = this._readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const keyOfNote = duplicateKey(host, noteText);
-    const existing = list.find((item) => duplicateKey(item.host, item.note) === keyOfNote);
-    if (existing) {
-      return { ok: true, created: false, duplicate: true, note: cloneNote(existing) };
-    }
-    const hostCount = list.filter((item) => item.host === host).length;
-    if (hostCount >= NOTES_LIMITS.maxPerHost) {
-      return { ok: false, error: 'HOST_LIMIT', message: `每個站點最多 ${NOTES_LIMITS.maxPerHost} 條經驗` };
-    }
-    if (list.length >= NOTES_LIMITS.maxPerUser) {
-      return { ok: false, error: 'USER_LIMIT', message: `每人最多 ${NOTES_LIMITS.maxPerUser} 條站點經驗` };
-    }
-    const ids = new Set(list.map((item) => item.id));
-    let id = newId();
-    while (ids.has(id)) id = newId();
-    const entry = {
-      id,
-      host,
-      note: noteText,
-      tags: cleanTags(input && input.tags),
-      taskId: cleanOneLine(input && typeof input.taskId === 'string' ? input.taskId : '', NOTES_LIMITS.maxTaskIdChars),
-      createdAt: nowIso(),
-    };
-    list.push(entry);
-    store.users[key] = list;
-    this._writeStore(store);
-    return { ok: true, created: true, duplicate: false, note: cloneNote(entry) };
+    return withFileLockSync(this.file, () => {
+      const store = this._readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const keyOfNote = duplicateKey(host, noteText);
+      const existing = list.find((item) => duplicateKey(item.host, item.note) === keyOfNote);
+      if (existing) {
+        return { ok: true, created: false, duplicate: true, note: cloneNote(existing) };
+      }
+      const hostCount = list.filter((item) => item.host === host).length;
+      if (hostCount >= NOTES_LIMITS.maxPerHost) {
+        return { ok: false, error: 'HOST_LIMIT', message: `每個站點最多 ${NOTES_LIMITS.maxPerHost} 條經驗` };
+      }
+      if (list.length >= NOTES_LIMITS.maxPerUser) {
+        return { ok: false, error: 'USER_LIMIT', message: `每人最多 ${NOTES_LIMITS.maxPerUser} 條站點經驗` };
+      }
+      const ids = new Set(list.map((item) => item.id));
+      let id = newId();
+      while (ids.has(id)) id = newId();
+      const entry = {
+        id,
+        host,
+        note: noteText,
+        tags: cleanTags(input && input.tags),
+        taskId: cleanOneLine(input && typeof input.taskId === 'string' ? input.taskId : '', NOTES_LIMITS.maxTaskIdChars),
+        createdAt: nowIso(),
+      };
+      list.push(entry);
+      store.users[key] = list;
+      this._writeStore(store);
+      return { ok: true, created: true, duplicate: false, note: cloneNote(entry) };
+    }, { label: 'notes' });
   }
 
   /**
@@ -316,16 +307,18 @@ export class NotesStore {
    */
   remove(ctx, id) {
     const target = typeof id === 'string' ? id.trim() : '';
-    const store = this._readStore();
-    const key = ownerKey(ctx);
-    const list = sanitizeList(store.users[key]);
-    const next = list.filter((item) => item.id !== target);
-    if (!target || next.length === list.length) {
-      return { ok: false, error: 'NOT_FOUND', message: '找不到這條站點經驗' };
-    }
-    store.users[key] = next;
-    this._writeStore(store);
-    return { ok: true, removed: target };
+    return withFileLockSync(this.file, () => {
+      const store = this._readStore();
+      const key = ownerKey(ctx);
+      const list = sanitizeList(store.users[key]);
+      const next = list.filter((item) => item.id !== target);
+      if (!target || next.length === list.length) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到這條站點經驗' };
+      }
+      store.users[key] = next;
+      this._writeStore(store);
+      return { ok: true, removed: target };
+    }, { label: 'notes' });
   }
 
   /**

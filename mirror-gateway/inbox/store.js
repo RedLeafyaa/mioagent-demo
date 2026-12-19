@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,23 +21,15 @@ const TYPES = new Set(['task_done', 'task_failed', 'approval', 'scheduled', 'sys
 function nowIso() { return new Date().toISOString(); }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.users && typeof parsed.users === 'object') {
-      return parsed;
-    }
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, users: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'inbox',
+    fallback: () => ({ version: 1, users: {} }),
+    validate: (value) => Boolean(value && typeof value === 'object' && value.users && typeof value.users === 'object' && !Array.isArray(value.users)),
+  });
 }
 
 function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  writeJsonFile(STORE_FILE, store, { label: 'inbox' });
 }
 
 function ownerKey(ctx) {
@@ -66,24 +59,26 @@ export class InboxStore {
     if (!text) {
       return { ok: false, error: 'INVALID_TITLE', message: '需要通知标题' };
     }
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const item = {
-      id: crypto.randomBytes(6).toString('hex'),
-      type,
-      title: text,
-      body: clip(body, MAX_BODY),
-      conversationId: asField(conversationId),
-      taskId: asField(taskId),
-      link: asField(link),
-      createdAt: nowIso(),
-      readAt: null,
-    };
-    // Keep insertion order (oldest first); list() reverses for display.
-    store.users[key] = [...list, item].slice(-MAX_ITEMS);
-    writeStore(store);
-    return { ok: true, item: { ...item } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const item = {
+        id: crypto.randomBytes(6).toString('hex'),
+        type,
+        title: text,
+        body: clip(body, MAX_BODY),
+        conversationId: asField(conversationId),
+        taskId: asField(taskId),
+        link: asField(link),
+        createdAt: nowIso(),
+        readAt: null,
+      };
+      // Keep insertion order (oldest first); list() reverses for display.
+      store.users[key] = [...list, item].slice(-MAX_ITEMS);
+      writeStore(store);
+      return { ok: true, item: { ...item } };
+    }, { label: 'inbox' });
   }
 
   /** Newest first. `unreadOnly` filters to items with no readAt. */
@@ -101,45 +96,51 @@ export class InboxStore {
   }
 
   markRead(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const index = list.findIndex((item) => item && item.id === id);
-    if (index === -1) return { ok: false, error: 'NOT_FOUND' };
-    if (list[index].readAt) return { ok: true, item: { ...list[index] } };
-    const item = { ...list[index], readAt: nowIso() };
-    store.users[key] = list.map((entry, i) => (i === index ? item : entry));
-    writeStore(store);
-    return { ok: true, item: { ...item } };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const index = list.findIndex((item) => item && item.id === id);
+      if (index === -1) return { ok: false, error: 'NOT_FOUND' };
+      if (list[index].readAt) return { ok: true, item: { ...list[index] } };
+      const item = { ...list[index], readAt: nowIso() };
+      store.users[key] = list.map((entry, i) => (i === index ? item : entry));
+      writeStore(store);
+      return { ok: true, item: { ...item } };
+    }, { label: 'inbox' });
   }
 
   markAllRead(ctx) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const at = nowIso();
-    let count = 0;
-    const next = list.map((item) => {
-      if (!item || item.readAt) return item;
-      count += 1;
-      return { ...item, readAt: at };
-    });
-    if (count) {
-      store.users[key] = next;
-      writeStore(store);
-    }
-    return { ok: true, count };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const at = nowIso();
+      let count = 0;
+      const next = list.map((item) => {
+        if (!item || item.readAt) return item;
+        count += 1;
+        return { ...item, readAt: at };
+      });
+      if (count) {
+        store.users[key] = next;
+        writeStore(store);
+      }
+      return { ok: true, count };
+    }, { label: 'inbox' });
   }
 
   remove(ctx, id) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    const list = Array.isArray(store.users[key]) ? store.users[key] : [];
-    const next = list.filter((item) => !item || item.id !== id);
-    if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
-    store.users[key] = next;
-    writeStore(store);
-    return { ok: true };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      const next = list.filter((item) => !item || item.id !== id);
+      if (next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
+      store.users[key] = next;
+      writeStore(store);
+      return { ok: true };
+    }, { label: 'inbox' });
   }
 
   /** Count of unread notifications for this owner (plain number). */

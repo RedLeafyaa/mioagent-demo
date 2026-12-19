@@ -21,18 +21,21 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { config as mirrorConfig } from '../config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PROJECT_ROOT = '/home/aoi/bishe/dockerdemo';
+// v68-portable: every path comes from config.js (MIRROR_ROOT + MIRROR_* env),
+// never from a hard-coded repo/home absolute path. The defaults derive from
+// this module's location, so the kernel can be copied/mounted anywhere.
 // v44-back: MIRROR_DSH_BIN lets tests point at a fake DSH binary without
 // touching the real runtime; production keeps the bundled path below.
-const DSH_BIN = process.env.MIRROR_DSH_BIN || path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-runtime/node_modules/.bin/dsh');
-const DSH_HOME = path.join(PROJECT_ROOT, 'dsh-standalone/.dsh-home');
-const NPM_CACHE = path.join(PROJECT_ROOT, 'dsh-standalone/.npm-cache');
-const MODEL_ENV = path.join(PROJECT_ROOT, 'dsh-standalone/config/model.env');
-const WORKSPACES_ROOT = path.join(PROJECT_ROOT, '.agent-workspaces');
+const DSH_BIN = mirrorConfig.dshBin;
+const DSH_HOME = mirrorConfig.dshHome;
+const NPM_CACHE = mirrorConfig.NPM_CACHE;
+const MODEL_ENV = mirrorConfig.modelEnv;
+const WORKSPACES_ROOT = mirrorConfig.workspacesRoot;
 
 /** Absolute `.agent-workspaces` root shared by uploads/artifacts/knowledge. */
 export function getWorkspacesRoot() {
@@ -40,7 +43,11 @@ export function getWorkspacesRoot() {
 }
 const SESSIONS_ROOT = path.join(DSH_HOME, 'sessions');
 const PROJ_CACHE_SESSIONS = path.join(DSH_HOME, 'storages/session_projcache/sessions');
-const DEFAULT_PATCH = path.join(__dirname, 'mcp-browser.patch.yml');
+// The checked-in YAML is a TEMPLATE: node + MCP server paths are rendered per
+// run from config (see renderMcpBrowserPatch / writeDefaultMcpPatch below).
+const DEFAULT_PATCH_TEMPLATE = path.join(__dirname, 'mcp-browser.patch.yml');
+const NODE_BIN_TOKEN = '@@MIRROR_NODE_BIN@@';
+const MCP_SERVER_TOKEN = '@@MIRROR_MCP_BROWSER_SERVER@@';
 // v4.2-compact: mark DSH runs that only produce a context checkpoint.
 const COMPACT_RUN_ENV = 'MUSE_COMPACT_RUN';
 // v3.5: temporary per-run model patch files live inside the isolated DSH home
@@ -71,15 +78,11 @@ function writeDeliveryState(file, state) {
 // Real browser tasks (multi-step search/navigate/read/click) routinely take
 // more than 3 minutes. A too-short hard timeout kills the DSH child mid-flush
 // and surfaces as "flush on a closed handle". 10 minutes is the new default.
-function positiveInt(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
-}
 // v49-budget: allow tests / operators to shorten the hard timeout without
 // editing the module; production keeps 600_000ms.
-const DEFAULT_TIMEOUT_MS = positiveInt(process.env.MIRROR_TASK_TIMEOUT_MS, 600_000);
+const DEFAULT_TIMEOUT_MS = mirrorConfig.taskTimeoutMs;
 // v49-budget: at ~85% of the hard timeout try to nudge the agent to wrap up.
-const SOFT_DEADLINE_RATIO = 0.85;
+const SOFT_DEADLINE_RATIO = mirrorConfig.softDeadlineRatio;
 const SOFT_DEADLINE_FOLLOWUP_TEXT = '时间快到了，请立即用一句话给出已确认结论';
 const MAX_PROMPT_CHARS = 20_000;
 // v3.5: prefix (memory / instructions / skills / attachments / hint) is capped
@@ -265,6 +268,61 @@ export function ensureWorkspaceDir(tenantId, userId, conversationId) {
 }
 
 /**
+ * Render the checked-in MCP browser patch template with the runtime node and
+ * MCP server paths. The template contains @@MIRROR_NODE_BIN@@ and
+ * @@MIRROR_MCP_BROWSER_SERVER@@ placeholders; values are inserted as quoted
+ * YAML scalars via JSON.stringify so spaces/backslashes stay valid.
+ *
+ * @param {{nodeBin?:string, mcpBrowserServer?:string, templatePath?:string}} [options]
+ * @returns {{ok:true,text:string}|{ok:false,error:string}}
+ */
+export function renderMcpBrowserPatch(options = {}) {
+  const nodeBin = options.nodeBin || mirrorConfig.nodeBin;
+  const mcpBrowserServer = options.mcpBrowserServer || mirrorConfig.mcpBrowserServer;
+  const templatePath = options.templatePath || DEFAULT_PATCH_TEMPLATE;
+  let template;
+  try {
+    template = readFileSync(templatePath, 'utf8');
+  } catch {
+    return { ok: false, error: `PATCH_TEMPLATE_MISSING: ${path.basename(templatePath)}` };
+  }
+  if (!template.includes(NODE_BIN_TOKEN) || !template.includes(MCP_SERVER_TOKEN)) {
+    return { ok: false, error: 'PATCH_TEMPLATE_INVALID' };
+  }
+  if (typeof nodeBin !== 'string' || !nodeBin.trim() || typeof mcpBrowserServer !== 'string' || !mcpBrowserServer.trim()) {
+    return { ok: false, error: 'PATCH_RENDER_INVALID' };
+  }
+  const text = template
+    .replaceAll(NODE_BIN_TOKEN, JSON.stringify(nodeBin))
+    .replaceAll(MCP_SERVER_TOKEN, JSON.stringify(mcpBrowserServer));
+  return { ok: true, text };
+}
+
+/**
+ * Write a throwaway rendered MCP browser patch for one run. Returns
+ * `{ok:true, path}` or `{ok:false, error}`. Callers must delete the file once
+ * the DSH child has exited.
+ */
+function writeDefaultMcpPatch() {
+  const rendered = renderMcpBrowserPatch();
+  if (!rendered.ok) return rendered;
+  const filename = `mcp-browser-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `PATCH_GENERATE_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
  * Write a throwaway overlay patch that overrides `agent-default-model`.
  * Returns `{ok:true, path}` or `{ok:false, error}`. Callers must delete the
  * file once the DSH child has exited.
@@ -394,10 +452,6 @@ export async function runAgentTask(opts = {}) {
     modelPatchPath = null;
   };
 
-  // Default: inject the MCP browser patch so DSH can drive the real browser.
-  // Callers may override by passing extraPatchPath explicitly ('' disables).
-  const resolvedPatchPath = extraPatchPath === undefined ? DEFAULT_PATCH : extraPatchPath;
-
   const requestedSessionId = typeof opts.sessionId === 'string' && opts.sessionId
     ? opts.sessionId
     : null;
@@ -408,12 +462,34 @@ export async function runAgentTask(opts = {}) {
     ? requestedSessionId
     : (dshSessionExists(namespaceId) ? namespaceId : null);
 
+  // Default: inject the MCP browser patch so DSH can drive the real browser.
+  // Callers may override by passing extraPatchPath explicitly ('' disables).
+  // v68-portable: the checked-in YAML is a template; render node + MCP server
+  // paths from config into a throwaway file for this run.
+  let resolvedPatchPath = extraPatchPath;
+  let defaultPatchPath = null;
+  const cleanupDefaultPatch = () => {
+    if (!defaultPatchPath) return;
+    try { rmSync(defaultPatchPath, { force: true }); } catch { /* best effort */ }
+    defaultPatchPath = null;
+  };
+  if (resolvedPatchPath === undefined) {
+    const built = writeDefaultMcpPatch();
+    if (!built.ok) {
+      cleanupModelPatch();
+      return { ...emptyResult(built.error), sessionId: resumeId || namespaceId };
+    }
+    defaultPatchPath = built.path;
+    resolvedPatchPath = defaultPatchPath;
+  }
+
   // --patch is a launcher-level flag: commander must see it before --profile,
   // otherwise the headless app parser rejects it as "unknown option".
   const patchArgs = [];
   if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
     if (!existsSync(resolvedPatchPath)) {
       cleanupModelPatch();
+      cleanupDefaultPatch();
       return { ...emptyResult(`PATCH_NOT_FOUND: ${path.basename(resolvedPatchPath)}`), sessionId: resumeId || namespaceId };
     }
     patchArgs.push('--patch', resolvedPatchPath);
@@ -426,6 +502,7 @@ export async function runAgentTask(opts = {}) {
       patchArgs.push('--patch', connectorPatchPath);
     } else {
       cleanupModelPatch();
+      cleanupDefaultPatch();
       return { ...emptyResult(`CONNECTOR_PATCH_NOT_FOUND: ${path.basename(connectorPatchPath)}`), sessionId: resumeId || namespaceId };
     }
   }
@@ -744,6 +821,7 @@ export async function runAgentTask(opts = {}) {
     });
   }).finally(() => {
     cleanupModelPatch();
+    cleanupDefaultPatch();
     cleanupDeliveryState();
   });
 }

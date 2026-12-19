@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,32 +37,21 @@ function cleanText(value, max) {
 }
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      parsed.conversations &&
-      typeof parsed.conversations === 'object' &&
-      !Array.isArray(parsed.conversations)
-    ) {
-      return parsed;
-    }
-  } catch { /* missing/corrupt -> fresh */ }
-  return { version: 1, conversations: {} };
+  return readJsonFile(STORE_FILE, {
+    label: 'task-control',
+    fallback: () => ({ version: 1, conversations: {} }),
+    validate: (value) => Boolean(
+      value && typeof value === 'object' && value.conversations
+      && typeof value.conversations === 'object' && !Array.isArray(value.conversations),
+    ),
+  });
 }
 
 function writeStore(store) {
-  // v44-back P2-16: methods are synchronous read-modify-write inside one
-  // event-loop turn, so single-process updates cannot interleave; sharing
-  // MIRROR_DATA_DIR across processes still needs an OS file lock (unchanged).
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(DATA_DIR, 0o700); } catch { /* best effort */ }
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  fs.renameSync(tmp, STORE_FILE);
-  try { fs.chmodSync(STORE_FILE, 0o600); } catch { /* best effort */ }
+  // v68 (DATA P2-2): every mutator holds withFileLockSync(STORE_FILE) around
+  // its read-modify-write; a second process sharing MIRROR_DATA_DIR can no
+  // longer interleave between the read and this atomic tmp+rename.
+  writeJsonFile(STORE_FILE, store, { label: 'task-control' });
 }
 
 function ownerKey(ctx) {
@@ -113,6 +103,10 @@ function normalizeAnswer(answer) {
 export class TaskControlStore {
   /** Register a task as running. Idempotent: an existing record is returned. */
   create(ctx, opts = {}) {
+    return withFileLockSync(STORE_FILE, () => this._createLocked(ctx, opts), { label: 'task-control' });
+  }
+
+  _createLocked(ctx, opts = {}) {
     const taskId = cleanText(opts.taskId, MAX_ID);
     if (!taskId) return { ok: false, error: 'INVALID_TASK_ID', message: '需要 taskId' };
     const store = readStore();
@@ -156,6 +150,10 @@ export class TaskControlStore {
    * 'failed', summary:'…'). Only the whitelisted fields are accepted.
    */
   update(ctx, taskId, patch = {}) {
+    return withFileLockSync(STORE_FILE, () => this._updateLocked(ctx, taskId, patch), { label: 'task-control' });
+  }
+
+  _updateLocked(ctx, taskId, patch = {}) {
     const id = cleanText(taskId, MAX_ID);
     const store = readStore();
     const key = ownerKey(ctx);
@@ -189,6 +187,10 @@ export class TaskControlStore {
   }
 
   _setStatus(ctx, taskId, status, extra = {}) {
+    return withFileLockSync(STORE_FILE, () => this._setStatusLocked(ctx, taskId, status, extra), { label: 'task-control' });
+  }
+
+  _setStatusLocked(ctx, taskId, status, extra = {}) {
     const id = cleanText(taskId, MAX_ID);
     const store = readStore();
     const key = ownerKey(ctx);
@@ -219,6 +221,10 @@ export class TaskControlStore {
 
   /** Append a pending question. Returns the questionId string, or null. */
   ask(ctx, taskId, opts = {}) {
+    return withFileLockSync(STORE_FILE, () => this._askLocked(ctx, taskId, opts), { label: 'task-control' });
+  }
+
+  _askLocked(ctx, taskId, opts = {}) {
     const id = cleanText(taskId, MAX_ID);
     const question = cleanText(opts.question, MAX_TEXT);
     if (!question) return null;
@@ -251,6 +257,10 @@ export class TaskControlStore {
 
   /** Fill in an answer. Idempotent: an already-answered question is returned. */
   answer(ctx, taskId, questionId, answer) {
+    return withFileLockSync(STORE_FILE, () => this._answerLocked(ctx, taskId, questionId, answer), { label: 'task-control' });
+  }
+
+  _answerLocked(ctx, taskId, questionId, answer) {
     const id = cleanText(taskId, MAX_ID);
     const qid = cleanText(questionId, MAX_ID);
     const store = readStore();
@@ -289,14 +299,16 @@ export class TaskControlStore {
 
   /** Remove every task-control record for one conversation (session delete). */
   removeConversation(ctx) {
-    const store = readStore();
-    const key = ownerKey(ctx);
-    if (!(key in store.conversations)) return { ok: true, removed: 0 };
-    const list = store.conversations[key];
-    const removed = Array.isArray(list) ? list.length : 0;
-    delete store.conversations[key];
-    writeStore(store);
-    return { ok: true, removed };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      if (!(key in store.conversations)) return { ok: true, removed: 0 };
+      const list = store.conversations[key];
+      const removed = Array.isArray(list) ? list.length : 0;
+      delete store.conversations[key];
+      writeStore(store);
+      return { ok: true, removed };
+    }, { label: 'task-control' });
   }
 
   /** Questions still awaiting an answer (answer === null). */

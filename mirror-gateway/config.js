@@ -1,0 +1,175 @@
+/**
+ * mirror-gateway/config.js
+ *
+ * Single source of truth for the gateway's filesystem / runtime / network
+ * configuration. Everything is derived from the module location (the repo
+ * root) and can be overridden through environment variables, so the kernel
+ * can be moved to another machine, container or temp directory without any
+ * hard-coded /home/... or /opt/... path.
+ *
+ * Compatibility:
+ *   - MIRROR_* names win; legacy names (PORT, HOST, WEB_ROOT, DSH_HOME) are
+ *     still accepted when the MIRROR_* name is unset.
+ *   - Defaults for the DSH runtime / model env / MCP server / workspaces are
+ *     derived from MIRROR_ROOT; MIRROR_DATA_DIR defaults to the module-relative
+ *     mirror-gateway/.data (the same default the existing stores use).
+ *
+ * NOTE: config is a snapshot evaluated at import time. Set process.env before
+ * importing this module (the kernel entry does this for its options). Use
+ * getConfig(env) to compute a fresh snapshot for tests/tools.
+ */
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function firstString(env, names) {
+  for (const name of names) {
+    const value = env[name];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function boolFromEnv(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const raw = String(value).trim().toLowerCase();
+  if (['0', 'false', 'off', 'no', 'disabled'].includes(raw)) return false;
+  if (['1', 'true', 'on', 'yes', 'enabled'].includes(raw)) return true;
+  return fallback;
+}
+
+function resolveDir(value, fallback) {
+  return path.resolve(value || fallback);
+}
+
+function isPathInsideOrEqual(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+/**
+ * Build a configuration snapshot from an environment object.
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function loadConfig(env = process.env) {
+  const root = resolveDir(firstString(env, ['MIRROR_ROOT']), path.resolve(__dirname, '..'));
+  const dataDir = resolveDir(firstString(env, ['MIRROR_DATA_DIR']), path.join(__dirname, '.data'));
+  const connectorDirRaw = firstString(env, ['MIRROR_CONNECTOR_DIR']);
+  const connectorDir = connectorDirRaw ? path.resolve(connectorDirRaw) : null;
+  const workspacesRoot = resolveDir(
+    firstString(env, ['MIRROR_WORKSPACES_ROOT', 'MIRROR_WORKSPACES_DIR']),
+    path.join(root, '.agent-workspaces'),
+  );
+  // DSH_HOME is a legacy alias, but the gateway must never follow a host
+  // ~/.dsh leak from the surrounding environment (CONTRACTS §0). Honour the
+  // legacy name only when it points inside MIRROR_ROOT; for an external DSH
+  // home use the explicit MIRROR_DSH_HOME override.
+  const explicitDshHome = firstString(env, ['MIRROR_DSH_HOME']);
+  const legacyDshHome = firstString(env, ['DSH_HOME']);
+  let dshHome;
+  let ignoredDshHome = null;
+  if (explicitDshHome) {
+    dshHome = path.resolve(explicitDshHome);
+  } else if (legacyDshHome) {
+    const candidate = path.resolve(legacyDshHome);
+    if (isPathInsideOrEqual(root, candidate)) {
+      dshHome = candidate;
+    } else {
+      ignoredDshHome = candidate;
+      dshHome = path.join(root, 'dsh-standalone', '.dsh-home');
+    }
+  } else {
+    dshHome = path.join(root, 'dsh-standalone', '.dsh-home');
+  }
+  const dshBinRaw = firstString(env, ['MIRROR_DSH_BIN']);
+  const dshBin = dshBinRaw || path.join(root, 'dsh-standalone', '.dsh-runtime', 'node_modules', '.bin', 'dsh');
+  const modelEnv = resolveDir(
+    firstString(env, ['MIRROR_MODEL_ENV']),
+    path.join(root, 'dsh-standalone', 'config', 'model.env'),
+  );
+  const mcpBrowserServer = resolveDir(
+    firstString(env, ['MIRROR_MCP_BROWSER_SERVER']),
+    path.join(root, 'dsh-standalone', 'mcp-browser', 'server.js'),
+  );
+  // A bare command name (e.g. "node") is kept as-is so it resolves through
+  // PATH; the default is the running Node binary (absolute).
+  const nodeBin = firstString(env, ['MIRROR_NODE_BIN']) || process.execPath;
+  const chromePath = firstString(env, ['CHROME_PATH']);
+  const playwrightRoot = resolveDir(
+    firstString(env, ['MIRROR_PLAYWRIGHT_ROOT']),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  );
+  // Port 0 is valid (OS-assigned ephemeral port) for embedded kernels.
+  const portRaw = firstString(env, ['MIRROR_PORT', 'PORT']);
+  let port = 8790;
+  if (portRaw) {
+    const parsedPort = Number(portRaw);
+    if (Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535) port = parsedPort;
+  }
+  const host = firstString(env, ['MIRROR_HOST', 'HOST']) || '127.0.0.1';
+  const webRoot = resolveDir(
+    firstString(env, ['MIRROR_WEB_ROOT', 'WEB_ROOT']),
+    path.join(root, 'web'),
+  );
+  const serveWeb = boolFromEnv(env.MIRROR_SERVE_WEB, true);
+  const bridgeToken = firstString(env, ['MIRROR_BRIDGE_TOKEN']);
+  const internalToken = firstString(env, ['MIRROR_INTERNAL_TOKEN']) || bridgeToken;
+  const autoGrade = boolFromEnv(env.MIRROR_AUTO_GRADE, true);
+  const taskTimeoutMs = positiveInt(env.MIRROR_TASK_TIMEOUT_MS, 600_000);
+  const softDeadlineRatioRaw = Number(env.MIRROR_SOFT_DEADLINE_RATIO);
+  const softDeadlineRatio = Number.isFinite(softDeadlineRatioRaw) && softDeadlineRatioRaw > 0.5 && softDeadlineRatioRaw < 1
+    ? softDeadlineRatioRaw
+    : 0.85;
+
+  return Object.freeze({
+    // repo / filesystem
+    root,
+    dataDir,
+    connectorDir,
+    workspacesRoot,
+    dshHome,
+    ignoredDshHome,
+    dshBin,
+    modelEnv,
+    mcpBrowserServer,
+    nodeBin,
+    chromePath,
+    playwrightRoot,
+    // network / product shell
+    port,
+    host,
+    webRoot,
+    serveWeb,
+    // shared feature switches
+    bridgeToken,
+    internalToken,
+    autoGrade,
+    taskTimeoutMs,
+    softDeadlineRatio,
+    // backward-compatible aliases used by older call sites/tests
+    PROJECT_ROOT: root,
+    WORKSPACES_ROOT: workspacesRoot,
+    DSH_HOME: dshHome,
+    DSH_BIN: dshBin,
+    MODEL_ENV: modelEnv,
+    NPM_CACHE: path.join(root, 'dsh-standalone', '.npm-cache'),
+  });
+}
+
+/** Configuration snapshot for the current process environment. */
+export const config = loadConfig();
+
+/** Compute a fresh snapshot (useful for tests and tools that change env). */
+export function getConfig(env = process.env) {
+  return loadConfig(env);
+}
+
+export default config;
