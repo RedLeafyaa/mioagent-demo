@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { CdpClient, getCdpTarget, getCdpVersion } from './cdp-client.js';
 import { validateQuality, validateViewport } from './quality.js';
-import { validateUrl } from './input-validator.js';
+import { validateUrl, validateNavigationUrl, isBlockedIp } from './input-validator.js';
 import { SessionCreateError, SessionLimitError, SessionNotFoundError } from './container-manager.js';
 import { logger } from './logger.js';
 import { getConfig } from './config.js';
@@ -262,6 +262,626 @@ async function waitForDisplay(display, child, timeoutMs) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// v77 (P0-1): browser-wide URL guard
+// ---------------------------------------------------------------------------
+//
+// The entry-point validateUrl() check is not enough: Chromium follows 3xx
+// redirects, page JS navigations and <a href> clicks on its own. This guard
+// keeps ONE browser-level CDP connection, auto-attaches (flattened) to every
+// page/iframe/worker target and enables Fetch interception at the Request
+// stage. Every request URL is re-validated (scheme + DNS + blocked IP ranges)
+// before Chromium may connect; forbidden requests are failed with
+// BlockedByClient. Network.responseReceived additionally checks the real
+// remoteIPAddress (DNS-rebinding defence) and 3xx Location targets, while
+// Page.frameNavigated / loadEventFired re-check the committed URL. A blocked
+// main-frame navigation is stopped and the page is reset to about:blank, and
+// the blocked event is recorded on the session so callers can return
+// BLOCKED_URL / NAVIGATION_BLOCKED.
+const GUARDED_TARGET_TYPES = new Set(['page', 'iframe', 'worker', 'shared_worker', 'service_worker']);
+const GUARD_SKIP_URL_PREFIXES = ['chrome-extension://', 'chrome://', 'chrome-untrusted://', 'devtools://'];
+const GUARD_LOCAL_PROTOCOLS = new Set(['data:', 'blob:', 'about:', 'chrome-error:']);
+const GUARD_MAX_BLOCKED = 100;
+const GUARD_RESET_DELAY_MS = 30;
+const GUARD_MAX_PAUSED = 2000;
+
+export class BlockedNavigationError extends Error {
+  constructor(url, reason) {
+    super(`已拦截禁止访问的导航：${reason || '目标地址不在允许范围'}`);
+    this.name = 'BlockedNavigationError';
+    this.code = 'BLOCKED_URL';
+    this.url = typeof url === 'string' ? url : '';
+    this.reason = typeof reason === 'string' ? reason : '';
+  }
+}
+
+function guardableTarget(targetInfo) {
+  if (!targetInfo || !GUARDED_TARGET_TYPES.has(targetInfo.type)) return false;
+  const url = String(targetInfo.url || '');
+  if (GUARD_SKIP_URL_PREFIXES.some((prefix) => url.startsWith(prefix))) return false;
+  return true;
+}
+
+function cdpWsUrlFor(host, port, pathname, search = '') {
+  const h = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `ws://${h}:${port}${pathname}${search}`;
+}
+
+export class BrowserUrlGuard extends EventEmitter {
+  static async create({
+    host = '127.0.0.1',
+    port,
+    validateUrl: validator = validateNavigationUrl,
+    log = logger,
+    dnsCacheTtlMs = 30_000,
+  } = {}) {
+    if (!port) throw new Error('URL 防护缺少 CDP 端口');
+    const version = await getCdpVersion(host, port, { timeoutMs: 3000 });
+    const rawWs = typeof version?.webSocketDebuggerUrl === 'string' ? version.webSocketDebuggerUrl : '';
+    if (!rawWs) throw new Error('浏览器没有暴露 browser WebSocket 调试地址');
+    let wsUrl = rawWs;
+    try {
+      const parsed = new URL(rawWs);
+      wsUrl = cdpWsUrlFor(host, port, parsed.pathname, parsed.search);
+    } catch {
+      // keep the raw URL as a best-effort fallback
+    }
+    const cdp = await CdpClient.connect(wsUrl, { timeoutMs: 8000 });
+    const guard = new BrowserUrlGuard({ cdp, validateUrl: validator, log, dnsCacheTtlMs });
+    try {
+      await guard.start();
+    } catch (error) {
+      guard.close();
+      throw error;
+    }
+    return guard;
+  }
+
+  constructor({
+    cdp,
+    validateUrl: validator = validateNavigationUrl,
+    log = logger,
+    dnsCacheTtlMs = 30_000,
+  } = {}) {
+    super();
+    this.cdp = cdp;
+    this.validateUrl = typeof validator === 'function' ? validator : validateNavigationUrl;
+    this.log = log || logger;
+    this.dnsCache = new Map();
+    this.dnsCacheTtlMs = dnsCacheTtlMs;
+    this.targets = new Map(); // sessionId -> target state
+    this.ready = new Set(); // sessionIds with Fetch interception enabled
+    this.blocked = [];
+    this.closed = false;
+    this.pausedIds = new Set();
+    this._onSessionEvent = (event) => this.handleSessionEvent(event);
+    this._onAttached = (params) => { void this.handleAttached(params).catch(() => {}); };
+    this._onDetached = (params) => {
+      if (params?.sessionId) {
+        this.targets.delete(params.sessionId);
+        this.ready.delete(params.sessionId);
+      }
+    };
+    this._onClose = () => {
+      this.closed = true;
+      this.targets.clear();
+      this.ready.clear();
+    };
+  }
+
+  async start() {
+    this.cdp.on('cdp:session-event', this._onSessionEvent);
+    this.cdp.on('Target.attachedToTarget', this._onAttached);
+    this.cdp.on('Target.detachedFromTarget', this._onDetached);
+    this.cdp.on('close', this._onClose);
+    await this.cdp.send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    }, { timeoutMs: 5000 });
+    // setAutoAttach attaches to pre-existing related targets as well; wait
+    // until the initial page has Fetch interception enabled before any
+    // navigation can start.
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if ([...this.targets.values()].some((t) => t.type === 'page' && this.ready.has(t.sessionId))) break;
+      await sleep(50);
+    }
+    // Safety net for Chrome builds that do not auto-attach existing pages.
+    let infos = [];
+    try {
+      const result = await this.cdp.send('Target.getTargets', {}, { timeoutMs: 5000 });
+      infos = Array.isArray(result?.targetInfos) ? result.targetInfos : [];
+    } catch {
+      infos = [];
+    }
+    for (const info of infos) {
+      if (!guardableTarget(info) || this.hasTarget(info.targetId)) continue;
+      try {
+        const attached = await this.cdp.send(
+          'Target.attachToTarget',
+          { targetId: info.targetId, flatten: true },
+          { timeoutMs: 5000 },
+        );
+        if (attached?.sessionId) await this.setupTarget(attached.sessionId, info, false);
+      } catch (error) {
+        this.log.warn('[url-guard] attach existing target failed', {
+          targetId: info.targetId,
+          error: error?.message || String(error),
+        });
+      }
+    }
+  }
+
+  hasTarget(targetId) {
+    if (!targetId) return false;
+    for (const info of this.targets.values()) {
+      if (info.targetId === targetId) return true;
+    }
+    return false;
+  }
+
+  async handleAttached(params) {
+    const sessionId = params?.sessionId;
+    const targetInfo = params?.targetInfo;
+    if (!sessionId || !targetInfo) return;
+    if (!guardableTarget(targetInfo)) {
+      // Never leave a target paused just because we do not guard it.
+      if (params.waitingForDebugger) {
+        try {
+          await this.cdp.send('Runtime.runIfWaitingForDebugger', {}, { sessionId, timeoutMs: 3000 });
+        } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (this.targets.has(sessionId)) return;
+    await this.setupTarget(sessionId, targetInfo, Boolean(params.waitingForDebugger));
+  }
+
+  async setupTarget(sessionId, targetInfo, waitingForDebugger) {
+    if (this.closed) return;
+    const info = {
+      sessionId,
+      targetId: String(targetInfo?.targetId || ''),
+      type: String(targetInfo?.type || ''),
+      url: String(targetInfo?.url || ''),
+      mainFrameId: null,
+      resetting: false,
+    };
+    this.targets.set(sessionId, info);
+    try {
+      if (info.type === 'page' || info.type === 'iframe') {
+        await this.cdp.send('Page.enable', {}, { sessionId, timeoutMs: 5000 }).catch(() => {});
+        try {
+          const tree = await this.cdp.send('Page.getFrameTree', {}, { sessionId, timeoutMs: 5000 });
+          info.mainFrameId = tree?.frameTree?.frame?.id || null;
+        } catch {
+          // mainFrameId stays null; isMainFrame falls back to target type
+        }
+        await this.cdp.send('Network.enable', {}, { sessionId, timeoutMs: 5000 }).catch(() => {});
+      }
+      await this.cdp.send('Fetch.enable', {
+        patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+      }, { sessionId, timeoutMs: 5000 });
+      this.ready.add(sessionId);
+    } catch (error) {
+      // Fail closed: a target we cannot intercept must not browse. Closing it
+      // also makes window.open() to a private URL fail instead of leaking.
+      this.log.warn('[url-guard] cannot guard target; closing it', {
+        type: info.type,
+        targetId: info.targetId,
+        error: error?.message || String(error),
+      });
+      try {
+        await this.cdp.send('Target.closeTarget', { targetId: info.targetId }, { timeoutMs: 3000 });
+      } catch { /* ignore */ }
+      this.targets.delete(sessionId);
+      this.ready.delete(sessionId);
+      if (waitingForDebugger) {
+        try {
+          await this.cdp.send('Runtime.runIfWaitingForDebugger', {}, { sessionId, timeoutMs: 3000 });
+        } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (waitingForDebugger) {
+      try {
+        await this.cdp.send('Runtime.runIfWaitingForDebugger', {}, { sessionId, timeoutMs: 3000 });
+      } catch { /* ignore */ }
+    }
+  }
+
+  handleSessionEvent({ sessionId, method, params } = {}) {
+    if (this.closed || !sessionId || !method) return;
+    const info = this.targets.get(sessionId);
+    if (!info) return;
+    if (method === 'Fetch.requestPaused') {
+      void this.handleRequestPaused(sessionId, info, params || {}).catch((error) => {
+        this.log.warn('[url-guard] request handler failed', { error: error?.message || String(error) });
+      });
+    } else if (method === 'Page.frameNavigated') {
+      void this.handleFrameNavigated(sessionId, info, params || {}).catch(() => {});
+    } else if (method === 'Network.requestWillBeSent') {
+      void this.handleRequestWillBeSent(sessionId, info, params || {}).catch(() => {});
+    } else if (method === 'Network.responseReceived') {
+      void this.handleResponseReceived(sessionId, info, params || {}).catch(() => {});
+    } else if (method === 'Page.loadEventFired') {
+      void this.handleLoadEventFired(sessionId, info).catch(() => {});
+    }
+  }
+
+  /**
+   * Decide whether a URL may be fetched. data:/blob:/about: never reach the
+   * network and are allowed locally; ws(s) is validated as http(s); every
+   * other scheme (file:, chrome:, chrome-extension:, javascript:, ...) is
+   * rejected. http(s) goes through the unified DNS + IP-range validator.
+   */
+  async classifyRequestUrl(url) {
+    let parsed;
+    try {
+      parsed = new URL(String(url));
+    } catch {
+      return { allow: false, reason: '无效 URL' };
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    if (GUARD_LOCAL_PROTOCOLS.has(protocol)) return { allow: true, local: true };
+    if (protocol === 'ws:' || protocol === 'wss:') {
+      parsed.protocol = protocol === 'ws:' ? 'http:' : 'https:';
+    } else if (protocol !== 'http:' && protocol !== 'https:') {
+      return { allow: false, reason: `禁止的协议 ${protocol}` };
+    }
+    try {
+      await this.validateUrl(parsed.toString(), {
+        dnsCache: this.dnsCache,
+        dnsCacheTtlMs: this.dnsCacheTtlMs,
+      });
+    } catch (error) {
+      return { allow: false, reason: error?.message || 'URL 校验失败' };
+    }
+    return { allow: true };
+  }
+
+  isMainFrame(info, frameId) {
+    if (!info) return false;
+    if (frameId && info.mainFrameId) return String(frameId) === String(info.mainFrameId);
+    return info.type === 'page';
+  }
+
+  recordBlocked(entry = {}) {
+    const at = Date.now();
+    const last = this.blocked[this.blocked.length - 1];
+    if (
+      last
+      && last.url === entry.url
+      && Boolean(last.isMainFrame) === Boolean(entry.isMainFrame)
+      && last.kind === entry.kind
+      && at - last.at < 500
+    ) return last;
+    const record = {
+      at,
+      url: String(entry.url || '').slice(0, 4096),
+      reason: String(entry.reason || ''),
+      kind: String(entry.kind || 'request'),
+      isMainFrame: Boolean(entry.isMainFrame),
+      resourceType: String(entry.resourceType || ''),
+      targetId: String(entry.targetId || ''),
+      ...(entry.remoteIP ? { remoteIP: String(entry.remoteIP) } : {}),
+    };
+    this.blocked.push(record);
+    if (this.blocked.length > GUARD_MAX_BLOCKED) {
+      this.blocked.splice(0, this.blocked.length - GUARD_MAX_BLOCKED);
+    }
+    this.log.warn('[url-guard] blocked browser request', {
+      url: record.url.slice(0, 300),
+      reason: record.reason,
+      kind: record.kind,
+      isMainFrame: record.isMainFrame,
+      resourceType: record.resourceType,
+    });
+    this.emit('blocked', record);
+    return record;
+  }
+
+  scheduleReset(sessionId, info, url, reason) {
+    if (!info || info.resetting) return;
+    info.resetting = true;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          await this.cdp.send('Page.stopLoading', {}, { sessionId, timeoutMs: 2000 }).catch(() => {});
+          await this.cdp.send('Page.navigate', { url: 'about:blank' }, { sessionId, timeoutMs: 5000 }).catch(() => {});
+        } finally {
+          info.resetting = false;
+        }
+      })();
+    }, GUARD_RESET_DELAY_MS);
+    timer.unref?.();
+  }
+
+  async handleRequestPaused(sessionId, info, params) {
+    if (this.closed) return;
+    const requestId = params?.requestId;
+    const url = String(params?.request?.url || '');
+    if (!requestId) return;
+    if (this.pausedIds.has(requestId)) return;
+    this.pausedIds.add(requestId);
+    if (this.pausedIds.size > GUARD_MAX_PAUSED) {
+      const oldest = this.pausedIds.values().next().value;
+      if (oldest !== undefined) this.pausedIds.delete(oldest);
+    }
+    const decision = await this.classifyRequestUrl(url);
+    if (decision.allow) {
+      try {
+        await this.cdp.send('Fetch.continueRequest', { requestId }, { sessionId, timeoutMs: 8000 });
+      } catch {
+        // Request may already be gone (navigation cancelled); nothing to do.
+      }
+      return;
+    }
+    const isMainFrame = params?.resourceType === 'Document' && this.isMainFrame(info, params?.frameId);
+    this.recordBlocked({
+      url,
+      reason: decision.reason,
+      kind: 'fetch',
+      isMainFrame,
+      resourceType: String(params?.resourceType || ''),
+      targetId: info.targetId,
+    });
+    try {
+      await this.cdp.send('Fetch.failRequest', {
+        requestId,
+        errorReason: 'BlockedByClient',
+      }, { sessionId, timeoutMs: 5000 });
+    } catch {
+      // ignore
+    }
+    if (isMainFrame && info.type === 'page') {
+      this.scheduleReset(sessionId, info, url, decision.reason);
+    } else if (isMainFrame) {
+      try {
+        await this.cdp.send('Page.stopLoading', {}, { sessionId, timeoutMs: 2000 });
+      } catch { /* ignore */ }
+    }
+  }
+
+  async handleFrameNavigated(sessionId, info, params) {
+    const frame = params?.frame;
+    if (!frame) return;
+    const isMain = !frame.parentId;
+    if (isMain && frame.id) info.mainFrameId = String(frame.id);
+    const url = String(frame.url || '');
+    if (!url) return;
+    const decision = await this.classifyRequestUrl(url);
+    if (decision.allow) return;
+    this.recordBlocked({
+      url,
+      reason: decision.reason,
+      kind: 'frame',
+      isMainFrame: isMain,
+      resourceType: 'Document',
+      targetId: info.targetId,
+    });
+    if (isMain && info.type === 'page') this.scheduleReset(sessionId, info, url, decision.reason);
+    else {
+      try {
+        await this.cdp.send('Page.stopLoading', {}, { sessionId, timeoutMs: 2000 });
+      } catch { /* ignore */ }
+    }
+  }
+
+  async handleRequestWillBeSent(sessionId, info, params) {
+    const request = params?.request;
+    if (!request || typeof request.url !== 'string') return;
+    const type = String(params?.type || '');
+    const isRedirect = Boolean(params?.redirectResponse);
+    if (type !== 'Document' && !isRedirect) return;
+    const url = request.url;
+    const decision = await this.classifyRequestUrl(url);
+    if (decision.allow) return;
+    const isMainFrame = type === 'Document' && this.isMainFrame(info, params?.frameId);
+    this.recordBlocked({
+      url,
+      reason: decision.reason,
+      kind: isRedirect ? 'redirect' : 'request',
+      isMainFrame,
+      resourceType: type || 'Document',
+      targetId: info.targetId,
+    });
+    if (isMainFrame && info.type === 'page') this.scheduleReset(sessionId, info, url, decision.reason);
+    else {
+      try {
+        await this.cdp.send('Page.stopLoading', {}, { sessionId, timeoutMs: 2000 });
+      } catch { /* ignore */ }
+    }
+  }
+
+  async handleResponseReceived(sessionId, info, params) {
+    const response = params?.response;
+    if (!response) return;
+    const url = String(response.url || '');
+    const isMainFrame = this.isMainFrame(info, params?.frameId);
+    const remoteIP = String(response.remoteIPAddress || '').replace(/^\[|\]$/g, '');
+    if (remoteIP && isBlockedIp(remoteIP)) {
+      // DNS rebinding: our lookup said public, but Chromium actually
+      // connected to a blocked address.
+      this.recordBlocked({
+        url,
+        reason: '响应来自被禁止的内网/回环/链路本地地址',
+        kind: 'response',
+        isMainFrame,
+        resourceType: String(params?.type || ''),
+        targetId: info.targetId,
+        remoteIP,
+      });
+      if (info.type === 'page') this.scheduleReset(sessionId, info, url, 'remote-ip');
+      return;
+    }
+    const status = Number(response.status) || 0;
+    if (status < 300 || status >= 400) return;
+    const headers = response.headers || {};
+    let location = '';
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === 'location') {
+        location = String(value || '');
+        break;
+      }
+    }
+    if (!location) return;
+    let target = location;
+    try {
+      target = new URL(location, url || undefined).toString();
+    } catch {
+      target = location;
+    }
+    const decision = await this.classifyRequestUrl(target);
+    if (decision.allow) return;
+    this.recordBlocked({
+      url: target,
+      reason: decision.reason,
+      kind: 'redirect',
+      isMainFrame,
+      resourceType: String(params?.type || ''),
+      targetId: info.targetId,
+    });
+    if (info.type === 'page') this.scheduleReset(sessionId, info, target, decision.reason);
+  }
+
+  async handleLoadEventFired(sessionId, info) {
+    if (info.type !== 'page') return;
+    let tree;
+    try {
+      tree = await this.cdp.send('Page.getFrameTree', {}, { sessionId, timeoutMs: 3000 });
+    } catch {
+      return;
+    }
+    const main = tree?.frameTree?.frame;
+    if (!main || !main.url) return;
+    const decision = await this.classifyRequestUrl(main.url);
+    if (decision.allow) return;
+    this.recordBlocked({
+      url: main.url,
+      reason: decision.reason,
+      kind: 'load',
+      isMainFrame: true,
+      resourceType: 'Document',
+      targetId: info.targetId,
+    });
+    this.scheduleReset(sessionId, info, main.url, decision.reason);
+  }
+
+  /**
+   * Resolve with the first main-frame blocked entry at/after sinceMs, or
+   * null after timeoutMs. Used by click/fill callers so they can report
+   * NAVIGATION_BLOCKED.
+   */
+  waitForBlockedSince(sinceMs, timeoutMs = 600) {
+    const immediate = this.blocked.find((item) => item.at >= sinceMs && item.isMainFrame);
+    if (immediate) return Promise.resolve(immediate);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        this.off('blocked', onBlocked);
+      };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const onBlocked = (entry) => {
+        if (entry && entry.isMainFrame && entry.at >= sinceMs) finish(entry);
+      };
+      this.on('blocked', onBlocked);
+      timer = setTimeout(() => finish(null), timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  /**
+   * Wait for a main-frame navigation to commit/load or be blocked. Returns
+   * { promise, cancel } so the caller can stop listening early.
+   */
+  waitForNavigationOutcome({ sinceMs = Date.now(), timeoutMs = 4000, cdp = null } = {}) {
+    let settled = false;
+    let timer = null;
+    let resolvePromise;
+    const promise = new Promise((resolve) => { resolvePromise = resolve; });
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      this.off('blocked', onBlocked);
+      if (cdp) {
+        cdp.off('Page.frameNavigated', onFrame);
+        cdp.off('Page.loadEventFired', onLoad);
+        cdp.off('Page.navigatedWithinDocument', onWithin);
+      }
+    };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(value);
+    };
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise({ cancelled: true });
+    };
+    const checkBlocked = () => {
+      const entry = this.blocked.find((item) => item.at >= sinceMs && item.isMainFrame);
+      if (entry) {
+        finish({ blocked: true, entry });
+        return true;
+      }
+      return false;
+    };
+    const onBlocked = (entry) => {
+      if (entry && entry.isMainFrame && entry.at >= sinceMs) finish({ blocked: true, entry });
+    };
+    const onFrame = (params) => {
+      if (params?.frame && !params.frame.parentId) {
+        if (!checkBlocked()) finish({ navigated: true });
+      }
+    };
+    const onLoad = () => {
+      if (!checkBlocked()) finish({ loaded: true });
+    };
+    const onWithin = () => {
+      if (!checkBlocked()) finish({ navigatedWithinDocument: true });
+    };
+    this.on('blocked', onBlocked);
+    if (cdp) {
+      cdp.on('Page.frameNavigated', onFrame);
+      cdp.on('Page.loadEventFired', onLoad);
+      cdp.on('Page.navigatedWithinDocument', onWithin);
+    }
+    timer = setTimeout(() => {
+      if (!checkBlocked()) finish({ timedOut: true });
+    }, Math.max(50, timeoutMs));
+    timer.unref?.();
+    checkBlocked();
+    return { promise, cancel };
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try { this.cdp.off('cdp:session-event', this._onSessionEvent); } catch { /* ignore */ }
+    try { this.cdp.off('Target.attachedToTarget', this._onAttached); } catch { /* ignore */ }
+    try { this.cdp.off('Target.detachedFromTarget', this._onDetached); } catch { /* ignore */ }
+    try { this.cdp.off('close', this._onClose); } catch { /* ignore */ }
+    this.targets.clear();
+    this.ready.clear();
+    try {
+      this.cdp.close(1000, 'url guard closed');
+    } catch {
+      try { this.cdp.destroy(); } catch { /* ignore */ }
+    }
+  }
+}
+
 export class LocalChromeManager extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -280,6 +900,10 @@ export class LocalChromeManager extends EventEmitter {
     this.forceHeadless = process.env.MIRROR_LOCAL_HEADLESS === '1';
     this.chromePathOverride = options.chromePath || null;
     this.xvfbPathOverride = options.xvfbPath || null;
+    // v77 (P0-1): single validator used by the entry-point checks and by the
+    // in-browser request guard. Injectable for offline tests; production uses
+    // the shared input-validator implementation.
+    this.urlValidator = typeof options.urlValidator === 'function' ? options.urlValidator : validateNavigationUrl;
     // Optional seed profile: a real, logged-in Chrome profile whose cookies
     // (e.g. Akamai _abck/bm_sz) are cloned into every sandbox so sites that
     // block cold automation profiles (OpenTable, etc.) load normally.
@@ -674,7 +1298,7 @@ export class LocalChromeManager extends EventEmitter {
     if (!qualityResult.ok) throw new SessionCreateError(qualityResult.message);
     let normalizedInitialUrl = null;
     if (initialUrl !== undefined && initialUrl !== null) {
-      normalizedInitialUrl = (await validateUrl(initialUrl)).url;
+      normalizedInitialUrl = (await this.urlValidator(initialUrl)).url;
     }
 
     const info = this.getInfo();
@@ -690,6 +1314,7 @@ export class LocalChromeManager extends EventEmitter {
     const profileDir = path.join(this.profileRoot, sessionId);
     let port = null;
     let runtime = null;
+    let urlGuard = null;
     try {
       await fsp.mkdir(this.profileRoot, { recursive: true, mode: 0o700 });
       port = await this.reservePort();
@@ -718,17 +1343,30 @@ export class LocalChromeManager extends EventEmitter {
       }
       runtime = attempt;
 
+      // v77 (P0-1): install the browser-wide URL guard BEFORE any navigation.
+      // If interception cannot be enabled the session is not exposed at all.
+      try {
+        urlGuard = await BrowserUrlGuard.create({
+          host: '127.0.0.1',
+          port,
+          validateUrl: this.urlValidator,
+        });
+      } catch (error) {
+        throw new SessionCreateError(`无法启动浏览器 URL 防护：${error?.message || String(error)}`);
+      }
+
       if (normalizedInitialUrl) {
         try {
           const { wsUrl } = await getCdpTarget('127.0.0.1', port, { timeoutMs: 4000 });
           const cdp = await CdpClient.connect(wsUrl, { timeoutMs: 8000 });
           try {
             await cdp.send('Page.enable', {}, { timeoutMs: 5000 });
-            await cdp.send('Page.navigate', { url: normalizedInitialUrl }, { timeoutMs: 15000 });
+            await this.performNavigation(cdp, urlGuard, normalizedInitialUrl, { timeoutMs: 4000 });
           } finally {
             cdp.close(1000, 'initial navigation done');
           }
         } catch (error) {
+          if (error instanceof BlockedNavigationError) throw error;
           throw new SessionCreateError(`初始导航失败：${error?.message || String(error)}`);
         }
       }
@@ -768,7 +1406,11 @@ export class LocalChromeManager extends EventEmitter {
         detachedSince: now,
         closing: false,
         closePromise: null,
+        // v77 (P0-1): browser-wide URL guard + recent blocked-request records.
+        urlGuard,
+        blockedNavigations: urlGuard ? urlGuard.blocked : [],
       };
+      urlGuard.sessionId = sessionId;
       this.sessions.set(sessionId, session);
       this.reservedPorts.delete(port);
       logger.info('[local-chrome] session created', {
@@ -787,13 +1429,17 @@ export class LocalChromeManager extends EventEmitter {
       this.emit('sessionCreated', session);
       return session;
     } catch (error) {
+      if (urlGuard) {
+        try { urlGuard.close(); } catch { /* ignore */ }
+      }
       if (runtime) await this.cleanupRuntime(runtime);
       if (port) this.reservedPorts.delete(port);
       await this.removeProfileDir(profileDir);
       if (
         error instanceof LocalChromeUnavailableError ||
         error instanceof SessionLimitError ||
-        error instanceof SessionCreateError
+        error instanceof SessionCreateError ||
+        error instanceof BlockedNavigationError
       ) {
         throw error;
       }
@@ -803,23 +1449,89 @@ export class LocalChromeManager extends EventEmitter {
     }
   }
 
+  /**
+   * Navigate through the guarded path. The entry URL is re-validated here
+   * (defence in depth: callers already validate), then we wait briefly for a
+   * main-frame block, commit or load so a redirect to a forbidden address can
+   * be reported to the caller as BLOCKED_URL.
+   */
+  async performNavigation(cdp, guard, url, { timeoutMs = 4000 } = {}) {
+    if (!guard) throw new BlockedNavigationError(url, '浏览器 URL 防护未启用');
+    const sinceMs = Date.now();
+    const waiter = guard.waitForNavigationOutcome({ sinceMs, timeoutMs, cdp });
+    let result;
+    try {
+      result = await cdp.send('Page.navigate', { url }, { timeoutMs: 25000 });
+    } catch (error) {
+      waiter.cancel();
+      throw error;
+    }
+    if (result?.errorText) {
+      const outcome = await Promise.race([
+        waiter.promise,
+        sleep(250).then(() => ({ timedOut: true })),
+      ]);
+      waiter.cancel();
+      if (outcome && outcome.blocked) {
+        throw new BlockedNavigationError(outcome.entry.url || url, outcome.entry.reason || 'blocked');
+      }
+      throw new Error(`导航失败：${result.errorText}`);
+    }
+    const outcome = await waiter.promise;
+    if (outcome && outcome.blocked) {
+      throw new BlockedNavigationError(outcome.entry.url || url, outcome.entry.reason || 'blocked');
+    }
+    // Final-URL check: if a navigation slipped past Fetch interception (or the
+    // redirect completed before the guard saw it), stop and reset now.
+    let finalUrl = '';
+    try {
+      const evaluated = await cdp.send('Runtime.evaluate', {
+        expression: 'String(location.href || "")',
+        returnByValue: true,
+      }, { timeoutMs: 3000 });
+      finalUrl = String(evaluated?.result?.value || '');
+    } catch {
+      finalUrl = '';
+    }
+    if (finalUrl && finalUrl !== 'about:blank') {
+      try {
+        await guard.validateUrl(finalUrl, {
+          dnsCache: guard.dnsCache,
+          dnsCacheTtlMs: guard.dnsCacheTtlMs,
+        });
+      } catch (error) {
+        guard.recordBlocked({
+          url: finalUrl,
+          reason: error?.message || '最终 URL 不允许',
+          kind: 'final',
+          isMainFrame: true,
+          resourceType: 'Document',
+        });
+        try { await cdp.send('Page.stopLoading', {}, { timeoutMs: 2000 }); } catch { /* ignore */ }
+        try { await cdp.send('Page.navigate', { url: 'about:blank' }, { timeoutMs: 5000 }); } catch { /* ignore */ }
+        throw new BlockedNavigationError(finalUrl, error?.message || '最终 URL 不允许');
+      }
+    }
+    return result;
+  }
+
   async navigateSession(sessionId, url) {
     const session = this.getSession(sessionId);
     if (!session || session.closing) throw new SessionNotFoundError(sessionId);
+    try {
+      await this.urlValidator(url);
+    } catch (error) {
+      throw new BlockedNavigationError(url, error?.message || 'URL 被拦截');
+    }
     const { wsUrl } = await getCdpTarget('127.0.0.1', session.cdpPort, { timeoutMs: 4000 });
     const cdp = await CdpClient.connect(wsUrl, { timeoutMs: 8000 });
     try {
+      await cdp.send('Page.enable', {}, { timeoutMs: 5000 });
       // Page.navigate resolves with an errorText for transport errors (e.g.
       // ERR_QUIC_PROTOCOL_ERROR) instead of throwing. Disable QUIC at launch;
       // surface the real error so the agent can react honestly.
-      const result = await cdp.send('Page.navigate', { url }, { timeoutMs: 25000 });
+      const result = await this.performNavigation(cdp, session.urlGuard, url, { timeoutMs: 4000 });
       session.lastActivityAt = Date.now();
-      if (result?.errorText) {
-        logger.warn('[local-chrome] navigate returned errorText', {
-          sessionId, url, errorText: result.errorText,
-        });
-        throw new Error(`导航失败：${result.errorText}`);
-      }
       return result;
     } finally {
       cdp.close(1000, 'navigate done');
@@ -865,6 +1577,12 @@ export class LocalChromeManager extends EventEmitter {
       displayCleaned: true,
       cleanupOk: false,
     };
+    // v77: detach the URL guard before the browser process goes away so no
+    // Fetch interception handler is left holding a closed connection.
+    if (session.urlGuard) {
+      try { session.urlGuard.close(); } catch { /* ignore */ }
+      session.urlGuard = null;
+    }
     if (session.chromeChild) {
       const chrome = await terminateProcessTree(session.chromeChild, { graceMs: 3000, label: 'chrome' });
       result.chromeGone = chrome.ok;

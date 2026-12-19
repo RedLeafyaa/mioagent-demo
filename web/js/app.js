@@ -93,6 +93,7 @@ import {
   AGENT_RUNNING_PHASES,
   RUN_ACTIVE_STATUSES,
   messageMatchesAgentKey,
+  messageGroupId as sharedMessageGroupId,
   isAgentRunningPhase,
   displayStatusForRun,
 } from './state/timeline.js';
@@ -552,29 +553,11 @@ function clearPendingUser(taskId = '', userMessageId = '') {
 }
 
 // v74 — deterministic message-group ids.
-// The gateway does not always send a groupId for an answer; derive a stable
-// 20-char id from taskId + messageId + text so the timeline can show the group
-// and the report action has something durable to reference. Synchronous FNV-1a
-// (no async crypto) keeps it safe during streaming and in Node tests.
-function fnv1a32(input, seed = 0x811c9dc5) {
-  const text = String(input == null ? '' : input);
-  let hash = seed >>> 0;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash >>> 0;
-}
-
+// v77 (P1-1): the canonical hash lives in state/timeline.js and is derived
+// only from the immutable task/message identity (never the mutable text), so
+// the same value is shown by chat-stream.js and submitted by reportMessage().
 function messageGroupId(message) {
-  const taskId = sanitizeId(message && message.taskId) || '';
-  const messageId = sanitizeId(message && (message.messageId || message.id)) || '';
-  const text = typeof (message && message.text) === 'string' ? message.text : '';
-  const source = `${taskId}\u0000${messageId}\u0000${text}`;
-  const first = fnv1a32(source, 0x811c9dc5).toString(16).padStart(8, '0');
-  const second = fnv1a32(source, 0x9e3779b9).toString(16).padStart(8, '0');
-  const third = fnv1a32(`${source}\u0000${source.length}`, 0x85ebca6b).toString(16).padStart(8, '0');
-  return `${first}${second}${third}`.slice(0, 20);
+  return sharedMessageGroupId(message).slice(0, 20);
 }
 
 /** Agent messages without a backend groupId get the deterministic one. */
@@ -636,15 +619,82 @@ function makeConversationTitle(text, caseId, cases) {
   return chars.slice(0, 12).join('') + (chars.length > 12 ? '…' : '');
 }
 
+/** v77 (P1-1): bounded token/usage value from a gateway event. */
+function cleanUsageValue(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? sanitizeInline(trimmed, 300) || undefined : undefined;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    try {
+      if (JSON.stringify(value).length <= 2000) return value;
+    } catch {
+      /* circular / non-serializable metadata is dropped */
+    }
+  }
+  return undefined;
+}
+
+/** Pull tokens/usage from a gateway event (top-level or DSH's meta.usage). */
+function eventUsageFields(message) {
+  const source = message && typeof message === 'object' ? message : {};
+  const meta = source.meta && typeof source.meta === 'object' ? source.meta : null;
+  const out = {};
+  const tokensRaw = source.tokens !== undefined ? source.tokens : meta ? meta.tokens : undefined;
+  const usageRaw = source.usage !== undefined ? source.usage : meta ? meta.usage : undefined;
+  for (const [key, raw] of [['tokens', tokensRaw], ['usage', usageRaw]]) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    let value = raw;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          value = JSON.parse(trimmed);
+        } catch {
+          value = trimmed;
+        }
+      } else {
+        value = trimmed;
+      }
+    }
+    const clean = cleanUsageValue(value);
+    if (clean !== undefined) out[key] = clean;
+  }
+  return out;
+}
+
 /** Append an agent message by messageId: same id replaces (snapshot semantics),
     new id appends. No id appends a fresh bubble. Defensively supports delta. */
-function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, taskId }) {
+function applyAgentMessage({
+  messageId,
+  text,
+  delta,
+  stream,
+  ts,
+  suggestions,
+  taskId,
+  groupId,
+  tokens,
+  usage,
+  finishedAt,
+}) {
   const state = store.getState();
   const id = sanitizeId(messageId, 180);
   const incoming = sanitizeText(text, 12000);
   const addition = sanitizeText(delta, 12000);
   const isDelta = !incoming && Boolean(addition) && stream !== 'snapshot';
   const safeSuggestions = normalizeSuggestions(suggestions);
+  const safeGroupId = sanitizeInline(groupId, 120);
+  const safeTokens = cleanUsageValue(tokens);
+  const safeUsage = cleanUsageValue(usage);
+  const safeFinishedAt = finishedAt ? normalizeTimestamp(finishedAt, 0) || null : null;
+  const metaFields = {
+    ...(safeTokens !== undefined ? { tokens: safeTokens } : {}),
+    ...(safeUsage !== undefined ? { usage: safeUsage } : {}),
+    ...(safeFinishedAt ? { finishedAt: safeFinishedAt } : {}),
+  };
   // v5.1: tag the bubble with its task so chat-stream can look up the
   // knowledge.applied hits for this exact run.
   const safeTaskId = sanitizeId(taskId) || state.activeTaskId || '';
@@ -661,6 +711,8 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
       id: uid('m'),
       role: 'agent',
       ...(safeTaskId ? { taskId: safeTaskId } : {}),
+      ...(safeGroupId ? { groupId: safeGroupId } : {}),
+      ...metaFields,
       text: incoming || addition,
       suggestions: safeSuggestions,
       ts: normalizeTimestamp(ts, Date.now()),
@@ -679,6 +731,8 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
       messageId: id,
       role: 'agent',
       ...(safeTaskId ? { taskId: safeTaskId } : {}),
+      ...(safeGroupId ? { groupId: safeGroupId } : {}),
+      ...metaFields,
       text: incoming || addition,
       stream: stream === 'snapshot' ? 'snapshot' : 'stream',
       suggestions: safeSuggestions,
@@ -688,21 +742,70 @@ function applyAgentMessage({ messageId, text, delta, stream, ts, suggestions, ta
     return;
   }
   store.setState((current) => ({
-    messages: current.messages.map((m) =>
-      matchesMessage(m)
-        ? {
-            ...m,
-            ...(m.taskId ? {} : safeTaskId ? { taskId: safeTaskId } : {}),
-            text: isDelta
-              ? sanitizeText(`${m.text || ''}${addition}`, 12000)
-              : incoming || m.text,
-            stream: stream === 'snapshot' ? 'snapshot' : m.stream,
-            suggestions: safeSuggestions.length ? safeSuggestions : m.suggestions || [],
-            ...(typeof m.groupId === 'string' && m.groupId ? {} : { groupId: messageGroupId(m) }),
-          }
-        : m,
-    ),
+    messages: current.messages.map((m) => {
+      if (!matchesMessage(m)) return m;
+      const nextTaskId = m.taskId ? m.taskId : safeTaskId || '';
+      // v77 (P1-1): a generated groupId is fixed for the life of the message;
+      // later snapshots/deltas only fill it when it is still missing.
+      const nextGroupId =
+        (typeof m.groupId === 'string' && m.groupId) ||
+        safeGroupId ||
+        messageGroupId(nextTaskId ? { ...m, taskId: nextTaskId } : m);
+      return {
+        ...m,
+        ...(m.taskId ? {} : safeTaskId ? { taskId: safeTaskId } : {}),
+        groupId: nextGroupId,
+        ...metaFields,
+        text: isDelta
+          ? sanitizeText(`${m.text || ''}${addition}`, 12000)
+          : incoming || m.text,
+        stream: stream === 'snapshot' ? 'snapshot' : m.stream,
+        suggestions: safeSuggestions.length ? safeSuggestions : m.suggestions || [],
+      };
+    }),
   }));
+  scheduleHistorySave();
+}
+
+/** v77 (P1-1): on a terminal task run, persist its finish time and usage on
+    the task's latest agent answer so the action row survives reloads. */
+function attachTaskMetaToAgentMessage(taskId, run) {
+  const id = sanitizeId(taskId);
+  if (!id) return;
+  const source = run && typeof run === 'object' ? run : {};
+  const finishedAt = source.finishedAt ? normalizeTimestamp(source.finishedAt, 0) || null : null;
+  const tokens = cleanUsageValue(source.tokens);
+  const usage = cleanUsageValue(source.usage);
+  if (!finishedAt && tokens === undefined && usage === undefined) return;
+  store.setState((current) => {
+    const messages = Array.isArray(current.messages) ? current.messages : [];
+    let index = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m && m.role === 'agent' && sanitizeId(m.taskId) === id) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) return {};
+    const target = messages[index];
+    const next = {
+      ...target,
+      ...(finishedAt ? { finishedAt } : {}),
+      ...(tokens !== undefined ? { tokens } : {}),
+      ...(usage !== undefined ? { usage } : {}),
+      groupId: target.groupId || messageGroupId(target),
+    };
+    if (
+      next.finishedAt === target.finishedAt &&
+      next.tokens === target.tokens &&
+      next.usage === target.usage &&
+      next.groupId === target.groupId
+    ) {
+      return {};
+    }
+    return { messages: messages.map((m, i) => (i === index ? next : m)) };
+  });
   scheduleHistorySave();
 }
 
@@ -2639,6 +2742,12 @@ function handleServerMessage(message) {
       }
       if (Object.keys(nextPatch).length) store.setState(nextPatch);
       if (targetTaskId && !lateTerminal) {
+        const runAfter =
+          (nextPatch.taskRuns && nextPatch.taskRuns[targetTaskId]) ||
+          ((store.getState().taskRuns || {})[targetTaskId] || null);
+        if (runAfter && runAfter.terminal) {
+          attachTaskMetaToAgentMessage(targetTaskId, runAfter);
+        }
         const taskStatus =
           phase === 'error'
             ? 'error'
@@ -2869,6 +2978,9 @@ function handleServerMessage(message) {
           ts: message.ts,
           suggestions: message.suggestions || message.options,
           taskId: message.taskId,
+          groupId: message.groupId,
+          ...eventUsageFields(message),
+          finishedAt: message.finishedAt,
         });
         // v60: any agent message counts as liveness for its task run.
         if (msgTaskId) {
@@ -3061,6 +3173,14 @@ function handleServerMessage(message) {
           store.setState(ownsGlobal && !lateTerminal
             ? { ...runPatch, agentPhase: 'error', phaseLabel: text }
             : runPatch);
+        }
+        if (!lateTerminal) {
+          const runAfter =
+            (runPatch.taskRuns && runPatch.taskRuns[targetTaskId]) ||
+            ((store.getState().taskRuns || {})[targetTaskId] || null);
+          if (runAfter && runAfter.terminal) {
+            attachTaskMetaToAgentMessage(targetTaskId, runAfter);
+          }
         }
       }
       if (targetTaskId && !lateTerminal) updateTaskStatus(targetTaskId, 'error');
@@ -3981,7 +4101,9 @@ function openActivity() {
   // it restores the third grid track (the chat narrows); closing it via the
   // panel's close button animates the track back to 0px.
   if (isDesktop()) {
-    updateUi({ rightPanelVisible: true });
+    // v77 (P1-3): desktop only uses the push column; never leave a stale
+    // full-page activity flag behind after crossing the breakpoint.
+    updateUi({ activityOpen: false, rightPanelVisible: true });
     const page = dom.desktopActivity.querySelector('.activity-page');
     if (page && typeof page.scrollTo === 'function') {
       page.scrollTo({ top: 0, behavior: 'smooth' });
@@ -4001,11 +4123,10 @@ function showActivity() {
 }
 
 function closeActivity() {
-  if (isDesktop()) {
-    updateUi({ rightPanelVisible: false });
-    return;
-  }
-  updateUi({ activityOpen: false });
+  // v77 (P1-3): clear BOTH flags. On desktop this collapses the push column;
+  // on mobile it closes the drawer; a stale flag from the other breakpoint can
+  // never keep a full-page activity overlay alive.
+  updateUi({ activityOpen: false, rightPanelVisible: false });
 }
 
 function openDrawer() {
@@ -4154,9 +4275,10 @@ function openMoreMenu() {
       {
         label: t('app.connectors'),
         icon: 'plug',
+        // v77 (P1-4): one connectors UI — the standalone page, not the legacy
+        // read-only sheet. Returning undefined lets the menu close itself.
         onClick: () => {
-          openConnectors();
-          return false;
+          setView('connectors');
         },
       },
       {
@@ -5225,7 +5347,7 @@ function openSettings() {
         class: 'account-add-btn',
         type: 'button',
         attrs: { 'aria-label': t('app.connectors') },
-        on: { click: () => { sheet.close(); openConnectors(); } },
+        on: { click: () => { sheet.close(); setView('connectors'); } },
       }, svgIcon('plug', 16), el('span', { text: t('settings.connectors') })),
     ],
     footer: [
@@ -5446,11 +5568,19 @@ function buildBranchTurn(message) {
   const picked = messages
     .slice(userIndex, end)
     .filter((item) => item && (item.role === 'user' || item.role === 'agent'))
-    .map((item) =>
-      ensureMessageGroupId(
-        item.role === 'user' && item.pending ? { ...item, pending: false } : { ...item },
-      ),
-    );
+    .map((item) => {
+      // v77 (P1-2): the copied turn must not point at the source
+      // conversation's task/receipt/retry records. Stripping these ids keeps
+      // receipt/grader cards (and retry linkage) from mounting for tasks the
+      // new conversation has no run for.
+      const copy = { ...item };
+      delete copy.taskId;
+      delete copy.messageId;
+      delete copy.retryOf;
+      delete copy.retryAttempt;
+      if (copy.role === 'user' && copy.pending) copy.pending = false;
+      return ensureMessageGroupId(copy);
+    });
   if (!picked.length || picked[0].role !== 'user') return null;
   const userText = typeof picked[0].text === 'string' ? picked[0].text : '';
   const title = sanitizeConversationTitle(
@@ -6152,13 +6282,31 @@ window.addEventListener('beforeunload', () => {
 
 window.addEventListener('resize', () => render(store.getState()));
 
+// v77 (P1-3): keep the activity state machine in sync with the CSS breakpoint.
+// Desktop (>=1100) drives the right panel only through rightPanelVisible; the
+// mobile overlay flag is cleared whenever the window crosses the breakpoint.
+const desktopMediaQuery = window.matchMedia ? window.matchMedia('(min-width: 1100px)') : null;
+if (desktopMediaQuery) {
+  const onDesktopBreakpointChange = () => {
+    updateUi({ activityOpen: false });
+  };
+  if (typeof desktopMediaQuery.addEventListener === 'function') {
+    desktopMediaQuery.addEventListener('change', onDesktopBreakpointChange);
+  } else if (typeof desktopMediaQuery.addListener === 'function') {
+    desktopMediaQuery.addListener(onDesktopBreakpointChange);
+  }
+}
+
 window.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') {
-    const state = store.getState();
-    if (state.ui.browserExpanded) updateUi({ browserExpanded: false });
-    // v43: Esc now collapses the overlay back to the compact chat card.
-    else if (state.ui.activityOpen) updateUi({ activityOpen: false });
-    else if (state.ui.drawerOpen) updateUi({ drawerOpen: false });
+  if (event.key !== 'Escape') return;
+  const state = store.getState();
+  if (state.ui.browserExpanded) updateUi({ browserExpanded: false });
+  // v43: Esc collapses the full-page activity overlay.
+  else if (state.ui.activityOpen) updateUi({ activityOpen: false, rightPanelVisible: false });
+  else if (state.ui.drawerOpen) updateUi({ drawerOpen: false });
+  // v77 (P1-3): keyboard users can close the desktop push column too.
+  else if (isDesktop() && state.ui.rightPanelVisible !== false) {
+    updateUi({ rightPanelVisible: false });
   }
 });
 

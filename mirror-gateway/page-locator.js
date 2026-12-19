@@ -16,6 +16,8 @@
 //
 // No npm dependencies; works in Node >= 24 and Chromium.
 
+import { validateNavigationUrl } from './input-validator.js';
+
 const MAX_LOCATE_LIMIT = 80;
 const DEFAULT_LOCATE_LIMIT = 30;
 const SCROLL_SETTLE_MS = 80;
@@ -1925,6 +1927,71 @@ export async function runFindAction(cdp, options = {}) {
   };
 }
 
+// v77 (P0-1): a click/fill can trigger a navigation that Chromium follows on
+// its own. The browser-wide URL guard blocks forbidden targets; this helper
+// waits briefly for such a block and re-checks the committed URL so the tool
+// caller gets an honest NAVIGATION_BLOCKED result instead of a silent success.
+async function checkPostActionNavigation(cdp, session, sinceMs, settleMs = 300) {
+  const guard = session && session.urlGuard ? session.urlGuard : null;
+  let blocked = null;
+  if (guard && typeof guard.waitForBlockedSince === 'function') {
+    blocked = await guard.waitForBlockedSince(sinceMs, settleMs);
+  } else {
+    await sleep(settleMs);
+  }
+  if (!blocked && Array.isArray(session?.blockedNavigations)) {
+    blocked = session.blockedNavigations.find((item) => Number(item.at) >= sinceMs) || null;
+  }
+  if (blocked) {
+    return {
+      ok: false,
+      error: 'NAVIGATION_BLOCKED',
+      message: `操作触发的导航被拦截：${blocked.reason || '目标地址不在允许范围'}`,
+      blockedUrl: blocked.url || '',
+      reason: blocked.reason || '',
+    };
+  }
+  const evaluated = await evaluatePage(
+    cdp,
+    '(function(){return { ok: true, url: String(location.href || "") };})()',
+    EVALUATE_TIMEOUT_MS,
+  );
+  const href = evaluated?.ok === true && evaluated.value && typeof evaluated.value.url === 'string'
+    ? evaluated.value.url
+    : '';
+  if (!href) return { ok: true };
+  if (/^https?:/i.test(href)) {
+    try {
+      const validator = guard && typeof guard.validateUrl === 'function'
+        ? guard.validateUrl
+        : validateNavigationUrl;
+      await validator(href);
+    } catch (error) {
+      try { await cdp.send('Page.stopLoading', {}, { timeoutMs: 2000 }); } catch { /* ignore */ }
+      try { await cdp.send('Page.navigate', { url: 'about:blank' }, { timeoutMs: 5000 }); } catch { /* ignore */ }
+      return {
+        ok: false,
+        error: 'NAVIGATION_BLOCKED',
+        message: '导航后的最终地址被判定为禁止访问，已回到 about:blank',
+        blockedUrl: href,
+        reason: error?.message || '最终 URL 不允许',
+      };
+    }
+    return { ok: true };
+  }
+  if (/^(about:|blob:|data:)/i.test(href)) return { ok: true };
+  // file:, chrome:, chrome-extension:, view-source:, ... are never allowed.
+  try { await cdp.send('Page.stopLoading', {}, { timeoutMs: 2000 }); } catch { /* ignore */ }
+  try { await cdp.send('Page.navigate', { url: 'about:blank' }, { timeoutMs: 5000 }); } catch { /* ignore */ }
+  return {
+    ok: false,
+    error: 'NAVIGATION_BLOCKED',
+    message: '导航后的最终地址使用了禁止的协议，已回到 about:blank',
+    blockedUrl: href,
+    reason: '禁止的协议',
+  };
+}
+
 export async function runClickAction(cdp, session, body = {}) {
   const by = typeof body.by === 'string' && body.by ? body.by.toLowerCase() : '';
   const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : '';
@@ -1973,7 +2040,10 @@ export async function runClickAction(cdp, session, body = {}) {
       }
     }
     if (resolved.ok !== true) return resolved;
+    const clickStartedAt = Date.now();
     await dispatchClick(cdp, x, y);
+    const navCheck = await checkPostActionNavigation(cdp, session, clickStartedAt);
+    if (!navCheck.ok) return navCheck;
     return {
       ok: true,
       clicked: true,
@@ -2001,7 +2071,10 @@ export async function runClickAction(cdp, session, body = {}) {
   }
   const hit = await runHitTest(cdp, state, element, { ref, expectedRevision, action: 'click' });
   if (hit.ok !== true) return hit;
+  const clickStartedAt = Date.now();
   await dispatchClick(cdp, hit.point.x, hit.point.y);
+  const navCheck = await checkPostActionNavigation(cdp, session, clickStartedAt);
+  if (!navCheck.ok) return navCheck;
   return {
     ok: true,
     clicked: true,
@@ -2056,9 +2129,12 @@ export async function runFillAction(cdp, session, body = {}) {
     if (hit.element) element = hit.element;
   }
 
+  const fillStartedAt = Date.now();
   if (point && shouldClickBeforeFill(element)) {
     await dispatchClick(cdp, point.x, point.y);
     await sleep(20);
+    const navCheck = await checkPostActionNavigation(cdp, session, fillStartedAt, 200);
+    if (!navCheck.ok) return navCheck;
   }
 
   const fillEval = await evaluatePage(
@@ -2079,6 +2155,8 @@ export async function runFillAction(cdp, session, body = {}) {
     return decorated;
   }
   if (fill.matched === true) {
+    const navCheck = await checkPostActionNavigation(cdp, session, fillStartedAt, 150);
+    if (!navCheck.ok) return navCheck;
     return {
       ok: true,
       filled: true,
@@ -2118,6 +2196,8 @@ export async function runFillAction(cdp, session, body = {}) {
   if (!verifyEval.ok) return verifyEval;
   const verified = verifyEval.value || {};
   if (verified.matched === true) {
+    const navCheck = await checkPostActionNavigation(cdp, session, fillStartedAt, 150);
+    if (!navCheck.ok) return navCheck;
     return {
       ok: true,
       filled: true,

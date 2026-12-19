@@ -35,6 +35,16 @@ const PATCH_DIR = path.join(DATA_DIR, 'connector-patches');
 
 const AUTH_TYPES = new Set(['none', 'bearer', 'oauth']);
 
+// v78 (P1-2): per-conversation connector allow/deny choices are "this
+// conversation" grants, not permanent ones. Each entry expires after 24h and
+// each owner keeps at most 50 conversations (oldest evicted). Expired/over-limit
+// entries are pruned on read (conversationApprovals/pendingApprovals) and on
+// write. Legacy v74 entries are plain { connectorId: decision } maps; they are
+// migrated to the timestamped shape on the next pruned read/write with a fresh
+// 24h window.
+export const CONNECTOR_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_CONVERSATION_APPROVALS = 50;
+
 // Universal local MCP servers provided by our own host — every user has them.
 // v74: a builtin is more than a label. `approval` tells the gateway how the
 // tools behind it may be used:
@@ -171,12 +181,93 @@ function publicBuiltinPrefs(store, key) {
   return prefs && typeof prefs === 'object' && !Array.isArray(prefs) ? prefs : {};
 }
 
-function publicApprovals(store, key, conversationId) {
+/**
+ * v78 (P1-2): normalize one stored conversation approval entry. Accepts the
+ * current `{ decisions, updatedAtMs, expiresAtMs }` shape and the legacy v74
+ * plain `{ connectorId: 'allow'|'deny' }` map. Returns `record:null` when the
+ * entry is empty, malformed or expired; `migrated` tells the caller to persist
+ * the normalized shape.
+ */
+function normalizeApprovalEntry(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { record: null, migrated: false };
+  }
+  let decisionsRaw;
+  let updatedAtMs;
+  let expiresAtMs;
+  let migrated = false;
+  if (raw.decisions && typeof raw.decisions === 'object' && !Array.isArray(raw.decisions)) {
+    decisionsRaw = raw.decisions;
+    updatedAtMs = Number.isFinite(Number(raw.updatedAtMs)) ? Number(raw.updatedAtMs) : now;
+    expiresAtMs = Number.isFinite(Number(raw.expiresAtMs))
+      ? Number(raw.expiresAtMs)
+      : updatedAtMs + CONNECTOR_APPROVAL_TTL_MS;
+  } else {
+    decisionsRaw = raw;
+    updatedAtMs = now;
+    expiresAtMs = now + CONNECTOR_APPROVAL_TTL_MS;
+    migrated = true;
+  }
+  const decisions = {};
+  for (const [id, decision] of Object.entries(decisionsRaw)) {
+    if (typeof id === 'string' && id && (decision === 'allow' || decision === 'deny')) {
+      decisions[id] = decision;
+    } else {
+      migrated = true;
+    }
+  }
+  if (!Object.keys(decisions).length) return { record: null, migrated };
+  if (expiresAtMs <= now) return { record: null, migrated };
+  return { record: { decisions, updatedAtMs, expiresAtMs }, migrated };
+}
+
+/**
+ * v78 (P1-2): drop expired entries and trim one owner to the newest 50
+ * conversations in place. Returns true when the store should be written back.
+ */
+function pruneOwnerApprovals(store, key, now = Date.now()) {
+  const approvals = store.approvals && typeof store.approvals === 'object' && !Array.isArray(store.approvals)
+    ? store.approvals
+    : null;
+  if (!approvals) return false;
+  const owner = approvals[key];
+  if (owner === undefined) return false;
+  if (!owner || typeof owner !== 'object' || Array.isArray(owner)) {
+    delete approvals[key];
+    return true;
+  }
+  let changed = false;
+  const kept = [];
+  for (const [conversationId, raw] of Object.entries(owner)) {
+    const normalized = normalizeApprovalEntry(raw, now);
+    if (normalized.migrated) changed = true;
+    if (!normalized.record) {
+      delete owner[conversationId];
+      changed = true;
+      continue;
+    }
+    if (normalized.migrated) owner[conversationId] = normalized.record;
+    kept.push([conversationId, normalized.record]);
+  }
+  if (kept.length > MAX_CONVERSATION_APPROVALS) {
+    kept.sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
+    for (const [conversationId] of kept.slice(0, kept.length - MAX_CONVERSATION_APPROVALS)) {
+      delete owner[conversationId];
+      changed = true;
+    }
+  }
+  if (!Object.keys(owner).length) {
+    delete approvals[key];
+    changed = true;
+  }
+  return changed;
+}
+
+function publicApprovals(store, key, conversationId, now = Date.now()) {
   const owner = store.approvals && typeof store.approvals === 'object' ? store.approvals[key] : null;
-  const byConversation = owner && typeof owner === 'object' ? owner[String(conversationId || '')] : null;
-  return byConversation && typeof byConversation === 'object' && !Array.isArray(byConversation)
-    ? byConversation
-    : {};
+  const raw = owner && typeof owner === 'object' ? owner[String(conversationId || '')] : null;
+  const normalized = normalizeApprovalEntry(raw, now);
+  return normalized.record ? { ...normalized.record.decisions } : {};
 }
 
 /**
@@ -196,6 +287,22 @@ async function renderBuiltinPatch(builtin) {
 }
 
 export class ConnectorStore {
+  /**
+   * v78 (P1-2): read the store and prune this owner's expired/over-limit
+   * conversation approvals, persisting the cleanup when anything changed.
+   * Used by the read paths so a stale grant cannot keep being honoured.
+   */
+  _readPruned(ctx) {
+    const key = ownerKey(ctx);
+    const now = Date.now();
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const changed = pruneOwnerApprovals(store, key, now);
+      if (changed) writeStore(store);
+      return { store, key, now };
+    }, { label: 'connectors' });
+  }
+
   list(ctx) {
     const store = readStore();
     const list = store.users[ownerKey(ctx)] || [];
@@ -237,8 +344,8 @@ export class ConnectorStore {
 
   /** v74: this conversation's allow/deny choices for HTTPS connectors. */
   conversationApprovals(ctx) {
-    const store = readStore();
-    const raw = publicApprovals(store, ownerKey(ctx), ctx && ctx.conversationId);
+    const { store, key, now } = this._readPruned(ctx);
+    const raw = publicApprovals(store, key, ctx && ctx.conversationId, now);
     const out = {};
     for (const [id, decision] of Object.entries(raw)) {
       if (typeof id === 'string' && id && (decision === 'allow' || decision === 'deny')) out[id] = decision;
@@ -270,18 +377,83 @@ export class ConnectorStore {
       if (!store.approvals || typeof store.approvals !== 'object' || Array.isArray(store.approvals)) {
         store.approvals = {};
       }
+      const now = Date.now();
+      // v78 (P1-2): expire/trim before adding so the cap is enforced and stale
+      // entries cannot occupy a slot.
+      pruneOwnerApprovals(store, key, now);
       const owner = store.approvals[key] && typeof store.approvals[key] === 'object' && !Array.isArray(store.approvals[key])
         ? store.approvals[key]
         : {};
       const conversationId = String(ctx.conversationId);
-      const current = owner[conversationId] && typeof owner[conversationId] === 'object' && !Array.isArray(owner[conversationId])
-        ? owner[conversationId]
-        : {};
+      const existing = normalizeApprovalEntry(owner[conversationId], now);
+      const current = existing.record ? { ...existing.record.decisions } : {};
+      if (
+        !Object.prototype.hasOwnProperty.call(owner, conversationId)
+        && Object.keys(owner).length >= MAX_CONVERSATION_APPROVALS
+      ) {
+        const oldest = Object.entries(owner)
+          .filter(([, record]) => record && typeof record === 'object' && Number.isFinite(Number(record.updatedAtMs)))
+          .sort((a, b) => Number(a[1].updatedAtMs) - Number(b[1].updatedAtMs))[0];
+        if (oldest) delete owner[oldest[0]];
+      }
       for (const id of valid) current[id] = decision;
-      owner[conversationId] = current;
+      owner[conversationId] = {
+        decisions: current,
+        updatedAtMs: now,
+        expiresAtMs: now + CONNECTOR_APPROVAL_TTL_MS,
+      };
       store.approvals[key] = owner;
       writeStore(store);
       return { ok: true, conversationId, connectorIds: valid, decision, approvals: { ...current } };
+    }, { label: 'connectors' });
+  }
+
+  /**
+   * v78 (P1-2): revoke one conversation's connector approvals. With
+   * connectorIds only those decisions are removed; without it the whole
+   * conversation entry is dropped. Idempotent (removed:false when absent).
+   */
+  resetConversationApprovals(ctx, connectorIds) {
+    if (!ctx || !ctx.conversationId) {
+      return { ok: false, error: 'INVALID_CONVERSATION', message: '缺少 conversationId' };
+    }
+    const key = ownerKey(ctx);
+    const conversationId = String(ctx.conversationId);
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const now = Date.now();
+      pruneOwnerApprovals(store, key, now);
+      const owner = store.approvals && typeof store.approvals === 'object' && !Array.isArray(store.approvals)
+        ? store.approvals[key]
+        : null;
+      const record = owner && typeof owner === 'object' && !Array.isArray(owner)
+        && owner[conversationId] && typeof owner[conversationId] === 'object'
+        ? owner[conversationId]
+        : null;
+      let removed = false;
+      if (record && record.decisions && typeof record.decisions === 'object') {
+        const ids = Array.isArray(connectorIds)
+          ? [...new Set(connectorIds.filter((id) => typeof id === 'string' && id))]
+          : [];
+        if (ids.length) {
+          for (const id of ids) {
+            if (Object.prototype.hasOwnProperty.call(record.decisions, id)) {
+              delete record.decisions[id];
+              removed = true;
+            }
+          }
+          if (!Object.keys(record.decisions).length) delete owner[conversationId];
+        } else {
+          removed = true;
+          delete owner[conversationId];
+        }
+        if (!Object.keys(owner).length) delete store.approvals[key];
+      }
+      if (removed) writeStore(store);
+      const remaining = owner && owner[conversationId] && owner[conversationId].decisions
+        ? { ...owner[conversationId].decisions }
+        : {};
+      return { ok: true, conversationId, removed, approvals: remaining };
     }, { label: 'connectors' });
   }
 
@@ -291,10 +463,9 @@ export class ConnectorStore {
    */
   pendingApprovals(ctx, { oneTimeConnectorIds = [] } = {}) {
     if (!ctx || !ctx.conversationId) return [];
-    const store = readStore();
-    const key = ownerKey(ctx);
+    const { store, key, now } = this._readPruned(ctx);
     const list = store.users[key] || [];
-    const approvals = publicApprovals(store, key, ctx.conversationId);
+    const approvals = publicApprovals(store, key, ctx.conversationId, now);
     const once = new Set(Array.isArray(oneTimeConnectorIds) ? oneTimeConnectorIds : []);
     return list
       .filter((item) => item && item.enabled !== false)
@@ -387,15 +558,21 @@ export class ConnectorStore {
       if (next.length === list.length) return { ok: false, error: 'NOT_FOUND', message: '連接器不存在' };
       store.users[key] = next;
       // v74: drop this connector's per-conversation approvals as well.
+      // v78 (P1-2): prune first so the entries are in the timestamped shape.
+      pruneOwnerApprovals(store, key, Date.now());
       const owner = store.approvals && typeof store.approvals === 'object' ? store.approvals[key] : null;
       if (owner && typeof owner === 'object' && !Array.isArray(owner)) {
         for (const conversationId of Object.keys(owner)) {
-          const decisions = owner[conversationId];
+          const record = owner[conversationId];
+          const decisions = record && typeof record === 'object' ? record.decisions : null;
           if (decisions && typeof decisions === 'object' && !Array.isArray(decisions)) {
             delete decisions[id];
             if (!Object.keys(decisions).length) delete owner[conversationId];
+          } else {
+            delete owner[conversationId];
           }
         }
+        if (!Object.keys(owner).length) delete store.approvals[key];
       }
       writeStore(store);
       return { ok: true, id };

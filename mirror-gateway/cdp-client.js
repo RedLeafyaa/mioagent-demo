@@ -287,7 +287,18 @@ export class CdpClient extends EventEmitter {
         return;
       }
       if (message && typeof message.method === 'string') {
-        this.emit(message.method, message.params ?? {});
+        const params = message.params ?? {};
+        // v77: flattened sessions (Target.setAutoAttach flatten:true) carry a
+        // top-level sessionId. Emit both the legacy method event and a
+        // session-tagged event so the URL guard can tell targets apart.
+        if (typeof message.sessionId === 'string' && message.sessionId) {
+          this.emit('cdp:session-event', {
+            sessionId: message.sessionId,
+            method: message.method,
+            params,
+          });
+        }
+        this.emit(message.method, params);
       }
       return;
     }
@@ -318,11 +329,15 @@ export class CdpClient extends EventEmitter {
     }
   }
 
-  send(method, params = {}, { timeoutMs = 10000 } = {}) {
+  send(method, params = {}, { timeoutMs = 10000, sessionId } = {}) {
     if (this.closed) return Promise.reject(new Error('CDP 连接已关闭'));
     const id = this.nextId;
     this.nextId += 1;
-    const payload = JSON.stringify({ id, method, params });
+    // v77: flattened child sessions (iframes/workers/popups) are addressed by
+    // attaching the CDP sessionId to the command envelope.
+    const envelope = { id, method, params };
+    if (sessionId) envelope.sessionId = sessionId;
+    const payload = JSON.stringify(envelope);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);

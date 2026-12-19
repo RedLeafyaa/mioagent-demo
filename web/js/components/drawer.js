@@ -109,7 +109,7 @@ export function createDrawer(ctx) {
       {
         class: 'drawer-more-row',
         type: 'button',
-        on: { click: () => ctx.actions.openConnectors() },
+        on: { click: () => ctx.actions.setView?.('connectors') },
       },
       el('span', { class: 'drawer-more-row__icon' }, svgIcon('plug', 15)),
       el('span', { text: t('drawer.connectors') }),

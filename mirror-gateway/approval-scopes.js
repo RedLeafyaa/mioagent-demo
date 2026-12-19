@@ -114,6 +114,26 @@ function cloneScope(scope) {
 }
 
 /**
+ * v78 (P1-4): does this scope explicitly forbid `host`? A host-specific
+ * 'never' or the '*' wildcard 'never' always wins over every grant, including
+ * the conversation-scoped "一直允许" grant and the autoApproveAll master switch.
+ */
+function scopeExplicitlyDenies(scope, host) {
+  const normalized = normalizeHost(host) || '*';
+  return scope.sites[normalized] === 'never' || scope.sites['*'] === 'never';
+}
+
+/** v78 (P1-4): scope grants only (never > autoApproveAll/site always). */
+function scopeMatches(scope, host) {
+  if (scopeExplicitlyDenies(scope, host)) return false;
+  const normalized = normalizeHost(host) || '*';
+  if (scope.autoApproveAll) return true;
+  if (scope.sites[normalized] === 'always') return true;
+  if (scope.sites['*'] === 'always') return true;
+  return false;
+}
+
+/**
  * Persistent approval-scope store keyed by `${tenant}\0${user}`.
  * One JSON file, atomic writes, no in-memory cache (same read-modify-write
  * style as the other gateway stores so a restart is transparent).
@@ -244,13 +264,36 @@ export class ApprovalScopeStore {
    * Explicit 'never' beats the master switch; '*' grants match every site.
    */
   matches(ctx, { host } = {}) {
+    return scopeMatches(this.get(ctx), host);
+  }
+
+  /**
+   * v78 (P1-4): true when the user explicitly set this site (or '*') to
+   * 'never'. Callers that also consult conversation-scoped grants must check
+   * this first so an explicit site deny can never be overridden.
+   */
+  isExplicitlyDenied(ctx, { host } = {}) {
+    return scopeExplicitlyDenies(this.get(ctx), host);
+  }
+
+  /**
+   * v78 (P1-4): full auto-approval decision for a sandbox request, read in one
+   * snapshot so precedence is unambiguous:
+   *   explicit site 'never' > conversation "一直允许" grant > scope grant.
+   * An explicit deny returns autoApproved:false (the request still raises the
+   * approval card / can be approved manually) rather than silently allowing it.
+   */
+  evaluateSandboxRequest(ctx, { host } = {}) {
     const scope = this.get(ctx);
-    const normalized = normalizeHost(host) || '*';
-    if (scope.sites[normalized] === 'never') return false;
-    if (scope.sites['*'] === 'never') return false;
-    if (scope.autoApproveAll) return true;
-    if (scope.sites[normalized] === 'always') return true;
-    if (scope.sites['*'] === 'always') return true;
-    return false;
+    if (scopeExplicitlyDenies(scope, host)) {
+      return { autoApproved: false, reason: 'site-never', deniedBySite: true };
+    }
+    if (this.hasConversationGrant(ctx, 'sandbox')) {
+      return { autoApproved: true, reason: 'conversation', deniedBySite: false };
+    }
+    if (scopeMatches(scope, host)) {
+      return { autoApproved: true, reason: 'scope', deniedBySite: false };
+    }
+    return { autoApproved: false, reason: null, deniedBySite: false };
   }
 }

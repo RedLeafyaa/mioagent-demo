@@ -26,6 +26,7 @@ import {
   describeRunError as timelineDescribeRunError,
   buildTurns,
   AGENT_RUNNING_PHASES,
+  messageGroupId,
 } from '../state/timeline.js';
 // v7.4 — user display mode for the run timeline (collapsed / current /
 // detailed). The settings page writes it; this module only reads it and
@@ -227,48 +228,38 @@ function actionButton(message, { action, icon, label, iconClass, run }) {
 
 /* --------------------------------------------------------------------------
    v7.4 — message-group hash, usage and finish time.
-   Everything here is synchronous and dependency-free: no crypto.subtle, so
-   the hash is available on the very first render (and under Node tests).
+   v77 (P1-1): the fallback uses the same immutable-identity hash as app.js,
+   so the hash shown here always matches the one reportMessage submits.
    -------------------------------------------------------------------------- */
 
-function hash32(text, seed) {
-  let hash = seed >>> 0;
-  const source = String(text || '');
-  for (let i = 0; i < source.length; i += 1) {
-    hash ^= source.charCodeAt(i);
-    hash = Math.imul(hash, 16777619) >>> 0;
-  }
-  return hash >>> 0;
-}
-
-/** Deterministic 16-hex local fallback: message.id + taskId + text. */
-function localGroupHash(message) {
-  const source = [
-    message && message.id != null ? String(message.id) : '',
-    message && message.taskId != null ? String(message.taskId) : '',
-    message && message.text != null ? String(message.text) : '',
-  ].join('\u0000');
-  const first = hash32(source, 2166136261).toString(16).padStart(8, '0');
-  const second = hash32(`${source.length}:${source}`, 2654435761).toString(16).padStart(8, '0');
-  return `${first}${second}`;
-}
-
-/** Prefer the server-issued groupId; fall back to the local deterministic hash. */
+/** Prefer the persisted/server groupId; fall back to the shared 20-hex hash. */
 function messageGroupHash(message) {
   const groupId = message && message.groupId != null ? String(message.groupId).trim() : '';
-  return groupId || localGroupHash(message);
+  return groupId || messageGroupId(message);
 }
 
 function tokenNumber(value) {
   if (value == null) return null;
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
   if (typeof value === 'string') {
-    const match = /(-?\d+(?:\.\d+)?)/.exec(value);
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    // v77: DSH status events arrive as meta.usage serialized JSON; parse it
+    // before falling back to the human-readable "12.3k" form.
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = tokenNumber(JSON.parse(trimmed));
+        if (parsed != null) return parsed;
+      } catch {
+        /* not JSON; try the numeric text path below */
+      }
+    }
+    const match = /(-?\d+(?:\.\d+)?)/.exec(trimmed);
     if (!match) return null;
     let number = Number(match[1]);
     if (!Number.isFinite(number) || number <= 0) return null;
-    if (/k/i.test(value)) number *= 1000;
-    else if (/m/i.test(value)) number *= 1000000;
+    if (/k/i.test(trimmed)) number *= 1000;
+    else if (/m/i.test(trimmed)) number *= 1000000;
     return number;
   }
   if (typeof value !== 'object') return null;
@@ -376,7 +367,7 @@ function staticAction({ action, icon, text, title, ariaLabel }) {
   );
 }
 
-function agentActions(message) {
+function agentActions(message, state) {
   const row = el(
     'div',
     { class: 'msg__actions', attrs: { role: 'group', 'aria-label': t('msg.actions') } },
@@ -425,7 +416,16 @@ function agentActions(message) {
     }),
   );
 
-  const tokenCount = messageTokenCount(message);
+  // v77 (P1-1): usage and finish time live on the task run as well as on the
+  // message; prefer the message, then the run, and hide both when absent.
+  const run =
+    message && message.taskId && state && state.taskRuns && typeof state.taskRuns === 'object'
+      ? state.taskRuns[String(message.taskId)] || null
+      : null;
+  const tokenCount =
+    messageTokenCount(message) ??
+    tokenNumber(run && run.tokens) ??
+    tokenNumber(run && run.usage);
   const usageText = formatTokenCount(tokenCount);
   if (usageText) {
     row.append(
@@ -438,7 +438,8 @@ function agentActions(message) {
     );
   }
 
-  const finished = finishedClock(message && message.finishedAt);
+  const finished =
+    finishedClock(message && message.finishedAt) || finishedClock(run && run.finishedAt);
   if (finished) {
     row.append(
       staticAction({
@@ -523,7 +524,7 @@ function messageNode(message, state) {
   if (sources.length) body.append(sourcesNode(sources));
   const knowledge = knowledgeNode(message, state);
   if (knowledge) body.append(knowledge);
-  body.append(agentActions(message));
+  body.append(agentActions(message, state));
   if (Array.isArray(message.suggestions) && message.suggestions.length) {
     const list = el('div', { class: 'msg__suggestions' });
     for (const label of message.suggestions) {
@@ -2485,13 +2486,20 @@ let forceUpdateRef = null;
 let askCard = null;
 let planReview = null;
 let artifactStrip = null;
-// v5.3 — taskId -> receipt card instance (one persistent card per task) and
-// the small retry bookkeeping used when the receipt is persisted just after
-// the final agent event arrives.
+// v5.3 — conversationId + taskId -> receipt card instance (one persistent
+// card per task) and the small retry bookkeeping used when the receipt is
+// persisted just after the final agent event arrives. v77 (P1-2): the
+// conversation dimension keeps a card from being reused across conversations.
 const receiptCards = new Map();
 const receiptRetries = new Map();
-// v5.5 — taskId -> grader card instance (independent acceptance verdict).
+// v5.5 — conversationId + taskId -> grader card instance.
 const graderCards = new Map();
+let lastReceiptConversationId = null;
+let lastGraderConversationId = null;
+
+function cardKeyFor(conversationId, taskId) {
+  return `${conversationId || ''}\u0000${taskId || ''}`;
+}
 const pausedTasks = new Set();
 // v7.4 — run key -> mode in which the user last toggled it. A manual
 // expansion is honored only inside that mode, so switching to "全部收起"
@@ -3099,18 +3107,18 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
   // The receipt is persisted right after the task's final agent event; if the
   // first fetch lands in that gap (empty) or on a transient error, retry a
   // couple of times with card.setReceipt(null) resetting its attemptedKey.
-  function scheduleReceiptRetry(taskId, conversationId, card) {
-    if (!taskId || !card || receiptRetries.has(taskId)) return;
+  function scheduleReceiptRetry(key, taskId, conversationId, card) {
+    if (!key || !taskId || !card || receiptRetries.has(key)) return;
     const entry = { attempts: 0, ticks: 0, timer: null };
-    receiptRetries.set(taskId, entry);
+    receiptRetries.set(key, entry);
     const stop = () => {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = null;
-      if (receiptRetries.get(taskId) === entry) receiptRetries.delete(taskId);
+      if (receiptRetries.get(key) === entry) receiptRetries.delete(key);
     };
     const tick = () => {
       entry.timer = null;
-      if (receiptCards.get(taskId) !== card) { stop(); return; }
+      if (receiptCards.get(key) !== card) { stop(); return; }
       if (receiptReady(card)) { stop(); return; }
       entry.ticks += 1;
       if (receiptUnavailable(card) && entry.attempts < 2) {
@@ -3127,38 +3135,56 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     entry.timer = setTimeout(tick, 900);
   }
 
+  function clearReceiptCards() {
+    for (const card of receiptCards.values()) {
+      if (card && card.el && card.el.parentNode) card.el.remove();
+    }
+    receiptCards.clear();
+    for (const retry of receiptRetries.values()) {
+      if (retry && retry.timer) clearTimeout(retry.timer);
+    }
+    receiptRetries.clear();
+  }
+
   function syncReceiptCards(state) {
     if (!ctxRef) return;
     const slots = Array.from(root.querySelectorAll('.receipt-card-slot'));
     const conversationId = receiptConversationId(state);
+    // v77 (P1-2): a conversation switch must never reuse a card (or a retry
+    // timer) that was loaded for another conversation.
+    if (lastReceiptConversationId !== null && lastReceiptConversationId !== conversationId) {
+      clearReceiptCards();
+    }
+    lastReceiptConversationId = conversationId;
     const keep = new Set();
     for (const slot of slots) {
       const taskId = String(slot.getAttribute('data-task-id') || '');
       if (!taskId) continue;
-      keep.add(taskId);
+      const key = cardKeyFor(conversationId, taskId);
+      keep.add(key);
       // v70 (P2-3): hide the receipt only while this task's own run is live.
       if (taskRunIsLive(state, taskId)) {
-        const busyCard = receiptCards.get(taskId);
+        const busyCard = receiptCards.get(key);
         if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
         continue;
       }
-      let card = receiptCards.get(taskId);
+      let card = receiptCards.get(key);
       if (!card) {
         card = createReceiptCard(ctxRef);
-        receiptCards.set(taskId, card);
+        receiptCards.set(key, card);
       }
       card.update({ taskId, conversationId, message: { taskId } });
       if (card.el.parentNode !== slot) slot.append(card.el);
-      if (!receiptReady(card)) scheduleReceiptRetry(taskId, conversationId, card);
+      if (!receiptReady(card)) scheduleReceiptRetry(key, taskId, conversationId, card);
     }
-    for (const [taskId, card] of [...receiptCards.entries()]) {
-      if (keep.has(taskId)) continue;
+    for (const [key, card] of [...receiptCards.entries()]) {
+      if (keep.has(key)) continue;
       if (card.el && card.el.parentNode) card.el.remove();
-      receiptCards.delete(taskId);
-      const retry = receiptRetries.get(taskId);
+      receiptCards.delete(key);
+      const retry = receiptRetries.get(key);
       if (retry) {
         if (retry.timer) clearTimeout(retry.timer);
-        receiptRetries.delete(taskId);
+        receiptRetries.delete(key);
       }
     }
   }
@@ -3168,35 +3194,42 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     const slots = Array.from(root.querySelectorAll('.grader-card-slot'));
     const grades =
       state && state.grades && typeof state.grades === 'object' ? state.grades : {};
-    const conversationId =
-      state && typeof state.activeConversationId === 'string' && state.activeConversationId
-        ? state.activeConversationId
-        : '';
+    const conversationId = receiptConversationId(state);
+    // v77 (P1-2): reset cards/timers when the active conversation changes.
+    if (lastGraderConversationId !== null && lastGraderConversationId !== conversationId) {
+      for (const card of graderCards.values()) {
+        if (card && card.el && card.el.parentNode) card.el.remove();
+        if (card && typeof card.destroy === 'function') card.destroy();
+      }
+      graderCards.clear();
+    }
+    lastGraderConversationId = conversationId;
     const keep = new Set();
     for (const slot of slots) {
       const taskId = String(slot.getAttribute('data-task-id') || '');
       if (!taskId) continue;
-      keep.add(taskId);
+      const key = cardKeyFor(conversationId, taskId);
+      keep.add(key);
       // Wait until this task's own run is over; the grader only runs on
       // completed tasks. v70 (P2-3): read taskRuns, not the global phase.
       if (taskRunIsLive(state, taskId)) {
-        const busyCard = graderCards.get(taskId);
+        const busyCard = graderCards.get(key);
         if (busyCard && busyCard.el.parentNode) busyCard.el.remove();
         continue;
       }
-      let card = graderCards.get(taskId);
+      let card = graderCards.get(key);
       if (!card) {
         card = createGraderCard(ctxRef);
-        graderCards.set(taskId, card);
+        graderCards.set(key, card);
       }
       card.update({ taskId, conversationId, grades });
       if (card.el.parentNode !== slot) slot.append(card.el);
     }
-    for (const [taskId, card] of [...graderCards.entries()]) {
-      if (keep.has(taskId)) continue;
+    for (const [key, card] of [...graderCards.entries()]) {
+      if (keep.has(key)) continue;
       if (card.el && card.el.parentNode) card.el.remove();
       if (typeof card.destroy === 'function') card.destroy();
-      graderCards.delete(taskId);
+      graderCards.delete(key);
     }
   }
 
@@ -3454,14 +3487,13 @@ export function createChatStream(ctx, { scrollRoot } = {}) {
     rafId = 0;
     clockTargets = [];
     unsubscribeTimelineMode();
-    for (const retry of receiptRetries.values()) {
-      if (retry && retry.timer) clearTimeout(retry.timer);
-    }
-    receiptRetries.clear();
+    clearReceiptCards();
+    lastReceiptConversationId = null;
     for (const card of graderCards.values()) {
       if (card && typeof card.destroy === 'function') card.destroy();
     }
     graderCards.clear();
+    lastGraderConversationId = null;
   }
 
   return { el: root, update, destroy, scrollToLatest };

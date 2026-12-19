@@ -53,6 +53,33 @@ export function isAgentRunningPhase(phase) {
   return AGENT_RUNNING_PHASES.includes(phase);
 }
 
+/** Synchronous FNV-1a (32-bit) used for message-group ids. */
+function fnv1a32(input, seed = 0x811c9dc5) {
+  const text = String(input == null ? '' : input);
+  let hash = seed >>> 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * v77 (P1-1): deterministic 20-char message-group id. It is derived only from
+ * the immutable task/message identity (never from `text`), so a streamed delta,
+ * a repeated snapshot or a reload can never change a reported group id. The
+ * same function is used by app.js and chat-stream.js.
+ */
+export function messageGroupId(message) {
+  const taskId = sanitizeId(message && message.taskId) || '';
+  const messageId = sanitizeId(message && (message.messageId || message.id)) || '';
+  const source = `${taskId}\u0000${messageId}`;
+  const first = fnv1a32(source, 0x811c9dc5).toString(16).padStart(8, '0');
+  const second = fnv1a32(source, 0x9e3779b9).toString(16).padStart(8, '0');
+  const third = fnv1a32(`${source}\u0000${source.length}`, 0x85ebca6b).toString(16).padStart(8, '0');
+  return `${first}${second}${third}`.slice(0, 20);
+}
+
 /**
  * v63 (P0-1): does an existing message own this agent `messageId`?
  * Matching requires the same taskId whenever both sides carry one, so two
@@ -430,13 +457,27 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
   const prev = runs[taskId];
   const label = sanitizeInline(msg.label, 120) || PHASE_LABELS[phase] || '';
   const isFinal = msg.final === true;
+  // v77 (P1-1): DSH reports token usage on status events (meta.usage); keep
+  // it on the run so the message action row can display real usage and it
+  // survives a reload. Later phase events carry the latest value.
+  const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : null;
+  const usageFields = {};
+  if (msg.tokens !== undefined) usageFields.tokens = msg.tokens;
+  else if (meta && meta.tokens !== undefined) usageFields.tokens = meta.tokens;
+  if (msg.usage !== undefined) usageFields.usage = msg.usage;
+  else if (meta && meta.usage !== undefined) usageFields.usage = meta.usage;
   // v67: CORE maps DSH's per-turn `status.turn_end` to agent.phase done
   // WITHOUT final:true. That ends one turn, not the task attempt. Terminalizing
   // here made a later DSH process failure (DSH_EXIT_1) stick as 「已完成」.
   // Only an explicit final done (or a real error phase) ends the run.
   if (phase === 'done' && !isFinal) {
     if (!prev || isTerminalRun(prev)) return {};
-    const merged = patchRun({ taskRuns: { ...runs, [taskId]: prev } }, taskId, { lastEventAt: at }, at);
+    const merged = patchRun(
+      { taskRuns: { ...runs, [taskId]: prev } },
+      taskId,
+      { lastEventAt: at, ...usageFields },
+      at,
+    );
     const capped = capTimeline({ ...runs, [taskId]: merged }, turnsOf(current));
     return capped.dropped.length
       ? { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns }
@@ -451,6 +492,7 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
       label: label || '已完成',
       finishedAt: at,
       lastEventAt: at,
+      ...usageFields,
     };
   } else if (phase === 'error') {
     patch = {
@@ -462,12 +504,14 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
       lastEventAt: at,
       errorCode: sanitizeInline(msg.errorCode || msg.code, 80) || '',
       errorText: sanitizeText(msg.error || msg.message || msg.errorText, 800) || '',
+      ...usageFields,
     };
   } else if (PHASE_TO_STATUS[phase]) {
     patch = {
       status: PHASE_TO_STATUS[phase],
       label,
       lastEventAt: at,
+      ...usageFields,
     };
   } else if (phase === 'idle') {
     return {};

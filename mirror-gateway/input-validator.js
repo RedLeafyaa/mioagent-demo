@@ -195,7 +195,11 @@ async function resolveHost(hostname, timeoutMs = 3000) {
   }
 }
 
-export async function validateUrl(input, { resolveDns = true } = {}) {
+export async function validateUrl(input, {
+  resolveDns = true,
+  dnsCache = null,
+  dnsCacheTtlMs = 30_000,
+} = {}) {
   if (typeof input !== 'string') {
     throw new UrlValidationError('url 必须是字符串');
   }
@@ -235,25 +239,50 @@ export async function validateUrl(input, { resolveDns = true } = {}) {
     return { url: url.toString(), hostname, addresses: [] };
   }
 
-  let addresses;
-  try {
-    addresses = await resolveHost(hostname);
-  } catch (error) {
-    throw new UrlValidationError(`域名解析失败：${error?.message || 'unknown error'}`);
+  // v77: the browser request guard validates every subresource, so a short
+  // bounded DNS cache avoids one lookup per image/script. The cache is opt-in
+  // (callers that must see a fresh answer, e.g. entry-point validation, pass
+  // nothing) and still re-checks every cached address against the blocklist.
+  let resolved = [];
+  const cached = dnsCache && typeof dnsCache.get === 'function' ? dnsCache.get(hostname) : null;
+  if (cached && Array.isArray(cached.addresses) && cached.expiresAt > Date.now()) {
+    resolved = cached.addresses.slice();
+  } else {
+    let addresses;
+    try {
+      addresses = await resolveHost(hostname);
+    } catch (error) {
+      throw new UrlValidationError(`域名解析失败：${error?.message || 'unknown error'}`);
+    }
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      throw new UrlValidationError('域名未解析到任何地址');
+    }
+    resolved = addresses
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.address))
+      .filter((address) => typeof address === 'string' && address);
+    if (resolved.length === 0) throw new UrlValidationError('域名未解析到任何地址');
+    if (dnsCache && typeof dnsCache.set === 'function') {
+      if (typeof dnsCache.size === 'number' && dnsCache.size >= 512 && typeof dnsCache.keys === 'function') {
+        const oldest = dnsCache.keys().next().value;
+        if (oldest !== undefined && typeof dnsCache.delete === 'function') dnsCache.delete(oldest);
+      }
+      dnsCache.set(hostname, { addresses: resolved.slice(), expiresAt: Date.now() + dnsCacheTtlMs });
+    }
   }
-  if (!Array.isArray(addresses) || addresses.length === 0) {
-    throw new UrlValidationError('域名未解析到任何地址');
-  }
-  for (const entry of addresses) {
-    const address = typeof entry === 'string' ? entry : entry?.address;
-    if (!address) continue;
+  for (const address of resolved) {
     if (isBlockedIp(address)) {
       // Do not echo the resolved address to the client; it could help probing.
       throw new UrlValidationError('域名解析结果指向回环、私网、链路本地或云元数据地址，已拦截');
     }
   }
-  return { url: url.toString(), hostname, addresses: addresses.map((entry) => entry.address) };
+  return { url: url.toString(), hostname, addresses: resolved };
 }
+
+// v77: one authoritative browser URL check. Only http(s) URLs are accepted;
+// file:/javascript:/data:/chrome:/chrome-extension: are rejected, as are
+// loopback/private/link-local/metadata targets after DNS resolution.
+export const validateNavigationUrl = validateUrl;
+export const assertSafeBrowserUrl = validateUrl;
 
 // ----- Coordinates / text / rate limit -----
 

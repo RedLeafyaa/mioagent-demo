@@ -1678,12 +1678,46 @@ export async function runScript(sandbox, request = {}) {
     return failureResult(sandbox, 'CODE_TOO_LARGE', `代码超过 ${sandbox.limits.maxCodeBytes} 字节`, { runId });
   }
 
-  const timeoutMs = clampInt(request.timeoutMs, 100, sandbox.limits.maxTimeoutMs, sandbox.limits.timeoutMs);
-  const memoryMb = clampInt(request.memoryMb, 32, sandbox.limits.maxMemoryMb, sandbox.limits.memoryMb);
-  const cpuQuotaPercent = clampInt(request.cpuQuotaPercent, 5, sandbox.limits.maxCpuQuotaPercent, sandbox.limits.cpuQuotaPercent);
-  const tasksMax = clampInt(request.tasksMax, 8, sandbox.limits.maxTasksMax, sandbox.limits.tasksMax);
-  const maxFileSizeMb = clampInt(request.maxFileSizeMb, 1, sandbox.limits.maxFileSizeMaxMb, sandbox.limits.maxFileSizeMb);
-  const maxOutputBytes = clampInt(request.maxOutputBytes, 256, sandbox.limits.maxOutputBytesLimit, sandbox.limits.maxOutputBytes);
+  // v78 (P1-1): a per-run request may lower a resource limit, never raise it
+  // above the sandbox's creation-time policy. The policy value was itself
+  // clamped to the global hard cap by normalizeLimits(); take the smaller of
+  // the two so a hand-built sandbox object cannot exceed the global cap either.
+  const timeoutMs = clampInt(
+    request.timeoutMs,
+    100,
+    Math.min(sandbox.limits.timeoutMs, sandbox.limits.maxTimeoutMs),
+    sandbox.limits.timeoutMs,
+  );
+  const memoryMb = clampInt(
+    request.memoryMb,
+    32,
+    Math.min(sandbox.limits.memoryMb, sandbox.limits.maxMemoryMb),
+    sandbox.limits.memoryMb,
+  );
+  const cpuQuotaPercent = clampInt(
+    request.cpuQuotaPercent,
+    5,
+    Math.min(sandbox.limits.cpuQuotaPercent, sandbox.limits.maxCpuQuotaPercent),
+    sandbox.limits.cpuQuotaPercent,
+  );
+  const tasksMax = clampInt(
+    request.tasksMax,
+    8,
+    Math.min(sandbox.limits.tasksMax, sandbox.limits.maxTasksMax),
+    sandbox.limits.tasksMax,
+  );
+  const maxFileSizeMb = clampInt(
+    request.maxFileSizeMb,
+    1,
+    Math.min(sandbox.limits.maxFileSizeMb, sandbox.limits.maxFileSizeMaxMb),
+    sandbox.limits.maxFileSizeMb,
+  );
+  const maxOutputBytes = clampInt(
+    request.maxOutputBytes,
+    256,
+    Math.min(sandbox.limits.maxOutputBytes, sandbox.limits.maxOutputBytesLimit),
+    sandbox.limits.maxOutputBytes,
+  );
   const networkMode = normalizeNetworkMode(request.network);
   if (!networkMode) {
     return failureResult(sandbox, 'INVALID_NETWORK_MODE', `不支持的网络模式: ${String(request.network)}`, { runId });

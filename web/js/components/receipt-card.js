@@ -1345,6 +1345,13 @@ export function createReceiptCard(ctx) {
   let currentConversationId = '';
   let lastShownTaskId = '';
 
+  /** v77 (P1-2): the dedupe key includes the conversation so the same taskId
+      in two conversations can never reuse the other conversation's result. */
+  function attemptKeyFor(taskId, conversationId) {
+    if (taskId) return `task:${conversationId || ''}:${taskId}`;
+    return conversationId ? `conv:${conversationId}` : '';
+  }
+
   function notify(message, kind) {
     try {
       if (typeof apiCtx.toast === 'function') apiCtx.toast(message, kind || 'info');
@@ -1545,7 +1552,7 @@ export function createReceiptCard(ctx) {
     const taskId = currentTaskId;
     const conversationId = currentConversationId;
     if (!taskId && !conversationId) return;
-    attemptedKey = taskId ? `task:${taskId}` : `conv:${conversationId}`;
+    attemptedKey = attemptKeyFor(taskId, conversationId);
     void load(attemptedKey, taskId, conversationId);
   }
 
@@ -1572,7 +1579,7 @@ export function createReceiptCard(ctx) {
     if (inline) {
       currentTaskId = taskId;
       currentConversationId = conversationId;
-      attemptedKey = taskId ? `task:${taskId}` : '';
+      attemptedKey = attemptKeyFor(taskId, conversationId);
       setReceipt(inline);
       return;
     }
@@ -1590,7 +1597,7 @@ export function createReceiptCard(ctx) {
       if (mapped) {
         currentTaskId = taskId || cleanId(mapped.taskId || '');
         currentConversationId = conversationId;
-        attemptedKey = currentTaskId && taskId ? `task:${taskId}` : '';
+        attemptedKey = currentTaskId && taskId ? attemptKeyFor(taskId, conversationId) : '';
         setReceipt(mapped);
         return;
       }
@@ -1610,7 +1617,7 @@ export function createReceiptCard(ctx) {
       render();
       return;
     }
-    const key = taskId ? `task:${taskId}` : conversationId ? `conv:${conversationId}` : '';
+    const key = attemptKeyFor(taskId, conversationId);
     if (!key) {
       reqSeq++;
       attemptedKey = '';

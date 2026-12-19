@@ -3262,15 +3262,13 @@ function sandboxRequestHost(body) {
  * Two independent sources: the legacy per-account site/auto grants, and the
  * conversation-scoped "一直允许" grant written by the approval card. The
  * conversation grant is revoked when the sandbox is reclaimed.
+ *
+ * v78 (P1-4): precedence lives in ApprovalScopeStore.evaluateSandboxRequest:
+ * an explicit site 'never' (or '*') always beats the conversation grant and
+ * autoApproveAll. The request then still raises the manual approval card.
  */
 function sandboxAutoApproval(ctx, { host } = {}) {
-  if (approvalScopes.hasConversationGrant(ctx, 'sandbox')) {
-    return { autoApproved: true, reason: 'conversation' };
-  }
-  if (approvalScopes.matches(ctx, { host })) {
-    return { autoApproved: true, reason: 'scope' };
-  }
-  return { autoApproved: false, reason: null };
+  return approvalScopes.evaluateSandboxRequest(ctx, { host });
 }
 
 /**
@@ -4138,6 +4136,42 @@ async function handleConnectorApproval(req, res) {
     conversationId: result.conversationId,
     connectorIds: result.connectorIds,
     decision: result.decision,
+    approvals: result.approvals,
+  });
+}
+
+// v78 (P1-2): revoke this conversation's persisted connector allow/deny
+// choices (optionally only some connectorIds) so the next task asks again.
+// conversationId comes from the body or the X-Conversation-Id header; it is
+// required so a missing id can never clear an unrelated (random default) one.
+async function handleConnectorApprovalReset(req, res) {
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const headerConversation = req.headers['x-conversation-id'];
+  const headerValue = Array.isArray(headerConversation) ? headerConversation[0] : headerConversation;
+  const hasExplicitConversation = (
+    (typeof body.conversationId === 'string' && body.conversationId.trim() !== '')
+    || (typeof headerValue === 'string' && headerValue.trim() !== '')
+  );
+  if (!hasExplicitConversation) {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_CONVERSATION',
+      message: 'conversationId 不能为空（请求体或 X-Conversation-Id）',
+    });
+  }
+  const ctx = userContextFrom(req, body);
+  const result = connectorStore.resetConversationApprovals(ctx, body.connectorIds);
+  if (!result.ok) {
+    throw new HttpError(400, {
+      ok: false,
+      error: result.error || 'CONNECTOR_APPROVAL_RESET_FAILED',
+      message: result.message || '重置连接器授权失败',
+    });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    conversationId: result.conversationId,
+    removed: result.removed,
     approvals: result.approvals,
   });
 }
@@ -6911,6 +6945,11 @@ async function handleApi(req, res, pathname, method) {
   if (pathname === '/api/mirror/connectors/approval') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     return handleConnectorApproval(req, res);
+  }
+  // v78 (P1-2): reset (revoke) a conversation's persisted connector approvals.
+  if (pathname === '/api/mirror/connectors/approval/reset') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleConnectorApprovalReset(req, res);
   }
   if (pathname === '/api/mirror/context/preview') {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);

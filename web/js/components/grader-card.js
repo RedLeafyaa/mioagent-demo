@@ -673,7 +673,10 @@ export function createGraderCard(ctx) {
       applyGrade(null);
       return;
     }
-    const key = `task:${taskId}`;
+    // v77 (P1-2): include the conversation in the dedupe key so switching
+    // conversations re-fetches instead of reusing the other conversation's
+    // "no grade" state.
+    const key = `task:${conversationId || ''}:${taskId}`;
     if (key === attemptedKey) return;
     attemptedKey = key;
     retryCount = 0;
@@ -682,7 +685,7 @@ export function createGraderCard(ctx) {
   }
 
   function attemptKeyFor(id) {
-    attemptedKey = id ? `task:${id}` : '';
+    attemptedKey = id ? `task:${conversationId || ''}:${id}` : '';
     retryCount = 0;
   }
 

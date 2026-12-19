@@ -277,6 +277,27 @@ export function saveWorkspace(userId, workspace) {
 // Conversation snapshots
 // ---------------------------------------------------------------------------
 
+/**
+ * v77 (P1-1): optional token/usage metadata from the gateway. Keep only a
+ * bounded, JSON-safe value; the renderer knows how to read numbers, objects
+ * and stringified usage objects.
+ */
+function normalizeTokenValue(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === 'string') {
+    const text = sanitizeInline(value, 300);
+    return text || undefined;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    try {
+      if (JSON.stringify(value).length <= 2000) return value;
+    } catch {
+      /* circular / non-serializable metadata is dropped */
+    }
+  }
+  return undefined;
+}
+
 function normalizeMessage(raw, counter) {
   if (!raw || typeof raw !== 'object') return null;
   const text = sanitizeText(raw.text, 12000);
@@ -294,10 +315,21 @@ function normalizeMessage(raw, counter) {
   const retryAttempt = Number.isInteger(raw.retryAttempt) && raw.retryAttempt > 0
     ? Math.min(raw.retryAttempt, 1000)
     : 0;
+  // v77 (P1-1): the message-group id and the usage/finish metadata are a
+  // persisted contract, not render-time guesses. A reload must keep exactly
+  // the id that was reported for this message.
+  const groupId = sanitizeInline(raw.groupId, 120);
+  const tokens = normalizeTokenValue(raw.tokens);
+  const usage = normalizeTokenValue(raw.usage);
+  const finishedAt = raw.finishedAt ? normalizeTimestamp(raw.finishedAt, 0) : null;
   return {
     id: sanitizeId(raw.id) || localId('m'),
     ...(messageId ? { messageId } : {}),
     ...(taskId ? { taskId } : {}),
+    ...(groupId ? { groupId } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
     ...(stream ? { stream } : {}),
     ...(retryOf ? { retryOf } : {}),
     ...(retryAttempt ? { retryAttempt } : {}),
@@ -460,6 +492,10 @@ function normalizeTaskRuns(raw) {
     const retryAttempt = Number.isInteger(value.retryAttempt) && value.retryAttempt > 0
       ? Math.min(value.retryAttempt, 1000)
       : 0;
+    // v77 (P1-1): token usage belongs to the task run so the action row can
+    // still show it after the message snapshot is reloaded.
+    const tokens = normalizeTokenValue(value.tokens);
+    const usage = normalizeTokenValue(value.usage);
     out[taskId] = {
       taskId,
       userMessageId: sanitizeId(value.userMessageId) || '',
@@ -475,6 +511,8 @@ function normalizeTaskRuns(raw) {
       errorCode: sanitizeInline(value.errorCode, 80) || '',
       errorText: sanitizeText(value.errorText, 500) || '',
       currentStepId: sanitizeId(value.currentStepId) || '',
+      ...(tokens !== undefined ? { tokens } : {}),
+      ...(usage !== undefined ? { usage } : {}),
       // v70 (P2-1): a gateway-confirmed cancel survives reload so a later
       // task-list sync does not roll it back while the server says cancelling.
       ...(value.cancelConfirmed === true ? { cancelConfirmed: true } : {}),

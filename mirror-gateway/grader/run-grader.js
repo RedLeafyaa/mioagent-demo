@@ -98,9 +98,14 @@ export function buildRubricPrompt(prompt, finalText, criteria, options = {}) {
   const sign = offsetMin >= 0 ? '+' : '-';
   const absMin = Math.abs(offsetMin);
   const tzLabel = `UTC${sign}${String(Math.floor(absMin / 60)).padStart(2, '0')}:${String(absMin % 60).padStart(2, '0')}`;
+  // v77: toISOString() is UTC ("Z"); pairing it with a local tz label was
+  // contradictory. Render the wall clock in local time WITH the offset, and
+  // keep the UTC instant alongside so either form can be compared.
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const localIso = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}T${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}${sign}${pad2(Math.floor(absMin / 60))}:${pad2(absMin % 60)}`;
   const currentTime = typeof options?.currentTime === 'string' && options.currentTime
     ? options.currentTime
-    : `${now.toISOString()}（${tzLabel}）`;
+    : `${localIso}（本地时间 ${tzLabel}；UTC ${now.toISOString()}）`;
   const lines = [
     '你是一个独立验收员（grader）。你没有参与上面的任务，不能假设任务已经完成；你的唯一职责是按下面的验收标准逐条判断任务是否真正完成，并给出证据。',
     `[当前时间] ${currentTime}`,
