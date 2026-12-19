@@ -77,7 +77,27 @@ function nowTs() {
    malformed/partial DSH events.
    -------------------------------------------------------------------------- */
 let toolFallbackSeq = 0;
+// v71-perf: this map is keyed by task and used to grow with every task that
+// produced a tool event without an explicit callId. It is now a bounded LRU:
+// empty queues are dropped immediately and the map holds at most 200 tasks.
+const MAX_PENDING_TOOL_TASKS = 200;
 const pendingToolStepIds = new Map();
+
+function touchToolQueue(taskKey, queue) {
+  if (pendingToolStepIds.get(taskKey) === queue) pendingToolStepIds.delete(taskKey);
+  pendingToolStepIds.set(taskKey, queue);
+  while (pendingToolStepIds.size > MAX_PENDING_TOOL_TASKS) {
+    const oldest = pendingToolStepIds.keys().next().value;
+    if (oldest === undefined) break;
+    pendingToolStepIds.delete(oldest);
+  }
+}
+
+function dropToolQueueIfEmpty(taskKey, queue) {
+  if (queue && queue.length === 0 && pendingToolStepIds.get(taskKey) === queue) {
+    pendingToolStepIds.delete(taskKey);
+  }
+}
 
 function fallbackToolStepId(event, ctx, role) {
   const explicit =
@@ -93,10 +113,17 @@ function fallbackToolStepId(event, ctx, role) {
       if (queue) {
         const index = queue.indexOf(explicit);
         if (index !== -1) queue.splice(index, 1);
+        if (queue.length) touchToolQueue(taskKey, queue);
+        else dropToolQueueIfEmpty(taskKey, queue);
       }
       return explicit;
     }
-    if (queue && queue.length) return queue.shift();
+    if (queue && queue.length) {
+      const id = queue.shift();
+      if (queue.length) touchToolQueue(taskKey, queue);
+      else dropToolQueueIfEmpty(taskKey, queue);
+      return id;
+    }
   }
   let id = explicit;
   if (!id) {
@@ -118,6 +145,7 @@ function fallbackToolStepId(event, ctx, role) {
     }
     queue.push(id);
     if (queue.length > 50) queue.shift();
+    touchToolQueue(taskKey, queue);
   }
   return id;
 }
@@ -126,6 +154,11 @@ function fallbackToolStepId(event, ctx, role) {
 export function resetToolCallCorrelation() {
   toolFallbackSeq = 0;
   pendingToolStepIds.clear();
+}
+
+/** Test helper: number of per-task tool correlation queues currently retained. */
+export function pendingToolCallQueueSize() {
+  return pendingToolStepIds.size;
 }
 
 /** Map DSH status.phase to the CONTRACTS agent.phase vocabulary. */

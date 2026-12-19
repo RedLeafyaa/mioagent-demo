@@ -1,6 +1,8 @@
 /* ==========================================================================
-   MioAgent — local-only conversation history & UI preferences
+   MioAgent — legacy local-only conversation history (read-only migration input)
    Only text snapshots are stored. Tokens, cookies and browser content never are.
+   v71: the old write path (saveHistory) and the unused prefs helpers were
+   removed; v68 already made this module migration-only.
    ========================================================================== */
 
 import {
@@ -17,7 +19,6 @@ import { LIMITS } from './limits.js';
 // longer writes it; after importing it into per-conversation snapshots the key
 // is removed (see clearLegacyHistory + migrateLegacyHistory in app.js).
 export const HISTORY_KEY = 'muse.mirror.history.v1';
-const PREFS_KEY = 'muse.mirror.prefs.v1';
 const MAX_HISTORY = LIMITS.legacyHistoryItems;
 
 function storageAvailable() {
@@ -163,51 +164,6 @@ export function loadHistory() {
   return { items, storage: 'ok', maxSeq };
 }
 
-export function saveHistory(items) {
-  try {
-    const trimmed = (Array.isArray(items) ? items : [])
-      .slice(0, MAX_HISTORY)
-      .map((item) => ({
-        id: item.id,
-        title: sanitizeInline(item.title, 80),
-        caseId: item.caseId || null,
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        messages: (item.messages || []).slice(-LIMITS.messages).map((message) => ({
-          id: message.id,
-          role: message.role,
-          text: sanitizeText(message.text, 12000),
-          ts: message.ts,
-          seq: message.seq,
-          ...(message.kind ? { kind: message.kind } : {}),
-        })),
-        tasks: (item.tasks || []).slice(-LIMITS.tasks).map((task) => ({
-          taskId: task.taskId,
-          title: task.title,
-          mode: task.mode,
-          preview: task.preview === true,
-          demo: task.demo === true,
-          caseId: task.caseId || null,
-          createdAt: task.createdAt,
-          seq: task.seq,
-        })),
-        steps: (item.steps || []).slice(-LIMITS.steps).map((step) => ({
-          taskId: step.taskId,
-          stepId: step.stepId,
-          title: step.title,
-          status: step.status,
-          detail: step.detail,
-          preview: step.preview === true,
-          ts: step.ts,
-        })),
-      }));
-    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * v68 (P2-10): delete the legacy history key after a successful migration so
  * the same content is never stored twice (and never written again).
@@ -216,44 +172,6 @@ export function clearLegacyHistory() {
   try {
     if (window.localStorage.getItem(HISTORY_KEY) === null) return false;
     window.localStorage.removeItem(HISTORY_KEY);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function loadPrefs() {
-  const defaults = {
-    rightWidthPx: null,
-    viewportCollapsed: false,
-    sidebarCollapsed: false,
-  };
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(PREFS_KEY) || 'null');
-    if (!parsed || typeof parsed !== 'object') return defaults;
-    return {
-      rightWidthPx:
-        typeof parsed.rightWidthPx === 'number' && Number.isFinite(parsed.rightWidthPx)
-          ? parsed.rightWidthPx
-          : null,
-      viewportCollapsed: parsed.viewportCollapsed === true,
-      sidebarCollapsed: parsed.sidebarCollapsed === true,
-    };
-  } catch {
-    return defaults;
-  }
-}
-
-export function savePrefs(prefs) {
-  try {
-    window.localStorage.setItem(
-      PREFS_KEY,
-      JSON.stringify({
-        rightWidthPx: prefs.rightWidthPx,
-        viewportCollapsed: prefs.viewportCollapsed === true,
-        sidebarCollapsed: prefs.sidebarCollapsed === true,
-      }),
-    );
     return true;
   } catch {
     return false;

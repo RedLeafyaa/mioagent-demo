@@ -287,7 +287,9 @@ function readJsonBody(req, limit) {
         resolve({});
         return;
       }
-      const text = Buffer.concat(chunks).toString('utf8');
+      // v71-perf: a small JSON body almost always arrives as one chunk; avoid
+      // copying it through Buffer.concat in that common case.
+      const text = (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)).toString('utf8');
       let parsed;
       try {
         parsed = JSON.parse(text);
@@ -980,9 +982,29 @@ async function serveStatic(req, res, pathname) {
 
   const ext = path.extname(real).toLowerCase();
   const type = MIME_TYPES[ext] || 'application/octet-stream';
+  // v71-perf: cheap revalidation. Cache-Control stays `no-cache` (the web tree
+  // has no content-hashed filenames, so a stale 200 would be wrong), but a
+  // matching If-None-Match now returns 304 with no body instead of re-sending
+  // the whole asset on every page load.
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').some((tag) => {
+    const candidate = tag.trim();
+    return candidate === '*' || candidate === etag;
+  })) {
+    res.writeHead(304, {
+      ETag: etag,
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    res.end();
+    return;
+  }
   res.writeHead(200, {
     'Content-Type': type,
     'Content-Length': stat.size,
+    'ETag': etag,
     'Cache-Control': 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
@@ -1901,7 +1923,7 @@ async function buildPromptPrefix(ctx, task) {
   // v3.6 Plan Mode: ask for a short todo_write plan before multi-step work.
   // Pure chat / knowledge questions must not produce a plan card.
   sections.push(
-    '[计划]\n如果任务需要多步操作（查资料、开浏览器、写文件等），动手前先用 todo_write 写下 3–8 步计划，并在每完成一步时更新 todo_write；纯聊天/知识问答不要用。',
+    '[计划]\n多步任务（查资料/开浏览器/写文件等）动手前先用 todo_write 写 3–8 步计划并逐步更新；纯聊天/知识问答不要用。',
   );
   // v3.8 Plan Mode draft: plan-only run. Never touch browser or write files;
   // just emit the 3–8 step plan as the final text so it can be approved later.
@@ -1988,15 +2010,15 @@ async function buildPromptPrefix(ctx, task) {
   }
   const browserHint =
     '[浏览器策略]\n' +
-    '当 browser_get_links 返回「当前页面没有匹配的可访问链接」，或目标站点是 SPA（服务端只返回 HTML 壳，例如英皇戏院、银河澳门等 icirena 框架站点）时，这是正常现象。不要用 bash/curl 下载或分析 main.js、也不要猜 JS 路由；改为在浏览器里操作。省步数规则（每多一轮工具调用就多一次模型往返，约 5–7 秒）：\n' +
-    '1) 用 browser_navigate 直接打开官网或已拿到的真实 URL；browser_search 优先 engine:"bing"（沙盒内 google 的域名解析会被拦截），一次搜索合并关键词，不要反复换引擎或换说法重搜。\n' +
-    '2) 读页面优先用 browser_extract_page：页面文本、导航、场次、票价都在结果里。已经读到的文字不要再 browser_find / browser_locate / browser_get_links 查一遍；这些工具只在确需可点击元素、或文本里没有目标时使用。\n' +
-    '3) 点击优先直接 browser_click {by:"text", text:"可见文字"}（如导航「門票及表演」「銀河影院」、Cookie「接受所有」/「同意」），不要先 find/locate 再点 ref。仅当匹配多个元素或文字无法定位时才 browser_locate 取 ref；browser_locate 返回 revision 和 ref（如 e12），页面没变时可带 {ref:"e12", revision:N} 复用，返回 STALE_REF 必须重新 locate。任何点击/导航/页面变化后旧 ref 立即失效，不要复用。返回「匹配到多个元素」时用 nth 或唯一 selector，不要盲点第一个；不要凭页面文本凭空构造 CSS 选择器。\n' +
-    '4) 只有 browser_extract_page 返回空文本/明显未渲染，或必须看布局时才用 browser_screenshot；extract_page 已有实质文本时禁止截图，每个页面最多 1 张。点击被 Cookie 遮挡时直接用 by:"text" 点接受/同意类按钮。\n' +
-    '5) browser_fill 可用 by:"label"|"placeholder"|"text"（text 字段始终是填入值；by:"text" 用 locatorText 定位输入框）。browser_find 可按 text/role/label 只查候选与 ref（不执行动作）；再次 locate 可带 since:<上次 revision> 或 incremental:true 只取新增/变化元素。by:"point" 只用于 canvas 或无法用文字定位的元素，坐标必须来自同视口的 browser_screenshot。\n' +
-    '硬规则：同一 URL 或同一策略连续失败 2 次立即换来源/换策略；任何单一策略最多尝试 3 次；不要反复重试同一 URL。';
+    'browser_get_links 返回「当前页面没有匹配的可访问链接」，或站点是 SPA（只返回 HTML 壳，如英皇戏院、银河澳门等 icirena 站点）属正常：不要用 bash/curl 下载或分析 main.js、不要猜 JS 路由，改在浏览器里操作。省步数（每轮工具多一次模型往返约 5–7 秒）：\n' +
+    '1) 直接 browser_navigate 官网/真实 URL；browser_search 优先 engine:"bing"（沙盒内 google 解析被拦截），合并关键词，不反复换引擎/说法。\n' +
+    '2) 读页面优先 browser_extract_page（文本/导航/场次/票价都在结果里）；已读文字不再 find/locate/get_links 复查，仅确需可点击元素或文本没有目标时才用。\n' +
+    '3) 点击优先 browser_click {by:"text", text:"可见文字"}（如「門票及表演」「銀河影院」、Cookie「接受所有」/「同意」），不要先 find/locate 再点 ref。仅多匹配或文字定位不到时才 browser_locate 取 ref；页面没变可带 {ref:"e12", revision:N} 复用，STALE_REF 必须重新 locate，点击/导航/页面变化后旧 ref 失效。多匹配用 nth 或唯一 selector，不盲点第一个；不凭页面文本构造 CSS 选择器。\n' +
+    '4) 仅 extract_page 空文本/未渲染或必须看布局时才 browser_screenshot；有实质文本时禁止截图，每页最多 1 张。Cookie 遮挡时直接用 by:"text" 点接受/同意。\n' +
+    '5) browser_fill 用 by:"label"|"placeholder"|"text"（by:"text" 用 locatorText；text 是填入值）；browser_find 按 text/role/label 只查候选与 ref；再次 locate 可带 since 或 incremental:true；by:"point" 仅用于 canvas 或无法用文字定位，坐标取自同视口 screenshot。\n' +
+    '硬规则：同一 URL 或策略连续失败 2 次立即换来源/策略；单一策略最多尝试 3 次；第 3 次失败必须换策略；不要反复重试同一 URL。';
   const imageHint =
-    '[图片]\n当用户要找图/海报/照片并希望你直接显示时，务必把找到的真实图片 URL 用 Markdown 图片语法贴出来：![描述](图片直链URL)，例如 ![流浪地球海报](https://example.com/poster.jpg)。如果已把图片下载到静态资源目录，用相对路径如 ![流浪地球海报](./assets/wandering-earth.jpg)。图片直链要以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接；可以一张或多张，也可以把图片 URL 单独成行。';
+    '[图片]\n用户要图/海报/照片并希望直接显示时，用 Markdown ![描述](图片直链URL) 贴真实图片 URL；直链以 .jpg/.jpeg/.png/.webp/.gif/.avif 结尾（可带查询参数），不要只给网页链接。已下载到静态资源目录则用相对路径，如 ![流浪地球海报](./assets/wandering-earth.jpg)。';
   // v49-budget: the gateway has a hard 600s timeout and kills the DSH child
   // mid-reasoning. Tell the agent the budget up front and give it an explicit
   // "stop and report what you confirmed" instruction (TICKET-POSTMORTEM v48:
@@ -2004,11 +2026,11 @@ async function buildPromptPrefix(ctx, task) {
   // guessing selectors until the kill left only its step-1 opening line).
   const timeBudgetHint =
     '[时间预算]\n' +
-    '一个任务总时限约 8 分钟（网关硬超时约 10 分钟）。请在完成时尽快给出结论；如果 6 分钟内仍进不了目标页面/拿不到关键信息，停止继续尝试，直接输出已确认的结果（官网、已确认的场次/票价等），并诚实说明哪些未确认、为什么。' +
-    '约 8.5 分钟（预算到点）后网关会进入「只交付」模式：所有 browser_* 调用会立即返回 {"ok":false,"code":"TIME_UP",...} 错误；收到 TIME_UP 后必须立即停止调用任何工具，用一段话给出已确认结论并列出未确认项。' +
-    '你无法直接看钟时以步数估算：信息查询类任务（查票/场次/票价/资料）目标 15–20 步、约 2–3 分钟完成；约 15 步或连续 3 次失败仍未拿到关键信息，就视为已到截止时间，不要再为了「再试一次」继续猜选择器或反复搜索；40 步是硬上限。\n' +
+    '任务总时限约 8 分钟（硬超时约 10 分钟）。尽快给结论；6 分钟内仍进不了目标页面/拿不到关键信息就停止尝试，直接输出已确认结果（官网、场次/票价等），并诚实说明未确认项与原因。' +
+    '约 8.5 分钟后进入「只交付」模式：所有 browser_* 调用立即返回 {"ok":false,"code":"TIME_UP",...}；收到 TIME_UP 立即停止调用工具，用一段话给出已确认结论并列未确认项。' +
+    '无法看钟时按步数估算：信息查询类任务目标 15–20 步、约 2–3 分钟完成；约 15 步或连续 3 次失败仍未拿到关键信息，即视为到截止时间，不要再猜选择器或反复搜索；40 步硬上限。\n' +
     '[信息查询收尾]\n' +
-    '只要 browser_extract_page 返回了官方页面，且包含用户要的关键事实（如片名、场次、票价）和 URL，就视为关键信息已到手：先规划 1–2 步内收尾。需要补第二个官方来源时，只做必要导航与 extract，不要为了「更全」穷尽所有影院/制式，也不要再截图确认已经读到的文字；补完立即收尾。答案注明来源 URL 与查询时刻即可。';
+    'browser_extract_page 返回官方页面且含关键事实（如片名、场次、票价）和 URL，即视为关键信息到手：1–2 步内收尾。需补第二个官方来源时只做必要导航与 extract，不为「更全」穷尽所有影院/制式，不再截图确认已读文字；答案注明来源 URL 与查询时刻。';
   const hint =
     '[提示]\n你可以使用 subagent 工具把可并行的子任务交给子代理，主代理负责整合结果。\n' +
     browserHint +
@@ -6932,4 +6954,4 @@ server.listen(PORT, HOST, () => {
   });
 });
 
-export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes };
+export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes, buildPromptPrefix };

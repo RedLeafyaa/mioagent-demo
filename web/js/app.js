@@ -3,7 +3,7 @@
    Bright Meta MioAgent UI, real gateway/WS wiring. No default demo mode.
    ========================================================================== */
 
-import { createStore, getActiveSession, upsertByKey } from './state/store.js';
+import { createStore, upsertByKey } from './state/store.js';
 import {
   createApiClient,
   ApiError,
@@ -93,6 +93,8 @@ import {
   AGENT_RUNNING_PHASES,
   RUN_ACTIVE_STATUSES,
   messageMatchesAgentKey,
+  isAgentRunningPhase,
+  displayStatusForRun,
 } from './state/timeline.js';
 // v63 — server-event dedupe (pure, testable): key includes taskId + full-payload
 // hash, normalizes ISO timestamps, and never collapses sandbox.ready updates.
@@ -126,7 +128,6 @@ if (!dom.app || !dom.chatView) {
 }
 
 // v3.0: always use the real gateway. No mock/demo backend path exists.
-const urlParams = new URLSearchParams(window.location.search);
 const demo = false;
 
 const historyLoaded = loadHistory();
@@ -1267,7 +1268,6 @@ function conversationStateFor(conversation) {
     conversationCreatedAt: conversation.createdAt,
     conversationId: conversation.id,
     activeConversationId: conversation.id,
-    owner: 'agent',
     lastUrl: '',
     browserLabel: '隔离浏览器',
     frame: { seq: 0, width: 0, height: 0, fps: 0, lastAt: 0, dropped: 0, error: '' },
@@ -3040,8 +3040,9 @@ async function switchSession(sessionId) {
 }
 
 function isAgentRunningState(state) {
-  // v63: shared with the composer so running/cancelling never lose the stop button.
-  return AGENT_RUNNING_PHASES.includes(state.agentPhase);
+  // v63: shared with the composer so running/cancelling never lose the stop
+  // button. v71: delegate to the timeline's single phase predicate.
+  return isAgentRunningPhase(state && state.agentPhase);
 }
 
 function toggleSendMode() {

@@ -18,6 +18,10 @@ export function createStore(initialState) {
     setState(patch) {
       const next = typeof patch === 'function' ? patch(state) : patch;
       if (!next || next === state) return state;
+      // v71: updaters return `{}` to mean "nothing to change" (e.g. a task
+      // status that is already current). Treat that as a real no-op instead of
+      // allocating a new state and re-rendering every subscribed component.
+      if (Object.keys(next).length === 0) return state;
       state = { ...state, ...next };
       for (const listener of listeners) {
         try {

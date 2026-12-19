@@ -223,10 +223,10 @@ try {
 
     const promptText = fs.readFileSync(promptFile, 'utf8');
     check('http: prompt carries [时间预算] section', promptText.includes('[时间预算]'));
-    check('http: prompt states the 8-minute total budget', promptText.includes('一个任务总时限约 8 分钟'));
-    check('http: prompt has the 6-minute stop instruction', promptText.includes('如果 6 分钟内仍进不了目标页面/拿不到关键信息，停止继续尝试'));
-    check('http: prompt says to output confirmed results (site/tickets)', promptText.includes('直接输出已确认的结果（官网、已确认的场次/票价等）'));
-    check('http: prompt asks to admit unconfirmed items honestly', promptText.includes('并诚实说明哪些未确认、为什么'));
+    check('http: prompt states the 8-minute total budget', promptText.includes('任务总时限约 8 分钟'));
+    check('http: prompt has the 6-minute stop instruction', promptText.includes('6 分钟内仍进不了目标页面/拿不到关键信息就停止尝试'));
+    check('http: prompt says to output confirmed results (site/tickets)', promptText.includes('直接输出已确认结果（官网、场次/票价等）'));
+    check('http: prompt asks to admit unconfirmed items honestly', promptText.includes('诚实说明未确认项与原因'));
     check('http: prompt mentions the 8.5-minute soft wrap-up', promptText.includes('8.5 分钟'));
     check('http: prompt still contains the user task', promptText.includes('v49 budget timeout test'));
   }

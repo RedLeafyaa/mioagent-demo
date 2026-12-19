@@ -247,7 +247,47 @@ export function createWsGateway({
   // Conversation-scoped control channel: browser-less agent events and
   // sandbox approval cards are delivered here (no MirrorSocket exists yet).
   const controlConnections = new Set();
+  // v71-perf: owner-scoped index. broadcastControl used to walk every control
+  // connection on every event (O(all connections) per event); this index makes
+  // delivery O(connections of that owner+conversation) instead.
+  const controlByOwner = new Map();
   let shuttingDown = false;
+
+  function controlOwnerKey(conversationId, tenantId, userId) {
+    return `${conversationId}\u0000${tenantId}\u0000${userId}`;
+  }
+
+  function addControlConnection(state) {
+    controlConnections.add(state);
+    const identity = state.identity || {};
+    if (typeof identity.tenantId !== 'string' || !identity.tenantId
+      || typeof identity.userId !== 'string' || !identity.userId) return;
+    const key = controlOwnerKey(state.conversationId, identity.tenantId, identity.userId);
+    let set = controlByOwner.get(key);
+    if (!set) {
+      set = new Set();
+      controlByOwner.set(key, set);
+    }
+    set.add(state);
+  }
+
+  function removeControlConnection(state) {
+    controlConnections.delete(state);
+    const identity = state.identity || {};
+    if (typeof identity.tenantId !== 'string' || !identity.tenantId
+      || typeof identity.userId !== 'string' || !identity.userId) return;
+    const key = controlOwnerKey(state.conversationId, identity.tenantId, identity.userId);
+    const set = controlByOwner.get(key);
+    if (!set) return;
+    set.delete(state);
+    if (set.size === 0) controlByOwner.delete(key);
+  }
+
+  // v71-perf: serialize a fan-out event ONCE, then write the same encoded frame
+  // to every connection. sendJson() used to JSON.stringify + encode per socket.
+  function encodeJsonEvent(event) {
+    return encodeFrame(OP.TEXT, Buffer.from(JSON.stringify(event), 'utf8'));
+  }
 
   function addConnection(state, conn) {
     let set = connectionsBySession.get(state.sessionId);
@@ -756,12 +796,12 @@ export function createWsGateway({
         onClose: () => {
           if (controlState.closed) return;
           controlState.closed = true;
-          controlConnections.delete(controlState);
+          removeControlConnection(controlState);
         },
       });
       controlState.conn = conn;
       conn.start(head);
-      controlConnections.add(controlState);
+      addControlConnection(controlState);
       conn.sendJson({
         type: 'hello',
         channel: 'sandbox.control',
@@ -900,9 +940,10 @@ export function createWsGateway({
   function broadcast(sessionId, event) {
     const set = connectionsBySession.get(sessionId);
     if (!set || set.size === 0) return 0;
+    const frame = encodeJsonEvent(event);
     let delivered = 0;
     for (const conn of set) {
-      if (conn.sendJson(event)) delivered += 1;
+      if (conn.sendFrame(frame)) delivered += 1;
     }
     return delivered;
   }
@@ -929,12 +970,13 @@ export function createWsGateway({
       });
       return 0;
     }
+    const set = controlByOwner.get(controlOwnerKey(conversationId, tenantId, userId));
+    if (!set || set.size === 0) return 0;
+    const frame = encodeJsonEvent(event);
     let delivered = 0;
-    for (const state of controlConnections) {
-      if (state.closed || state.conversationId !== conversationId) continue;
-      const owner = state.identity || {};
-      if (owner.tenantId !== tenantId || owner.userId !== userId) continue;
-      if (state.conn.sendJson(event)) delivered += 1;
+    for (const state of set) {
+      if (state.closed) continue;
+      if (state.conn.sendFrame(frame)) delivered += 1;
     }
     return delivered;
   }

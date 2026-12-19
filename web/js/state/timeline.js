@@ -171,6 +171,21 @@ function isTerminalRun(run) {
   );
 }
 
+/**
+ * v71: map a run to the activity page's display status. A terminal outcome
+ * wins over the raw status so a cancelled task shows "cancelled" rather than
+ * "done". Pure; app.js imports this instead of keeping a private copy.
+ */
+export function displayStatusForRun(run) {
+  if (!run || typeof run !== 'object') return '';
+  if (run.terminal) {
+    if (run.outcome === 'cancelled') return 'cancelled';
+    if (run.outcome === 'failed' || run.outcome === 'timeout') return 'error';
+    return 'done';
+  }
+  return run.status || '';
+}
+
 /** A fresh queued run (submission time). */
 export function createRun(taskId, userMessageId = '', now = Date.now()) {
   const id = String(taskId == null ? '' : taskId);
