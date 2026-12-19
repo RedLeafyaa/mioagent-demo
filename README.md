@@ -144,6 +144,30 @@ node tests/run-all.mjs
 - 单项示例：`node tests/v50-ref-test.mjs`（45/45）、`node tests/v51-receipt-test.mjs`（11/11）、`node tests/v51-feedback-test.mjs`（13/13）、`node tests/v51-doctor-test.mjs`（23/23）、`node tests/v47-http-regression-test.mjs`（54/54）。
 - 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；套件另含 `v53-grader-test.mjs`（23/23）、`v53-notes-test.mjs`（21/21）、`v53-usage-test.mjs`（29/29）。`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
 
+### v4.9 安全/稳定性修复（2026-12-19）
+
+本轮来自第三轮审计（`CODE-AUDIT-3.md` / `-FRONTEND.md` / `-DATA.md`、`FLOW-REVIEW.md`）后的修复批次；接口形状见 `CONTRACTS.md` 的 v4.9 节（实现注释 / 提交中本批亦标为 v63 / v64 / v6.4）。以下均为用户可感知的变化，未实跑处标**待验证**：
+
+1. **不再跨租户共享工作区**：工作区路径改为 `.agent-workspaces/<tenant>/<user>/<conversation>/`，上传件、交付物、agent 文件与知识检索使用同一条租户化路径；`userId` / `tenantId` / `conversationId` 为 `.` 或 `..`（或含路径分隔符）时直接返回 400，路径在固定根内校验并拒绝 symlink；本地数据目录 / 数据文件 / 上传文件权限收紧为 0700 / 0600。**旧 `.agent-workspaces/<user>/...` 目录不会自动迁移**：只有 `default` 租户且该用户目录带 `.legacy-workspace` 标记时，knowledge 才会读取旧布局；uploads / artifacts 不读旧布局。验证：`.lead-chrome-test/v63-datafix-test.mjs` 25/25。
+2. **审批卡不会幽灵复活**：任务完成 / 失败 / 取消 / 超时后，该任务的待审批沙盒请求被撤销并立即从待审批列表消失；取消/结束后旧卡不会被 5 秒轮询重新拉回，批准已结束任务返回 409 且不会创建浏览器会话或重启任务；MCP 的浏览器申请带 `MUSE_TASK_ID` 绑定到所属任务。审批卡现在显示目标站点与有效期，过期明确显示「已过期」而不是「已拒绝」；通配站点时禁用「本站点始终」；批准后卡片自动移除。验证：`.lead-chrome-test/v64-approval-test.mjs` 45/45。
+3. **控制通道按身份隔离、凭证不再经控制广播**：同一 `conversationId` 下，不同 tenant / user 不会再收到彼此的 agent 事件、`sandbox.request` 或 `sandbox.ready`；`sandbox.ready` 的控制广播已剔除浏览器 token / sessionId / wsPath，凭证仍由 `POST /api/mirror/sandbox/acquire` 响应与 `GET /api/mirror/sandbox/:id` 返回。**注意**：control token 仍可为任意 conversationId 领取（未加会话归属校验，只过滤事件投递）；前端改为通过 `GET /api/mirror/sandbox/:id` 取凭证的接线见下。
+4. **失败可以重试**：失败 / 超时 / 取消（或显示 done 但没有回答）的轮次，在轮次收尾行与失败回执诊断区出现「重试」；重试复用原提问气泡（不重复提问），以同一提问发起新任务；当前有任务运行时重试排队、不打断当前任务；多次尝试在收尾行显示「第 N 次尝试」。**服务端当前不读取 `retryOf`**，重试在网关侧是普通新任务，轮次关联只存在于前端状态与请求 body。验证：`.lead-chrome-test/v64-retry-test.mjs` 13/13。
+5. **回答不再互相覆盖，界面不再卡在运行中**：同一会话连续任务的 agent 回答不再因 `m0` 冲突覆盖（`messageId` 恒带 taskId，前端匹配同时看 taskId）；同实体事件补字段（如 `sandbox.ready` 带上会话凭证）不会被去重误杀，双通道重复事件会被丢弃；刷新 / 网关重启后，服务端任务列表里已不存在的本地“运行中”任务会收敛为失败（`TASK_STATE_UNAVAILABLE`）而不是永久转圈；本地存储写满时 toast 提示；任务运行态（含 `running` / `cancelling`）在 composer 与聊天流统一。验证：`.lead-chrome-test/v63-frontfix-test.mjs` 25 项 / 0 失败。
+6. **上下文开关与凭证获取（v65-flowfix）**：（见本节末尾；以落地代码为准）
+7. **消息归属 / 事件去重 / 终态收敛的服务端依据**：agent `chat.message` 的 `messageId` 现为 `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`，不再退化；前端新增 `web/js/state/dedup.js`（type + taskId + entityId + 完整 payload 哈希，60 秒窗口，切会话/切用户清空）。
+
+**v4.9 待验证 / 边界**：真实浏览器多用户界面下的跨租户数据与账号切换、旧工作区数据迁移体验**待验证**；真实模型失败后的端到端重试、刷新后的重试标记**待验证**；审批卡真实点击 / 过期 / 多会话并行**待验证**；控制 token 的会话归属校验仍缺失（只做了广播侧身份过滤）；多实例共享 `.data` 的写入并发仍受 P2-16 限制。
+
+#### 测试运行（v4.9）
+
+- 统一离线入口 `node tests/run-all.mjs`：2026-12-19 13:33–13:34（+08）`tests/test-results.json` 记录 **18/18 文件通过、0 失败**（含 `v58-delivery-test.mjs` 51/51；`tests/README.md` 的旧表仍为 17 文件 / 487 断言、未含 v58，按各文件断言合计 **538**）。全部离线自包含，不依赖运行中的 `:8790`、外网或真实模型。
+- v4.9 专项（`.lead-chrome-test/`，离线 / 隔离端口 / 临时数据目录；**尚未并入 `tests/run-all.mjs`**）：
+  - `node .lead-chrome-test/v63-datafix-test.mjs` → **25/25**（工作区租户隔离、`.`/`..` 拒绝、0600/0700、symlink 拒绝、knowledge 标记 legacy）；
+  - `node .lead-chrome-test/v63-frontfix-test.mjs` → **25 checks / 0 failed**（messageId、终态不降级、去重、footer、run 收敛、存储事件、sandbox 对账）；
+  - `node .lead-chrome-test/v64-approval-test.mjs` → **45/45**（控制通道 identity 隔离、控制广播无 token、待审批撤销、MCP `MUSE_TASK_ID`、审批卡语义）；
+  - `node .lead-chrome-test/v64-retry-test.mjs` → **13/13**（重试闭环）。
+- 上述 v4.9 专项于 2026-12-19 13:40–13:41 由文档代理复核执行（不重启 `:8790`、不改产品代码）。
+
 ---
 
 ## 1. 运行环境与前置条件

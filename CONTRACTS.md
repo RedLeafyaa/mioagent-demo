@@ -1,6 +1,6 @@
 # dockerdemo 冻结契约（CONTRACTS.md）
 
-> 版本：v4.8（2026-12-18；**v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
+> 版本：v4.9（2026-12-19；**v4.9：工作区租户化与路径穿越防护、控制通道 identity 隔离、sandbox 待审批随任务撤销与 `MUSE_TASK_ID` 绑定、`sandbox.ready` 控制广播移除 token、审批卡语义、失败/超时/取消重试闭环（`retryOf`/`retryAttempt`）、`messageId` 必带 taskId、事件去重与终态收敛、上下文开关 `contextOverrides`（v65-flowfix）**；v4.8：任务回执（receipt 路由/存储/卡片）、回答反馈与 `[偏好参考]`、连接器体检（doctor 模块+路由）、上下文透视 preview、知识 chips、`browser_find`/ref/revision 定位协议、视觉打磨**；v4.7：个人资料检索（knowledge 路由/MCP/`[相关资料]`）、语义/视觉定位（`browser_locate` + `by`）、时间预算与超时回退/`failed` 状态**；v4.2–v4.6：图片显示 / 上下文压缩 / 多标签浏览器 / 浏览器辅助卡片 / 任务暂停恢复 / v43 审计修复 / 权限中心添加站点 / SPA 策略与截图回传；v4 节为当前最高优先级，与 v3.5–v3.8 冲突处以 v4 节为准；v3.8 的 profiles（登录态配置）条目已由 v4.4 废止，仅留历史。本节只记录已落入代码的形状，未实跑处标「待验证」；事实来源 `VISION-RESEARCH.md` / `FEATURE-RESEARCH.md` / `MUSE-RESEARCH.md` / `V42-IMAGE-RESEARCH.md` / `CODE-AUDIT.md` / `MUSE-TICKET-COMPARISON.md` / `V46-VERIFY.md` / `TICKET-POSTMORTEM.md` / `V49-VERIFY.md` + 实际代码）
 
 ## v4.2–v4.6 契约（新增；与旧节冲突处以本节为准）
 
@@ -260,6 +260,83 @@ DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/
 - 已通过（离线 / 隔离，2026-12-18；`tests/README.md`、`tests/test-results.json`）：`node tests/run-all.mjs` → **16/16 文件通过、473 断言全 PASS**（含 `v47-*` 160、`v48-locate` 80、`v48-knowledge` 13、`v49-budget` 31、`v49-prompt-injection` 14、`v50-ref` 45、`v51-doctor` 23、`v51-feedback` 13、`v51-receipt` 11、`v42-*` 10，另 v53-grader 23 / v53-notes 21 / v53-usage 29）；以上均为离线自包含，不依赖 `:8790` / 外网 / 真实模型。
 - 已通过（真实任务，证据见文档 / 日志）：澳门电影票 SPA 任务 390s `done`，4 个官网来源；`MUSE-TICKET-COMPARISON.md` §五、`.lead-chrome-test/ticket-run2.log`。
 - **待验证 / 未实现**：① receipt / feedback / doctor / context-preview 四条新路由无自动化 HTTP 路由测试，仅 store / 模块级离线测试；② 回执卡、知识 chips、context-lens 的 UI 端到端与双视口视觉验收；③ 赞踩 → `POST /api/mirror/feedback` 持久化与 `[偏好参考]` 进入下一任务 stdin 无自动化用例（`rateMessage` 已接 `submitFeedback`，仍保留 localStorage、无 comment 输入）；④ 连接器页无体检 UI，真实在线探测（尤其 OAuth）未测；⑤ context-lens 的按段关闭未在服务端生效、无 `context.applied`、preview 与真实 prompt 文案 / 段集不完全一致（preview 不含 `[站点经验]` / `[偏好参考]`）；⑥ 视觉审计日志早于 v53 CSS 修复且脚本断言待更新，需最终复跑；多实例共享 `.data` 的写入并发仍受 P2-16 限制（receipt / feedback 等 store 均为单实例 read-modify-write）。
+
+---
+
+## v4.9 契约（新增；与旧节冲突处以本节为准）
+
+> 2026-12-19。对应第三轮审计（`CODE-AUDIT-3.md` / `CODE-AUDIT-3-FRONTEND.md` / `CODE-AUDIT-3-DATA.md`、`FLOW-REVIEW.md`）后的修复批次；提交 `0245140`（租户工作区 + 路径穿越 + 0600/0700 + 前端 messageId/dedup/终态收敛）、`d74c09a`（失败/超时/取消重试闭环）、`7afd4c4`（控制通道 identity 隔离、sandbox 待审批随任务撤销、审批卡语义、控制广播移除 token）；`v65-flowfix` 补上下文开关 `contextOverrides` 与凭证获取（见下）。实现注释与验证脚本中本批亦标为 v63 / v64 / v6.4。零 npm 依赖 / 零构建不变。事实来源：当前代码、`tests/test-results.json`、`.lead-chrome-test/v63-*.mjs` / `v64-*.mjs` 及本轮实际运行结果。未验证项标「待验证」。
+
+### v4.9 工作区租户化与路径穿越防护
+
+- 目录改为 `.agent-workspaces/<tenant>/<user>/<conversation>/`。`agent-core/agent-runner.js` 导出 `getWorkspacesRoot()`、`safeSegment(value, fallback='default')`、`stableWorkspace(tenantId, userId, conversationId)`、`ensureWorkspaceDir(tenantId, userId, conversationId)`；runner 的 cwd 使用该目录，DSH 会话命名空间为 `muse-<tenant>-<user>-<conversation>`。
+- `safeSegment`：空 / 缺省回退 `fallback`；`.`、`..`、含 `/`、`\`、NUL 的段直接抛 `INVALID_WORKSPACE_SEGMENT`（不再静默改写）；其余非法字符替换为 `_` 并截断 80。`stableWorkspace` 用 `path.resolve` + `path.relative` 断言路径在固定 `.agent-workspaces` 根内且恰为 3 段，否则 `WORKSPACE_OUT_OF_ROOT`。
+- `ensureWorkspaceDir`：根目录 0700；逐段 `lstat`，遇到 symlink / 非目录分别抛 `WORKSPACE_SYMLINK` / `WORKSPACE_NOT_DIRECTORY`，根异常抛 `WORKSPACE_ROOT_INVALID`；最后用 `realpath` 复核仍在根内。创建失败时 runner 返回 `{ok:false, error:'INVALID_WORKSPACE: …'}`。
+- 身份校验：`tenant/user-context.js` 的 `normalizeUserId` / `normalizeTenantId` / `normalizeConversationId` 拒绝 `.` 与 `..`，返回 400 `INVALID_USER_ID` / `INVALID_TENANT_ID` / `INVALID_CONVERSATION_ID`；`GET /api/mirror/artifacts?conversationId=` 改走 `userContextFrom(req, {conversationId})`，不再把原始 query 写入 `ctx.conversationId`。
+- 写入方：`uploads/store.js`、`artifacts/store.js`、`agent-runner.js` 全部按 tenant + user + conversation 定位；`knowledge/store.js` 的默认根改为 `getWorkspacesRoot()`（修复旧代码多一层 `default` 导致生产路径扫不到工作区的问题）。`knowledgeStore.invalidate(ctx)` 在交付物删除 / 上传等写入后调用。
+- knowledge 旧布局（`.agent-workspaces/<user>/...`）默认不可见：只有字面 `tenantId === 'default'` 且该 user 目录存在普通文件 `.legacy-workspace` 标记时才追加扫描；非 default tenant 永不读取。旧文件不会自动迁移；未打标记的旧目录对 knowledge 不可见（uploads / artifacts 也不读旧布局）——**已有用户数据的迁移与 UX 待验证**。
+- 文件权限：server 启动时 `tightenDataDirPermissions()` 把 `MIRROR_DATA_DIR`（及不同的 `MIRROR_CONNECTOR_DIR`）设为 0700，已知 `.data` 文件设为 0600（不跟随 symlink；`connector-patches/` 目录 0700、文件 0600）；新写入的 uploads 文件为 0600（tmp + rename），数据目录 0700。artifacts 额外排除隐藏 / 敏感文件名（env / secret / credential / token / password / api-key / private-key / `.pem` / `.key` / `.p12` / `.pfx` 等）且不跟随 symlink。
+- uploads 写入：`ensureWorkspaceDir` 后确认 `uploads/` 非 symlink，realpath 在 workspace 内；写同目录隐藏 tmp（`O_EXCL`，0600），写入前后复核 realpath，越界 → `WRITE_FAILED`；写入失败清理 tmp。
+- 验证（本轮实际运行）：`.lead-chrome-test/v63-datafix-test.mjs` **25/25**（路径穿越拒绝、租户隔离、0600/0700、symlink 拒绝、knowledge 标记 legacy）。**真实多用户 UI 下的跨租户数据检查待验证。**
+
+### v4.9 控制通道 identity 隔离与 sandbox 凭证
+
+- `ws-server.js` 的 `broadcastControl(conversationId, event, identity)` 现在要求 owner：取 `identity.tenantId/userId` 或 `event.tenantId/userId`；缺失时 fail-closed（`logger.warn` + 返回 0）；只有 `state.identity.tenantId/userId` 都相同的 control 连接才收到事件。control WS 连接建立时保存的 `identity` 来自 `resolveControlIdentity`（control token）。
+- control token 仍由 `POST /api/mirror/sandbox/control` 按请求的 `conversationId` 签发，`resolveControlIdentity` 仍只校验 token 签名 / `sid` 与路径一致 / 未过期，**没有新增“该 conversation 属于此身份”的服务端归属校验**；本轮修复的边界是事件广播按 owner 过滤（A 为 B 的 conversationId 领 token 也收不到 B 的事件）。
+- sandbox 事件经控制通道时由 `redactSandboxControlEvent` 递归剔除敏感键（深度 ≤6）：`token`、`sessionToken`、`sessionId`、`browserSessionId`、`wsPath`、`controlToken`、`controlSessionId`、`controlWsPath`、`tokenExpiresAt`、`taskPayload`。`sandbox.ready` 的控制广播因此不再含浏览器 token / sessionId / wsPath；凭证仍只在 `POST /api/mirror/sandbox/acquire` 的响应与 `GET /api/mirror/sandbox/:id` 的 `publicView` 中返回（`publicView` 含 `sessionId` / `wsPath` / `token` / `controlSessionId` / `controlWsPath` / `controlToken` 等），同 owner 且已认证的 MirrorSocket 扇出保留完整事件。
+- 验证（本轮实际运行）：`.lead-chrome-test/v64-approval-test.mjs` **45/45** 覆盖：A/B 共用同一 conversationId 时 A 收不到 B 的 `agent.phase` / `sandbox.request` / `sandbox.ready`；`sandbox.ready` 控制报文不含 token/sessionId/wsPath 与实际 token 值；acquire 响应仍返回 token；`MUSE_TASK_ID` 进入 DSH 子进程 env 与 MCP acquire body。
+
+### v4.9 沙盒待审批请求与任务生命周期（含 v61 恢复）
+
+- `SandboxStore` 终态集合新增 `cancelled`（`approved | denied | expired | cancelled`）。新增 `cancelPendingByTask(taskId, {status='expired', reason='TASK_ENDED'})`：把该 taskId 的所有 `pending` 请求改成 `expired` 或 `cancelled`，写 `decidedAtMs` / `updatedAt` / `cancelReason`（≤80），并触发 `sandbox.expired` 或 `sandbox.cancelled` 事件（`publicView` 新增 `expiresAt`、`ttlMs`、`cancelReason`）。
+- server 侧：`trackTaskFinish` 在任何终态（done / failed / cancelled / timeout）调用 `cancelPendingSandboxForTask(taskId, {status:'expired', reason:'TASK_ENDED'})`；`POST /api/mirror/agent/cancel` 与 task-control cancel 立即调用 `{status:'expired', reason:'TASK_CANCELLED'}`。撤销时清理 `pendingAcquires` 的定时器并 `resolve({kind:'denied'})`（停住的 acquire 立即以 403 `SANDBOX_DENIED` 失败，不等到 5 分钟 TTL），同时删除 `pendingSandboxTasks` 描述符。
+- `MUSE_TASK_ID`：`runTaskInBackground` 在 DSH 子进程 env 中加 `MUSE_TASK_ID: task.taskId`；`dsh-standalone/mcp-browser/client.js` 读取该 env，并在 `openSession()` 的 `POST /api/mirror/sandbox/acquire` body 附带 `taskId`（缺失不传）。旧的 MCP 子进程不带 `taskId` 时，网关回退到当前会话最近一个 `running` 的任务（`latestRunningTaskIdForConversation`）。
+- 任务终态保护：显式 `taskId` 已在 acquire 时属于终态任务 → 409 `{ok:false,error:'SANDBOX_TASK_FINISHED'}`；acquire 等待批准期间任务进入终态 → 撤销请求、`setTaskResult(..., status:'cancelled', error:'TASK_CANCELLED')` 并返回 409 `SANDBOX_TASK_FINISHED`；`startApprovedSandboxTask` 在创建 session / 启动任务前复核 `sandboxTaskBlocked`（`cancelRequested` / `cancelling` / 终态 `done|error|failed|cancelled`），命中则不建浏览器、不重新启动任务。批准已被取消 / 结束任务的 pending 请求 → 409 `SANDBOX_TASK_FINISHED`，并把请求置为 `expired`；请求已非 pending 时仍返回 409 `SANDBOX_ALREADY_DECIDED`。
+- `GET /api/mirror/sandbox/pending?conversationId=` → `200 {ok:true, items:[publicView,...]}`；owner 为 tenant+user+conversation（query 优先于 `X-Conversation-Id`）。v61 的拉取保留，并新增 `isTaskActive` 过滤：任务不存在 / 终态 / `cancelRequested` / `cancelling` 的 pending 请求不再返回；`taskId` 为 null 的旧请求仍返回。过期请求惰性过期并从列表省略。
+- v61 前端恢复仍在：boot、control WS 重连、任务开始、运行中每 5 秒调用 `syncPendingSandboxRequests`；`mountPendingSandboxRequests` 按 requestId 幂等挂载缺失卡片；`prunePendingSandboxCards` 以本次列表为准移除已消失的卡（受 `startedAt` 保护，不误删请求期间新挂的卡）；taskRun 已 terminal 的卡不挂载；单飞按 conversation 分桶，切会话后用 epoch 丢弃旧响应。
+- 验证（本轮实际运行）：`v64-approval-test.mjs` 的 P1-2 用例（取消后 pending 消失、批准已取消任务 409 且不建浏览器会话、停住的 acquire 快速 403、已结束任务的 pending 被 `listPending` 过滤、批准已结束任务返回 409 `SANDBOX_TASK_FINISHED`、无孤儿 session）；`v63-frontfix-test.mjs` 的 sandbox 对账 3 项。**真实页面刷新 / WS 丢包 / 多会话并行下的卡片行为待验证。**
+
+### v4.9 审批卡语义（sandbox-card）
+
+- `sandbox-card.js` 展示内容新增：目标站点（`host || '*'`；通配显示「目标站点：未绑定站点（*）」）、有效期（由 `expiresAt` 或 `createdAt + ttlMs` 计算，「有效期 N 分钟 · 有效至 HH:MM」；缺省 TTL 5 分钟）、任务短 id、「批准后才启动真实 Chromium」。
+- scope 语义：通配 host（`*`）时禁用「本站点始终」（文字「本站点始终（未绑定站点，不可用）」），避免把通配请求变成全站永久授权；其余四项仍为 `once | task | site | always`。
+- 状态文案与清理：过期不再是「已拒绝」，显示「已过期 · 未执行任何操作；需要时可重新发起任务。」；批准成功后卡片从 DOM 与 activeCards 移除（由浏览器卡片接管）；监听 `sandbox.ready` / `sandbox.denied` / `sandbox.expired` / `sandbox.cancelled`，并在 `destroy()` 时解绑；`settle()` 幂等防重复。
+- 409/404 处理：重新 `GET /api/mirror/sandbox/:id` 取权威状态——`approved` 视为已批准（等 `sandbox.ready`）、`expired`/`cancelled` 视为过期并发出本地 `sandbox.expired`、其余视为已拒绝并发出 `sandbox.denied`。
+- 验证（本轮实际运行）：`v64-approval-test.mjs` 的 card 用例（host / 有效期 / 四项 scope / 过期文案 / 通配禁用站点始终 / 批准后 DOM 与 map 清理）。**视觉与真实点击的浏览器端验收待验证。**
+
+### v4.9 任务重试闭环（retryOf / retryAttempt）
+
+- 前端（`web/js/components/chat-stream.js`、`app.js`、`receipt-card.js`、`web/css/v64-retry.css`）：导出 `resolveRetryReuse(state, retryOf)`、`resolveRetryTarget(state, taskId)`、`performRetryRun({...})`；`ctx.actions.retryRun` 与别名 `retryTask` 指向 `app.js` 的 `retryRun(taskId)`。`sendPrompt` 接受 `opts.retryOf` / `opts.retryUserMessageId` / `opts.retryAttempt`。
+- 触发入口：turn footer 在 `failed | timeout | cancelled` 或 `done` 但无回答（`noAnswer`）时显示「重试」按钮（`data-action="retry-run"`，`data-focus-key="turn-retry:<taskId>"`）；失败回执的 diagnosis 区仅在注入 handler 时显示「重试」；`retryMessage` 对带 `taskId` 的 agent 消息改走 `retryRun(taskId)`。
+- 语义：重试是同一用户轮次的新任务尝试——复用原 user 气泡（不重复提问）；目标提示词取自 `taskRuns[taskId].userMessageId` 对应的 user 消息，或 `taskTurns`，或 legacy「任务首个事件之前最近的 user 消息」；`attempt = 以同一 userMessageId 关联的 taskRuns 数量 + 1`，footer 在 >1 时显示「第 N 次尝试」；新任务在本地 `taskRuns` 上写 `retryOf`（原 taskId）与 `retryAttempt`，`POST /api/mirror/tasks` body 也带 `retryOf`。
+- 守卫：目标提示词缺失、目标 run 非终态、同一 userMessageId 已有非终态 run、gateway 非 online、`state.ui.sending` 时拒绝并 toast；`retryInFlight` 单飞防双击；已有排队重试时拒绝重复排队；当前有任务运行时重试排队（**不取消 / 不插话**），任务结束后 flush；重试已取消任务时提示「该任务已取消，将重新发起同一问题。」。
+- 服务端现状：**gateway 目前不读取 `retryOf`**（`mirror-gateway/` 中无该字段引用；请求按普通新任务创建）；重试的轮次关联仅存在于前端状态与请求 body。
+- 快照持久化（v65-flowfix）：`state/conversations.js` 的 `normalizeMessage` / `normalizeTask` / `normalizeTaskRuns` 保留 `retryOf`（sanitizeId，≤120）与 `retryAttempt`（正整数，上限 1000），刷新 / 切会话后尝试标记仍在——**真实刷新恢复待验证**。
+- 验证（本轮实际运行）：`.lead-chrome-test/v64-retry-test.mjs` **13/13**（footer / 回执按钮、同轮复用、单飞、运行中排队不取消、取消提示、重复排队与同轮活动拒绝、app 接线、CSS 唯一加载）。**真实模型任务失败后的端到端重试与 UI 视觉验收待验证。**
+
+### v4.9 前端消息归属、事件去重与终态收敛
+
+- 服务端 `agent-core/event-stream.js`：agent `chat.message` 的 `messageId` 改为恒含 taskId：`${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`（auto 模式无 sessionId 时不再退化成 `m0`）。
+- 前端 `app.js` 用 `messageMatchesAgentKey(message, messageId, taskId)` 匹配：同 `messageId` 且双方都有 `taskId` 时必须相等；无 taskId 的旧快照仍按 messageId 匹配，防止跨任务覆盖。
+- `web/js/state/dedup.js`（新增，纯函数）：`createServerEventDeduper({windowMs=60000})`，key = `type|taskId|entityId|FNV-1a(stableSerialize(规范化 ts 后的完整 payload))`；entityId 取 `messageId/eventId/stepId/requestId`，无 id 时 `agent.phase` 用 `phase:<phase>`、`error` 用 `error:<code>`、`activity.log` 用 `log:<ts>`；同实体补字段（如 `sandbox.ready` 增加 sessionId/token）不判重，完整重放才丢；切会话 / 切用户时 `reset()`。
+- `registerRun` 终态 sticky：已 terminal 的 run 不再被降级为 queued（除非显式 `{force:true}`），只补缺失的 `userMessageId` / `startedAt`；`applyServerTasks` 在列表拉取成功后，把本地非终态但不在服务端列表中的 run 收敛为 `terminal:true, outcome:'failed', status:'error', errorCode:'TASK_STATE_UNAVAILABLE'`（不再永久“运行中”）。
+- 临界修复：`state/conversations.js` 的 normalizer 保留 `thinking.taskId`、step 的 `startedAt` / `finishedAt` / `interrupted`；缺失的 run 时间保持 0/null（不再用 `Date.now()` 伪造）；localStorage 写失败时派发 `mioagent:storage-error`（≤15s 节流），`app.js` 监听并 toast + activity warn；`AGENT_RUNNING_PHASES`（planning / running / browsing / awaiting_approval / cancelling）统一 app / composer / chat-stream 的运行态判断；footer 的“本轮未生成回答”改为 taskId 优先（seq 仅 legacy 兜底）。
+- 验证（本轮实际运行）：`.lead-chrome-test/v63-frontfix-test.mjs` **25 项 / 0 失败**（messageId 唯一、终态不降级、normalizer 字段、运行态集合、去重 8 项、footer 4 项、run 收敛、存储事件、sandbox 对账 3 项）。**真实浏览器双任务 / 刷新恢复 / 配额满场景待验证。**
+
+### v4.9 上下文开关（contextOverrides）与凭证获取（v65-flowfix）
+
+- 任务请求：`POST /api/mirror/tasks` 的 body 新增 `contextOverrides`（同时接受预览式别名 `overrides`；同时给出时 `contextOverrides` 优先），形状为 `{ <sectionKey>: boolean }`。`normalizeContextOverrides` 只保留布尔值，键先去空白 / `_` / `-` 并小写再经别名表映射（如 `memories→memory`、`sitenotes/siteexperience→notes`、`feedback/preferenceHints→preferences`、`compact→compaction`），只接受白名单 `compaction | identity | memory | instructions | skills | knowledge | goals | notes | preferences | attachments`（最多 50 键）；非法键 / 非布尔值忽略。`false` = 本次任务不注入该段，`true` / 缺省 = 注入。
+- 服务端消费：`handleTaskCreate` → `task.contextOverrides`（legacy sandbox 路径）与 `startAgentTask({..., contextOverrides})`（auto / 普通路径）都带同一份规范化结果；`buildPromptPrefix(ctx, task)` 读取 `task.contextOverrides`，被关闭的段**整段不进入 prompt，也不占 6000 字预算 / 尾部预留**。映射：`compaction`→`[上下文压缩记录]`、`identity`→`[身份]`、`goals`→`[目标]`、`memory`→`[使用者記憶]`、`instructions`→`[自訂指令]`、`skills`→`[技能]`、`attachments`→`[附件]`、`knowledge`→`[相关资料]`、`notes`→`[站点经验]`、`preferences`→`[偏好参考]`。`[计划]` / `[计划模式：草稿]` / `[提示]`（`[浏览器策略]`、`[时间预算]`、`[图片]`）无开关、始终注入。scheduler 触发的任务不传 `contextOverrides`（等价全开）。
+- 预览：`POST /api/mirror/context/preview` 接受 `overrides` 或 `contextOverrides`（同一规范化函数），返回的分段 shape 扩展为 `{key,title,text,injected,count,items?,reason?}`。被关闭的段保留槽位但 `text:''`、`injected:false`、`reason:'disabled'`、`count:0` 且不返回 `items`；`chars` 为各段 `text` 长度和，`totals` 形状不变（`omitted` 仍为 `[]`）。v4.9 新增 `compaction`（上下文压缩摘要）、`notes`（站点经验，仅 prompt 含 URL 时按 host 查询）、`preferences`（偏好参考）三个预览段；预览与真实 prompt 的剩余差异：`[计划]` / `[计划模式：草稿]` 不在 preview 中、`[附件]` 固定空（预览不带附件）、`budget` / `hint` 为静态文案；这三点**仍待完全对齐**。
+- 前端：每个会话的开关保存在 localStorage `mioagent.contextLens.overrides.v1:<conversationId>`（只存 `false` 项），并镜像到 `state.ui.contextOverrides`；boot / 切换会话 / 切换用户都按目标会话重新加载，删除会话时清理对应 key。`ctx.actions.saveContextOverrides(overrides, {conversationId?, taskId?})` 写 localStorage + `ui.contextOverrides`；`app.js sendPrompt` 的 body 带 `contextOverrides: contextOverridesForSend(state.ui.contextOverrides)`（显式给出 10 个开关的 `true` / `false`）；`openContextLens` 把当前 `ui` 传给组件。`context-lens.js` 增加 `notes`（站点经验）与 `preferences`（偏好参考）两个可开关段及其别名；预览请求仍以 `overrides` 发送。**开关 → 真实 stdin 的隔离验证**：`v65-flowfix-test.mjs` 用 fake DSH 捕获实际 stdin 断言关闭段（含 `[身份]` / `[使用者記憶]` / `[自訂指令]` / `[技能]` / `[相关资料]` / `[目标]` / `[站点经验]` / `[偏好参考]` 段头与内容标记）全部不出现、全开时全部出现（见验证节）。
+- 凭证获取：`sandbox.ready` 的控制广播（及 `browser-viewport.js` 收到的控制事件）不带 `sessionId` / `token` / `wsPath`。`app.js` 的 `onSandboxReady` 若事件自带 `sessionId+token`（MirrorSocket / 旧事件）则直接注册；否则取事件中的 `requestId`，调用新增的 `resolveSandboxReadyCredentials(requestId)`：按 `[0, 350, 800, 1600]` ms 间隔重试 `GET /api/mirror/sandbox/:requestId`，成功后从响应的 `sessionId` / `token` / `wsPath` 注册会话；响应状态为 `denied` / `expired` / `cancelled` 时提前停止；每次调用核对发起时的 userId / conversationId 未变化（切换用户 / 会话则不注册）；同一 `requestId` 单飞（`sandboxReadyResolutions`）；最终失败 toast + activity error。`ctx.actions.resolveSandboxReady` 暴露同一函数；`browser-viewport.js` 的 `sandbox.ready` 处理在事件无凭证且带 `requestId` 时调用它，去重键改为 requestId / sessionId / taskId。`GET /api/mirror/sandbox/:id` 响应为 `{ok:true, ...publicView}`（owner-scoped，含 `sessionId` / `wsPath` / `token` / `tokenExpiresAt` 等）。
+- 验证（本轮实际运行）：`.lead-chrome-test/v65-flowfix-test.mjs` 覆盖：预览 overrides 关闭（`injected:false` / `reason:'disabled'` / 无内容标记）、`contextOverrides` 别名、关 / 开任务真实 DSH stdin 标记、审批后 GET `/api/mirror/sandbox/:requestId` 返回与 acquire 一致的 sessionId/token/wsPath、前端静态接线、retry 标记快照保留（结果见 v4.9 验证节）。**真实浏览器页面点击开关 / 凭证恢复的 UI 端到端待验证。**
+
+### v4.9 验证状态与待验证
+
+- 离线总套件：`tests/test-results.json` 记录 2026-12-19 05:33:46–05:34:18 UTC（13:33–13:34 +08）**18/18 文件通过、0 失败**（含 `v58-delivery-test.mjs` 51/51；`tests/README.md` 的旧表仍为 17 文件 / 487 断言，未含 v58，按各文件断言合计 **538**）。全部离线自包含，不依赖运行中的 `:8790` / 外网 / 真实模型。
+- v4.9 专项（`.lead-chrome-test/`，均为离线 / 隔离端口 / 临时数据目录；2026-12-19 13:40–13:41 由文档代理复核执行）：`v63-datafix-test.mjs` **25/25**、`v63-frontfix-test.mjs` **25 项 / 0 失败**、`v64-approval-test.mjs` **45/45**、`v64-retry-test.mjs` **13/13**。这些脚本**尚未并入 `tests/run-all.mjs`**。
+- **待验证 / 未实现**：① 真实浏览器多用户界面下的跨租户数据、切换账号与旧数据迁移体验；② `v65-flowfix` 的上下文开关与凭证获取（见该小节）；③ 真实模型失败后的重试闭环、刷新后的 retry 标记；④ 真实浏览器对审批卡批准 / 过期 / 多会话并行的点击验收；⑤ 控制 token 的会话归属校验仍缺失（仅广播侧过滤）；⑥ 多实例共享 `.data` 的写入并发仍受 P2-16 限制。
 
 ---
 

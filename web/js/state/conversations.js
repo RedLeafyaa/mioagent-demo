@@ -215,11 +215,18 @@ function normalizeMessage(raw, counter) {
     : [];
   const taskId = sanitizeId(raw.taskId, 120);
   const stream = raw.stream === 'snapshot' ? 'snapshot' : (raw.stream === 'stream' ? 'stream' : undefined);
+  // v65: preserve the v64 retry linkage across reloads/snapshots.
+  const retryOf = sanitizeId(raw.retryOf, 120);
+  const retryAttempt = Number.isInteger(raw.retryAttempt) && raw.retryAttempt > 0
+    ? Math.min(raw.retryAttempt, 1000)
+    : 0;
   return {
     id: sanitizeId(raw.id) || localId('m'),
     ...(messageId ? { messageId } : {}),
     ...(taskId ? { taskId } : {}),
     ...(stream ? { stream } : {}),
+    ...(retryOf ? { retryOf } : {}),
+    ...(retryAttempt ? { retryAttempt } : {}),
     role,
     text,
     ts: normalizeTimestamp(raw.ts, Date.now()),
@@ -233,12 +240,19 @@ function normalizeTask(raw, counter) {
   if (!raw || typeof raw !== 'object') return null;
   const taskId = sanitizeId(raw.taskId);
   if (!taskId) return null;
+  // v65: retry linkage lives on the task/run snapshot too (v64-retry).
+  const retryOf = sanitizeId(raw.retryOf, 120);
+  const retryAttempt = Number.isInteger(raw.retryAttempt) && raw.retryAttempt > 0
+    ? Math.min(raw.retryAttempt, 1000)
+    : 0;
   return {
     taskId,
     title: sanitizeInline(raw.title, 160) || '任务',
     status: sanitizeInline(raw.status, 40) || 'queued',
     createdAt: normalizeTimestamp(raw.createdAt, Date.now()),
     seq: Number.isInteger(raw.seq) ? raw.seq : counter.next++,
+    ...(retryOf ? { retryOf } : {}),
+    ...(retryAttempt ? { retryAttempt } : {}),
   };
 }
 
@@ -336,6 +350,11 @@ function normalizeTaskRuns(raw) {
     if (!value || typeof value !== 'object') continue;
     const taskId = sanitizeId(value.taskId || key);
     if (!taskId) continue;
+    // v65: retain the retry marker on the run so "第 N 次尝试" survives reload.
+    const retryOf = sanitizeId(value.retryOf, 120);
+    const retryAttempt = Number.isInteger(value.retryAttempt) && value.retryAttempt > 0
+      ? Math.min(value.retryAttempt, 1000)
+      : 0;
     out[taskId] = {
       taskId,
       userMessageId: sanitizeId(value.userMessageId) || '',
@@ -351,6 +370,8 @@ function normalizeTaskRuns(raw) {
       errorCode: sanitizeInline(value.errorCode, 80) || '',
       errorText: sanitizeText(value.errorText, 500) || '',
       currentStepId: sanitizeId(value.currentStepId) || '',
+      ...(retryOf ? { retryOf } : {}),
+      ...(retryAttempt ? { retryAttempt } : {}),
     };
   }
   return out;

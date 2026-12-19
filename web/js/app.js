@@ -147,6 +147,83 @@ function localSet(key, value) {
 }
 
 // ---------------------------------------------------------------------------
+// v65 (FLOW-REVIEW P0-1) — per-conversation "本次上下文" switches.
+// The context-lens owns the toggle UI and persists this same localStorage key;
+// app.js mirrors it into ui.contextOverrides so sendPrompt can attach it to
+// createTask. Only `false` entries are stored (absent = enabled).
+// ---------------------------------------------------------------------------
+const CONTEXT_OVERRIDES_PREFIX = 'mioagent.contextLens.overrides.v1';
+const CONTEXT_OVERRIDE_KEYS = Object.freeze([
+  'compaction',
+  'identity',
+  'memory',
+  'instructions',
+  'skills',
+  'knowledge',
+  'goals',
+  'notes',
+  'preferences',
+  'attachments',
+]);
+
+function contextOverridesStorageKey(conversationId) {
+  return `${CONTEXT_OVERRIDES_PREFIX}:${conversationId || 'default'}`;
+}
+
+function normalizeContextOverrideFlags(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const key of CONTEXT_OVERRIDE_KEYS) {
+    if (source[key] === false) out[key] = false;
+  }
+  return out;
+}
+
+// The createTask wire shape is explicit for every known switch (the lens only
+// carries disabled keys). `true` means "include this section".
+function contextOverridesForSend(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const key of CONTEXT_OVERRIDE_KEYS) out[key] = source[key] !== false;
+  return out;
+}
+
+function loadContextOverrides(conversationId) {
+  try {
+    const raw = window.localStorage.getItem(contextOverridesStorageKey(conversationId));
+    if (!raw) return {};
+    return normalizeContextOverrideFlags(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function persistContextOverrides(conversationId, overrides) {
+  try {
+    const key = contextOverridesStorageKey(conversationId);
+    const clean = normalizeContextOverrideFlags(overrides);
+    if (Object.keys(clean).length) window.localStorage.setItem(key, JSON.stringify(clean));
+    else window.localStorage.removeItem(key);
+  } catch {
+    /* private mode / quota — the in-memory ui.contextOverrides still applies */
+  }
+}
+
+/** v65: called by context-lens after a toggle; keeps localStorage + app state
+    in lockstep and returns the normalized (false-only) map. */
+function saveContextOverrides(overrides, meta = {}) {
+  const clean = normalizeContextOverrideFlags(overrides);
+  const info = meta && typeof meta === 'object' ? meta : {};
+  const activeId = store.getState().activeConversationId || identity.getConversationId() || '';
+  const targetId = typeof info.conversationId === 'string' && info.conversationId
+    ? info.conversationId
+    : activeId;
+  persistContextOverrides(targetId, clean);
+  if (!targetId || targetId === activeId) updateUi({ contextOverrides: clean });
+  return clean;
+}
+
+// ---------------------------------------------------------------------------
 // Known accounts (demo-level multi-user switcher)
 // A local list of user IDs; the current identity is always included. IDs use
 // the same safe alphabet as identity.js so switching back never re-encodes.
@@ -334,6 +411,10 @@ const initialState = {
     collapsedTools: {},
     expandedRuns: {},
     sendMode: localGet('mioagent.send-mode.v1', 'interject'),
+    // v65 (FLOW-REVIEW P0-1): disabled "本次上下文" sections for the active
+    // conversation; only `false` entries. Hydrated from localStorage per
+    // conversation on boot/switch so a reload or user switch never leaks them.
+    contextOverrides: {},
     browserError: '',
     sessionError: '',
   },
@@ -1459,6 +1540,8 @@ function switchConversation(conversationId) {
       sessionError: '',
       sending: false,
       loadingIdeaId: null,
+      // v65: switches are per conversation — never carry them across a switch.
+      contextOverrides: loadContextOverrides(chosen.id),
     },
   }));
   composer.clear();
@@ -1504,6 +1587,8 @@ function createConversation(rawTitle) {
       sessionError: '',
       sending: false,
       loadingIdeaId: null,
+      // v65: switches are per conversation — never carry them across a switch.
+      contextOverrides: loadContextOverrides(chosen.id),
     },
   }));
   composer.clear();
@@ -1540,6 +1625,12 @@ async function deleteConversation(conversationId) {
     conversations: after.conversations.filter((item) => item.id !== target.id),
   });
   deleteConversationState(target.id);
+  try {
+    // v65: drop the deleted conversation's context switches too.
+    window.localStorage.removeItem(contextOverridesStorageKey(target.id));
+  } catch {
+    /* storage may be unavailable */
+  }
   const workspace = loadWorkspace(identity.getUserId());
   store.setState({
     conversations: workspace.conversations,
@@ -2045,26 +2136,102 @@ function ensureTask(taskId, title) {
 }
 
 // v3.2: tool-level sandbox lifecycle handlers (see handleServerMessage below).
+const sandboxReadyResolutions = new Map();
+
+function registerSandboxSessionFromPayload(payload, label = '沙盒浏览器') {
+  const session = sessionFromPayload(payload, label);
+  const existing = getLocalSession(session.sessionId);
+  if (existing && existing.token === session.token) return session;
+  registerSession(session);
+  addActivity('info', `沙盒已启动 ${shortId(session.sessionId, 8)}`, { source: 'server' });
+  refreshSessions();
+  refreshHealth();
+  if (window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
+    updateUi({ browserPanelVisible: true });
+  }
+  return session;
+}
+
+/**
+ * v65: the v64 control-channel fix deliberately strips token/sessionId/wsPath
+ * from `sandbox.ready`. The owner-scoped GET /api/mirror/sandbox/:requestId
+ * response is now the only place the UI can obtain the browser credentials.
+ * Retry while the approved session is still being attached, and surface a
+ * clear error if every attempt fails.
+ */
+async function resolveSandboxReadyCredentials(requestId) {
+  const id = sanitizeId(requestId);
+  if (!id) return null;
+  if (sandboxReadyResolutions.has(id)) return sandboxReadyResolutions.get(id);
+  const ownerUser = identity.getUserId();
+  const ownerConversation = identity.getConversationId();
+  const pending = (async () => {
+    let lastError = null;
+    const delays = [0, 350, 800, 1600];
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (delays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+      }
+      try {
+        const payload = await api.getSandboxRequest(id);
+        if (!payload || payload.ok === false) {
+          throw new ApiError('沙盒请求不存在或不可读。', { code: 'INVALID_RESPONSE' });
+        }
+        // Never register credentials into a different user/conversation when
+        // the user switched while this request was in flight.
+        if (
+          identity.getUserId() !== ownerUser
+          || identity.getConversationId() !== ownerConversation
+        ) {
+          return null;
+        }
+        const sessionId = sanitizeId(payload.sessionId);
+        const token = sanitizeToken(payload.token);
+        if (sessionId && token) {
+          registerSandboxSessionFromPayload(payload, '沙盒浏览器');
+          return payload;
+        }
+        const ended = ['denied', 'expired', 'cancelled'].includes(String(payload.status || ''));
+        lastError = new Error(ended ? `沙盒请求已结束（${payload.status}）` : '会话凭证尚未就绪');
+        if (ended) break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('沙盒会话凭证获取失败');
+  })();
+  sandboxReadyResolutions.set(id, pending);
+  try {
+    return await pending;
+  } catch (error) {
+    addActivity('error', `无法获取沙盒会话凭证：${describeApiError(error)}`, { source: 'server' });
+    toast(`沙盒已批准，但获取会话凭证失败：${describeApiError(error)}`, 'error');
+    return null;
+  } finally {
+    sandboxReadyResolutions.delete(id);
+  }
+}
+
 function onSandboxReady(message) {
   const payload = message.payload && typeof message.payload === 'object' ? message.payload : message;
+  const requestId = sanitizeId(message.requestId || payload.requestId);
   const sessionId = sanitizeId(message.sessionId || payload.sessionId);
   const token = sanitizeToken(message.token || payload.token);
-  if (!sessionId || !token) {
-    addActivity('warn', '沙盒已批准，但尚未附带会话凭证，等待后续事件。', { source: 'server' });
+  // MirrorSocket / legacy events may still carry credentials; the redacted
+  // control channel does not, so fall back to GET /api/mirror/sandbox/:id.
+  if (sessionId && token) {
+    try {
+      registerSandboxSessionFromPayload({ ...payload, sessionId, token }, '沙盒浏览器');
+    } catch (error) {
+      addActivity('error', `沙盒会话注册失败：${describeApiError(error)}`, { source: 'server' });
+    }
     return;
   }
-  try {
-    const session = sessionFromPayload(payload, '沙盒浏览器');
-    registerSession(session);
-    addActivity('info', `沙盒已启动 ${shortId(sessionId, 8)}`, { source: 'server' });
-    refreshSessions();
-    refreshHealth();
-    if (window.matchMedia && window.matchMedia('(min-width: 1280px)').matches) {
-      updateUi({ browserPanelVisible: true });
-    }
-  } catch (error) {
-    addActivity('error', `沙盒会话注册失败：${describeApiError(error)}`, { source: 'server' });
+  if (!requestId) {
+    addActivity('warn', '沙盒已批准，但事件缺少 requestId，无法获取会话凭证。', { source: 'server' });
+    return;
   }
+  void resolveSandboxReadyCredentials(requestId);
 }
 
 // v3.2 sandbox.idle (10-minute TTL): keep the card mounted; show a light hint.
@@ -2965,6 +3132,10 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
       prompt: text,
       quality: state.quality.preset === 'custom' ? 'custom' : state.quality.preset,
       conversationId: identity.getConversationId(),
+      // v65 (FLOW-REVIEW P0-1): actually send the "本次上下文" switches the
+      // user set in the lens; the gateway omits disabled sections from the
+      // prompt and the preview uses the same override keys.
+      contextOverrides: contextOverridesForSend(state.ui && state.ui.contextOverrides),
     };
     if (selectedModel) body.model = selectedModel;
     if (attachments.length) body.attachments = attachments;
@@ -3431,6 +3602,8 @@ function switchUser(next) {
       sessionError: '',
       sending: false,
       loadingIdeaId: null,
+      // v65: switches are per conversation — never carry them across a switch.
+      contextOverrides: loadContextOverrides(chosen.id),
     },
   }));
   composer.clear();
@@ -3516,6 +3689,8 @@ function openContextLens() {
       planMode: planDraft ? 'draft' : '',
       title: '本次上下文',
       note: '看看下一条消息将注入的身份、记忆、技能与相关资料；可按段关闭本次发送。',
+      // v65: the host state is the source of truth for the persisted switches.
+      ui: state.ui,
       contextVersion: Date.now(),
     });
     sheet.show({
@@ -4509,6 +4684,12 @@ ctx.actions = {
   openMoreMenu,
   openComposerMenu,
   openContextLens,
+  // v65 (FLOW-REVIEW P0-1): context-lens toggles persist here so the next
+  // sendPrompt carries the same contextOverrides map.
+  saveContextOverrides,
+  // v65: fetch sandbox.ready credentials via the owner-scoped GET (the
+  // control-channel broadcast is credential-free since v64).
+  resolveSandboxReady: resolveSandboxReadyCredentials,
   openConnectors,
   openSettings,
   renameMioAgent,
@@ -4911,6 +5092,10 @@ async function boot() {
       tenantId: identity.getTenantId(),
       conversations: workspace.conversations,
       ...conversationStateFor(chosen),
+      ui: {
+        ...store.getState().ui,
+        contextOverrides: loadContextOverrides(chosen.id),
+      },
     });
     store.setState({ booted: true });
   } catch (error) {

@@ -1625,11 +1625,83 @@ async function buildGoalsSectionText(ctx) {
   return section === header ? '' : section;
 }
 
+// v65 (FLOW-REVIEW P0-1): the context lens may switch individual prompt
+// sections off for one send. The wire field is `contextOverrides` on
+// createTask (preview also accepts `overrides` for the lens's preview call);
+// only the whitelisted user-context sections can be disabled, and only an
+// explicit boolean is honoured. A disabled section is omitted from the prompt
+// entirely (not just hidden in the preview).
+const CONTEXT_OVERRIDE_KEYS = Object.freeze([
+  'compaction',
+  'identity',
+  'memory',
+  'instructions',
+  'skills',
+  'knowledge',
+  'goals',
+  'notes',
+  'preferences',
+  'attachments',
+]);
+const CONTEXT_OVERRIDE_ALIASES = Object.freeze({
+  compaction: 'compaction',
+  compact: 'compaction',
+  identity: 'identity',
+  memory: 'memory',
+  memories: 'memory',
+  instructions: 'instructions',
+  custominstructions: 'instructions',
+  skills: 'skills',
+  skill: 'skills',
+  knowledge: 'knowledge',
+  goals: 'goals',
+  goal: 'goals',
+  notes: 'notes',
+  sitenotes: 'notes',
+  siteexperience: 'notes',
+  site: 'notes',
+  preferences: 'preferences',
+  preference: 'preferences',
+  preferencehints: 'preferences',
+  feedback: 'preferences',
+  attachments: 'attachments',
+  attachment: 'attachments',
+});
+
+function normalizeContextOverrides(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawKey, value] of Object.entries(raw).slice(0, 50)) {
+    if (typeof value !== 'boolean') continue;
+    const compact = String(rawKey || '').toLowerCase().replace(/[\s_-]+/g, '');
+    const key = CONTEXT_OVERRIDE_ALIASES[compact] || rawKey;
+    if (!CONTEXT_OVERRIDE_KEYS.includes(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+// Preview callers (context-lens) send `overrides`; createTask sends
+// `contextOverrides`. Accept either so both call paths share one contract.
+function contextOverridesFromBody(body) {
+  if (!body || typeof body !== 'object') return {};
+  if (body.contextOverrides !== undefined) return normalizeContextOverrides(body.contextOverrides);
+  if (body.overrides !== undefined) return normalizeContextOverrides(body.overrides);
+  return {};
+}
+
+function contextOverrideDisabled(overrides, key) {
+  return Boolean(overrides && overrides[key] === false);
+}
+
 async function buildPromptPrefix(ctx, task) {
   const sections = [];
+  // v65: per-send section switches (empty/absent = every section enabled).
+  const overrides = normalizeContextOverrides(task && task.contextOverrides);
+  const disabled = (key) => contextOverrideDisabled(overrides, key);
   // v4.2-compact: the gateway checkpoint precedes every subsequent task.
   try {
-    const checkpoint = compactionStore.prefix(ctx);
+    const checkpoint = disabled('compaction') ? '' : compactionStore.prefix(ctx);
     if (checkpoint) sections.push(checkpoint);
   } catch (error) {
     logger.warn('[compaction] prefix build failed', { error: errorText(error) });
@@ -1647,51 +1719,61 @@ async function buildPromptPrefix(ctx, task) {
     );
   }
   // v53: identity / soul document injected before memories and skills.
-  try {
-    const identitySection = buildIdentitySectionText(ctx);
-    if (identitySection) sections.push(identitySection);
-  } catch (error) {
-    logger.warn('[identity] prompt prefix failed', { error: errorText(error) });
+  if (!disabled('identity')) {
+    try {
+      const identitySection = buildIdentitySectionText(ctx);
+      if (identitySection) sections.push(identitySection);
+    } catch (error) {
+      logger.warn('[identity] prompt prefix failed', { error: errorText(error) });
+    }
   }
   // v53: active long-term goals, brief list, section total <= 600 chars.
-  try {
-    const goalsSection = await buildGoalsSectionText(ctx);
-    if (goalsSection) sections.push(goalsSection);
-  } catch (error) {
-    logger.warn('[goals] prompt prefix failed', { error: errorText(error) });
+  if (!disabled('goals')) {
+    try {
+      const goalsSection = await buildGoalsSectionText(ctx);
+      if (goalsSection) sections.push(goalsSection);
+    } catch (error) {
+      logger.warn('[goals] prompt prefix failed', { error: errorText(error) });
+    }
   }
   try {
     const memory = memoryStore.get(ctx) || {};
     if (memory.enabled) {
-      const memories = Array.isArray(memory.memories) ? memory.memories : [];
-      const lines = memories
-        .map((item) => (item && typeof item.text === 'string' ? item.text.trim() : ''))
-        .filter(Boolean);
-      if (lines.length) sections.push(['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n'));
-      const custom = typeof memory.customInstructions === 'string' ? memory.customInstructions.trim() : '';
-      if (custom) sections.push(`[自訂指令]\n${custom}`);
+      if (!disabled('memory')) {
+        const memories = Array.isArray(memory.memories) ? memory.memories : [];
+        const lines = memories
+          .map((item) => (item && typeof item.text === 'string' ? item.text.trim() : ''))
+          .filter(Boolean);
+        if (lines.length) sections.push(['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n'));
+      }
+      if (!disabled('instructions')) {
+        const custom = typeof memory.customInstructions === 'string' ? memory.customInstructions.trim() : '';
+        if (custom) sections.push(`[自訂指令]\n${custom}`);
+      }
     }
   } catch (error) {
     logger.warn('[memory] prompt prefix failed', { error: errorText(error) });
   }
-  try {
-    const skills = skillStore.list(ctx) || [];
-    if (Array.isArray(skills) && skills.length) {
-      const lines = ['[技能]'];
-      for (const skill of skills) {
-        const name = typeof skill?.name === 'string' ? skill.name : '';
-        if (!name) continue;
-        const description = typeof skill?.description === 'string' ? skill.description : '';
-        const instructions = typeof skill?.instructions === 'string' ? skill.instructions : '';
-        lines.push(`- ${name}：${description}`);
-        if (instructions) lines.push(`  指令：${instructions}`);
+  if (!disabled('skills')) {
+    try {
+      const skills = skillStore.list(ctx) || [];
+      if (Array.isArray(skills) && skills.length) {
+        const lines = ['[技能]'];
+        for (const skill of skills) {
+          const name = typeof skill?.name === 'string' ? skill.name : '';
+          if (!name) continue;
+          const description = typeof skill?.description === 'string' ? skill.description : '';
+          const instructions = typeof skill?.instructions === 'string' ? skill.instructions : '';
+          lines.push(`- ${name}：${description}`);
+          if (instructions) lines.push(`  指令：${instructions}`);
+        }
+        if (lines.length > 1) sections.push(lines.join('\n'));
       }
-      if (lines.length > 1) sections.push(lines.join('\n'));
+    } catch (error) {
+      logger.warn('[skills] prompt prefix failed', { error: errorText(error) });
     }
-  } catch (error) {
-    logger.warn('[skills] prompt prefix failed', { error: errorText(error) });
   }
-  const attachments = Array.isArray(task?.attachments) ? task.attachments : [];
+  const attachments = disabled('attachments') ? [] : (Array.isArray(task?.attachments) ? task.attachments : []);
   if (attachments.length) {
     const lines = ['[附件]'];
     let hasImage = false;
@@ -1742,39 +1824,43 @@ async function buildPromptPrefix(ctx, task) {
     timeBudgetHint +
     '\n' +
     imageHint;
-  const knowledgeSection = buildKnowledgeSection(ctx, task);
+  const knowledgeSection = disabled('knowledge') ? '' : buildKnowledgeSection(ctx, task);
   // v53: [站点经验] hints for hosts mentioned in the prompt (or task.hosts).
   let siteSection = '';
-  try {
-    const hostList = Array.isArray(task?.hosts) && task.hosts.length
-      ? task.hosts
-      : Array.from(new Set((String(task?.prompt || '').match(/https?:\/\/[^\s<>"']+/g) || []).map((u) => {
-          try { return new URL(u).hostname; } catch { return ''; }
-        }).filter(Boolean)));
-    const siteHints = notesStore.hintsFor(ctx, { hosts: hostList });
-    if (typeof siteHints === 'string' && siteHints.trim()) siteSection = siteHints.trim();
-  } catch (error) {
-    logger.warn('[notes] prompt prefix failed', { error: errorText(error) });
+  if (!disabled('notes')) {
+    try {
+      const hostList = Array.isArray(task?.hosts) && task.hosts.length
+        ? task.hosts
+        : Array.from(new Set((String(task?.prompt || '').match(/https?:\/\/[^\s<>"']+/g) || []).map((u) => {
+            try { return new URL(u).hostname; } catch { return ''; }
+          }).filter(Boolean)));
+      const siteHints = notesStore.hintsFor(ctx, { hosts: hostList });
+      if (typeof siteHints === 'string' && siteHints.trim()) siteSection = siteHints.trim();
+    } catch (error) {
+      logger.warn('[notes] prompt prefix failed', { error: errorText(error) });
+    }
   }
   // v52: [偏好参考] from down-rated feedback. Non-binding, <=600 chars, placed
   // before [提示]; clipped to whatever room the fixed tail still leaves so the
   // PROMPT_PREFIX_MAX_CHARS budget is never exceeded.
   let preferenceSection = '';
-  try {
-    const prefHeader = '[偏好参考]';
-    const reservedTail = [knowledgeSection, siteSection, hint].filter(Boolean).join('\n');
-    const prefLimit = Math.min(600, PROMPT_PREFIX_MAX_CHARS - reservedTail.length - 2);
-    if (prefLimit > prefHeader.length + 12) {
-      const rawHints = feedbackStore.preferenceHints(ctx);
-      const hintsText = typeof rawHints === 'string' ? rawHints.trim() : '';
-      if (hintsText) {
-        const room = prefLimit - prefHeader.length - 1;
-        const clipped = hintsText.length > room ? `${hintsText.slice(0, Math.max(0, room - 1))}…` : hintsText;
-        if (clipped) preferenceSection = `${prefHeader}\n${clipped}`;
+  if (!disabled('preferences')) {
+    try {
+      const prefHeader = '[偏好参考]';
+      const reservedTail = [knowledgeSection, siteSection, hint].filter(Boolean).join('\n');
+      const prefLimit = Math.min(600, PROMPT_PREFIX_MAX_CHARS - reservedTail.length - 2);
+      if (prefLimit > prefHeader.length + 12) {
+        const rawHints = feedbackStore.preferenceHints(ctx);
+        const hintsText = typeof rawHints === 'string' ? rawHints.trim() : '';
+        if (hintsText) {
+          const room = prefLimit - prefHeader.length - 1;
+          const clipped = hintsText.length > room ? `${hintsText.slice(0, Math.max(0, room - 1))}…` : hintsText;
+          if (clipped) preferenceSection = `${prefHeader}\n${clipped}`;
+        }
       }
+    } catch (error) {
+      logger.warn('[feedback] prompt prefix failed', { error: errorText(error) });
     }
-  } catch (error) {
-    logger.warn('[feedback] prompt prefix failed', { error: errorText(error) });
   }
   const tailParts = [];
   if (knowledgeSection) tailParts.push(knowledgeSection);
@@ -1792,7 +1878,14 @@ async function buildPromptPrefix(ctx, task) {
 
 // v3.5: reusable task launcher. Shared by the HTTP task endpoint and the
 // scheduler ticker so scheduled runs go through the exact same pipeline.
-function startAgentTask(ctx, { prompt, model = null, attachments = [], mode = null, planMode = null } = {}) {
+function startAgentTask(ctx, {
+  prompt,
+  model = null,
+  attachments = [],
+  mode = null,
+  planMode = null,
+  contextOverrides = null,
+} = {}) {
   const taskId = crypto.randomUUID();
   const controller = new AbortController();
   const dshSessionId = tenantRegistry.dshSessionFor(ctx);
@@ -1809,6 +1902,9 @@ function startAgentTask(ctx, { prompt, model = null, attachments = [], mode = nu
   task.model = model || null;
   task.attachments = Array.isArray(attachments) ? attachments : [];
   task.planMode = planMode === 'draft' ? 'draft' : null;
+  // v65 (FLOW-REVIEW P0-1): per-send context switches; buildPromptPrefix uses
+  // this to omit disabled sections from the prompt actually sent to DSH.
+  task.contextOverrides = normalizeContextOverrides(contextOverrides);
   // v44-back P1-1: live pause/resume handle, wired to the DSH child by agent-runner.
   task.control = createTaskControl(taskId);
   taskControlHandles.set(taskId, task.control);
@@ -2219,9 +2315,16 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     }
     // v4.8: retrieve the user's own history snippets before building the prefix.
     // Best effort: index build failure or slowness must never break the task.
+    // v65: a task with knowledge switched off must neither inject nor announce
+    // retrieved hits (the preview must match the real prompt).
+    const taskOverrides = normalizeContextOverrides(task.contextOverrides);
     try {
-      const knowledge = await knowledgeStore.retrieve(ctx, task.prompt, { limit: 4 });
-      task.knowledgeHits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
+      if (contextOverrideDisabled(taskOverrides, 'knowledge')) {
+        task.knowledgeHits = [];
+      } else {
+        const knowledge = await knowledgeStore.retrieve(ctx, task.prompt, { limit: 4 });
+        task.knowledgeHits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
+      }
     } catch (error) {
       task.knowledgeHits = [];
       logger.warn('[knowledge] retrieve failed', { error: errorText(error) });
@@ -3147,6 +3250,8 @@ async function handleTaskCreate(req, res) {
         path: item.path.slice(0, 1000),
       }));
   }
+  // v65 (FLOW-REVIEW P0-1): per-send context section switches from the lens.
+  const contextOverrides = contextOverridesFromBody(body);
   const imageAttachments = attachments.filter((item) => IMAGE_ATTACHMENT_RE.test(item.path));
   if (imageAttachments.length) {
     const selected = MODEL_CATALOG.find((item) => item.id === (model || DEFAULT_MODEL_ID));
@@ -3230,6 +3335,7 @@ async function handleTaskCreate(req, res) {
     });
     task.model = model;
     task.attachments = attachments;
+    task.contextOverrides = contextOverrides;
     // v44-back P1-1: control handle so a paused sandbox-gated task parks on start.
     task.control = createTaskControl(taskId);
     taskControlHandles.set(taskId, task.control);
@@ -3290,6 +3396,7 @@ async function handleTaskCreate(req, res) {
     attachments,
     mode: info.mode || null,
     planMode,
+    contextOverrides,
   });
 
   // 202 immediately; the DSH brain runs fully in the background. No
@@ -3428,20 +3535,48 @@ async function handleContextPreview(req, res) {
   const q = typeof body.q === 'string' && body.q.trim()
     ? body.q.trim()
     : (typeof body.prompt === 'string' ? body.prompt.trim() : '');
+  // v65 (FLOW-REVIEW P0-1): preview must reflect the same switches the prompt
+  // builder will apply. Disabled sections come back empty (`injected:false`,
+  // `reason:'disabled'`) instead of showing content that will not be sent.
+  const overrides = contextOverridesFromBody(body);
+  const disabled = (key) => contextOverrideDisabled(overrides, key);
   const sections = [];
+
+  // Build a section with the v65 injected/disabled contract. Disabled sections
+  // keep their slot (so the UI can show the switch) but carry no text/items.
+  const makeSection = (key, title, text, extra = {}) => {
+    const isOff = disabled(key);
+    const bodyText = isOff ? '' : (typeof text === 'string' ? text : '');
+    const { count, items, ...rest } = extra || {};
+    const section = {
+      key,
+      title,
+      text: bodyText,
+      injected: Boolean(bodyText),
+    };
+    if (isOff) section.reason = 'disabled';
+    section.count = isOff ? 0 : (Number.isFinite(count) ? count : (bodyText ? 1 : 0));
+    if (!isOff && Array.isArray(items) && items.length) section.items = items;
+    return { ...section, ...rest };
+  };
+
+  // compaction checkpoint (same source as buildPromptPrefix)
+  let compactionText = '';
+  if (!disabled('compaction')) {
+    try {
+      compactionText = compactionStore.prefix(ctx) || '';
+    } catch (error) {
+      logger.warn('[context-preview] compaction failed', { error: errorText(error) });
+    }
+  }
+  sections.push(makeSection('compaction', '上下文压缩摘要', compactionText));
 
   // identity / soul
   try {
-    const identityText = buildIdentitySectionText(ctx);
-    sections.push({
-      key: 'identity',
-      title: '身份/人设',
-      count: identityText ? 1 : 0,
-      text: identityText,
-    });
+    sections.push(makeSection('identity', '身份/人设', buildIdentitySectionText(ctx)));
   } catch (error) {
     logger.warn('[context-preview] identity failed', { error: errorText(error) });
-    sections.push({ key: 'identity', title: '身份/人设', count: 0, text: '' });
+    sections.push(makeSection('identity', '身份/人设', ''));
   }
 
   // memory + custom instructions
@@ -3451,31 +3586,33 @@ async function handleContextPreview(req, res) {
     const lines = memory.enabled
       ? memories.map((item) => (item && typeof item.text === 'string' ? item.text.trim() : '')).filter(Boolean)
       : [];
-    sections.push({
-      key: 'memory',
-      title: '使用者记忆',
-      count: lines.length,
-      text: lines.length ? ['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n') : '',
-      ...(lines.length ? { items: lines.map((text) => ({ text })) } : {}),
-    });
+    sections.push(makeSection(
+      'memory',
+      '使用者记忆',
+      lines.length ? ['[使用者記憶]', ...lines.map((text) => `- ${text}`)].join('\n') : '',
+      {
+        count: lines.length,
+        items: lines.map((text) => ({ text })),
+      },
+    ));
     const custom = memory.enabled && typeof memory.customInstructions === 'string'
       ? memory.customInstructions.trim()
       : '';
-    sections.push({
-      key: 'instructions',
-      title: '自定义指令',
-      count: custom ? 1 : 0,
-      text: custom ? `[自訂指令]\n${custom}` : '',
-    });
+    sections.push(makeSection(
+      'instructions',
+      '自定义指令',
+      custom ? `[自訂指令]\n${custom}` : '',
+      { count: custom ? 1 : 0 },
+    ));
   } catch (error) {
     logger.warn('[context-preview] memory failed', { error: errorText(error) });
-    sections.push({ key: 'memory', title: '使用者记忆', count: 0, text: '' });
-    sections.push({ key: 'instructions', title: '自定义指令', count: 0, text: '' });
+    sections.push(makeSection('memory', '使用者记忆', ''));
+    sections.push(makeSection('instructions', '自定义指令', ''));
   }
 
   // skills
   try {
-    const skills = skillStore.list(ctx) || [];
+    const skills = disabled('skills') ? [] : (skillStore.list(ctx) || []);
     const list = Array.isArray(skills)
       ? skills.filter((skill) => skill && typeof skill.name === 'string' && skill.name.trim())
       : [];
@@ -3487,27 +3624,27 @@ async function handleContextPreview(req, res) {
       lines.push(`- ${name}：${description}`);
       if (instructions) lines.push(`  指令：${instructions}`);
     }
-    sections.push({
-      key: 'skills',
-      title: '技能',
-      count: list.length,
-      text: lines.length > 1 ? lines.join('\n') : '',
-      ...(list.length ? {
+    sections.push(makeSection(
+      'skills',
+      '技能',
+      lines.length > 1 ? lines.join('\n') : '',
+      {
+        count: list.length,
         items: list.map((skill) => ({
           name: skill.name,
           description: typeof skill.description === 'string' ? skill.description : '',
         })),
-      } : {}),
-    });
+      },
+    ));
   } catch (error) {
     logger.warn('[context-preview] skills failed', { error: errorText(error) });
-    sections.push({ key: 'skills', title: '技能', count: 0, text: '' });
+    sections.push(makeSection('skills', '技能', ''));
   }
 
   // knowledge hits (same retrieval as a real task when q is provided)
   let hits = [];
   try {
-    if (q) {
+    if (q && !disabled('knowledge')) {
       const knowledge = await knowledgeStore.retrieve(ctx, q, { limit: CONTEXT_PREVIEW_LIMIT });
       hits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
     }
@@ -3515,61 +3652,86 @@ async function handleContextPreview(req, res) {
     hits = [];
     logger.warn('[context-preview] knowledge failed', { error: errorText(error) });
   }
-  sections.push({
-    key: 'knowledge',
-    title: '相关资料',
-    count: hits.length,
-    text: buildKnowledgeSection(ctx, { knowledgeHits: hits }),
-    ...(hits.length ? {
+  sections.push(makeSection(
+    'knowledge',
+    '相关资料',
+    buildKnowledgeSection(ctx, { knowledgeHits: hits }),
+    {
+      count: hits.length,
       items: hits.map((hit) => ({
         sourceId: hit.sourceId,
         title: hit.title,
         sourceType: hit.sourceType,
         snippet: hit.snippet,
       })),
-    } : {}),
-  });
+    },
+  ));
 
   // active goals
   try {
-    const allGoals = await goalStore.list(ctx);
+    const allGoals = disabled('goals') ? [] : await goalStore.list(ctx);
     const active = (Array.isArray(allGoals) ? allGoals : [])
       .filter((goal) => goal && goal.status === 'active' && typeof goal.title === 'string' && goal.title.trim());
-    sections.push({
-      key: 'goals',
-      title: '目标',
+    const goalsText = active.length ? await buildGoalsSectionText(ctx) : '';
+    sections.push(makeSection('goals', '目标', goalsText, {
       count: active.length,
-      text: await buildGoalsSectionText(ctx),
-      ...(active.length ? {
-        items: active.map((goal) => ({
-          title: goal.title,
-          status: goal.status,
-          progress: goal.progress,
-          targetDate: goal.targetDate,
-        })),
-      } : {}),
-    });
+      items: active.map((goal) => ({
+        title: goal.title,
+        status: goal.status,
+        progress: goal.progress,
+        targetDate: goal.targetDate,
+      })),
+    }));
   } catch (error) {
     logger.warn('[context-preview] goals failed', { error: errorText(error) });
-    sections.push({ key: 'goals', title: '目标', count: 0, text: '' });
+    sections.push(makeSection('goals', '目标', ''));
   }
 
   // attachments: preview requests carry none
-  sections.push({ key: 'attachments', title: '附件', count: 0, text: '' });
+  sections.push(makeSection('attachments', '附件', '', { count: 0 }));
+
+  // v53 [站点经验] (same host extraction as buildPromptPrefix)
+  let siteText = '';
+  if (q && !disabled('notes')) {
+    try {
+      const hostList = Array.from(new Set((q.match(/https?:\/\/[^\s<>"']+/g) || []).map((u) => {
+        try { return new URL(u).hostname; } catch { return ''; }
+      }).filter(Boolean)));
+      const siteHints = notesStore.hintsFor(ctx, { hosts: hostList });
+      if (typeof siteHints === 'string' && siteHints.trim()) siteText = siteHints.trim();
+    } catch (error) {
+      logger.warn('[context-preview] notes failed', { error: errorText(error) });
+    }
+  }
+  sections.push(makeSection('notes', '站点经验', siteText));
+
+  // v52 [偏好参考]
+  let preferenceText = '';
+  if (!disabled('preferences')) {
+    try {
+      const rawHints = feedbackStore.preferenceHints(ctx);
+      const hintsText = typeof rawHints === 'string' ? rawHints.trim() : '';
+      if (hintsText) {
+        const prefHeader = '[偏好参考]';
+        const room = Math.max(0, 600 - prefHeader.length - 1);
+        const clipped = hintsText.length > room
+          ? `${hintsText.slice(0, Math.max(0, room - 1))}…`
+          : hintsText;
+        if (clipped) preferenceText = `${prefHeader}\n${clipped}`;
+      }
+    } catch (error) {
+      logger.warn('[context-preview] feedback failed', { error: errorText(error) });
+    }
+  }
+  sections.push(makeSection('preferences', '偏好参考', preferenceText));
 
   // static strategy explanations
-  sections.push({
-    key: 'budget',
-    title: '时间预算',
-    count: 1,
-    text: '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟（预算到点）后网关进入「只交付」模式，拒绝所有 browser_* 调用并返回 TIME_UP 错误，收到后必须立即停止调用工具并给出已确认结论与未确认项；信息查询类任务目标 15–20 步、约 2–3 分钟完成，40 步硬上限；browser_extract_page 已拿到官方页面关键事实与 URL 后，1–2 步内收尾，不再重复截图或穷尽来源。',
-  });
-  sections.push({
-    key: 'hint',
-    title: '浏览器策略',
-    count: 1,
-    text: '[浏览器策略]\n优先在浏览器里操作：browser_navigate / browser_extract_page / browser_click / browser_fill / browser_locate / browser_search / browser_screenshot；读页面用 browser_extract_page，读到的文字不再 find/locate；点击优先 browser_click {by:"text"}，仅在多匹配或需 ref 时 locate；extract_page 有实质文本时不截图；browser_search 优先 bing；不凭页面文本凭空构造 CSS 选择器；同一 URL 或同一策略连续失败 2 次立即换策略，单一策略最多尝试 3 次。',
-  });
+  sections.push(makeSection('budget', '时间预算',
+    '[时间预算]\n单个任务总时限约 8 分钟（网关硬超时约 10 分钟）；约 8.5 分钟（预算到点）后网关进入「只交付」模式，拒绝所有 browser_* 调用并返回 TIME_UP 错误，收到后必须立即停止调用工具并给出已确认结论与未确认项；信息查询类任务目标 15–20 步、约 2–3 分钟完成，40 步硬上限；browser_extract_page 已拿到官方页面关键事实与 URL 后，1–2 步内收尾，不再重复截图或穷尽来源。',
+    { count: 1 }));
+  sections.push(makeSection('hint', '浏览器策略',
+    '[浏览器策略]\n优先在浏览器里操作：browser_navigate / browser_extract_page / browser_click / browser_fill / browser_locate / browser_search / browser_screenshot；读页面用 browser_extract_page，读到的文字不再 find/locate；点击优先 browser_click {by:"text"}，仅在多匹配或需 ref 时 locate；extract_page 有实质文本时不截图；browser_search 优先 bing；不凭页面文本凭空构造 CSS 选择器；同一 URL 或同一策略连续失败 2 次立即换策略，单一策略最多尝试 3 次。',
+    { count: 1 }));
 
   const chars = sections.reduce((sum, section) => sum + String(section.text || '').length, 0);
   sendJson(res, 200, {

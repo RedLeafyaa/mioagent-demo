@@ -357,12 +357,27 @@ export function createBrowserCard(ctx) {
       }
       case 'sandbox.ready': {
         // Idempotent: the same event may arrive on both the control WS and the
-        // per-session MirrorSocket. Key on requestId+sessionId.
-        const key = String(event.requestId || '') + '|' + String(event.sessionId || '');
+        // per-session MirrorSocket. v65: the control wire is credential-free
+        // (v64 P0-2), so key on requestId and ask the orchestrator to resolve
+        // sessionId/token/wsPath through GET /api/mirror/sandbox/:requestId.
+        const requestId = event.requestId || event.sandboxRequestId || null;
+        const key = String(requestId || event.sessionId || event.taskId || '');
         if (sandboxReady && key && key === lastReadyKey) break;
         lastReadyKey = key;
         sandboxReady = true;
-        sandboxRequestId = event.requestId || null;
+        sandboxRequestId = requestId;
+        if (
+          requestId
+          && (!event.sessionId || !event.token)
+          && ctx.actions
+          && typeof ctx.actions.resolveSandboxReady === 'function'
+        ) {
+          try {
+            void ctx.actions.resolveSandboxReady(requestId);
+          } catch {
+            /* the app shows a toast if credential resolution fails */
+          }
+        }
         clearIdle();
         resetFrame();
         root.hidden = false;
