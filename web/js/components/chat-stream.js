@@ -1125,6 +1125,10 @@ function deriveChatItems(state) {
   for (const group of runGroups) {
     const siblings = group.taskId ? groupsByTask.get(group.taskId) || [] : [];
     const isLastOfTask = siblings.length > 0 && siblings[siblings.length - 1] === group;
+    // v68 (P2-5): per-group timing only borrows the task-wide start/end for
+    // the FIRST/LAST group of the task. Split groups no longer all show the
+    // whole task duration.
+    group.isFirstOfTask = siblings.length > 0 && siblings[0] === group;
     // Only groups owned by a task can be superseded by a later group of that
     // task; task-less legacy groups stay open for the legacy fallback below.
     if (group.taskId && !isLastOfTask) group.closed = true;
@@ -1422,20 +1426,30 @@ function groupTimingInfo(group) {
   let lastTs = 0;
   for (const entry of group.entries || []) {
     const payload = entry && entry.payload ? entry.payload : {};
-    const ts = Number(payload.startedAt || payload.ts) || 0;
-    if (ts > 0) {
-      if (!firstTs || ts < firstTs) firstTs = ts;
-      if (!lastTs || ts > lastTs) lastTs = ts;
-    }
+    const start = Number(payload.startedAt || payload.ts) || 0;
+    const end = Number(payload.finishedAt || payload.startedAt || payload.ts) || 0;
+    if (start > 0 && (!firstTs || start < firstTs)) firstTs = start;
+    if (end > 0 && end > lastTs) lastTs = end;
   }
   const runStarted = Number(run && run.startedAt) || 0;
   const runFinished = Number(run && run.finishedAt) || 0;
-  const startedAt = runStarted > 0 ? runStarted : firstTs;
-  let finishedAt = runFinished > 0 ? runFinished : 0;
-  if (!finishedAt && group.state !== 'running') {
-    finishedAt = lastTs || Number(run && run.lastEventAt) || 0;
+  const runLast = Number(run && run.lastEventAt) || 0;
+  // v68 (P2-5): a group's own entries define its span. Only the first group
+  // of a task may include the task's submission time and only the trailing
+  // group may include the task's finish time; middle/split groups stay local.
+  let startedAt = firstTs || runStarted || runLast || 0;
+  if (group.isFirstOfTask && runStarted > 0 && (startedAt <= 0 || runStarted < startedAt)) {
+    startedAt = runStarted;
   }
-  const lastEventAt = Number(run && run.lastEventAt) || lastTs || startedAt;
+  let finishedAt = 0;
+  if (group.state !== 'running') {
+    finishedAt = lastTs || runFinished || runLast || startedAt;
+    if (group.isTrailingOfTask && runFinished > finishedAt) finishedAt = runFinished;
+    if (finishedAt < startedAt) finishedAt = startedAt;
+  }
+  // Stall detection still uses the run's liveness (which may include events
+  // not rendered inside this group, e.g. a streaming agent message).
+  const lastEventAt = Math.max(lastTs || 0, runLast || 0) || startedAt;
   return { startedAt, finishedAt, lastEventAt };
 }
 

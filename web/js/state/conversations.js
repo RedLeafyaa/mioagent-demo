@@ -16,9 +16,19 @@ import {
   sanitizeLevel,
   normalizeTimestamp,
 } from '../utils/sanitize.js';
+import { LIMITS } from './limits.js';
 
-const WORKSPACE_KEY = 'mioagent.workspace.v1';
-const MAX_CONVERSATIONS = 24;
+// v68 (P1-9): the workspace key is an INDEX only. Every conversation snapshot
+// lives under its own key (`mioagent.state.<conversationId>`) so saving one
+// conversation never re-serializes every other conversation and a full
+// localStorage no longer loses the newest conversation silently.
+export const WORKSPACE_KEY = 'mioagent.workspace.v1';
+export const STATE_KEY_PREFIX = 'mioagent.state.';
+const MAX_CONVERSATIONS = LIMITS.conversations;
+
+export function stateStorageKey(conversationId) {
+  return `${STATE_KEY_PREFIX}${String(conversationId || '')}`;
+}
 
 function storage() {
   try {
@@ -39,9 +49,74 @@ function localId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+/**
+ * v68 (P1-9) migration: old workspaces kept every conversation snapshot in
+ * `mioagent.workspace.v1.states`. Move each one to its own key, then rewrite
+ * the workspace key as a pure index. If a per-conversation write fails (quota)
+ * the legacy entry is kept in the workspace key so nothing is lost; the next
+ * read retries. Existing per-conversation keys always win (they are newer).
+ */
+function migrateLegacyStates(root) {
+  const legacy = root.states && typeof root.states === 'object' ? root.states : {};
+  const ids = Object.keys(legacy);
+  if (!ids.length) return root;
+  const store = storage();
+  if (!store) return root;
+  const remaining = { ...legacy };
+  let changed = false;
+  let wroteIndex = false;
+  const rewriteIndex = () => {
+    const payload = {
+      version: Object.keys(remaining).length ? 1 : 2,
+      users: root.users,
+      ...(Object.keys(remaining).length ? { states: remaining } : {}),
+    };
+    store.setItem(WORKSPACE_KEY, JSON.stringify(payload));
+    wroteIndex = true;
+  };
+  for (const id of ids) {
+    const key = stateStorageKey(id);
+    try {
+      if (store.getItem(key) === null) {
+        store.setItem(key, JSON.stringify(legacy[id]));
+      }
+      // The per-conversation copy is now authoritative; free the legacy copy
+      // immediately so migration never needs 2x the quota (the old single key
+      // may already be close to the limit). A failure here keeps the entry in
+      // the workspace key and the next read retries.
+      delete remaining[id];
+      changed = true;
+      try {
+        rewriteIndex();
+      } catch (error) {
+        notifyStorageError(error);
+      }
+    } catch (error) {
+      notifyStorageError(error);
+    }
+  }
+  if (!changed) return root;
+  const next = { version: Object.keys(remaining).length ? 1 : 2, users: root.users, states: remaining };
+  if (!wroteIndex) {
+    try {
+      rewriteIndex();
+    } catch (error) {
+      notifyStorageError(error);
+    }
+  }
+  return next;
+}
+
+function indexPayload(root) {
+  const payload = { version: root.states && Object.keys(root.states).length ? 1 : 2, users: root.users };
+  // Keep only legacy entries that could not be migrated yet.
+  if (root.states && Object.keys(root.states).length) payload.states = root.states;
+  return payload;
+}
+
 function readRoot() {
   const store = storage();
-  if (!store) return { version: 1, users: {}, states: {} };
+  if (!store) return { version: 2, users: {}, states: {} };
   let parsed = null;
   try {
     parsed = JSON.parse(store.getItem(WORKSPACE_KEY) || 'null');
@@ -51,7 +126,7 @@ function readRoot() {
   if (!parsed || typeof parsed !== 'object') parsed = {};
   const users = parsed.users && typeof parsed.users === 'object' ? parsed.users : {};
   const states = parsed.states && typeof parsed.states === 'object' ? parsed.states : {};
-  return { version: 1, users, states };
+  return migrateLegacyStates({ version: 2, users, states });
 }
 
 let lastStorageErrorAt = 0;
@@ -89,18 +164,21 @@ function writeRoot(root) {
   const store = storage();
   if (!store) return false;
   try {
-    store.setItem(
-      WORKSPACE_KEY,
-      JSON.stringify({
-        version: 1,
-        users: root.users,
-        states: root.states,
-      }),
-    );
+    store.setItem(WORKSPACE_KEY, JSON.stringify(indexPayload(root)));
     return true;
   } catch (error) {
     notifyStorageError(error);
     return false;
+  }
+}
+
+function removeStateKey(id) {
+  const store = storage();
+  if (!store || !id) return;
+  try {
+    store.removeItem(stateStorageKey(id));
+  } catch {
+    /* removal is best-effort; a stale key is unreachable and harmless */
   }
 }
 
@@ -186,16 +264,20 @@ export function saveWorkspace(userId, workspace) {
   const key = String(userId || 'default');
   const root = readRoot();
   // Only snapshots that belonged to THIS user's workspace and were removed by
-  // this write may be pruned. Other users' snapshots share the same storage
-  // root and must survive (multi-user isolation).
+  // this write may be pruned. Other users' snapshots live under their own
+  // keys and must survive (multi-user isolation).
   const previous = root.users[key] && Array.isArray(root.users[key].conversations)
     ? root.users[key].conversations.map((item) => (item && item.id ? String(item.id) : ''))
     : [];
   root.users[key] = normalizeWorkspace(workspace);
   const known = new Set(root.users[key].conversations.map((item) => item.id));
   for (const stateId of previous) {
-    if (stateId && !known.has(stateId)) delete root.states[stateId];
+    if (stateId && !known.has(stateId)) {
+      delete root.states[stateId];
+      removeStateKey(stateId);
+    }
   }
+  // v68: this only rewrites the small workspace index; snapshots are untouched.
   return writeRoot(root);
 }
 
@@ -342,11 +424,34 @@ function bump(counter, item) {
   if (item && Number.isInteger(item.seq) && item.seq > counter.max) counter.max = item.seq;
 }
 
-/** v60: timeline run state (per task) so it survives page reload. */
+/**
+ * v60: timeline run state (per task) so it survives page reload.
+ * v68 (P2-11): when the snapshot holds more runs than the runtime cap, keep
+ * the SAME set the runtime keeps (active first, then newest), not simply the
+ * first entries in object order.
+ */
 function normalizeTaskRuns(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const [key, value] of Object.entries(raw).slice(0, 200)) {
+  const entries = Object.entries(raw);
+  let selected = entries;
+  if (entries.length > LIMITS.taskRuns) {
+    const ordered = entries
+      .map(([key, value], index) => ({
+        key,
+        index,
+        active: !(value && (value.terminal === true || value.status === 'done' || value.status === 'error')),
+        startedAt: normalizeTimestamp(value && value.startedAt, 0),
+      }))
+      .sort((a, b) => {
+        if (a.active !== b.active) return a.active ? -1 : 1;
+        return b.startedAt - a.startedAt || a.index - b.index;
+      })
+      .slice(0, LIMITS.taskRuns);
+    const keep = new Set(ordered.map((item) => item.key));
+    selected = entries.filter(([key]) => keep.has(key));
+  }
+  for (const [key, value] of selected) {
     if (!value || typeof value !== 'object') continue;
     const taskId = sanitizeId(value.taskId || key);
     if (!taskId) continue;
@@ -380,7 +485,7 @@ function normalizeTaskRuns(raw) {
 function normalizeTaskTurns(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const [key, value] of Object.entries(raw).slice(0, 200)) {
+  for (const [key, value] of Object.entries(raw).slice(0, LIMITS.taskTurns)) {
     const id = sanitizeId(key);
     if (!id || value === null || value === undefined) continue;
     out[id] = sanitizeId(value) || sanitizeInline(value, 200) || '';
@@ -400,18 +505,18 @@ export function normalizeConversationState(raw) {
   const messages = (Array.isArray(source.messages) ? source.messages : [])
     .map((item) => normalizeMessage(item, counter))
     .filter(Boolean)
-    .slice(-200);
+    .slice(-LIMITS.messages);
   const tasks = (Array.isArray(source.tasks) ? source.tasks : [])
     .map((item) => normalizeTask(item, counter))
     .filter(Boolean)
-    .slice(-30);
+    .slice(-LIMITS.tasks);
   const steps = (Array.isArray(source.steps) ? source.steps : [])
     .filter((item) => item && typeof item === 'object')
-    .slice(-300)
+    .slice(-LIMITS.steps)
     .map(normalizeStep)
     .filter(Boolean);
   const thinking = (Array.isArray(source.thinking) ? source.thinking : [])
-    .slice(-120)
+    .slice(-LIMITS.thinking)
     .map(normalizeThinking)
     .filter(Boolean)
     .map((item) => {
@@ -419,7 +524,7 @@ export function normalizeConversationState(raw) {
       return item;
     });
   const approvals = (Array.isArray(source.approvals) ? source.approvals : [])
-    .slice(-60)
+    .slice(-LIMITS.approvals)
     .map(normalizeApproval)
     .filter(Boolean)
     .map((item) => {
@@ -428,9 +533,22 @@ export function normalizeConversationState(raw) {
       return item;
     });
   const activity = (Array.isArray(source.activity) ? source.activity : [])
-    .slice(-160)
+    .slice(-LIMITS.activity)
     .map(normalizeActivity)
     .filter(Boolean);
+  // v68 (P2-11): a turn mapping without its run is an orphan. Filter turns
+  // against the runs that SURVIVED the cap before slicing, so the newest kept
+  // runs keep their ownership even when the raw map was stored in old-first
+  // order; a refresh cannot resurrect stale ownership.
+  const taskRuns = normalizeTaskRuns(source.taskRuns);
+  const rawTurns = source.taskTurns && typeof source.taskTurns === 'object' && !Array.isArray(source.taskTurns)
+    ? source.taskTurns
+    : {};
+  const keptTurns = {};
+  for (const [key, value] of Object.entries(rawTurns)) {
+    if (key in taskRuns) keptTurns[key] = value;
+  }
+  const taskTurns = normalizeTaskTurns(keptTurns);
 
   return {
     title: sanitizeInline(source.title, 80) || '新会话',
@@ -444,16 +562,30 @@ export function normalizeConversationState(raw) {
     createdAt: normalizeTimestamp(source.createdAt, Date.now()),
     updatedAt: normalizeTimestamp(source.updatedAt, Date.now()),
     maxSeq: counter.max,
-    taskRuns: normalizeTaskRuns(source.taskRuns),
-    taskTurns: normalizeTaskTurns(source.taskTurns),
+    taskRuns,
+    taskTurns,
   };
 }
 
 export function loadConversationState(conversationId) {
   const id = sanitizeId(conversationId);
   if (!id) return null;
-  const root = readRoot();
-  const raw = root.states[id];
+  const store = storage();
+  if (!store) return null;
+  // Read the per-conversation key directly. This is the hot path after a
+  // switch/refresh, so it must not parse every other conversation snapshot.
+  let raw = null;
+  try {
+    raw = JSON.parse(store.getItem(stateStorageKey(id)) || 'null');
+  } catch {
+    raw = null;
+  }
+  if (!raw || typeof raw !== 'object') {
+    // Fallback for a legacy workspace whose migration failed (quota): read the
+    // old embedded snapshot and try the migration again on the next read.
+    const root = readRoot();
+    raw = root.states[id];
+  }
   if (!raw || typeof raw !== 'object') return null;
   return normalizeConversationState(raw);
 }
@@ -461,18 +593,41 @@ export function loadConversationState(conversationId) {
 export function saveConversationState(conversationId, snapshot) {
   const id = sanitizeId(conversationId);
   if (!id) return false;
-  const root = readRoot();
-  root.states[id] = normalizeConversationState(snapshot);
-  return writeRoot(root);
+  const store = storage();
+  if (!store) return false;
+  // v68 (P1-9): write ONLY this conversation's key. No root read, no
+  // re-serialization of other conversations, no workspace-index rewrite.
+  try {
+    store.setItem(stateStorageKey(id), JSON.stringify(normalizeConversationState(snapshot)));
+    return true;
+  } catch (error) {
+    notifyStorageError(error);
+    return false;
+  }
 }
 
 export function deleteConversationState(conversationId) {
   const id = sanitizeId(conversationId);
   if (!id) return false;
+  const store = storage();
+  if (!store) return false;
+  let removed = false;
+  try {
+    if (store.getItem(stateStorageKey(id)) !== null) {
+      store.removeItem(stateStorageKey(id));
+      removed = true;
+    }
+  } catch {
+    removed = false;
+  }
+  // Also drop a legacy embedded copy if one is still waiting for migration.
   const root = readRoot();
-  if (!(id in root.states)) return false;
-  delete root.states[id];
-  return writeRoot(root);
+  if (id in root.states) {
+    delete root.states[id];
+    removed = true;
+    writeRoot(root);
+  }
+  return removed;
 }
 
 /** A fresh empty snapshot for a brand-new sub conversation. */
@@ -503,9 +658,54 @@ export function deleteUserWorkspace(userId) {
     for (const conversation of workspace.conversations) {
       if (conversation && typeof conversation.id === 'string') {
         delete root.states[conversation.id];
+        removeStateKey(conversation.id);
       }
     }
   }
   delete root.users[key];
   return writeRoot(root);
+}
+
+/**
+ * v68 (P2-10): one-time import of the legacy `muse.mirror.history.v1` items
+ * into per-conversation snapshots. Only items whose id matches a conversation
+ * already present in a workspace are imported; existing snapshots always win.
+ * The caller deletes the legacy key only when `failed === 0`.
+ */
+export function migrateLegacyHistory(items) {
+  const list = Array.isArray(items) ? items : [];
+  const result = { imported: 0, skipped: 0, failed: 0 };
+  if (!list.length) return result;
+  const store = storage();
+  if (!store) {
+    result.skipped = list.length;
+    return result;
+  }
+  const root = readRoot();
+  const conversationIds = new Set();
+  for (const workspace of Object.values(root.users)) {
+    if (!workspace || !Array.isArray(workspace.conversations)) continue;
+    for (const conversation of workspace.conversations) {
+      if (conversation && conversation.id) conversationIds.add(String(conversation.id));
+    }
+  }
+  for (const item of list) {
+    const id = sanitizeId(item && item.id);
+    if (!id || !conversationIds.has(id)) {
+      result.skipped += 1;
+      continue;
+    }
+    try {
+      if (store.getItem(stateStorageKey(id)) !== null) {
+        result.skipped += 1;
+        continue;
+      }
+      store.setItem(stateStorageKey(id), JSON.stringify(normalizeConversationState(item)));
+      result.imported += 1;
+    } catch (error) {
+      notifyStorageError(error);
+      result.failed += 1;
+    }
+  }
+  return result;
 }

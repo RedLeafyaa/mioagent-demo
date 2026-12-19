@@ -59,7 +59,7 @@ import {
   validateNavigateUrl,
   firstGrapheme,
 } from './utils/sanitize.js';
-import { loadHistory, saveHistory } from './state/history.js';
+import { loadHistory, clearLegacyHistory } from './state/history.js';
 import {
   loadWorkspace,
   saveWorkspace,
@@ -69,7 +69,9 @@ import {
   emptyConversationState,
   listWorkspaceUserIds,
   deleteUserWorkspace,
+  migrateLegacyHistory,
 } from './state/conversations.js';
+import { LIMITS } from './state/limits.js';
 // v60 — timeline data layer (per-task runs / turn ownership; DOM-free pure
 // helpers shared with chat-stream.js and the Node tests).
 import {
@@ -419,8 +421,6 @@ const initialState = {
     browserError: '',
     sessionError: '',
   },
-  history: historyLoaded.items,
-  historyStorage: historyLoaded.storage,
   userId: 'default',
   tenantId: 'default',
   conversations: [],
@@ -485,7 +485,7 @@ function getLocalSession(sessionId) {
 }
 
 function appendMessage(message) {
-  store.setState((state) => ({ messages: [...state.messages, message].slice(-300) }));
+  store.setState((state) => ({ messages: [...state.messages, message].slice(-LIMITS.messages) }));
   scheduleHistorySave();
 }
 
@@ -646,7 +646,7 @@ function addActivity(level, message, options = {}) {
     ts: Number(options.ts) || Date.now(),
   };
   store.setState((state) => ({
-    activity: [...state.activity, entry].slice(-160),
+    activity: [...state.activity, entry].slice(-LIMITS.activity),
     activityUnread: level === 'warn' || level === 'error' ? state.activityUnread + 1 : state.activityUnread,
   }));
 }
@@ -1140,22 +1140,9 @@ function scheduleHistorySave() {
 
 function persistHistoryNow() {
   historySaveTimer = null;
-  const state = store.getState();
-  const title =
-    state.messages.find((message) => message.role === 'user')?.text.slice(0, 40) || 'MioAgent 对话';
-  const item = {
-    id: state.conversationId,
-    title,
-    caseId: state.activeCaseId || null,
-    createdAt: state.conversationCreatedAt,
-    updatedAt: Date.now(),
-    messages: state.messages.slice(-200),
-    tasks: state.tasks.slice(-30),
-    steps: state.steps.slice(-300),
-  };
-  const items = [item, ...state.history.filter((entry) => entry.id !== item.id)].slice(0, 20);
-  store.setState({ history: items });
-  saveHistory(items);
+  // v68 (P2-10): the legacy `muse.mirror.history.v1` array was a second full
+  // copy of the same messages/tasks/steps and had no render path. It is now
+  // migration-only; a save writes just the active conversation snapshot.
   persistActiveConversation();
 }
 
@@ -1253,9 +1240,15 @@ function conversationStateFor(conversation) {
   };
 }
 
-function releaseSandboxUi() {
+function releaseSandboxUi(scope = {}) {
   try {
-    emitSandboxEvent({ type: 'sandbox.release' });
+    // v68 (P2-8): carry the scope so releasing one conversation/session does
+    // not unmount another conversation's still-pending approval card.
+    const event = { type: 'sandbox.release' };
+    if (scope && scope.conversationId) event.conversationId = String(scope.conversationId);
+    if (scope && scope.taskId) event.taskId = String(scope.taskId);
+    if (scope && scope.sessionId) event.sessionId = String(scope.sessionId);
+    emitSandboxEvent(event);
   } catch {
     /* sandbox UI is optional */
   }
@@ -1295,7 +1288,7 @@ function resetConversationRuntime() {
   // previous conversation/user suppress a new event with the same id.
   serverEventDedup.reset();
   closeWs();
-  releaseSandboxUi();
+  releaseSandboxUi({ conversationId: activeSandboxConversationId() });
   store.setState({
     sandboxIdle: null,
     promptQueue: [],
@@ -1307,6 +1300,41 @@ function resetConversationRuntime() {
     frame: { seq: 0, width: 0, height: 0, fps: 0, lastAt: 0, dropped: 0, error: '' },
   });
   browserCard.resetFrame();
+}
+
+/**
+ * v68 (P2-2): mirror GET /api/mirror/tasks statuses onto state.tasks (the
+ * activity page's display list). Tasks created by another tab are added too,
+ * so their status is not invisible after a refresh.
+ */
+function syncTaskStatusesFromServer(tasks) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  if (!list.length) return;
+  store.setState((current) => {
+    const known = new Set(current.tasks.map((task) => task && task.taskId));
+    let changed = false;
+    const next = current.tasks.map((task) => {
+      const server = list.find((item) => item && item.taskId === task.taskId);
+      if (!server) return task;
+      const status = sanitizeInline(server.status, 40) || task.status;
+      if (status === task.status) return task;
+      changed = true;
+      return { ...task, status };
+    });
+    for (const server of list) {
+      if (!server || typeof server.taskId !== 'string' || known.has(server.taskId)) continue;
+      changed = true;
+      next.push({
+        taskId: server.taskId,
+        title: sanitizeInline(server.title, 160) || '任务',
+        status: sanitizeInline(server.status, 40) || 'queued',
+        createdAt: normalizeTimestamp(server.createdAt, Date.now()),
+        seq: nextSeq(),
+      });
+    }
+    if (!changed) return {};
+    return { tasks: next.slice(-LIMITS.tasks) };
+  });
 }
 
 async function syncConversationTasks() {
@@ -1376,7 +1404,7 @@ async function syncConversationTasks() {
       tasksWithAgentMessage.add(task.taskId);
     }
     if (messages.length !== current.messages.length) {
-      store.setState({ messages: messages.slice(-300) });
+      store.setState({ messages: messages.slice(-LIMITS.messages) });
       scheduleHistorySave();
     }
     // v60: seed taskRuns/taskTurns from the server task statuses. A task that
@@ -1385,6 +1413,7 @@ async function syncConversationTasks() {
     if (latest.activeConversationId !== conversationId) return;
     const seedPatch = applyServerTasks(latest, payload.tasks, Date.now());
     if (Object.keys(seedPatch).length) store.setState(seedPatch);
+    syncTaskStatusesFromServer(payload.tasks);
     const seeded = store.getState();
     const activeRun = seeded.activeTaskId ? (seeded.taskRuns || {})[seeded.activeTaskId] : null;
     const activeFinished = Boolean(activeRun && activeRun.terminal);
@@ -2055,7 +2084,10 @@ function syncPendingSandboxRequests(reason = 'poll') {
         runState.taskRuns && typeof runState.taskRuns === 'object' ? runState.taskRuns : {};
       const isTaskTerminal = (taskId) =>
         Boolean(taskRuns[taskId] && taskRuns[taskId].terminal === true);
-      const result = mountPendingSandboxRequests(items, api, { isTaskTerminal });
+      const result = mountPendingSandboxRequests(items, api, {
+        isTaskTerminal,
+        conversationId,
+      });
       // Reconcile both directions: a still-pending card whose request vanished
       // from the list (decided/expired while the WS event was lost) is removed;
       // a card for an already-terminal task is removed even if the gateway
@@ -2069,7 +2101,7 @@ function syncPendingSandboxRequests(reason = 'poll') {
         if (taskId && isTaskTerminal(taskId)) continue;
         keepIds.add(requestId);
       }
-      const pruned = prunePendingSandboxCards(keepIds, startedAt);
+      const pruned = prunePendingSandboxCards(keepIds, startedAt, { conversationId });
       if (pruned > 0) {
         addActivity('info', `已撤回 ${pruned} 张过期的待审批沙盒卡。`, { source: 'client' });
       }
@@ -2107,9 +2139,17 @@ function startPendingSandboxWatch() {
   }, PENDING_SANDBOX_POLL_MS);
 }
 
-function cleanupPendingSandboxCards() {
+function cleanupPendingSandboxCards(taskId = '') {
   try {
-    const removed = releasePendingSandboxCards();
+    // v68 (P2-8): only this conversation's card(s) for the finished task (or
+    // the active task when the caller has no id) are stale. Other
+    // conversations and other tasks keep their pending approval cards.
+    const scope = {};
+    const conversationId = activeSandboxConversationId();
+    if (conversationId) scope.conversationId = conversationId;
+    const id = sanitizeId(taskId) || sanitizeId(store.getState().activeTaskId);
+    if (id) scope.taskId = id;
+    const removed = releasePendingSandboxCards(scope);
     if (removed > 0) {
       addActivity('info', `已清理 ${removed} 张残留的待审批沙盒卡。`, { source: 'client' });
     }
@@ -2131,9 +2171,27 @@ function ensureTask(taskId, title) {
       status: 'running',
       seq: nextSeq(),
     };
-    store.setState((state) => ({ tasks: [...state.tasks, task].slice(-40) }));
+    store.setState((state) => ({ tasks: [...state.tasks, task].slice(-LIMITS.tasks) }));
   }
   return task;
+}
+
+/**
+ * v68 (P2-2): state.tasks[].status used to be written once at creation and
+ * never updated, so the activity page showed stale queued/running statuses.
+ * Keep the display status in sync with the authoritative run lifecycle.
+ */
+function updateTaskStatus(taskId, status) {
+  const id = sanitizeId(taskId);
+  const nextStatus = sanitizeInline(status, 40);
+  if (!id || !nextStatus) return;
+  store.setState((current) => {
+    const index = current.tasks.findIndex((item) => item && item.taskId === id);
+    if (index === -1 || current.tasks[index].status === nextStatus) return {};
+    const tasks = current.tasks.slice();
+    tasks[index] = { ...tasks[index], status: nextStatus };
+    return { tasks };
+  });
 }
 
 // v3.2: tool-level sandbox lifecycle handlers (see handleServerMessage below).
@@ -2269,7 +2327,11 @@ function handleServerMessage(message) {
   // sandbox.request in `auto` mode: the agent requests a browser mid-task.
   if (typeof message.type === 'string' && message.type.startsWith('sandbox.')) {
     try {
-      emitSandboxEvent(message);
+      emitSandboxEvent({
+        ...message,
+        conversationId:
+          sanitizeId(message.conversationId) || activeSandboxConversationId(),
+      });
     } catch {
       /* a broken sandbox listener must not break WS handling */
     }
@@ -2374,6 +2436,19 @@ function handleServerMessage(message) {
         nextPatch.phaseLabel = sanitizeInline(message.label, 120) || labels[phase];
       }
       if (Object.keys(nextPatch).length) store.setState(nextPatch);
+      if (targetTaskId && !lateTerminal) {
+        const taskStatus =
+          phase === 'error'
+            ? 'error'
+            : phase === 'done'
+              ? (isFinal ? 'done' : '')
+              : phase === 'human_control'
+                ? 'running'
+                : phase === 'idle'
+                  ? ''
+                  : phase;
+        if (taskStatus) updateTaskStatus(targetTaskId, taskStatus);
+      }
       if (ownsGlobal && !lateTerminal && endsTask) {
         clearPendingUser();
         void flushPendingPrompt();
@@ -2384,7 +2459,7 @@ function handleServerMessage(message) {
         // `sandbox.release` (user reclaim) actually unmounts the card.
         // v61: a card still waiting for a decision when the task is over is
         // stale — clean it up; settled/approved cards are retained.
-        cleanupPendingSandboxCards();
+        cleanupPendingSandboxCards(targetTaskId);
       }
       break;
     }
@@ -2659,7 +2734,7 @@ function handleServerMessage(message) {
           terminal,
         }, now);
         const runPatch = applyStepEvent(current, { taskId, stepId, status: stepStatus }, now);
-        return { steps: steps.slice(-600), ...runPatch };
+        return { steps: steps.slice(-LIMITS.steps), ...runPatch };
       });
       scheduleHistorySave();
       break;
@@ -2787,10 +2862,11 @@ function handleServerMessage(message) {
             : runPatch);
         }
       }
+      if (targetTaskId && !lateTerminal) updateTaskStatus(targetTaskId, 'error');
       if (ownsGlobal && !lateTerminal) {
         clearPendingUser();
         store.setState({ agentPhase: 'error', phaseLabel: text });
-        cleanupPendingSandboxCards();
+        cleanupPendingSandboxCards(targetTaskId);
       }
       addSystemMessage('任务失败：' + (code ? code + ' · ' : '') + text, 'error');
       if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
@@ -2882,8 +2958,8 @@ async function destroySessionInternal(sessionId) {
     }));
     addActivity('info', `已销毁会话 ${shortId(sessionId, 8)}${cleanupWarning ? '（清理告警）' : ''}`, { source: 'client' });
     if (cleanupWarning) toast(cleanupWarning, 'warn');
-    // v3.2: user reclaimed the sandbox — unmount the on-demand browser card.
-    releaseSandboxUi();
+    // v3.2: user reclaimed the sandbox — unmount this session's browser card.
+    releaseSandboxUi({ sessionId });
     store.setState({ sandboxIdle: null });
     refreshHealth();
     refreshSessions();
@@ -2960,8 +3036,9 @@ async function interjectPrompt(text, caseId, ideaId, opts = {}) {
       agentPhase: 'idle',
       phaseLabel: '',
     }));
+    updateTaskStatus(taskId, 'cancelled');
     // v61: the interrupted task can no longer consume its approval card.
-    cleanupPendingSandboxCards();
+    cleanupPendingSandboxCards(taskId);
     try {
       await api.cancelAgent(taskId);
     } catch {
@@ -3183,7 +3260,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
           /* ignore */
         }
       }
-      releaseSandboxUi();
+      releaseSandboxUi({ conversationId: activeConversation && activeConversation.id });
       return false;
     }
     const serverSessionId = sanitizeId(payload.sessionId);
@@ -3222,7 +3299,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
             seq: nextSeq(),
             ...(retryMarker ? { retryOf: retryMarker, retryAttempt } : {}),
           },
-        ].slice(-40),
+        ].slice(-LIMITS.tasks),
         activeTaskId: taskId,
         activeCaseId: effectiveCaseId || current.activeCaseId,
         agentPhase: finished ? (finishedError ? 'error' : 'done') : 'planning',
@@ -3239,7 +3316,7 @@ async function sendPrompt(rawText, caseId = null, ideaId = null, opts = {}) {
       // Defer until updateUi({ sending: false }) runs in `finally`, otherwise
       // flushPendingPrompt would see ui.sending and bail out.
       setTimeout(() => { void flushPendingPrompt(); }, 0);
-      cleanupPendingSandboxCards();
+      cleanupPendingSandboxCards(taskId);
       void refreshConversationArtifacts();
     }
     addActivity('info', `Agent 任务已提交 ${shortId(taskId, 8)}`, {
@@ -4577,9 +4654,10 @@ async function cancelTask() {
     agentPhase: 'idle',
     phaseLabel: '已停止',
   }));
+  if (taskId) updateTaskStatus(taskId, 'cancelled');
   addActivity('info', '用户按下停止，已中断当前任务。', { source: 'client' });
   // v61: the task is over; a still-undecided approval card is stale.
-  cleanupPendingSandboxCards();
+  cleanupPendingSandboxCards(taskId);
   if (taskId) {
     try {
       await api.cancelAgent(taskId);
@@ -5096,8 +5174,31 @@ function ensureWorkspace() {
   return workspace;
 }
 
+/**
+ * v68 (P2-10): import the legacy history array once, then delete the key.
+ * Only a fully successful import removes it; a quota failure keeps it for the
+ * next boot instead of silently discarding the user's old conversations.
+ */
+function migrateLegacyHistoryIfAny() {
+  try {
+    const legacy = loadHistory();
+    if (!legacy.items.length) {
+      clearLegacyHistory();
+      return;
+    }
+    const result = migrateLegacyHistory(legacy.items);
+    if (result.failed === 0) clearLegacyHistory();
+    if (result.imported > 0) {
+      addActivity('info', `已迁移 ${result.imported} 条旧版本地历史。`, { source: 'client' });
+    }
+  } catch (error) {
+    console.error('[boot] legacy history migration failed', error);
+  }
+}
+
 async function boot() {
   try {
+    migrateLegacyHistoryIfAny();
     // The workspace (main + sub conversations) is the single source of truth
     // for the active conversation; the identity's conversationId is aligned to
     // it so X-Conversation-Id always matches the conversation shown in the UI.

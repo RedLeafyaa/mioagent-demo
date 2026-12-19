@@ -32,6 +32,7 @@ import {
   sanitizeId,
   normalizeTimestamp,
 } from '../utils/sanitize.js';
+import { LIMITS } from './limits.js';
 
 export const RUN_TERMINAL_STATUSES = ['done', 'error'];
 export const RUN_ACTIVE_STATUSES = [
@@ -84,7 +85,7 @@ const PHASE_TO_STATUS = {
   human_control: 'running',
 };
 
-const MAX_RUNS = 80;
+const MAX_RUNS = LIMITS.runs;
 
 function fixTime(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
@@ -99,16 +100,45 @@ function terminalStatusFor(outcome) {
   return outcome === 'failed' || outcome === 'timeout' ? 'error' : 'done';
 }
 
-function capRuns(runs) {
+/**
+ * v68 (P2-11): cap runs while NEVER evicting a still-active run for an older
+ * terminal one. Active runs sort first; within each group the newest start
+ * wins. Only when there are more active runs than MAX_RUNS do the oldest
+ * active ones get dropped (a pathological case; normal flow has one).
+ */
+function capRunsDetailed(runs) {
   const keys = Object.keys(runs);
-  if (keys.length <= MAX_RUNS) return runs;
+  if (keys.length <= MAX_RUNS) return { runs, dropped: [] };
   const ordered = keys
-    .map((key) => ({ key, startedAt: Number(runs[key] && runs[key].startedAt) || 0 }))
-    .sort((a, b) => a.startedAt - b.startedAt);
-  const drop = new Set(ordered.slice(0, ordered.length - MAX_RUNS).map((item) => item.key));
+    .map((key) => ({
+      key,
+      startedAt: Number(runs[key] && runs[key].startedAt) || 0,
+      terminal: isTerminalRun(runs[key]),
+    }))
+    .sort((a, b) => {
+      if (a.terminal !== b.terminal) return a.terminal ? 1 : -1;
+      return b.startedAt - a.startedAt;
+    });
+  const keep = new Set(ordered.slice(0, MAX_RUNS).map((item) => item.key));
   const next = {};
-  for (const key of keys) if (!drop.has(key)) next[key] = runs[key];
-  return next;
+  const dropped = [];
+  for (const key of keys) {
+    if (keep.has(key)) next[key] = runs[key];
+    else dropped.push(key);
+  }
+  return { runs: next, dropped };
+}
+
+/**
+ * Cap runs AND drop the taskTurns entries of the evicted runs, so a turn can
+ * never outlive its run (P2-11: taskTurns used to keep orphan keys).
+ */
+function capTimeline(runs, turns) {
+  const capped = capRunsDetailed(runs);
+  if (!capped.dropped.length) return { taskRuns: capped.runs, taskTurns: turns, dropped: [] };
+  const nextTurns = { ...(turns && typeof turns === 'object' ? turns : {}) };
+  for (const id of capped.dropped) delete nextTurns[id];
+  return { taskRuns: capped.runs, taskTurns: nextTurns, dropped: capped.dropped };
 }
 
 function runsOf(current) {
@@ -291,7 +321,8 @@ export function registerRun(current, taskId, userMessageId = '', now = Date.now(
   };
   runs[id] = merged;
   if (merged.userMessageId) turns[id] = merged.userMessageId;
-  const patch = { taskRuns: capRuns(runs), taskTurns: turns };
+  const capped = capTimeline(runs, turns);
+  const patch = { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns };
   if (stepsOut) patch.steps = stepsOut;
   return patch;
 }
@@ -365,7 +396,7 @@ export function applyThinkingItem(current, item, now = Date.now()) {
       ? { ...entry, ...item, text, taskId: item.taskId || entry.taskId || taskId }
       : entry));
   }
-  const result = { thinking: next.slice(-200) };
+  const result = { thinking: next.slice(-LIMITS.thinking) };
   if (taskId) Object.assign(result, touchRun(state, taskId, {}, at));
   return result;
 }
@@ -404,7 +435,10 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
   if (phase === 'done' && !isFinal) {
     if (!prev || isTerminalRun(prev)) return {};
     const merged = patchRun({ taskRuns: { ...runs, [taskId]: prev } }, taskId, { lastEventAt: at }, at);
-    return { taskRuns: capRuns({ ...runs, [taskId]: merged }) };
+    const capped = capTimeline({ ...runs, [taskId]: merged }, turnsOf(current));
+    return capped.dropped.length
+      ? { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns }
+      : { taskRuns: capped.taskRuns };
   }
   let patch = null;
   if ((phase === 'done' && isFinal) || (isFinal && phase !== 'error' && !PHASE_TO_STATUS[phase])) {
@@ -447,7 +481,9 @@ export function applyPhaseEvent(current, message, now = Date.now()) {
     };
   }
   const merged = patchRun({ taskRuns: { ...runs, [taskId]: baseRun } }, taskId, patch, at);
-  const result = { taskRuns: capRuns({ ...runs, [taskId]: merged }) };
+  const capped = capTimeline({ ...runs, [taskId]: merged }, turnsOf(current));
+  const result = { taskRuns: capped.taskRuns };
+  if (capped.dropped.length) result.taskTurns = capped.taskTurns;
   if (merged && merged.terminal && !(prev && prev.terminal)) {
     const interrupted = interruptStepsFor(current && current.steps, taskId, at);
     if (interrupted.changed) result.steps = interrupted.steps;
@@ -508,7 +544,9 @@ export function applyErrorEvent(current, message, now = Date.now()) {
     },
     at,
   );
-  const result = { taskRuns: { ...runs, [taskId]: merged } };
+  const capped = capTimeline({ ...runs, [taskId]: merged }, turnsOf(current));
+  const result = { taskRuns: capped.taskRuns };
+  if (capped.dropped.length) result.taskTurns = capped.taskTurns;
   if (!(prev && prev.terminal)) {
     const interrupted = interruptStepsFor(current && current.steps, taskId, at);
     if (interrupted.changed) result.steps = interrupted.steps;
@@ -539,7 +577,10 @@ export function applyStepEvent(current, message, now = Date.now()) {
   if (status === 'active' && stepId) patch.currentStepId = stepId;
   else if (stepId && prev.currentStepId === stepId) patch.currentStepId = '';
   const merged = patchRun({ taskRuns: runs }, taskId, patch, at);
-  return { taskRuns: { ...runs, [taskId]: merged } };
+  const capped = capTimeline({ ...runs, [taskId]: merged }, turnsOf(current));
+  return capped.dropped.length
+    ? { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns }
+    : { taskRuns: capped.taskRuns };
 }
 
 /** Touch a known run (thinking/message liveness). Never creates a run. */
@@ -550,7 +591,10 @@ export function touchRun(current, taskId, patch = {}, now = Date.now()) {
   if (!runs[id]) return {};
   const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   const merged = patchRun({ taskRuns: runs }, id, { ...(patch || {}), lastEventAt: at }, at);
-  return { taskRuns: { ...runs, [id]: merged } };
+  const capped = capTimeline({ ...runs, [id]: merged }, turnsOf(current));
+  return capped.dropped.length
+    ? { taskRuns: capped.taskRuns, taskTurns: capped.taskTurns }
+    : { taskRuns: capped.taskRuns };
 }
 
 /**
@@ -603,7 +647,9 @@ export function cancelRun(current, taskId, now = Date.now()) {
     },
     at,
   );
-  const result = { taskRuns: { ...runs, [id]: merged } };
+  const capped = capTimeline({ ...runs, [id]: merged }, turnsOf(current));
+  const result = { taskRuns: capped.taskRuns };
+  if (capped.dropped.length) result.taskTurns = capped.taskTurns;
   const interrupted = interruptStepsFor(current && current.steps, id, at);
   if (interrupted.changed) result.steps = interrupted.steps;
   return result;
@@ -808,7 +854,14 @@ export function applyServerTasks(current, tasks, now = Date.now()) {
     if (interrupted.changed) stepsOut = interrupted.steps;
   }
   const patch = {};
-  if (runsChanged) patch.taskRuns = capRuns(runs);
+  if (runsChanged) {
+    const capped = capTimeline(runs, turns);
+    patch.taskRuns = capped.taskRuns;
+    if (capped.dropped.length) {
+      patch.taskTurns = capped.taskTurns;
+      return Object.assign(patch, stepsOut ? { steps: stepsOut } : {});
+    }
+  }
   if (turnsChanged) patch.taskTurns = turns;
   if (stepsOut) patch.steps = stepsOut;
   return patch;

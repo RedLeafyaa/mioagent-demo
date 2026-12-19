@@ -80,6 +80,10 @@ function safeText(value, max = MAX_REASON) {
 export function createSandboxCard(request, api) {
   const requestId = String(request.requestId || request.sandboxRequestId || '').slice(0, 128);
   const taskId = String(request.taskId || '').slice(0, 128);
+  // v68 (P2-8): remember the owning scope so a release/prune for one
+  // conversation/task/session can never remove another one's approval card.
+  const conversationId = String(request.conversationId || '').slice(0, 128);
+  const sessionId = String(request.sessionId || '').slice(0, 128);
   const reason = safeText(request.reason);
   const card = el('section', {
     class: 'sandbox-card',
@@ -271,7 +275,16 @@ export function createSandboxCard(request, api) {
     }
   });
 
-  return { el: card, requestId, taskId, destroy, settle, isSettled: () => settled };
+  return {
+    el: card,
+    requestId,
+    taskId,
+    conversationId,
+    sessionId,
+    destroy,
+    settle,
+    isSettled: () => settled,
+  };
 }
 
 const activeCards = new Map();
@@ -303,7 +316,7 @@ function attachCard(card, parent) {
  * never duplicated; if its DOM node disappeared (stream reset / page state),
  * the same card is re-attached so pending approvals can always be recovered.
  */
-export function mountPendingRequest(request, api = null) {
+export function mountPendingRequest(request, api = null, options = {}) {
   if (!request || typeof request !== 'object') return null;
   const requestId = String(request.requestId || request.sandboxRequestId || '').slice(0, 128);
   if (!requestId) return null;
@@ -320,6 +333,9 @@ export function mountPendingRequest(request, api = null) {
   // v63: mountedAt lets polling reconciliation avoid pruning a card that was
   // mounted from WS while its (older) pending-list request was in flight.
   card.mountedAt = Date.now();
+  if (!card.conversationId && options && options.conversationId) {
+    card.conversationId = String(options.conversationId).slice(0, 128);
+  }
   activeCards.set(requestId, card);
   return attachCard(card, parent);
 }
@@ -361,7 +377,9 @@ export function mountPendingSandboxRequests(items, api = null, options = {}) {
       continue;
     }
     try {
-      const card = mountPendingRequest(request, api);
+      const card = mountPendingRequest(request, api, {
+        conversationId: options && options.conversationId ? options.conversationId : '',
+      });
       if (card) mounted += 1;
       else {
         skipped += 1;
@@ -381,13 +399,14 @@ export function mountPendingSandboxRequests(items, api = null, options = {}) {
  * after `notBefore` (a fetch that raced the list request) are left alone.
  * Settled cards stay mounted, matching the existing retention behavior.
  */
-export function prunePendingSandboxCards(keepIds, notBefore = Infinity) {
+export function prunePendingSandboxCards(keepIds, notBefore = Infinity, options = {}) {
   const keep = keepIds instanceof Set
     ? keepIds
     : new Set(Array.isArray(keepIds) ? keepIds.map(String) : []);
   const cutoff = Number.isFinite(Number(notBefore)) ? Number(notBefore) : Infinity;
   let removed = 0;
   for (const [requestId, card] of [...activeCards]) {
+    if (!cardMatchesScope(card, options)) continue;
     if (card.isSettled && card.isSettled()) continue;
     if (keep.has(String(requestId))) continue;
     if (Number(card.mountedAt) > cutoff) continue;
@@ -399,14 +418,45 @@ export function prunePendingSandboxCards(keepIds, notBefore = Infinity) {
 }
 
 /**
+ * v68 (P2-8): does a card belong to the requested release/prune scope?
+ * An empty scope matches everything (legacy callers); any provided field
+ * must match, so a conversation/task/session release never touches another
+ * scope's approval cards.
+ */
+function cardMatchesScope(card, scope) {
+  if (!scope || typeof scope !== 'object') return true;
+  const conversationId = scope.conversationId ? String(scope.conversationId) : '';
+  const taskId = scope.taskId ? String(scope.taskId) : '';
+  const sessionId = scope.sessionId ? String(scope.sessionId) : '';
+  if (conversationId && String(card.conversationId || '') !== conversationId) return false;
+  if (taskId && String(card.taskId || '') !== taskId) return false;
+  if (sessionId && String(card.sessionId || '') !== sessionId) return false;
+  return true;
+}
+
+/**
  * Destroy only cards still waiting for a decision (task ended while its
  * approval was pending). Settled/approved cards stay mounted, matching the
- * existing sandbox.idle retention behavior.
+ * existing sandbox.idle retention behavior. `options` narrows the scope to a
+ * conversation / task / session (P2-8).
  */
-export function releasePendingSandboxCards() {
+export function releasePendingSandboxCards(options = {}) {
   let removed = 0;
   for (const [requestId, card] of [...activeCards]) {
+    if (!cardMatchesScope(card, options)) continue;
     if (card.isSettled && card.isSettled()) continue;
+    card.destroy();
+    activeCards.delete(requestId);
+    removed += 1;
+  }
+  return removed;
+}
+
+/** v68 (P2-8): destroy every card in scope (user reclaim / conversation leave). */
+export function releaseSandboxCards(options = {}) {
+  let removed = 0;
+  for (const [requestId, card] of [...activeCards]) {
+    if (!cardMatchesScope(card, options)) continue;
     card.destroy();
     activeCards.delete(requestId);
     removed += 1;
@@ -434,7 +484,13 @@ export function autoMountSandboxUi(api) {
   // conversation: the transient approval card must not leak into the next view.
   onSandboxEvent((event) => {
     if (!event || event.type !== 'sandbox.release') return;
-    for (const card of activeCards.values()) card.destroy();
-    activeCards.clear();
+    // v68 (P2-8): honour an optional scope on the release event. The app
+    // emits conversation/task/session-scoped releases; an unscoped event
+    // (legacy) still clears everything.
+    releaseSandboxCards({
+      conversationId: event.conversationId || '',
+      taskId: event.taskId || '',
+      sessionId: event.sessionId || '',
+    });
   });
 }
