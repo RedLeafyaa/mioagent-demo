@@ -1,5 +1,7 @@
 # USERBROWSER-RESEARCH.md
 
+> 原型已归档至 `archive/userbrowser`（v101：浏览器控制侧边栏不做，保留研究价值）。
+
 > **研究日期**：2026-12-20  
 > **研究问题**：如何像 Meta Muse 那样做「AI 侧边栏 + 操作用户自己的浏览器」，并作为 **MCP** 接入而不是嵌进内核？手机端（iOS/Android）现实边界在哪里？控制权交接、提示注入、登录态保护、MD/PDF/代码查看器怎么做？  
 > **方法**：`web_search` + `web_fetch` 调研官网、官方帮助中心、Chrome/Apple/Android/MCP 官方文档、安全博客、开源项目 README；**未实机安装任何产品做行为验证**（本仓库 [MUSE-RESEARCH.md](MUSE-RESEARCH.md) 已有 2026-12-18 的 Muse 网页版只读观察，可互补）。  

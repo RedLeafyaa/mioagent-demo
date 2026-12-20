@@ -595,3 +595,4 @@ set -a; . config/model.env; set +a
 - `mirror-gateway/README.md`：网关 REST / WebSocket 详表与环境变量。
 - `dsh-standalone/README.md`：独立 DSH 安装、bridge HTTP API、Sentinel 与配置详解。
 - `dsh-standalone/tests/cases.json`：三个案例的双模式断言与诚实性约束。
+- `archive/README.md`：归档内容说明（v97 `userbrowser/` 浏览器控制侧边栏原型已于 v101 归档至 `archive/userbrowser/`；浏览器控制侧边栏不做，原型保留研究价值，未接入内核）。

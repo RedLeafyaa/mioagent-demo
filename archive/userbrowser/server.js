@@ -610,7 +610,7 @@ async function handleStatus() {
       tabsCount: null,
       pendingCommands: 0,
       canAct: false,
-      hint: `本地 bridge 未运行或不可达（${BRIDGE_URL}）：${safeMessage(error)}。请用户先启动 node userbrowser/bridge.js；不要循环重试。`,
+      hint: `本地 bridge 未运行或不可达（${BRIDGE_URL}）：${safeMessage(error)}。请用户先启动 node archive/userbrowser/bridge.js；不要循环重试。`,
     });
   }
   if (res.status === 401) {

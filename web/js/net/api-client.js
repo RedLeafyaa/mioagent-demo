@@ -706,8 +706,23 @@ export function createApiClient({
       return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}/changes${query}`);
     },
 
-    // Keep / Undo the pending AI revision. `action` is 'keep' | 'undo'.
-    reviewDoc(docId, revision, action) {
+    // Keep / Undo the pending AI revision. `action` is 'keep' | 'undo' |
+    // 'partial'. Partial sends the selected hunk indices to the review route
+    // (v101-docs-hunks); empty selection == undo, full selection == keep.
+    reviewDoc(docId, revision, action, options = {}) {
+      if (action === 'partial') {
+        const body = {
+          action: 'partial',
+          docId: String(docId ?? ''),
+          revision,
+          hunks: Array.isArray(options && options.hunks) ? options.hunks : [],
+        };
+        if (options && options.clientEditId) body.clientEditId = String(options.clientEditId);
+        return request('/api/mirror/docs/review', {
+          method: 'POST',
+          body,
+        });
+      }
       const verb = action === 'keep' ? 'accept' : action === 'undo' ? 'revert' : '';
       if (!verb) {
         return Promise.reject(

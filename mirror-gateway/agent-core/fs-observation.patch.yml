@@ -1,0 +1,22 @@
+# One-layer filesystem observation policy for the Muse gateway's DSH headless runs.
+#
+# agent-runner.js renders this file into DSH_HOME/tmp and passes it to
+# `dsh --patch` on every run (independent of the MCP browser/docs patches).
+# Set MIRROR_FS_OBSERVATION=off to skip it (one-env rollback).
+#
+# dsh-base ships `fs-observation-policy` with `disabled: true`. Flipping that
+# row here mounts @deepseek-ai/dsh-fs-observation-policy for the built-in
+# read/write/edit/apply_patch tools:
+#   - overwriting/editing an existing file requires a prior `read` in this
+#     session (otherwise FS_NOT_OBSERVED);
+#   - a mutation after the file changed since that read fails with
+#     FS_STALE_VERSION and asks the model to re-read;
+#   - creating a new file (or recreating a confirmed-absent one) still works.
+# The guard covers only the DSH file tools; bash and arbitrary scripts can
+# still write workspace files and are reconciled separately (see
+# FS-OBSERVATION.md).
+#
+# Layer: id-targeted override of the dsh-base row (keeps its name and position).
+- id: fs-observation-policy
+  name: '@deepseek-ai/dsh-fs-observation-policy'
+  disabled: false

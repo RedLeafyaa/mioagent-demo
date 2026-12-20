@@ -2,7 +2,7 @@
 
 > 目标：让 AI 在**用户自己的浏览器**里工作（读页面、点击、输入、滚动、截图、导航），**登录态留在用户浏览器**，控制权在用户与 AI 之间显式交接；整体作为**独立 MCP 接入**，不嵌进内核，便于以后移植。
 >
-> 本文描述原型（`userbrowser/`）的架构、协议、工具清单、控制权状态机、安全边界、与现有 DSH/MCP 的集成方式、移植路径和已验证/未验证内容。
+> 本文描述原型（`archive/userbrowser/`）的架构、协议、工具清单、控制权状态机、安全边界、与现有 DSH/MCP 的集成方式、移植路径和已验证/未验证内容。
 
 ## 1. 目标与非目标
 
@@ -11,7 +11,7 @@
 - 用户在侧边栏一键把「自己的浏览器」交给 AI；AI 通过 MCP 工具读取页面文本/DOM/无障碍树、点击、输入、滚动、截图、打开/导航标签页。
 - 登录态（cookie、localStorage、密码）不离开浏览器：扩展不申请 `cookies` 权限、不读取存储，只走正常页面渲染路径（read / screenshot）。
 - 控制权显式交接：`ai` / `user` / `none`；用户接管时 AI 工具被拒（`USER_CONTROLLING`）；AI 控制时页面遮罩屏蔽用户输入并显示「AI 控制中 · 点此接管」；**AI 没有任何抢占控制权的工具**。
-- 全部在 `userbrowser/` 内，零 npm 依赖，不 import 内核 / `mirror-gateway/**` / `dsh-standalone/**`，可整目录拷走。
+- 全部在 `archive/userbrowser/` 内，零 npm 依赖，不 import 内核 / `mirror-gateway/**` / `dsh-standalone/**`，可整目录拷走。
 - 侧边栏还能本地预览 Markdown / PDF / 代码（只在本地面板内，不发给 AI 或 bridge）。
 
 **非目标（原型阶段不做）**
@@ -32,7 +32,7 @@
                                 │ MCP JSON-RPC 2.0 over stdio（newline-delimited）
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ userbrowser/server.js（MCP server，零依赖）                                     │
+│ archive/userbrowser/server.js（MCP server，零依赖）                                     │
 │  - 9 个 userbrowser_* 工具；参数校验；错误统一信封                               │
 │  - userbrowser_read：有界输出 + 声明 + <<<UNTRUSTED_WEB_CONTENT>>> 围栏         │
 │  - 通过 HTTP 问 bridge 要状态 / 发命令；不决定控制权                             │
@@ -41,7 +41,7 @@
                                 │ GET /status  POST /command  GET /health /audit
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ userbrowser/bridge.js（本地桥，零依赖；内存状态，不落盘）                        │
+│ archive/userbrowser/bridge.js（本地桥，零依赖；内存状态，不落盘）                        │
 │  - 手写 WebSocket 服务端（RFC 6455 子集：text/close/ping/pong/fragmentation）    │
 │  - connected / control('ai'|'user'|'none') / extension / activeTab / tabsCount │
 │  - 命令 id 关联 + 超时 + 断线拒绝 pending + 审计环（只记 tool/origin/ok/code/ms） │
@@ -82,8 +82,8 @@
 
 | 组件 | 文件 | 只做什么 | 不做什么 |
 |---|---|---|---|
-| MCP server | `userbrowser/server.js`（~1000 行） | 工具 schema/描述、参数校验、URL 策略、围栏与注入扫描、截图 base64 校验与 image block、错误目录、JSON-RPC | 不决定控制权、不直接碰浏览器、不落盘 |
-| 本地桥 | `userbrowser/bridge.js`（~600 行） | WS 服务端与扩展连接、状态机、命令转发/超时、HTTP 鉴权与 Origin/Content-Type 校验、审计环 | 不解析页面内容、不持久化、不 import 内核 |
+| MCP server | `archive/userbrowser/server.js`（~1000 行） | 工具 schema/描述、参数校验、URL 策略、围栏与注入扫描、截图 base64 校验与 image block、错误目录、JSON-RPC | 不决定控制权、不直接碰浏览器、不落盘 |
+| 本地桥 | `archive/userbrowser/bridge.js`（~600 行） | WS 服务端与扩展连接、状态机、命令转发/超时、HTTP 鉴权与 Origin/Content-Type 校验、审计环 | 不解析页面内容、不持久化、不 import 内核 |
 | 扩展后台 | `extension/background.js` | 连接、控制权存储与切换、执行命令、遮罩消息、debugger 附加/释放 | 不读 cookie/localStorage/密码，不访问外网 |
 | 内容脚本 | `extension/content.js` | AI 控制时的遮罩与键盘屏蔽、点击遮罩触发接管、坐标点击时放开遮罩 | 不能授予 AI 控制权 |
 | 侧边栏 | `extension/sidepanel.*` | 状态展示、唯一 `set-control('ai')` 入口、接管、标签页操作、bridge 配置、本地文档预览 | 不自动决定控制权；不上传文件 |
@@ -263,8 +263,8 @@ TITLE: Example Domain
 
 ## 6. 与现有 DSH / MCP 的集成（不修改内核）
 
-- `userbrowser/server.js` 与 `dsh-standalone/mcp-browser/server.js` 一样是零依赖、newline-delimited JSON-RPC 的 stdio MCP server，`initialize` 回 `2025-06-18`、`tools/list`/`tools/call` 形状一致；DSH 用 `@deepseek-ai/dsh-mcp-client` 插件把它作为**独立 server** 启动即可（`serverName: userbrowser`、`transport: stdio`、`command: node`、`args: [<abs>/userbrowser/server.js]`）。完整 YAML/JSON 示例见 [README.md](README.md) 的「配置 MCP」。
-- 该配置与 `mirror-gateway/agent-core/mcp-browser.patch.yml` 中现有 `mcp-browser` 条目**并列**，由使用者在自己的 DSH profile patch/配置里增加；**不需要也不应该**修改 `mirror-gateway/**`、`dsh-standalone/**`、`web/**`、`tests/**`。内核以后要换壳/移植时，`userbrowser/` 可整目录搬走。
+- `archive/userbrowser/server.js` 与 `dsh-standalone/mcp-browser/server.js` 一样是零依赖、newline-delimited JSON-RPC 的 stdio MCP server，`initialize` 回 `2025-06-18`、`tools/list`/`tools/call` 形状一致；DSH 用 `@deepseek-ai/dsh-mcp-client` 插件把它作为**独立 server** 启动即可（`serverName: userbrowser`、`transport: stdio`、`command: node`、`args: [<abs>/archive/userbrowser/server.js]`）。完整 YAML/JSON 示例见 [README.md](README.md) 的「配置 MCP」。
+- 该配置与 `mirror-gateway/agent-core/mcp-browser.patch.yml` 中现有 `mcp-browser` 条目**并列**，由使用者在自己的 DSH profile patch/配置里增加；**不需要也不应该**修改 `mirror-gateway/**`、`dsh-standalone/**`、`web/**`、`tests/**`。内核以后要换壳/移植时，`archive/userbrowser/` 可整目录搬走。
 - 与现有隔离浏览器（`mcp-browser`）的区别：后者操作内核管理的隔离 Chromium（沙盒审批、每次新会话）；userbrowser 操作用户自己的浏览器（用户显式交权、登录态复用）。两者可同时配置，instructions 明确各自用途；不要让模型用 userbrowser 做无人值守的隔离任务，也不要用 mcp-browser 去碰用户登录态。
 - 注意：DSH 启动 MCP 子进程时会过滤/清理部分环境变量；若使用 bridge token，请通过 DSH patch 的 `env` 显式传入 `USERBROWSER_BRIDGE_TOKEN`（或 bridge 不设 token）。`toolCallTimeoutMs` 建议 ≥ 60000（超时由 DSH 控制；扩展侧单命令超时默认 15s）。
 - 多用户/多会话：一个 bridge + 一个用户浏览器对应一个 `control` 状态；多个 MCP 进程/会话共用它时共享控制权与标签页，不属于并发隔离设计；建议一个用户同时只让一个 AI 会话操作。
@@ -281,7 +281,7 @@ TITLE: Example Domain
 | 不用本地 WebSocket | bridge 可换 SSE+POST 长轮询或 Native Messaging：只需保持「hello/control/state/command/result」语义与 `connected/control` 状态机；`server.js` 不变 | MCP server、扩展命令语义（需改 extension 传输层） |
 
 便携注意：
-- `userbrowser/` 自包含：`server.js` 只依赖 `node:path`/`readline`/`url`/全局 `fetch`；`bridge.js` 只依赖 `node:http`/`crypto`；扩展目录无构建步骤、无第三方库。`package.json` 仅声明 `type: module` 与检查脚本，无 `dependencies`。
+- `archive/userbrowser/` 自包含：`server.js` 只依赖 `node:path`/`readline`/`url`/全局 `fetch`；`bridge.js` 只依赖 `node:http`/`crypto`；扩展目录无构建步骤、无第三方库。`package.json` 仅声明 `type: module` 与检查脚本，无 `dependencies`。
 - 未 import `mirror-gateway/ws-server.js`/`ws-codec.js`（只参考了其帧思路）；bridge 的 WS 编解码是独立实现，拷走即可用。
 - 协议/错误码/工具名（`userbrowser_*`）稳定；控制权、围栏、审计字段在文档中列全，换实现时按本文件对齐。
 

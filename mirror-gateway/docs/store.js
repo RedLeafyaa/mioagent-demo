@@ -494,9 +494,114 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
+/**
+ * Validate a partial-review hunk index list. `total` may be null for the
+ * early (pre-idempotency) shape check.
+ * @returns {{ok:true, indices:number[], set:Set<number>}|{ok:false, error:object}}
+ */
+function parseHunkSelection(rawHunks, total) {
+  if (!Array.isArray(rawHunks)) {
+    return { ok: false, error: errorResult('INVALID_ARGUMENT', 400, 'hunks 必须是 hunk 索引数组') };
+  }
+  const set = new Set();
+  for (const value of rawHunks) {
+    if (!Number.isInteger(value) || value < 0) {
+      return { ok: false, error: errorResult('INVALID_ARGUMENT', 400, 'hunks 只能包含 >= 0 的整数索引') };
+    }
+    if (Number.isInteger(total) && value >= total) {
+      return {
+        ok: false,
+        error: errorResult('INVALID_ARGUMENT', 400, `hunks 索引越界：${value}（共 ${total} 个 hunk）`, {
+          hunkIndex: value,
+          totalHunks: total,
+        }),
+      };
+    }
+    set.add(value);
+  }
+  return { ok: true, indices: [...set].sort((a, b) => a - b), set };
+}
+
+/**
+ * Rebuild content from the pre-AI base by applying selected hunks' newText and
+ * keeping unselected hunks' oldText. Positional line numbers come from the
+ * revision hunks (display-only in the UI, authoritative against the base
+ * snapshot here). Returns {ok:false, hunkIndex} when the base/hunk no longer
+ * matches (caller returns HUNK_CONFLICT with current content + diff).
+ */
+function applyHunkSelection(baseText, hunks, selectedSet) {
+  const baseLines = splitLinesKeepEnd(typeof baseText === 'string' ? baseText : '');
+  const list = Array.isArray(hunks) ? hunks : [];
+  const selected = selectedSet instanceof Set ? selectedSet : new Set(Array.isArray(selectedSet) ? selectedSet : []);
+  const out = [];
+  let cursor = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const hunk = list[i] && typeof list[i] === 'object' ? list[i] : {};
+    const oldStart = Number(hunk.oldStart);
+    if (!Number.isInteger(oldStart) || oldStart < 1) {
+      return { ok: false, hunkIndex: i, reason: 'INVALID_HUNK' };
+    }
+    const pos = oldStart - 1;
+    if (pos < cursor || pos > baseLines.length) {
+      return { ok: false, hunkIndex: i, reason: 'POSITION_MISMATCH' };
+    }
+    const oldText = typeof hunk.oldText === 'string' ? hunk.oldText : '';
+    const newText = typeof hunk.newText === 'string' ? hunk.newText : '';
+    const oldLines = splitLinesKeepEnd(oldText);
+    const newLines = splitLinesKeepEnd(newText);
+    if (pos + oldLines.length > baseLines.length) {
+      return { ok: false, hunkIndex: i, reason: 'OUT_OF_RANGE' };
+    }
+    const actualOld = baseLines.slice(pos, pos + oldLines.length).join('');
+    if (actualOld !== oldText) {
+      return { ok: false, hunkIndex: i, reason: 'OLD_TEXT_MISMATCH' };
+    }
+    out.push(...baseLines.slice(cursor, pos));
+    if (selected.has(i)) out.push(...newLines);
+    else out.push(...oldLines);
+    cursor = pos + oldLines.length;
+  }
+  out.push(...baseLines.slice(cursor));
+  return { ok: true, text: out.join('') };
+}
+
 // ---------------------------------------------------------------------------
 // Revision serialization helpers
 // ---------------------------------------------------------------------------
+
+function publicHunk(hunk, index) {
+  if (!hunk || typeof hunk !== 'object') return hunk;
+  return {
+    index,
+    oldStart: hunk.oldStart,
+    oldEnd: hunk.oldEnd,
+    newStart: hunk.newStart,
+    newEnd: hunk.newEnd,
+    oldText: typeof hunk.oldText === 'string' ? hunk.oldText : '',
+    newText: typeof hunk.newText === 'string' ? hunk.newText : '',
+  };
+}
+
+/** Public hunks always carry their stable 0-based index (v101 partial review). */
+function publicHunks(hunks) {
+  if (!Array.isArray(hunks)) return [];
+  return hunks.map((hunk, index) => publicHunk(hunk, index));
+}
+
+function pendingReviewPayload(meta, revisions) {
+  const pending = meta && meta.pendingReviewRevision;
+  if (!pending) return null;
+  const rev = (Array.isArray(revisions) ? revisions : []).find((item) => item.revision === pending);
+  if (!rev) return null;
+  return {
+    revision: rev.revision,
+    actor: rev.actor,
+    changeKind: rev.changeKind,
+    summary: rev.summary || '',
+    reviewState: rev.reviewState || 'pending',
+    hunks: publicHunks(rev.hunks),
+  };
+}
 
 function publicRevision(rev) {
   if (!rev || typeof rev !== 'object') return null;
@@ -508,7 +613,7 @@ function publicRevision(rev) {
     createdAt: rev.createdAt,
     actor: rev.actor,
     changeKind: rev.changeKind,
-    hunks: Array.isArray(rev.hunks) ? rev.hunks : [],
+    hunks: publicHunks(rev.hunks),
   };
   if (rev.actorTaskId) out.actorTaskId = rev.actorTaskId;
   if (rev.summary) out.summary = rev.summary;
@@ -521,7 +626,7 @@ function publicRevision(rev) {
 }
 
 function compactRevisionForRead(rev) {
-  const allHunks = Array.isArray(rev.hunks) ? rev.hunks : [];
+  const allHunks = publicHunks(rev.hunks);
   const hunks = allHunks.slice(0, 3);
   const out = {
     revision: rev.revision,
@@ -1090,7 +1195,11 @@ export class DocsStore {
     return { ok: true, meta, externalChanged: true };
   }
 
-  _commitRevisionLocked(docId, entry, { pendingToKeep = null, markUndoneRevision = null } = {}) {
+  _commitRevisionLocked(docId, entry, {
+    pendingToKeep = null,
+    markUndoneRevision = null,
+    markUndoneExtra = null,
+  } = {}) {
     const data = this._readRevisions(docId);
     const revs = Array.isArray(data.revisions) ? data.revisions.slice() : [];
     if (pendingToKeep) {
@@ -1099,7 +1208,10 @@ export class DocsStore {
     }
     if (markUndoneRevision) {
       const target = revs.find((rev) => rev.revision === markUndoneRevision);
-      if (target) target.reviewState = 'undone';
+      if (target) {
+        target.reviewState = 'undone';
+        if (markUndoneExtra && typeof markUndoneExtra === 'object') Object.assign(target, markUndoneExtra);
+      }
     }
     revs.push(entry);
     const removed = [];
@@ -1318,6 +1430,7 @@ export class DocsStore {
         return {
           ok: true,
           doc,
+          pendingReview: null,
           changesSinceLastRead: {
             fromRevision: 0,
             toRevision: 0,
@@ -1355,8 +1468,13 @@ export class DocsStore {
         meta.seenRevision = meta.headRevision;
         this._setMeta(meta);
       }
+      const pendingReview = pendingReviewPayload(meta, revs);
       const doc = publicDoc(meta, { content: current.text, size: current.stat.size });
-      return { ok: true, doc, changesSinceLastRead, externalChanged };
+      if (pendingReview) {
+        doc.pendingHunks = pendingReview.hunks;
+        if (pendingReview.summary) doc.pendingSummary = pendingReview.summary;
+      }
+      return { ok: true, doc, pendingReview, changesSinceLastRead, externalChanged };
     });
   }
 
@@ -1545,7 +1663,7 @@ export class DocsStore {
         headRevision: newRev,
         contentHash: newHash,
         size,
-        hunks: diffed.hunks,
+        hunks: publicHunks(diffed.hunks),
         actor: 'user',
         ...(diffed.truncated ? { truncated: true } : {}),
         changed: true,
@@ -1777,7 +1895,7 @@ export class DocsStore {
         contentHash: newHash,
         size: newSize,
         applied: edits.length,
-        hunks: diffed.hunks,
+        hunks: publicHunks(diffed.hunks),
         actor: 'ai',
         ...(taskId ? { actorTaskId: String(taskId) } : {}),
         ...(diffed.truncated ? { truncated: true } : {}),
@@ -1830,11 +1948,19 @@ export class DocsStore {
       this._writeRevisions(docIdValue, data);
       delete meta.pendingReviewRevision;
       this._setMeta(meta);
+      const currentTextRes = this._readCurrentText(workspace, meta.relPath);
       return {
         ok: true,
         acceptedRevision: revision,
         headRevision: meta.headRevision,
+        revision: meta.headRevision,
         reviewState: 'kept',
+        reviewAction: 'keep',
+        pendingReviewRevision: null,
+        contentHash: meta.contentHash,
+        size: meta.size,
+        ...(currentTextRes.ok ? { content: currentTextRes.text } : {}),
+        hunks: publicHunks(entry.hunks),
         changed: false,
       };
     });
@@ -1956,11 +2082,335 @@ export class DocsStore {
         size: newSize,
         content: baseContent,
         revertedRevisionId: revision,
-        hunks: diffed.hunks,
+        hunks: publicHunks(diffed.hunks),
         actor: 'user',
         changeKind: 'revert-ai',
+        reviewState: 'undone',
+        reviewAction: 'undo',
         ...(diffed.truncated ? { truncated: true } : {}),
         pendingReviewRevision: null,
+        changed: true,
+      };
+    });
+  }
+
+  // ----- public API: partial review (per-hunk apply) / changes / diff -----
+
+  async partial(ctx, { docId, path: rawPath, revision, hunks: rawHunks, clientEditId } = {}) {
+    const ids = ctxIds(ctx);
+    const target = this._resolveTarget(ids, { docId, path: rawPath });
+    if (!target.ok) return target;
+    const docIdValue = target.docId || docIdOf(ids, target.relPath);
+    return this._withDocLock(docIdValue, () => {
+      const workspace = workspaceOf(ids);
+      if (!workspace) return errorResult('DOC_NOT_FOUND', 404, '文档不存在');
+      let meta = this._getMetaById(ids, docIdValue);
+      if (!meta) return errorResult('DOC_NOT_FOUND', 404, '文档不存在');
+      const info = classifyExt(extOf(meta.relPath));
+      if (!info || info.isPdf) return errorResult('READ_ONLY_DOCUMENT', 409, 'PDF 文档只读');
+      const rec = this._reconcileLocked(ids, meta.relPath, docIdValue, meta, info);
+      if (!rec.ok) return rec;
+      if (rec.removed) return errorResult('DOC_NOT_FOUND', 404, '文档不存在');
+      meta = rec.meta;
+      if (!Number.isInteger(revision) || revision < 1) {
+        return errorResult('INVALID_REVISION', 400, 'revision 必须是正整数');
+      }
+      const editId = this._clientEditIdOf(clientEditId);
+      if (!editId.ok) return editId.error;
+      const rawShape = parseHunkSelection(rawHunks, null);
+      if (!rawShape.ok) return rawShape.error;
+      const requestHash = sha256Hex(JSON.stringify({
+        op: 'partial',
+        relPath: meta.relPath,
+        revision,
+        hunks: rawShape.indices,
+      }));
+      if (editId.value) {
+        const idem = this._findIdempotent(meta, editId.value, requestHash);
+        if (idem.conflict) {
+          return errorResult('IDEMPOTENCY_CONFLICT', 409, 'clientEditId 已被不同的请求使用', { clientEditId: editId.value });
+        }
+        if (idem.hit) {
+          const current = this._readCurrentText(workspace, meta.relPath);
+          const replay = this._readRevisions(docIdValue).revisions.find((rev) => rev.revision === idem.hit.revision);
+          return {
+            ok: true,
+            revision: idem.hit.revision,
+            headRevision: meta.headRevision,
+            contentHash: idem.hit.contentHash,
+            content: current.ok ? current.text : undefined,
+            hunks: replay ? publicHunks(replay.hunks) : [],
+            actor: 'user',
+            changeKind: replay ? replay.changeKind : 'partial-ai',
+            pendingReviewRevision: null,
+            idempotent: true,
+            changed: false,
+          };
+        }
+      }
+      const data = this._readRevisions(docIdValue);
+      const revs = data.revisions;
+      const entry = revs.find((rev) => rev.revision === revision);
+      const currentTextRes = this._readCurrentText(workspace, meta.relPath);
+      const currentTextForError = currentTextRes.ok
+        && Buffer.byteLength(currentTextRes.text, 'utf8') <= DOCS_LIMITS.MAX_EDITABLE_BYTES
+        ? currentTextRes.text
+        : undefined;
+      const pending = meta.pendingReviewRevision || null;
+      const conflictExtra = (currentContent) => ({
+        retryable: false,
+        currentRevision: meta.headRevision,
+        currentContentHash: meta.contentHash,
+        pendingReviewRevision: pending,
+        changesSinceBase: revs.filter((rev) => rev.revision >= revision).map(publicRevision),
+        ...(typeof currentContent === 'string' ? { currentContent } : {}),
+      });
+      if (pending !== revision) {
+        return errorResult('NOT_PENDING_REVIEW', 409, '该 revision 不是当前待审的 AI 修改', {
+          ...conflictExtra(currentTextForError),
+          hint: '待审 AI 修改已失效（可能已被保留、撤销或文档已被修改）；请刷新后重新审阅最新内容，不要重放旧选择。',
+        });
+      }
+      if (meta.headRevision !== revision) {
+        return errorResult('REVERT_CONFLICT', 409, '该 AI 修改之后文档又被修改，无法按 hunk 应用', {
+          ...conflictExtra(currentTextForError),
+          hint: '该 AI 修改已不是 head，无法自动应用所选 hunk；请刷新后在最新文档上重新修改或手动处理。',
+        });
+      }
+      if (!entry || entry.actor !== 'ai' || entry.changeKind !== 'edit') {
+        return errorResult('NOT_PENDING_REVIEW', 409, '找不到对应的待审 AI revision', {
+          ...conflictExtra(currentTextForError),
+          hint: '只有待审的 AI 编辑 revision 可以逐 hunk 应用。',
+        });
+      }
+      const allHunks = Array.isArray(entry.hunks) ? entry.hunks : [];
+      const selection = parseHunkSelection(rawHunks, allHunks.length);
+      if (!selection.ok) return selection.error;
+      const selectedIndices = selection.indices;
+      const total = allHunks.length;
+      if (!currentTextRes.ok) return currentTextRes;
+      if (currentTextRes.stat.size > DOCS_LIMITS.MAX_EDITABLE_BYTES) {
+        return errorResult('CONTENT_TOO_LARGE', 413, '文档超过可编辑大小上限（512KB）');
+      }
+      const currentHash = contentHashOfText(currentTextRes.text);
+      if (currentHash !== meta.contentHash) {
+        return errorResult('HUNK_CONFLICT', 409, '当前文档内容与待审 revision 不一致，无法应用所选 hunk', {
+          ...conflictExtra(currentTextRes.text),
+          hint: '文档在你审阅期间已变化；请刷新文档后重新查看最新内容与待审修改。',
+        });
+      }
+      // All selected == Keep (existing accept semantics: no new revision).
+      if (total > 0 && selectedIndices.length === total) {
+        entry.reviewState = 'kept';
+        this._writeRevisions(docIdValue, data);
+        delete meta.pendingReviewRevision;
+        this._setMeta(meta);
+        return {
+          ok: true,
+          revision: meta.headRevision,
+          headRevision: meta.headRevision,
+          acceptedRevision: revision,
+          contentHash: meta.contentHash,
+          size: meta.size,
+          content: currentTextRes.text,
+          hunks: publicHunks(entry.hunks),
+          actor: 'user',
+          reviewState: 'kept',
+          reviewAction: 'keep',
+          pendingReviewRevision: null,
+          changed: false,
+        };
+      }
+      // Zero selected == Undo (existing revert semantics).
+      if (total === 0 || selectedIndices.length === 0) {
+        const baseContent = this._readBase(docIdValue, revision);
+        if (baseContent === null) {
+          return errorResult('REVERT_CONFLICT', 409, '缺少 AI 修改前的基线快照，无法撤销', {
+            ...conflictExtra(currentTextRes.text),
+            hint: '该 AI 修改的基线快照已缺失（可能被裁剪），无法自动撤销；请手动处理或查看历史。',
+          });
+        }
+        const diffed = computeHunks(currentTextRes.text, baseContent);
+        const newRev = meta.headRevision + 1;
+        const newHash = contentHashOfText(baseContent);
+        const newSize = Buffer.byteLength(baseContent, 'utf8');
+        const ts = this._nowStamp();
+        const summary = `撤销 AI 修改（rev ${revision}）`;
+        const revertEntry = {
+          revision: newRev,
+          baseRevision: meta.headRevision,
+          contentHash: newHash,
+          size: newSize,
+          createdAt: ts,
+          actor: 'user',
+          changeKind: 'revert-ai',
+          revertedRevisionId: revision,
+          summary,
+          hunks: diffed.hunks,
+        };
+        if (diffed.truncated) revertEntry.truncated = true;
+        if (editId.value) revertEntry.clientEditId = editId.value;
+        const written = writeWorkspaceText(workspace, meta.relPath, baseContent);
+        if (!written.ok) return written;
+        try { this._writeSnap(docIdValue, baseContent); } catch { /* snap is auxiliary */ }
+        this._commitRevisionLocked(docIdValue, revertEntry, {
+          pendingToKeep: null,
+          markUndoneRevision: revision,
+        });
+        meta.headRevision = newRev;
+        meta.contentHash = newHash;
+        meta.size = newSize;
+        meta.updatedAt = ts;
+        meta.lastActor = 'user';
+        meta.lastChangeKind = 'revert-ai';
+        meta.lastSummary = summary;
+        delete meta.pendingReviewRevision;
+        if (editId.value) {
+          this._pushRecentEdit(meta, {
+            clientEditId: editId.value,
+            requestHash,
+            revision: newRev,
+            contentHash: newHash,
+          });
+        }
+        this._setMeta(meta);
+        return {
+          ok: true,
+          revision: newRev,
+          headRevision: newRev,
+          contentHash: newHash,
+          size: newSize,
+          content: baseContent,
+          revertedRevisionId: revision,
+          hunks: publicHunks(diffed.hunks),
+          actor: 'user',
+          changeKind: 'revert-ai',
+          reviewState: 'undone',
+          reviewAction: 'undo',
+          selectedHunks: [],
+          ...(diffed.truncated ? { truncated: true } : {}),
+          pendingReviewRevision: null,
+          changed: true,
+        };
+      }
+      // Proper subset: requires the full (untruncated) hunk list + base snapshot.
+      const baseContent = this._readBase(docIdValue, revision);
+      if (baseContent === null) {
+        return errorResult('REVERT_CONFLICT', 409, '缺少 AI 修改前的基线快照，无法按 hunk 应用', {
+          ...conflictExtra(currentTextRes.text),
+          hint: '该 AI 修改的基线快照已缺失（可能被裁剪），无法逐 hunk 应用；请全部保留、全部撤销或手动处理。',
+        });
+      }
+      if (entry.truncated || allHunks.length === 0) {
+        return errorResult('HUNK_CONFLICT', 409, '该 AI 修改的 diff 不完整（已截断），无法按 hunk 部分应用', {
+          ...conflictExtra(currentTextRes.text),
+          hint: 'diff 超过展示上限被截断，无法可靠地逐 hunk 应用；请全部保留、全部撤销或手动处理。',
+        });
+      }
+      const full = applyHunkSelection(baseContent, allHunks, new Set(allHunks.map((_, i) => i)));
+      if (!full.ok || full.text !== currentTextRes.text) {
+        return errorResult('HUNK_CONFLICT', 409, '待审 hunk 与当前文档内容不匹配，无法应用所选 hunk', {
+          ...conflictExtra(currentTextRes.text),
+          ...(Number.isInteger(full.hunkIndex) ? { hunkIndex: full.hunkIndex } : {}),
+          hint: '文档内容或 hunk 基线已变化；请刷新后重新审阅，或选择全部保留/全部撤销。',
+        });
+      }
+      const applied = applyHunkSelection(baseContent, allHunks, new Set(selectedIndices));
+      if (!applied.ok) {
+        return errorResult('HUNK_CONFLICT', 409, `hunk ${applied.hunkIndex + 1} 与当前内容不匹配，无法应用`, {
+          ...conflictExtra(currentTextRes.text),
+          hunkIndex: applied.hunkIndex,
+          hint: '所选 hunk 的旧文本无法匹配当前内容；请刷新后重新审阅最新修改。',
+        });
+      }
+      const newContent = applied.text;
+      const newSize = Buffer.byteLength(newContent, 'utf8');
+      if (newSize > DOCS_LIMITS.MAX_EDITABLE_BYTES) {
+        return errorResult('CONTENT_TOO_LARGE', 413, '修改后的文档超过 512KB 可编辑上限');
+      }
+      const newHash = contentHashOfText(newContent);
+      if (newHash === meta.contentHash) {
+        // Degenerate selection: same content -> treat as Keep (no new revision).
+        entry.reviewState = 'kept';
+        this._writeRevisions(docIdValue, data);
+        delete meta.pendingReviewRevision;
+        this._setMeta(meta);
+        return {
+          ok: true,
+          revision: meta.headRevision,
+          headRevision: meta.headRevision,
+          acceptedRevision: revision,
+          contentHash: meta.contentHash,
+          size: meta.size,
+          content: currentTextRes.text,
+          hunks: publicHunks(entry.hunks),
+          actor: 'user',
+          reviewState: 'kept',
+          reviewAction: 'keep',
+          pendingReviewRevision: null,
+          changed: false,
+        };
+      }
+      const diffed = computeHunks(currentTextRes.text, newContent);
+      const newRev = meta.headRevision + 1;
+      const ts = this._nowStamp();
+      const summary = `应用所选 AI 修改（rev ${revision}，${selectedIndices.length}/${total} 个 hunk）`;
+      const partialEntry = {
+        revision: newRev,
+        baseRevision: meta.headRevision,
+        contentHash: newHash,
+        size: newSize,
+        createdAt: ts,
+        actor: 'user',
+        changeKind: 'partial-ai',
+        summary,
+        hunks: diffed.hunks,
+        partialReviewRevision: revision,
+        selectedHunks: selectedIndices.slice(),
+      };
+      if (diffed.truncated) partialEntry.truncated = true;
+      if (editId.value) partialEntry.clientEditId = editId.value;
+      const written = writeWorkspaceText(workspace, meta.relPath, newContent);
+      if (!written.ok) return written;
+      try { this._writeSnap(docIdValue, newContent); } catch { /* snap is auxiliary */ }
+      this._commitRevisionLocked(docIdValue, partialEntry, {
+        pendingToKeep: null,
+        markUndoneRevision: revision,
+        markUndoneExtra: { partialAppliedHunks: selectedIndices.slice() },
+      });
+      meta.headRevision = newRev;
+      meta.contentHash = newHash;
+      meta.size = newSize;
+      meta.updatedAt = ts;
+      meta.lastActor = 'user';
+      meta.lastChangeKind = 'partial-ai';
+      meta.lastSummary = summary;
+      delete meta.pendingReviewRevision;
+      if (editId.value) {
+        this._pushRecentEdit(meta, {
+          clientEditId: editId.value,
+          requestHash,
+          revision: newRev,
+          contentHash: newHash,
+        });
+      }
+      this._setMeta(meta);
+      return {
+        ok: true,
+        revision: newRev,
+        headRevision: newRev,
+        contentHash: newHash,
+        size: newSize,
+        content: newContent,
+        hunks: publicHunks(diffed.hunks),
+        actor: 'user',
+        changeKind: 'partial-ai',
+        reviewState: 'undone',
+        reviewAction: 'partial',
+        selectedHunks: selectedIndices.slice(),
+        pendingReviewRevision: null,
+        createdAt: ts,
+        ...(diffed.truncated ? { truncated: true } : {}),
         changed: true,
       };
     });
@@ -2055,6 +2505,7 @@ export class DocsStore {
       seenRevision: meta.seenRevision || 0,
       pendingReviewRevision: meta.pendingReviewRevision || null,
       pendingAiRevision: meta.pendingReviewRevision || null,
+      pendingReview: pendingReviewPayload(meta, revs),
       oldestAvailableRevision: oldest,
       changes: entries.map(publicRevision),
       truncated,
@@ -2103,6 +2554,7 @@ export class DocsStore {
       fromRevision: fromRev,
       toRevision: toRev,
       pendingReviewRevision: meta.pendingReviewRevision || null,
+      pendingReview: pendingReviewPayload(meta, revs),
       oldestAvailableRevision: oldest,
       changes: entries.map(publicRevision),
       truncated,

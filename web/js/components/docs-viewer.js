@@ -59,6 +59,26 @@ function toPendingNumber(value) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+/** Normalize a revision hunk list; each hunk keeps a stable selection index. */
+export function normalizeHunks(hunks) {
+  return (Array.isArray(hunks) ? hunks : []).map((raw, position) => {
+    const hunk = raw && typeof raw === 'object' ? raw : {};
+    const rawIndex = Number(hunk.index);
+    const index = Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < Math.max(1, hunks.length)
+      ? rawIndex
+      : position;
+    return {
+      index,
+      oldStart: hunk.oldStart ?? null,
+      oldEnd: hunk.oldEnd ?? null,
+      newStart: hunk.newStart ?? null,
+      newEnd: hunk.newEnd ?? null,
+      oldText: typeof hunk.oldText === 'string' ? hunk.oldText : '',
+      newText: typeof hunk.newText === 'string' ? hunk.newText : '',
+    };
+  });
+}
+
 /** Normalize both DocListItem and doc detail payloads. */
 export function normalizeDoc(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -73,6 +93,19 @@ export function normalizeDoc(raw) {
   const name = String(src.name || basenameOf(relPath) || '');
   const hasContent = typeof src.content === 'string';
   const readOnly = src.readOnly === true || kind === 'pdf' || src.editable === false;
+  const pendingReviewObject = src.pendingReview && typeof src.pendingReview === 'object' && !Array.isArray(src.pendingReview)
+    ? src.pendingReview
+    : null;
+  const pendingHunksRaw = Array.isArray(src.pendingHunks)
+    ? src.pendingHunks
+    : pendingReviewObject && Array.isArray(pendingReviewObject.hunks)
+      ? pendingReviewObject.hunks
+      : [];
+  const pendingSummaryRaw = typeof src.pendingSummary === 'string'
+    ? src.pendingSummary
+    : pendingReviewObject && typeof pendingReviewObject.summary === 'string'
+      ? pendingReviewObject.summary
+      : '';
   return {
     raw: src,
     docId: docHandle(src),
@@ -90,6 +123,8 @@ export function normalizeDoc(raw) {
     updatedBy: String(src.updatedBy || src.actor || ''),
     pendingReviewRevision,
     pendingReview: src.pendingReview === true || pendingReviewRevision > 0,
+    pendingHunks: normalizeHunks(pendingHunksRaw),
+    pendingSummary: pendingSummaryRaw,
     content: hasContent ? src.content : '',
     hasContent,
   };
@@ -430,6 +465,11 @@ export function createDocsViewer(ctx) {
     conflictBusy: false,
     pendingReviewRevision: 0,
     pendingChanges: null,
+    pendingHunks: [],
+    pendingSelectedHunks: [],
+    pendingHunksRevision: 0,
+    pendingSummary: '',
+    pendingHunksOpen: true,
     showPendingDiff: false,
     remote: null,
     showRemoteDiff: false,
@@ -447,6 +487,7 @@ export function createDocsViewer(ctx) {
     editor: null,
     status: { text: '', kind: '' },
   };
+  let pendingHunkRefs = null;
 
   /* ---- helpers ---------------------------------------------------------- */
 
@@ -487,6 +528,190 @@ export function createDocsViewer(ctx) {
         /* a list refresh failure must not break the viewer */
       }
     }
+  }
+
+  /* ---- pending review hunk selection (v101-docs-hunks) ------------------ */
+
+  function resetPendingReviewState() {
+    state.pendingChanges = null;
+    state.pendingHunks = [];
+    state.pendingSelectedHunks = [];
+    state.pendingHunksRevision = 0;
+    state.pendingSummary = '';
+    state.showPendingDiff = false;
+    pendingHunkRefs = null;
+  }
+
+  function pendingHunkIndex(hunk, position) {
+    const index = Number(hunk && hunk.index);
+    return Number.isInteger(index) && index >= 0 ? index : position;
+  }
+
+  function selectedHunkIndices() {
+    const total = state.pendingHunks.length;
+    const valid = new Set(state.pendingHunks.map((hunk, position) => pendingHunkIndex(hunk, position)));
+    return [...new Set(Array.isArray(state.pendingSelectedHunks) ? state.pendingSelectedHunks : [])]
+      .filter((index) => Number.isInteger(index) && valid.has(index) && index >= 0 && index < total)
+      .sort((a, b) => a - b);
+  }
+
+  function setPendingHunks(revision, hunks, summary = '') {
+    const list = normalizeHunks(hunks);
+    const sameShape =
+      state.pendingHunksRevision === revision
+      && state.pendingHunks.length === list.length
+      && state.pendingHunks.every((hunk, position) => (
+        pendingHunkIndex(hunk, position) === pendingHunkIndex(list[position], position)
+        && hunk.oldText === list[position].oldText
+        && hunk.newText === list[position].newText
+      ));
+    state.pendingHunks = list;
+    state.pendingHunksRevision = revision;
+    if (summary) state.pendingSummary = String(summary);
+    if (!sameShape) {
+      state.pendingSelectedHunks = list.map((hunk, position) => pendingHunkIndex(hunk, position));
+    } else {
+      const valid = new Set(list.map((hunk, position) => pendingHunkIndex(hunk, position)));
+      state.pendingSelectedHunks = (state.pendingSelectedHunks || []).filter((index) => valid.has(index));
+    }
+  }
+
+  function hunkPreviewText(text) {
+    const source = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+    if (!source) return '';
+    const max = 320;
+    return source.length > max ? `${source.slice(0, max)}…` : source;
+  }
+
+  function updatePendingHunkControls() {
+    if (!pendingHunkRefs) return;
+    const total = state.pendingHunks.length;
+    const selected = selectedHunkIndices().length;
+    if (pendingHunkRefs.countNode) {
+      pendingHunkRefs.countNode.textContent = t('docs.review.selectedCount', { selected, total });
+    }
+    if (pendingHunkRefs.applyLabel) {
+      pendingHunkRefs.applyLabel.textContent = t('docs.review.applySelected');
+    }
+    if (pendingHunkRefs.applyBtn) {
+      pendingHunkRefs.applyBtn.disabled = state.reviewBusy || total === 0;
+      pendingHunkRefs.applyBtn.setAttribute(
+        'aria-label',
+        t('docs.review.applySelectedAria', { count: selected, total }),
+      );
+      pendingHunkRefs.applyBtn.setAttribute(
+        'title',
+        t('docs.review.applySelectedCount', { count: selected }),
+      );
+    }
+  }
+
+  function renderPendingHunks() {
+    const hunks = Array.isArray(state.pendingHunks) ? state.pendingHunks : [];
+    const selected = new Set(selectedHunkIndices());
+    const details = el('details', {
+      class: 'docs-review-hunks',
+      attrs: state.pendingHunksOpen === false ? {} : { open: 'open' },
+    });
+    details.addEventListener('toggle', () => {
+      state.pendingHunksOpen = Boolean(details.open);
+    });
+    const countNode = el('span', {
+      class: 'docs-review-hunks__count',
+      text: t('docs.review.selectedCount', { selected: selected.size, total: hunks.length }),
+    });
+    const summary = el(
+      'summary',
+      {
+        class: 'docs-review-hunks__summary',
+        attrs: { 'aria-label': t('docs.review.hunksToggleAria') },
+      },
+      svgIcon('chevron-right', 14),
+      el('span', { class: 'docs-review-hunks__title', text: t('docs.review.hunksTitle') }),
+      countNode,
+    );
+    details.append(summary);
+    if (state.pendingSummary) {
+      details.append(
+        el('p', { class: 'docs-review-hunks__note', text: String(state.pendingSummary) }),
+      );
+    }
+    if (!hunks.length) {
+      details.append(
+        el('p', { class: 'docs-review-hunks__empty', text: t('docs.review.hunksEmpty') }),
+      );
+      pendingHunkRefs = { root: details, countNode, applyBtn: null, applyLabel: null };
+      return details;
+    }
+    const list = el('ul', {
+      class: 'docs-review-hunks__list',
+      attrs: { 'aria-label': t('docs.review.hunksListAria') },
+    });
+    hunks.forEach((hunk, position) => {
+      const index = pendingHunkIndex(hunk, position);
+      const checkbox = el('input', {
+        class: 'docs-review-hunk__check',
+        type: 'checkbox',
+        dataset: { hunkIndex: String(index) },
+        attrs: {
+          'aria-label': t('docs.review.hunkAria', { n: index + 1 }),
+        },
+      });
+      checkbox.checked = selected.has(index);
+      checkbox.addEventListener('change', () => {
+        const next = new Set(state.pendingSelectedHunks || []);
+        if (checkbox.checked) next.add(index);
+        else next.delete(index);
+        state.pendingSelectedHunks = [...next].sort((a, b) => a - b);
+        updatePendingHunkControls();
+      });
+      const oldText = hunkPreviewText(hunk.oldText);
+      const newText = hunkPreviewText(hunk.newText);
+      const body = el(
+        'span',
+        { class: 'docs-review-hunk__body' },
+        el(
+          'span',
+          { class: 'docs-review-hunk__head' },
+          el('span', {
+            class: 'docs-review-hunk__label',
+            text: t('docs.review.hunkLabel', { n: index + 1 }),
+          }),
+        ),
+        el(
+          'span',
+          { class: 'docs-review-hunk__lines' },
+          el(
+            'span',
+            { class: 'docs-review-hunk__line docs-review-hunk__line--old' },
+            el('span', { class: 'docs-review-hunk__tag', text: t('docs.review.hunkOld') }),
+            el('code', {
+              class: 'docs-review-hunk__text',
+              text: oldText || t('docs.review.hunkEmpty'),
+            }),
+          ),
+          el(
+            'span',
+            { class: 'docs-review-hunk__line docs-review-hunk__line--new' },
+            el('span', { class: 'docs-review-hunk__tag', text: t('docs.review.hunkNew') }),
+            el('code', {
+              class: 'docs-review-hunk__text',
+              text: newText || t('docs.review.hunkEmpty'),
+            }),
+          ),
+        ),
+      );
+      list.append(
+        el(
+          'li',
+          { class: 'docs-review-hunk' },
+          el('label', { class: 'docs-review-hunk__labelwrap' }, checkbox, body),
+        ),
+      );
+    });
+    details.append(list);
+    pendingHunkRefs = { root: details, countNode, applyBtn: null, applyLabel: null };
+    return details;
   }
 
   function focusNode(node) {
@@ -645,6 +870,33 @@ export function createDocsViewer(ctx) {
         class: 'docs-banner docs-banner--ai',
         attrs: { role: 'group', 'aria-label': t('docs.review.pendingAria') },
       });
+      const selectedCount = selectedHunkIndices().length;
+      const applyLabel = el('span', {
+        text: t('docs.review.applySelected'),
+      });
+      const applyBtn = el(
+        'button',
+        {
+          class: 'docs-banner__btn docs-banner__btn--primary',
+          type: 'button',
+          disabled: state.reviewBusy || state.pendingHunks.length === 0,
+          dataset: { docsAction: 'review-apply' },
+          attrs: {
+            'aria-label': t('docs.review.applySelectedAria', {
+              count: selectedCount,
+              total: state.pendingHunks.length,
+            }),
+            title: t('docs.review.applySelectedCount', { count: selectedCount }),
+          },
+          on: {
+            click: () => {
+              void applySelectedHunks();
+            },
+          },
+        },
+        svgIcon('check', 14),
+        applyLabel,
+      );
       bar.append(
         el('span', {
           class: 'docs-banner__icon',
@@ -679,14 +931,15 @@ export function createDocsViewer(ctx) {
             svgIcon('eye', 14),
             el('span', { text: state.showPendingDiff ? t('docs.diff.hide') : t('docs.diff.show') }),
           ),
+          applyBtn,
           el(
             'button',
             {
-              class: 'docs-banner__btn docs-banner__btn--primary',
+              class: 'docs-banner__btn',
               type: 'button',
               disabled: state.reviewBusy,
               dataset: { docsAction: 'review-keep' },
-              attrs: { 'aria-label': t('docs.review.keep') },
+              attrs: { 'aria-label': t('docs.review.keepAll') },
               on: {
                 click: () => {
                   void keepAi();
@@ -694,7 +947,7 @@ export function createDocsViewer(ctx) {
               },
             },
             svgIcon('check', 14),
-            el('span', { text: t('docs.review.keep') }),
+            el('span', { text: t('docs.review.keepAll') }),
           ),
           el(
             'button',
@@ -703,7 +956,7 @@ export function createDocsViewer(ctx) {
               type: 'button',
               disabled: state.reviewBusy,
               dataset: { docsAction: 'review-undo' },
-              attrs: { 'aria-label': t('docs.undoAi') },
+              attrs: { 'aria-label': t('docs.review.undoAll') },
               on: {
                 click: () => {
                   void undoAi();
@@ -711,11 +964,17 @@ export function createDocsViewer(ctx) {
               },
             },
             svgIcon('history', 14),
-            el('span', { text: t('docs.review.undo') }),
+            el('span', { text: t('docs.review.undoAll') }),
           ),
         ),
       );
       banners.append(bar);
+      banners.append(renderPendingHunks());
+      if (pendingHunkRefs) {
+        pendingHunkRefs.applyBtn = applyBtn;
+        pendingHunkRefs.applyLabel = applyLabel;
+      }
+      updatePendingHunkControls();
       if (state.showPendingDiff) {
         if (state.pendingChanges) {
           banners.append(
@@ -1142,13 +1401,14 @@ export function createDocsViewer(ctx) {
     state.pendingReviewRevision = detail.pendingReviewRevision;
     if (state.pendingReviewRevision > 0) {
       if (previousPending !== state.pendingReviewRevision) {
-        state.pendingChanges = null;
-        state.showPendingDiff = false;
+        resetPendingReviewState();
+      }
+      if (Array.isArray(detail.pendingHunks) && detail.pendingHunks.length) {
+        setPendingHunks(state.pendingReviewRevision, detail.pendingHunks, detail.pendingSummary || '');
       }
       if (!state.pendingChanges) void loadPendingChanges();
     } else {
-      state.pendingChanges = null;
-      state.showPendingDiff = false;
+      resetPendingReviewState();
     }
     // If the remote head moved while we hold a dirty draft, pollRemote sets
     // state.remote; here we only clear stale remote markers when head matches.
@@ -1291,10 +1551,11 @@ export function createDocsViewer(ctx) {
         tracked: true,
         pendingReviewRevision: 0,
         pendingReview: false,
+        pendingHunks: [],
+        pendingSummary: '',
       };
       state.pendingReviewRevision = 0;
-      state.pendingChanges = null;
-      state.showPendingDiff = false;
+      resetPendingReviewState();
       setStatus(t('docs.saved'), 'ok');
       if (typeof ctx.toast === 'function') {
         ctx.toast(t('docs.savedToast', { name: state.doc.name || state.title }), 'success');
@@ -1425,10 +1686,11 @@ export function createDocsViewer(ctx) {
           tracked: true,
           pendingReviewRevision: 0,
           pendingReview: false,
+          pendingHunks: [],
+          pendingSummary: '',
         };
         state.pendingReviewRevision = 0;
-        state.pendingChanges = null;
-        state.showPendingDiff = false;
+        resetPendingReviewState();
         setStatus(t('docs.saved'), 'ok');
         if (typeof ctx.toast === 'function') {
           ctx.toast(t('docs.savedToast', { name: state.doc.name || state.title }), 'success');
@@ -1540,7 +1802,20 @@ export function createDocsViewer(ctx) {
         changes: mine.length ? mine : changes,
         truncated: Boolean(payload && payload.truncated),
       };
-      if (state.showPendingDiff) renderBanners();
+      const pendingChange = mine.length ? mine[mine.length - 1] : null;
+      const pendingHunks = pendingChange && Array.isArray(pendingChange.hunks)
+        ? pendingChange.hunks
+        : Array.isArray(payload && payload.pendingReview && payload.pendingReview.hunks)
+          ? payload.pendingReview.hunks
+          : [];
+      if (pendingChange || pendingHunks.length) {
+        setPendingHunks(
+          revision,
+          pendingHunks,
+          pendingChange && typeof pendingChange.summary === 'string' ? pendingChange.summary : '',
+        );
+      }
+      renderBanners();
     } catch {
       /* the diff summary is best-effort; the review bar still works */
     }
@@ -1562,11 +1837,12 @@ export function createDocsViewer(ctx) {
       if (state.doc) {
         state.doc.pendingReviewRevision = state.pendingReviewRevision;
         state.doc.pendingReview = state.pendingReviewRevision > 0;
+        state.doc.pendingHunks = [];
+        state.doc.pendingSummary = '';
         const head = toRevisionNumber(payload && payload.headRevision);
         if (head !== null) state.doc.headRevision = head;
       }
-      state.pendingChanges = null;
-      state.showPendingDiff = false;
+      resetPendingReviewState();
       setStatus(t('docs.review.keepDone'), 'ok');
       renderHead();
       renderBanners();
@@ -1575,9 +1851,10 @@ export function createDocsViewer(ctx) {
     } catch (error) {
       if (!current(docId, token)) return;
       state.reviewBusy = false;
+      const code = error && typeof error === 'object' ? String(error.code || '') : '';
       state.bannerError =
-        error && error.code === 'NOT_PENDING_REVIEW'
-          ? t('docs.review.failed', { detail: describeApiError(error) })
+        code === 'NOT_PENDING_REVIEW'
+          ? t('docs.review.stale')
           : t('docs.review.failed', { detail: describeApiError(error) });
       renderBanners();
       // The pending marker may be stale; refresh metadata without clobbering a draft.
@@ -1619,11 +1896,13 @@ export function createDocsViewer(ctx) {
         state.doc.content = detail.content;
       }
       if (state.pendingReviewRevision > 0) {
+        if (Array.isArray(detail.pendingHunks) && detail.pendingHunks.length) {
+          setPendingHunks(state.pendingReviewRevision, detail.pendingHunks, detail.pendingSummary || '');
+        }
         state.pendingChanges = null;
         void loadPendingChanges();
       } else {
-        state.pendingChanges = null;
-        state.showPendingDiff = false;
+        resetPendingReviewState();
       }
       renderHead();
       renderBanners();
@@ -1664,11 +1943,12 @@ export function createDocsViewer(ctx) {
         updatedAt: new Date().toISOString(),
         pendingReviewRevision: 0,
         pendingReview: false,
+        pendingHunks: [],
+        pendingSummary: '',
         tracked: true,
       };
       state.pendingReviewRevision = 0;
-      state.pendingChanges = null;
-      state.showPendingDiff = false;
+      resetPendingReviewState();
       state.remote = null;
       state.showRemoteDiff = false;
       if (!state.dirty) {
@@ -1695,10 +1975,99 @@ export function createDocsViewer(ctx) {
         state.bannerError = t('docs.undoAi.conflict');
         renderBanners();
         void syncMeta();
+      } else if (error && error.code === 'NOT_PENDING_REVIEW') {
+        state.bannerError = t('docs.review.stale');
+        renderBanners();
+        void syncMeta();
       } else {
         state.bannerError = t('docs.review.failed', { detail: describeApiError(error) });
         renderBanners();
       }
+    }
+  }
+
+  function applyReviewResult(payload, { action = 'partial' } = {}) {
+    const result = payload && typeof payload === 'object' ? payload : {};
+    const newHead = toRevisionNumber(result.headRevision ?? result.revision);
+    const newContent = typeof result.content === 'string' ? result.content : state.content;
+    const pending = toPendingNumber(result.pendingReviewRevision);
+    const changeKind = String(result.changeKind || '');
+    const kept =
+      result.reviewState === 'kept'
+      || (result.acceptedRevision !== undefined && result.changed === false && changeKind !== 'revert-ai');
+    if (state.doc) {
+      state.doc = {
+        ...state.doc,
+        headRevision: newHead !== null ? newHead : state.doc.headRevision,
+        contentHash: String(result.contentHash || state.doc.contentHash || ''),
+        updatedBy: 'user',
+        updatedAt: new Date().toISOString(),
+        tracked: true,
+        pendingReviewRevision: pending,
+        pendingReview: pending > 0,
+        pendingHunks: [],
+        pendingSummary: '',
+      };
+    }
+    state.pendingReviewRevision = pending;
+    resetPendingReviewState();
+    state.remote = null;
+    state.showRemoteDiff = false;
+    if (state.doc && typeof newContent === 'string') {
+      state.doc.content = newContent;
+      if (!state.dirty) {
+        state.content = newContent;
+        state.draft = newContent;
+        state.dirty = false;
+        if (state.mode === 'edit' && state.editor) syncEditorWithContent();
+        else if (state.mode !== 'edit') renderBody({ preserveScroll: true });
+      } else {
+        // Dirty draft: never replace the textarea; update the saved baseline.
+        state.content = newContent;
+      }
+    }
+    let statusText;
+    if (changeKind === 'revert-ai') statusText = t('docs.undoAi.done');
+    else if (changeKind === 'partial-ai') statusText = t('docs.review.partialDone');
+    else if (kept) statusText = t('docs.review.keepDone');
+    else statusText = action === 'keep' ? t('docs.review.keepDone') : t('docs.review.partialDone');
+    setStatus(statusText, 'ok');
+    renderHead();
+    renderBanners();
+    renderFoot();
+    notifyChanged();
+  }
+
+  async function applySelectedHunks() {
+    if (!state.doc || state.reviewBusy || !state.pendingReviewRevision) return;
+    const revision = state.pendingReviewRevision;
+    const docId = state.docId;
+    const token = state.openToken;
+    const selected = selectedHunkIndices();
+    state.reviewBusy = true;
+    state.bannerError = '';
+    renderBanners();
+    try {
+      const payload = await ctx.api.reviewDoc(docId, revision, 'partial', {
+        hunks: selected,
+        clientEditId: uid('review'),
+      });
+      if (!current(docId, token)) return;
+      state.reviewBusy = false;
+      applyReviewResult(payload, { action: 'partial' });
+    } catch (error) {
+      if (!current(docId, token)) return;
+      state.reviewBusy = false;
+      const code = error && typeof error === 'object' ? String(error.code || '') : '';
+      if (code === 'HUNK_CONFLICT' || code === 'STALE_REVISION') {
+        state.bannerError = t('docs.review.conflict');
+      } else if (code === 'REVERT_CONFLICT' || code === 'NOT_PENDING_REVIEW') {
+        state.bannerError = t('docs.review.stale');
+      } else {
+        state.bannerError = t('docs.review.failed', { detail: describeApiError(error) });
+      }
+      renderBanners();
+      void syncMeta();
     }
   }
 
@@ -1751,8 +2120,7 @@ export function createDocsViewer(ctx) {
             state.pendingChanges = null;
             void loadPendingChanges();
           } else {
-            state.pendingChanges = null;
-            state.showPendingDiff = false;
+            resetPendingReviewState();
           }
           renderBanners();
         }
@@ -1910,10 +2278,17 @@ export function createDocsViewer(ctx) {
         state.mode = 'view';
         state.editor = null;
         state.pendingReviewRevision = detail.pendingReviewRevision;
+        if (state.pendingReviewRevision > 0) {
+          if (detail.pendingHunks.length) {
+            setPendingHunks(state.pendingReviewRevision, detail.pendingHunks, detail.pendingSummary || '');
+          }
+        } else {
+          resetPendingReviewState();
+        }
         renderAll();
         ensureFocusInViewer();
         if (detail.kind === 'pdf') void loadPdf();
-        if (detail.pendingReviewRevision > 0) void loadPendingChanges();
+        if (state.pendingReviewRevision > 0) void loadPendingChanges();
       })
       .catch((error) => {
         if (!current(docId, token)) return;
@@ -1950,8 +2325,7 @@ export function createDocsViewer(ctx) {
     state.conflict = null;
     state.conflictBusy = false;
     state.pendingReviewRevision = 0;
-    state.pendingChanges = null;
-    state.showPendingDiff = false;
+    resetPendingReviewState();
     state.remote = null;
     state.showRemoteDiff = false;
     state.bannerError = '';
@@ -2009,8 +2383,8 @@ export function createDocsViewer(ctx) {
     state.doc = null;
     state.item = null;
     state.remote = null;
-    state.pendingChanges = null;
     state.pendingReviewRevision = 0;
+    resetPendingReviewState();
     state.callbacks = {};
     layer.classList.remove('is-open');
     layer.setAttribute('aria-hidden', 'true');

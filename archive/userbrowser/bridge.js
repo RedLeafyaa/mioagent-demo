@@ -25,7 +25,7 @@
 //   USERBROWSER_BRIDGE_TOKEN      optional shared token (extension ?token=, HTTP x-userbrowser-token)
 //   USERBROWSER_TIMEOUT_MS        default per-command timeout when the caller omits one (default 15000)
 //
-// Run: node userbrowser/bridge.js
+// Run: node archive/userbrowser/bridge.js
 
 import http from 'node:http';
 import crypto from 'node:crypto';

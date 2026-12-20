@@ -63,6 +63,14 @@ const MCP_DOCS_ENV = 'MIRROR_DOCS_MCP';
 const SUBAGENT_POLICY_TEMPLATE = path.join(__dirname, 'subagent-policy.patch.yml');
 const SUBAGENT_GUARD_TOKEN = '@@MIRROR_SUBAGENT_GUARD@@';
 const SUBAGENT_GUARD_FILE = path.join(__dirname, 'subagent-guard.js');
+// v101-fs-policy: enable DSH's built-in fs-observation-policy in an always-on
+// patch layer (dsh-base ships the row disabled: true). Built-in write/edit/
+// apply_patch then require a prior read and reject a stale version with
+// FS_STALE_VERSION instead of silently overwriting a user's saved edit.
+const FS_OBSERVATION_TEMPLATE = path.join(__dirname, 'fs-observation.patch.yml');
+const FS_OBSERVATION_ENV = 'MIRROR_FS_OBSERVATION';
+const FS_OBSERVATION_ROW_ID = 'fs-observation-policy';
+const FS_OBSERVATION_PLUGIN = '@deepseek-ai/dsh-fs-observation-policy';
 // v4.2-compact: mark DSH runs that only produce a context checkpoint.
 const COMPACT_RUN_ENV = 'MUSE_COMPACT_RUN';
 // v3.5: temporary per-run model patch files live inside the isolated DSH home
@@ -1468,6 +1476,33 @@ export function renderSubagentPolicyPatch(options = {}) {
 }
 
 /**
+ * v101-fs-policy: render the checked-in fs-observation policy patch. The
+ * template is a static one-layer overlay that flips the dsh-base
+ * `fs-observation-policy` row to `disabled: false`; it has no per-run
+ * placeholders. A template that does not enable the row is rejected rather
+ * than silently layering a no-op.
+ *
+ * @param {{templatePath?:string}} [options]
+ * @returns {{ok:true,text:string}|{ok:false,error:string}}
+ */
+export function renderFsObservationPatch(options = {}) {
+  const templatePath = options.templatePath || FS_OBSERVATION_TEMPLATE;
+  let template;
+  try {
+    template = readFileSync(templatePath, 'utf8');
+  } catch {
+    return { ok: false, error: 'FS_OBSERVATION_PATCH_TEMPLATE_MISSING' };
+  }
+  const body = template.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+  if (!body.includes(`id: ${FS_OBSERVATION_ROW_ID}`)
+    || !body.includes(FS_OBSERVATION_PLUGIN)
+    || !/^\s+disabled:\s*false\s*$/m.test(body)) {
+    return { ok: false, error: 'FS_OBSERVATION_PATCH_TEMPLATE_INVALID' };
+  }
+  return { ok: true, text: template };
+}
+
+/**
  * Write a throwaway rendered MCP browser patch for one run. Returns
  * `{ok:true, path}` or `{ok:false, error}`. Callers must delete the file once
  * the DSH child has exited.
@@ -1536,6 +1571,30 @@ function writeSubagentPolicyPatch() {
     writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
     return { ok: false, error: `SUBAGENT_PATCH_GENERATE_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
+ * v101-fs-policy: write the throwaway fs-observation policy patch for one run
+ * (0600). Callers must delete the file once the DSH child has exited.
+ * Returns `{ok:true, path}` or `{ok:false, error}`.
+ */
+function writeFsObservationPatch() {
+  const rendered = renderFsObservationPatch();
+  if (!rendered.ok) return rendered;
+  const filename = `fs-observation-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `FS_OBSERVATION_PATCH_GENERATE_FAILED: ${e.message}` };
   }
   return { ok: true, path: file };
 }
@@ -1886,6 +1945,14 @@ export async function runAgentTask(opts = {}) {
     try { rmSync(docsPatchPath, { force: true }); } catch { /* best effort */ }
     docsPatchPath = null;
   };
+  // v101-fs-policy: always-on fs-observation policy patch (unless
+  // MIRROR_FS_OBSERVATION=off). Independent of the browser/docs switches.
+  let fsObservationPatchPath = null;
+  const cleanupFsObservationPatch = () => {
+    if (!fsObservationPatchPath) return;
+    try { rmSync(fsObservationPatchPath, { force: true }); } catch { /* best effort */ }
+    fsObservationPatchPath = null;
+  };
   const patchArgs = [];
   const cleanupBeforeSpawn = () => {
     cleanupModelPatch();
@@ -1893,6 +1960,7 @@ export async function runAgentTask(opts = {}) {
     cleanupDefaultPatch();
     cleanupConnectorPatchCopy();
     cleanupDocsPatch();
+    cleanupFsObservationPatch();
     cleanupVeil();
   };
   if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
@@ -1941,6 +2009,21 @@ export async function runAgentTask(opts = {}) {
     }
     docsPatchPath = builtDocs.path;
     patchArgs.push('--patch', docsPatchPath);
+  }
+  // v101-fs-policy: always enable DSH's built-in read-before-write/edit guard.
+  // This makes the built-in write/edit/apply_patch tools see the version the
+  // agent read: a later user save makes the AI's stale mutation fail with
+  // FS_STALE_VERSION instead of overwriting it. It is independent of the MCP
+  // browser/docs switches; MIRROR_FS_OBSERVATION=off opts out (one env flip).
+  // Failure to render the overlay fails the run closed.
+  if (parseEnvFlag(process.env[FS_OBSERVATION_ENV], true)) {
+    const builtFs = writeFsObservationPatch();
+    if (!builtFs.ok) {
+      cleanupBeforeSpawn();
+      return { ...emptyResult(builtFs.error), sessionId: resumeId || namespaceId };
+    }
+    fsObservationPatchPath = builtFs.path;
+    patchArgs.push('--patch', fsObservationPatchPath);
   }
   // v79: the one-layer subagent policy is always layered last. It must not
   // depend on the MCP browser patch (which callers can disable) or on a
@@ -2024,7 +2107,7 @@ export async function runAgentTask(opts = {}) {
         // the mount namespace. Overlays outside DSH_HOME/tmp (notably the
         // gateway-generated connector patch under .data) are copied to a
         // per-run file in DSH_HOME/tmp, so .data itself stays fully hidden.
-        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath, docsPatchPath]
+        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath, docsPatchPath, fsObservationPatchPath]
           .filter((value) => typeof value === 'string' && value);
         const patchMap = new Map();
         for (const original of originalPatches) {
@@ -2364,6 +2447,7 @@ export async function runAgentTask(opts = {}) {
     cleanupModelPatch();
     cleanupDefaultPatch();
     cleanupDocsPatch();
+    cleanupFsObservationPatch();
     cleanupPolicyPatch();
     cleanupConnectorPatchCopy();
     cleanupDeliveryState();

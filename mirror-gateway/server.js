@@ -6830,6 +6830,7 @@ async function handleDocsGet(req, res, docId) {
   sendJson(res, 200, {
     ok: true,
     doc: result.doc,
+    pendingReview: result.pendingReview ?? null,
     changesSinceLastRead: result.changesSinceLastRead,
     externalChanged: Boolean(result.externalChanged),
   });
@@ -6844,6 +6845,7 @@ async function handleDocsGetByPath(req, res, url) {
   sendJson(res, 200, {
     ok: true,
     doc: result.doc,
+    pendingReview: result.pendingReview ?? null,
     changesSinceLastRead: result.changesSinceLastRead,
     externalChanged: Boolean(result.externalChanged),
   });
@@ -6962,7 +6964,16 @@ async function handleDocsReview(req, res) {
     revision: body.revision,
   };
   let result;
-  if (action === 'keep' || action === 'accept') {
+  const partialHunks = body.hunks ?? body.selectedHunks ?? body.indices;
+  if (action === 'partial' || ((action === 'keep' || action === 'accept') && Array.isArray(partialHunks))) {
+    // v101-docs-hunks: apply only the selected hunks of the pending AI
+    // revision. Empty selection == undo, full selection == keep.
+    result = await docsStore.partial(ctx, {
+      ...common,
+      hunks: partialHunks,
+      clientEditId: body.clientEditId,
+    });
+  } else if (action === 'keep' || action === 'accept') {
     result = await docsStore.accept(ctx, common);
   } else if (action === 'undo' || action === 'revert') {
     result = await docsStore.revert(ctx, { ...common, clientEditId: body.clientEditId });
@@ -6970,7 +6981,7 @@ async function handleDocsReview(req, res) {
     throw new HttpError(400, {
       ok: false,
       error: 'INVALID_ARGUMENT',
-      message: "action 必须是 'keep' 或 'undo'",
+      message: "action 必须是 'keep'、'undo' 或 'partial'",
     });
   }
   if (!result.ok) throwDocsError(result);
@@ -7027,6 +7038,7 @@ async function handleInternalDocsGet(req, res, docId) {
   sendJson(res, 200, {
     ok: true,
     doc: result.doc,
+    pendingReview: result.pendingReview ?? null,
     changesSinceLastRead: result.changesSinceLastRead,
     externalChanged: Boolean(result.externalChanged),
   });

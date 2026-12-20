@@ -1,14 +1,16 @@
 # UserBrowser 原型 — 操作「用户自己的浏览器」的侧边栏 + MCP 桥
 
+> **已归档（v101）**：浏览器控制侧边栏不做了；本原型保留研究价值，归档说明见 [../README.md](../README.md)。
+>
 > **状态：原型（v97）。** 离线端到端测试（假扩展）通过；**真实 Chrome 扩展加载、真实页面操作与截图尚待人工验证**（清单见文末与 [DESIGN.md](DESIGN.md)）。
 > 设计、安全边界、控制权状态机与移植说明见 [DESIGN.md](DESIGN.md)。
 
 让 AI 通过 MCP 工具操作用户**自己的**浏览器：读页面文本/DOM/无障碍树、点击、输入、滚动、截图、打开/导航标签页；**登录态（cookie/密码）留在用户浏览器里**，不复制、不上传；**控制权交接**：只有用户在侧边栏点按钮才能把控制权交给 AI，用户接管后 AI 工具立即返回 `USER_CONTROLLING`；AI 控制时页面显示「AI 控制中 · 点此接管」遮罩并屏蔽页面输入。侧边栏还能在本地预览 Markdown / PDF / 代码文件。
 
-**不嵌进内核**：所有代码在 `userbrowser/` 内，零 npm 依赖、不 import `mirror-gateway/**`、`dsh-standalone/**`、`web/**`，作为独立 MCP stdio server 配置即可。
+**不嵌进内核**：所有代码在 `archive/userbrowser/` 内，零 npm 依赖、不 import `mirror-gateway/**`、`dsh-standalone/**`、`web/**`，作为独立 MCP stdio server 配置即可。
 
 ```
-DSH agent → MCP stdio → userbrowser/server.js → HTTP(127.0.0.1:8798) → userbrowser/bridge.js
+DSH agent → MCP stdio → archive/userbrowser/server.js → HTTP(127.0.0.1:8798) → archive/userbrowser/bridge.js
                                                        ↑ WebSocket /ws
                                               浏览器扩展 (MV3) background ⇄ sidepanel ⇄ content
                                                        ↓ chrome.scripting / chrome.debugger
@@ -19,11 +21,11 @@ DSH agent → MCP stdio → userbrowser/server.js → HTTP(127.0.0.1:8798) → u
 
 | 文件 | 作用 |
 |---|---|
-| `userbrowser/server.js` | MCP stdio 服务器（JSON-RPC 2.0）：9 个 `userbrowser_*` 工具、错误信封、不可信内容围栏、参数校验 |
-| `userbrowser/bridge.js` | 本地桥（零依赖，手写 WebSocket 帧编解码）：扩展连接/控制权状态/命令转发/超时/审计环 |
-| `userbrowser/extension/` | MV3 扩展：`manifest.json`、`background.js`（连接 bridge + 执行命令）、`content.js`（遮罩 + 输入屏蔽）、`sidepanel.html/css/js`（控制权切换、标签页操作、文档预览） |
-| `userbrowser/package.json` | `type: module`、`npm run check` 语法检查 |
-| `userbrowser/DESIGN.md` | 架构、工具清单、控制权状态机、安全、集成、移植说明 |
+| `archive/userbrowser/server.js` | MCP stdio 服务器（JSON-RPC 2.0）：9 个 `userbrowser_*` 工具、错误信封、不可信内容围栏、参数校验 |
+| `archive/userbrowser/bridge.js` | 本地桥（零依赖，手写 WebSocket 帧编解码）：扩展连接/控制权状态/命令转发/超时/审计环 |
+| `archive/userbrowser/extension/` | MV3 扩展：`manifest.json`、`background.js`（连接 bridge + 执行命令）、`content.js`（遮罩 + 输入屏蔽）、`sidepanel.html/css/js`（控制权切换、标签页操作、文档预览） |
+| `archive/userbrowser/package.json` | `type: module`、`npm run check` 语法检查 |
+| `archive/userbrowser/DESIGN.md` | 架构、工具清单、控制权状态机、安全、集成、移植说明 |
 | `.lead-chrome-test/v97-userbrowser-test.mjs` | 离线端到端测试（bridge + 假扩展 + 真 MCP stdio 子进程，零依赖） |
 
 ## 快速开始
@@ -34,7 +36,7 @@ DSH agent → MCP stdio → userbrowser/server.js → HTTP(127.0.0.1:8798) → u
 
 ```bash
 cd <仓库根>
-node userbrowser/bridge.js
+node archive/userbrowser/bridge.js
 # [bridge] userbrowser-bridge v0.1.0 listening http://127.0.0.1:8798 (ws: /ws, no token)
 ```
 
@@ -58,7 +60,7 @@ curl -s http://127.0.0.1:8798/status          # 未设 token 时；connected/con
 ### 2. 加载扩展
 
 1. Chrome 打开 `chrome://extensions`，开启右上角「开发者模式」。
-2. 点「加载已解压的扩展程序」，选择 `<仓库根>/userbrowser/extension/`。
+2. 点「加载已解压的扩展程序」，选择 `<仓库根>/archive/userbrowser/extension/`。
 3. 把扩展固定到工具栏；点击图标打开侧边栏（或右键图标 → 在侧边栏中打开）。**侧边栏是唯一能把控制权交给 AI 的地方。**
 4. 侧边栏里：
    - 未设 token 时默认地址 `ws://127.0.0.1:8798/ws` 即可；设了 token 就在「Bridge 设置（高级）」填 `ws://127.0.0.1:8798/ws` + token，点「保存并重连」。
@@ -71,7 +73,7 @@ curl -s http://127.0.0.1:8798/status          # 未设 token 时；connected/con
 
 ### 3. 配置 MCP（不修改内核）
 
-`userbrowser/server.js` 是标准 MCP stdio 服务器，工具完成时超时由 DSH 的 MCP client 配置控制（建议 ≥ 60000ms，因为用户可能先要手动点「交给 AI 控制」）。与仓库现有 `mcp-browser` 使用同一个 `@deepseek-ai/dsh-mcp-client` 插件，只是多一条独立 server 配置：
+`archive/userbrowser/server.js` 是标准 MCP stdio 服务器，工具完成时超时由 DSH 的 MCP client 配置控制（建议 ≥ 60000ms，因为用户可能先要手动点「交给 AI 控制」）。与仓库现有 `mcp-browser` 使用同一个 `@deepseek-ai/dsh-mcp-client` 插件，只是多一条独立 server 配置：
 
 通用 MCP 客户端 JSON 写法：
 
@@ -80,7 +82,7 @@ curl -s http://127.0.0.1:8798/status          # 未设 token 时；connected/con
   "mcpServers": {
     "userbrowser": {
       "command": "node",
-      "args": ["/abs/path/dockerdemo/userbrowser/server.js"],
+      "args": ["/abs/path/dockerdemo/archive/userbrowser/server.js"],
       "env": {
         "USERBROWSER_BRIDGE_URL": "http://127.0.0.1:8798",
         "USERBROWSER_BRIDGE_TOKEN": "",
@@ -103,7 +105,7 @@ DSH profile patch（与 `mirror-gateway/agent-core/mcp-browser.patch.yml` 里相
         transport: stdio
         command: node
         args:
-          - /abs/path/dockerdemo/userbrowser/server.js
+          - /abs/path/dockerdemo/archive/userbrowser/server.js
         env:
           USERBROWSER_BRIDGE_URL: http://127.0.0.1:8798
           # 若 bridge 设了 USERBROWSER_BRIDGE_TOKEN，这里填同样的值：
@@ -144,8 +146,8 @@ MCP 环境变量：
 node .lead-chrome-test/v97-userbrowser-test.mjs     # 83/83 PASS（2026-12-20）
 
 # 语法检查（server/bridge/extension 三个 JS + test）
-cd userbrowser && npm run check
-cd .. && node --check userbrowser/extension/background.js userbrowser/extension/content.js userbrowser/extension/sidepanel.js
+cd archive/userbrowser && npm run check
+cd ../.. && node --check archive/userbrowser/extension/background.js archive/userbrowser/extension/content.js archive/userbrowser/extension/sidepanel.js
 node --check .lead-chrome-test/v97-userbrowser-test.mjs
 
 # 仓库既有回归（不改 tests/）
@@ -173,7 +175,7 @@ node tests/run-all.mjs                              # 30/30（见 .lead-chrome-t
 
 | 现象 | 处理 |
 |---|---|
-| `userbrowser_status` 显示 `connected:false` / 工具返回 `NO_USERBROWSER` | 确认 `node userbrowser/bridge.js` 在运行；侧边栏地址与端口一致；扩展已加载；bridge 设了 token 时侧边栏也填了同一 token。改完点「保存并重连」。 |
+| `userbrowser_status` 显示 `connected:false` / 工具返回 `NO_USERBROWSER` | 确认 `node archive/userbrowser/bridge.js` 在运行；侧边栏地址与端口一致；扩展已加载；bridge 设了 token 时侧边栏也填了同一 token。改完点「保存并重连」。 |
 | 工具返回 `USER_CONTROLLING` | 用户在操作。让用户在侧边栏点「交给 AI 控制」；AI 不需要也不能重试/绕过。 |
 | `BRIDGE_UNAVAILABLE` | MCP 子进程连不到 `USERBROWSER_BRIDGE_URL`：bridge 没起、端口不一致、或 token 头不匹配（后者是 `UNAUTHORIZED`）。 |
 | `UNAUTHORIZED` | MCP 的 `USERBROWSER_BRIDGE_TOKEN` 与 bridge 的 `USERBROWSER_BRIDGE_TOKEN` 不一致。 |

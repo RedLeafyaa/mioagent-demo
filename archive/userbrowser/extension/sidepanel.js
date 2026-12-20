@@ -66,7 +66,7 @@ function renderState(reply) {
   els.takeOver.disabled = control === 'user';
 
   if (!connected) {
-    els.statusHint.textContent = '等待连接本地 bridge：先运行 node userbrowser/bridge.js，再点下方「重新连接」。';
+    els.statusHint.textContent = '等待连接本地 bridge：先运行 node archive/userbrowser/bridge.js，再点下方「重新连接」。';
   } else if (control === 'ai') {
     els.statusHint.textContent = 'AI 可以操作当前浏览器。你仍可点页面顶部「AI 控制中 · 点此接管」或点「我来接管」立即收回控制权。';
   } else {
