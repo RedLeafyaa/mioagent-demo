@@ -117,6 +117,21 @@ const MCP_ENV_TOKEN_SUFFIX = '@@';
 const MODEL_PROXY_MAX_REQUEST_BYTES = 160 * 1024 * 1024;
 const MODEL_PROXY_IDLE_TIMEOUT_MS = 300_000;
 const MODEL_PROXY_ALLOWED_METHODS = new Set(['GET', 'POST', 'DELETE', 'HEAD']);
+// v87-netns: the DSH sandbox runs in its own network namespace (--unshare-net),
+// so the gateway model proxy is exposed over a host Unix socket (bind-mounted
+// at /tmp/model-proxy.sock) and a tiny in-sandbox Node relay bridges the
+// loopback TCP baseURL DSH expects to that socket. The old TCP listener is
+// kept for non-netns / explicit fallback runs (MIRROR_MODEL_PROXY_TCP=1).
+const MODEL_PROXY_SOCKET_PREFIX = 'model-proxy-';
+const MODEL_PROXY_SANDBOX_SOCKET = '/tmp/model-proxy.sock';
+const MODEL_RELAY_SANDBOX_SCRIPT = '/tmp/model-relay.mjs';
+const MODEL_RELAY_SCRIPT = path.join(__dirname, 'model-relay.mjs');
+const MODEL_RELAY_DEFAULT_PORT = 18080;
+const MODEL_RELAY_FAIL_EXIT = 86;
+const MODEL_RELAY_FAIL_MARKER = 'DSH_MODEL_PROXY_UNAVAILABLE';
+const DSH_UNSHARE_NET_ENV = 'MIRROR_DSH_UNSHARE_NET';
+const MODEL_PROXY_TCP_ENV = 'MIRROR_MODEL_PROXY_TCP';
+const MODEL_RELAY_PORT_ENV = 'MIRROR_MODEL_RELAY_PORT';
 
 function mcpTokenSecret() {
   const fromEnv = process.env[MCP_TOKEN_SECRET_ENV];
@@ -200,6 +215,38 @@ export function verifyMcpToken(token, { nowMs = Date.now() } = {}) {
   }
 }
 
+function parseEnvFlag(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const raw = String(value).trim().toLowerCase();
+  if (['0', 'false', 'off', 'no', 'disabled'].includes(raw)) return false;
+  if (['1', 'true', 'on', 'yes', 'enabled'].includes(raw)) return true;
+  return fallback;
+}
+
+/** Port the in-sandbox relay listens on (each sandbox has its own netns). */
+function modelRelayPort() {
+  const raw = process.env[MODEL_RELAY_PORT_ENV];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return MODEL_RELAY_DEFAULT_PORT;
+  const n = Number(raw);
+  // An out-of-range/invalid port is passed through so the relay fails closed
+  // with DSH_MODEL_PROXY_UNAVAILABLE instead of silently using another port.
+  return Number.isInteger(n) ? n : MODEL_RELAY_DEFAULT_PORT;
+}
+
+function modelRelayBaseURL() {
+  return `http://127.0.0.1:${modelRelayPort()}/v1`;
+}
+
+/** Per-run short Unix socket path under <ROOT>/.tmp (mode 0600, <108 bytes). */
+function modelProxySocketPath() {
+  const runId = `${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+  let candidate = path.join(mirrorConfig.root, '.tmp', `${MODEL_PROXY_SOCKET_PREFIX}${runId}.sock`);
+  if (Buffer.byteLength(candidate, 'utf8') > 100) {
+    candidate = path.join(os.tmpdir(), `mirror-model-${process.pid}-${crypto.randomBytes(6).toString('hex')}.sock`);
+  }
+  return candidate;
+}
+
 /**
  * v83-h1fix: gateway-owned loopback model proxy. DSH's model transport points
  * at this listener instead of the real upstream; only requests carrying the
@@ -214,7 +261,7 @@ export function verifyMcpToken(token, { nowMs = Date.now() } = {}) {
  * the provider key. Exfiltration of arbitrary URLs is blocked by the path
  * allowlist.
  */
-function startModelProxy({ apiKey, upstreamBaseURL }) {
+function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true, forceTcp = false } = {}) {
   return new Promise((resolve, reject) => {
     let upstream;
     try {
@@ -231,7 +278,9 @@ function startModelProxy({ apiKey, upstreamBaseURL }) {
     const upstreamRootPath = upstreamPath.endsWith('/v1') ? upstreamPath : `${upstreamPath}/v1`;
     const transport = upstream.protocol === 'https:' ? https : http;
     const placeholder = `dsh-local-${crypto.randomBytes(24).toString('hex')}`;
-    const server = http.createServer((req, res) => {
+    const servers = [];
+    const makeServer = () => {
+      const server = http.createServer((req, res) => {
       const sendJson = (status, error) => {
         try {
           if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' });
@@ -343,24 +392,109 @@ function startModelProxy({ apiKey, upstreamBaseURL }) {
         if (!res.writableEnded) { try { upstreamReq.destroy(); } catch { /* ignore */ } }
       });
       req.pipe(upstreamReq);
-    });
-    server.once('error', () => reject(new Error('MODEL_PROXY_LISTEN_FAILED')));
-    server.listen(0, '127.0.0.1', () => {
-      let port = 0;
-      try { port = server.address().port; } catch { port = 0; }
-      if (!port) {
+      });
+      servers.push(server);
+      return server;
+    };
+    const closeServers = () => {
+      for (const server of servers) {
         try { server.close(); } catch { /* ignore */ }
-        reject(new Error('MODEL_PROXY_LISTEN_FAILED'));
+        try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch { /* ignore */ }
+      }
+    };
+    const listenTcp = () => new Promise((resolveTcp, rejectTcp) => {
+      const server = makeServer();
+      const onError = () => rejectTcp(new Error('MODEL_PROXY_LISTEN_FAILED'));
+      server.once('error', onError);
+      server.listen(0, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        server.on('error', () => { /* runtime socket error */ });
+        let port = 0;
+        try { port = server.address().port; } catch { port = 0; }
+        if (!port) {
+          try { server.close(); } catch { /* ignore */ }
+          rejectTcp(new Error('MODEL_PROXY_LISTEN_FAILED'));
+          return;
+        }
+        resolveTcp(port);
+      });
+    });
+    const listenUds = () => new Promise((resolveUds, rejectUds) => {
+      try {
+        mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+        try { if (existsSync(socketPath)) rmSync(socketPath, { force: true }); } catch { /* ignore */ }
+      } catch {
+        rejectUds(new Error('MODEL_PROXY_SOCKET_DIR_FAILED'));
         return;
       }
+      const server = makeServer();
+      const onError = () => {
+        try { server.close(); } catch { /* ignore */ }
+        rejectUds(new Error('MODEL_PROXY_LISTEN_FAILED'));
+      };
+      server.once('error', onError);
+      try {
+        server.listen(socketPath, () => {
+          server.removeListener('error', onError);
+          server.on('error', () => { /* runtime socket error */ });
+          try {
+            chmodSync(socketPath, 0o600);
+            const st = lstatSync(socketPath);
+            if (!st.isSocket()) throw new Error('not a socket');
+          } catch {
+            try { server.close(); } catch { /* ignore */ }
+            rejectUds(new Error('MODEL_PROXY_SOCKET_INVALID'));
+            return;
+          }
+          resolveUds();
+        });
+      } catch {
+        rejectUds(new Error('MODEL_PROXY_LISTEN_FAILED'));
+      }
+    });
+    (async () => {
+      const wantUds = !forceTcp && typeof socketPath === 'string' && socketPath.length > 0;
+      let udsOk = false;
+      let udsError = '';
+      let tcpPort = 0;
+      let tcpError = '';
+      if (wantUds) {
+        try {
+          await listenUds();
+          udsOk = true;
+        } catch (e) {
+          udsError = e.message || 'MODEL_PROXY_UDS_FAILED';
+        }
+      }
+      // TCP is the fallback when UDS was not requested, failed, or explicitly
+      // enabled (non-sandbox runs still need an http:// baseURL for DSH).
+      if (tcp || !wantUds || !udsOk) {
+        try {
+          tcpPort = await listenTcp();
+        } catch (e) {
+          tcpError = e.message || 'MODEL_PROXY_LISTEN_FAILED';
+        }
+      }
+      if (!udsOk && !tcpPort) {
+        closeServers();
+        reject(new Error(tcpError || udsError || 'MODEL_PROXY_LISTEN_FAILED'));
+        return;
+      }
+      const tcpBaseURL = tcpPort ? `http://127.0.0.1:${tcpPort}/v1` : null;
       resolve({
-        baseURL: `http://127.0.0.1:${port}/v1`,
+        baseURL: tcpBaseURL,
+        tcpBaseURL,
+        udsPath: udsOk ? socketPath : null,
         placeholder,
+        fallbackReason: wantUds && !udsOk ? udsError : '',
         close() {
-          try { server.close(); } catch { /* ignore */ }
-          try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch { /* ignore */ }
+          closeServers();
+          if (udsOk) { try { rmSync(socketPath, { force: true }); } catch { /* ignore */ } }
         },
       });
+    })().catch(() => {
+      closeServers();
+      reject(new Error('MODEL_PROXY_LISTEN_FAILED'));
     });
   });
 }
@@ -674,7 +808,8 @@ function probeBwrap(binary) {
   let ok = false;
   try {
     const r = spawnSync(binary, [
-      '--unshare-all', '--share-net', '--die-with-parent',
+      // Probe the full default namespace set including --unshare-net (v87).
+      '--unshare-all', '--die-with-parent',
       '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev',
       '--', '/bin/true',
     ], { timeout: 4000, stdio: 'ignore' });
@@ -890,6 +1025,9 @@ export function createDshSandboxVeil(options = {}) {
  * @param {string[]} [options.patchPaths] per-run --patch files that must stay readable
  * @param {string} [options.sessionDir] own cwd-slug directory under DSH_HOME/sessions
  * @param {string} [options.sandboxHome]
+ * @param {boolean} [options.unshareNet=true] run in a private network namespace
+ * @param {string} [options.modelProxySocket] host UDS of the model proxy
+ * @param {string} [options.modelRelayScript] host path of the in-sandbox relay
  * @returns {string[]} bwrap args, ending with `--`
  */
 export function buildDshSandboxArgs(options = {}) {
@@ -898,15 +1036,17 @@ export function buildDshSandboxArgs(options = {}) {
   const workspacesRoot = path.resolve(options.workspacesRoot || WORKSPACES_ROOT);
   const workspace = path.resolve(options.workspace);
   const sandboxHome = options.sandboxHome || DSH_SANDBOX_HOME;
+  const unshareNet = options.unshareNet !== false;
   const args = [
     // Explicit namespaces: PID is separate (host processes / /proc/<pid> are
-    // invisible). The network stays shared: the DSH model transport must reach
-    // the LLM API over TCP (v82 probe: plain --unshare-net fails with
-    // "DeepSeek Messages transport failed"). The gateway control plane is
-    // therefore isolated by the Unix socket + task-scoped HMAC token below,
-    // not by a network namespace.
+    // invisible). v87-netns: the network namespace is private by default, so
+    // the agent cannot reach any host loopback/TCP service (8790, other local
+    // ports, or the host model proxy). DSH's only network path is the
+    // in-sandbox model relay -> bind-mounted model proxy UDS below; the MCP
+    // gateway is already a Unix socket. MIRROR_DSH_UNSHARE_NET=off restores
+    // the old shared-net behavior for explicit unsafe debugging only.
     '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
-    '--unshare-cgroup', '--share-net',
+    '--unshare-cgroup', unshareNet ? '--unshare-net' : '--share-net',
     '--hostname', 'dsh-sandbox',
     '--die-with-parent', '--new-session',
     '--cap-drop', 'ALL',
@@ -932,6 +1072,22 @@ export function buildDshSandboxArgs(options = {}) {
     let st = null;
     try { st = lstatSync(mcpSocket); } catch { /* gateway may not have started it yet */ }
     if (st && (st.isSocket() || st.isFile())) args.push('--bind', mcpSocket, MCP_SANDBOX_SOCKET);
+  }
+
+  // v87-netns: the model proxy is a host Unix socket bind-mounted at a fixed
+  // sandbox path. The relay script (Node) listens on the sandbox loopback and
+  // forwards to it, so DSH keeps an http:// baseURL without host TCP access.
+  if (typeof options.modelProxySocket === 'string' && options.modelProxySocket) {
+    const modelProxySocket = path.resolve(options.modelProxySocket);
+    let st = null;
+    try { st = lstatSync(modelProxySocket); } catch { /* absent */ }
+    if (st && st.isSocket()) args.push('--bind', modelProxySocket, MODEL_PROXY_SANDBOX_SOCKET);
+  }
+  if (typeof options.modelRelayScript === 'string' && options.modelRelayScript) {
+    const relayScript = path.resolve(options.modelRelayScript);
+    let st = null;
+    try { st = lstatSync(relayScript); } catch { /* absent */ }
+    if (st && st.isFile()) args.push('--ro-bind', relayScript, MODEL_RELAY_SANDBOX_SCRIPT);
   }
 
   const veil = options.veil && typeof options.veil === 'object' ? options.veil : null;
@@ -1374,6 +1530,13 @@ export async function runAgentTask(opts = {}) {
     return emptyResult(`DSH_SANDBOX_UNAVAILABLE: ${sandboxDecision.reason}; install bubblewrap (bwrap) or set ${DSH_SANDBOX_ENV}=off to run in UNSAFE mode without the sandbox`);
   }
 
+  // v87-netns: default to a private network namespace for sandboxed DSH. Only
+  // an explicit MIRROR_DSH_UNSHARE_NET=off restores the legacy shared network
+  // (and with it the old TCP model proxy, no relay). The escape hatch is for
+  // debugging/rollback; H2 mitigation requires the default (on).
+  const unshareNet = sandboxDecision.enabled && parseEnvFlag(process.env[DSH_UNSHARE_NET_ENV], true);
+  const useModelRelay = unshareNet;
+
   let workspace;
   try {
     workspace = ensureWorkspaceDir(tenantId, userId, conversationId);
@@ -1447,6 +1610,8 @@ export async function runAgentTask(opts = {}) {
   };
   {
     const modelEnv = parseEnvFile(MODEL_ENV);
+    const forceModelProxyTcp = parseEnvFlag(process.env[MODEL_PROXY_TCP_ENV], false);
+    const relayBaseURL = modelRelayBaseURL();
     if (modelEnv.DEEPSEEK_API_KEY && modelEnv.DEEPSEEK_BASE_URL) {
       let started = null;
       let writtenPath = null;
@@ -1454,8 +1619,18 @@ export async function runAgentTask(opts = {}) {
         started = await startModelProxy({
           apiKey: modelEnv.DEEPSEEK_API_KEY,
           upstreamBaseURL: modelEnv.DEEPSEEK_BASE_URL,
+          // v87-netns: in a private netns the proxy must be a UDS (TCP on the
+          // host loopback is unreachable); the sandbox relay bridges to it.
+          socketPath: useModelRelay || !forceModelProxyTcp ? modelProxySocketPath() : '',
+          tcp: !useModelRelay || forceModelProxyTcp,
+          forceTcp: forceModelProxyTcp && !useModelRelay,
         });
-        const rendered = renderLlmDeepseekProxyPatch(started.baseURL);
+        if (useModelRelay && !started.udsPath) {
+          throw new Error(`MODEL_PROXY_UDS_UNAVAILABLE${started.fallbackReason ? `: ${started.fallbackReason}` : ''}`);
+        }
+        const proxyBaseURL = useModelRelay ? relayBaseURL : started.baseURL;
+        if (!proxyBaseURL) throw new Error('MODEL_PROXY_BASE_URL_MISSING');
+        const rendered = renderLlmDeepseekProxyPatch(proxyBaseURL);
         if (!rendered.ok) throw new Error(rendered.error || 'MODEL_PROXY_PATCH_FAILED');
         if (rendered.text) {
           const written = writeRunTmpPatch('model-proxy', rendered.text);
@@ -1469,9 +1644,25 @@ export async function runAgentTask(opts = {}) {
         try { if (writtenPath) rmSync(writtenPath, { force: true }); } catch { /* ignore */ }
         modelProxy = null;
         modelProxyPatchPath = null;
+        if (useModelRelay) {
+          // v87-netns fail-closed: never fall back to a direct provider key or
+          // the host network when the netns relay path is unavailable.
+          cleanupModelPatch();
+          cleanupVeil();
+          return emptyResult(`DSH_MODEL_PROXY_UNAVAILABLE: ${e.message}`);
+        }
         console.warn(`[agent-runner] WARN: local model proxy unavailable (${e.message}); DEEPSEEK_API_KEY remains in the DSH process environment`);
       }
+    } else if (useModelRelay) {
+      cleanupModelPatch();
+      cleanupVeil();
+      return emptyResult('DSH_MODEL_PROXY_UNAVAILABLE: DEEPSEEK_API_KEY/DEEPSEEK_BASE_URL missing from model.env');
     }
+  }
+  if (useModelRelay && !modelProxy) {
+    cleanupModelPatch();
+    cleanupVeil();
+    return emptyResult('DSH_MODEL_PROXY_UNAVAILABLE: model proxy did not start');
   }
 
   const requestedSessionId = typeof opts.sessionId === 'string' && opts.sessionId
@@ -1631,7 +1822,8 @@ export async function runAgentTask(opts = {}) {
   // stays in the gateway process.
   if (modelProxy) {
     env.DEEPSEEK_API_KEY = modelProxy.placeholder;
-    env.DEEPSEEK_BASE_URL = modelProxy.baseURL;
+    // In netns mode DSH's baseURL is the in-sandbox relay's loopback listener.
+    env.DEEPSEEK_BASE_URL = useModelRelay ? modelRelayBaseURL() : modelProxy.baseURL;
   }
   // v58-delivery: the budget hints stay in the DSH env (non-secret, consumed by
   // the MCP child via DSH's scrubbed parent env and asserted by v58 tests).
@@ -1711,9 +1903,26 @@ export async function runAgentTask(opts = {}) {
           sessionDir: dshSessionDirFor(workspace),
           sandboxHome: DSH_SANDBOX_HOME,
           veil: sandboxVeil,
+          unshareNet,
+          modelProxySocket: useModelRelay && modelProxy?.udsPath ? modelProxy.udsPath : '',
+          modelRelayScript: useModelRelay ? MODEL_RELAY_SCRIPT : '',
         });
         command = sandboxDecision.binary;
-        commandArgs = [...bwrapArgs, runtime.bin, ...mappedArgs];
+        if (useModelRelay) {
+          // v87-netns: relay is PID 1 of the sandbox's PID namespace; it keeps
+          // the loopback TCP->UDS bridge alive while DSH runs as its child.
+          commandArgs = [
+            ...bwrapArgs,
+            mirrorConfig.nodeBin,
+            MODEL_RELAY_SANDBOX_SCRIPT,
+            '--port', String(modelRelayPort()),
+            '--uds', MODEL_PROXY_SANDBOX_SOCKET,
+            '--',
+            runtime.bin, ...mappedArgs,
+          ];
+        } else {
+          commandArgs = [...bwrapArgs, runtime.bin, ...mappedArgs];
+        }
         spawnEnv = {
           ...env,
           HOME: DSH_SANDBOX_HOME,
@@ -1943,9 +2152,14 @@ export async function runAgentTask(opts = {}) {
       // through onEvent(); only a non-completed final reason is authoritative.
       const fatalErrorEvent = errorEvent && !isRecoverableEventError(errorEvent) ? errorEvent : null;
       const ok = code === 0 && Boolean(finalEvent) && Boolean(completed) && !timedOut && !aborted;
+      // v87-netns fail-closed: the relay exits with 86 and prints this marker
+      // when it cannot listen or the model proxy UDS is unreachable.
+      const relayFailed = useModelRelay
+        && (code === MODEL_RELAY_FAIL_EXIT || stderr.includes(MODEL_RELAY_FAIL_MARKER));
       let error;
       if (timedOut) error = `TIMEOUT after ${timeout}ms`;
       else if (aborted) error = 'ABORTED';
+      else if (relayFailed) error = 'DSH_MODEL_PROXY_UNAVAILABLE: sandbox model relay failed';
       else if (fatalErrorEvent) error = String(fatalErrorEvent.message || 'DSH_ERROR');
       else if (!ok) error = code === 0 ? 'NO_COMPLETED_FINAL' : `DSH_EXIT_${code}`;
 

@@ -165,6 +165,14 @@ export function loadConfig(env = process.env) {
   const bridgeToken = firstString(env, ['MIRROR_BRIDGE_TOKEN']);
   const internalToken = firstString(env, ['MIRROR_INTERNAL_TOKEN']) || bridgeToken;
   const autoGrade = boolFromEnv(env.MIRROR_AUTO_GRADE, true);
+  // v87-auth (H2-A): password-login gate + account lifecycle protection.
+  // Defaults keep the single-user demo behaviour (no password => open, open
+  // register). Multi-tenant deployments set MIRROR_REQUIRE_LOGIN=1 and either
+  // MIRROR_ADMIN_TOKEN or pre-seed passwords with scripts/set-password.mjs.
+  // Never log/print adminToken.
+  const requireLogin = boolFromEnv(env.MIRROR_REQUIRE_LOGIN, false);
+  const allowOpenRegister = boolFromEnv(env.MIRROR_ALLOW_OPEN_REGISTER, true);
+  const adminToken = firstString(env, ['MIRROR_ADMIN_TOKEN']);
   const taskTimeoutMs = positiveInt(env.MIRROR_TASK_TIMEOUT_MS, 600_000);
   const softDeadlineRatioRaw = Number(env.MIRROR_SOFT_DEADLINE_RATIO);
   const softDeadlineRatio = Number.isFinite(softDeadlineRatioRaw) && softDeadlineRatioRaw > 0.5 && softDeadlineRatioRaw < 1
@@ -237,6 +245,10 @@ export function loadConfig(env = process.env) {
     autoGrade,
     taskTimeoutMs,
     softDeadlineRatio,
+    // v87-auth (H2-A): account login gate / register protection
+    requireLogin,
+    allowOpenRegister,
+    adminToken,
     // browser session slots / TTLs (local-chrome manager, v86-browser-slots)
     browserMaxSessions,
     browserIdleTtlMs,

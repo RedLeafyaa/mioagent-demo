@@ -2092,13 +2092,100 @@ function authContextFrom(req, body) {
   }
 }
 
+function authHeaderString(req, name) {
+  const value = req?.headers?.[name];
+  if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0].trim() : '';
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function sessionTokenFromRequest(req, body = null) {
-  const header = req?.headers?.['x-session-token'];
-  const raw = Array.isArray(header) ? header[0] : header;
-  let token = typeof raw === 'string' ? raw.trim() : '';
+  let token = authHeaderString(req, 'x-session-token');
+  if (!token) {
+    // v87-auth (H2-A): also accept the ACCOUNT session token as
+    // `Authorization: Bearer <token>` (proof fallback / scripted clients).
+    // This is the account login token looked up in authSessions below; the
+    // MCP X-Mirror-Token stays a separate credential and is never read here.
+    const match = /^Bearer\s+([^\s]+)$/i.exec(authHeaderString(req, 'authorization'));
+    if (match) token = match[1];
+  }
   if (!token && body && typeof body.token === 'string') token = body.token.trim();
   if (!token || token.length > 256) return '';
   return token;
+}
+
+// Constant-time comparison for the admin token (hash first so timingSafeEqual
+// always receives equal-length buffers, then require equal lengths).
+function constantTimeTokenEqual(a, b) {
+  const left = Buffer.from(String(a ?? ''), 'utf8');
+  const right = Buffer.from(String(b ?? ''), 'utf8');
+  if (left.length === 0 || right.length === 0) return false;
+  const leftDigest = crypto.createHash('sha256').update(left).digest();
+  const rightDigest = crypto.createHash('sha256').update(right).digest();
+  return left.length === right.length && crypto.timingSafeEqual(leftDigest, rightDigest);
+}
+
+// v87-auth (H2-A): admin credential for /api/auth/register. Accepts either
+// `X-Admin-Token: <token>` or `Authorization: Bearer <admin token>`; the
+// configured token is never logged and never handed to DSH (MIRROR_* env is
+// excluded by buildDshEnv's whitelist).
+function isAdminRequest(req) {
+  const configured = mirrorConfig.adminToken;
+  if (!configured) return false;
+  const candidates = [];
+  const explicit = authHeaderString(req, 'x-admin-token');
+  if (explicit) candidates.push(explicit);
+  const match = /^Bearer\s+([^\s]+)$/i.exec(authHeaderString(req, 'authorization'));
+  if (match && match[1]) candidates.push(match[1]);
+  return candidates.some((candidate) => constantTimeTokenEqual(candidate, configured));
+}
+
+// v87-auth (H2-A): per-(tenant,user) login failure limiter. A sliding window
+// of failed attempts: the 5th consecutive failure within 5 minutes returns 429
+// TOO_MANY_ATTEMPTS + Retry-After; a successful login clears the counter.
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_FAILURE_MAX_ENTRIES = 5000;
+const loginFailures = new Map();
+
+function loginFailureKey(ctx) {
+  return `${ctx.tenantId}\u0000${ctx.userId}`;
+}
+
+function pruneLoginFailureEntry(key, now) {
+  const list = loginFailures.get(key);
+  if (!Array.isArray(list)) return null;
+  const cutoff = now - LOGIN_FAILURE_WINDOW_MS;
+  const kept = list.filter((ts) => typeof ts === 'number' && ts > cutoff);
+  if (kept.length === 0) {
+    loginFailures.delete(key);
+    return null;
+  }
+  loginFailures.set(key, kept);
+  return kept;
+}
+
+function pruneLoginFailures(now) {
+  // Small maps are pruned lazily per key; a large map is swept and capped so
+  // an attacker cannot grow the in-memory limiter without bound.
+  if (loginFailures.size > 256) {
+    for (const key of [...loginFailures.keys()]) pruneLoginFailureEntry(key, now);
+  }
+  while (loginFailures.size > LOGIN_FAILURE_MAX_ENTRIES) {
+    const oldest = loginFailures.keys().next().value;
+    if (oldest === undefined) break;
+    loginFailures.delete(oldest);
+  }
+}
+
+function tooManyAttemptsError(list, now) {
+  const oldest = list[0];
+  const retryAfterSec = Math.max(1, Math.ceil((oldest + LOGIN_FAILURE_WINDOW_MS - now) / 1000));
+  return new HttpError(429, {
+    ok: false,
+    error: 'TOO_MANY_ATTEMPTS',
+    message: `登录失败次数过多，请 ${retryAfterSec} 秒后再试`,
+    retryAfterSec,
+  }, { 'Retry-After': String(retryAfterSec) });
 }
 
 function pruneAuthSessions() {
@@ -2145,8 +2232,29 @@ function revokeAuthSessionsFor(ctx) {
   }
 }
 
-// A (tenant, user) that has set a password must present a valid session token
-// for every /api/mirror/* call. Accounts without a password are untouched.
+function loginRequiredError({ setupRequired = false } = {}) {
+  if (setupRequired) {
+    return new HttpError(401, {
+      ok: false,
+      error: 'LOGIN_REQUIRED',
+      hint: 'SET_PASSWORD_REQUIRED',
+      setupRequired: true,
+      message: '此账号尚未设置密码，请先在「设置 → 设置账号密码」中设置密码（或由管理员用 scripts/set-password.mjs 预置密码）。',
+    });
+  }
+  return new HttpError(401, {
+    ok: false,
+    error: 'LOGIN_REQUIRED',
+    hint: 'LOGIN_REQUIRED',
+    message: '此账号需要登录，请先登录（设置 → 登录已设密码的账号）。',
+  });
+}
+
+// v87-auth (H2-A): a (tenant, user) that has set a password must present a
+// valid session token for every /api/mirror/* call. Accounts without a
+// password stay open in demo mode (MIRROR_REQUIRE_LOGIN off, the default);
+// with MIRROR_REQUIRE_LOGIN=1 they are rejected too and must set a password
+// first (401 LOGIN_REQUIRED + hint SET_PASSWORD_REQUIRED).
 function enforceMirrorLogin(req) {
   let ctx;
   try {
@@ -2155,13 +2263,57 @@ function enforceMirrorLogin(req) {
     if (error instanceof UserContextError) throw new HttpError(error.status, error.body);
     throw error;
   }
-  if (!accountStore.has(ctx)) return;
-  if (authSessionFor(req, ctx)) return;
-  throw new HttpError(401, {
-    ok: false,
-    error: 'LOGIN_REQUIRED',
-    message: '此帳號需要登入',
-  });
+  if (accountStore.has(ctx)) {
+    if (authSessionFor(req, ctx)) return;
+    throw loginRequiredError();
+  }
+  if (!mirrorConfig.requireLogin) return;
+  throw loginRequiredError({ setupRequired: true });
+}
+
+// v87-auth (H2-A): who may set/overwrite an account password.
+//   - MIRROR_ADMIN_TOKEN configured: the request must carry that admin token
+//     (X-Admin-Token or Authorization: Bearer <admin token>), otherwise 403.
+//   - No admin token + MIRROR_REQUIRE_LOGIN=1: an account without a password
+//     can only be seeded by the CLI/admin (never anonymously); an account that
+//     already has a password needs its own valid login session.
+//   - No admin token + REQUIRE_LOGIN off: open demo mode (MIRROR_ALLOW_OPEN_REGISTER
+//     defaults to 1). With MIRROR_ALLOW_OPEN_REGISTER=0 the account needs a
+//     valid login session (existing password) or admin/CLI seeding (new one).
+function registerAccessError(req, ctx, hasExisting) {
+  if (mirrorConfig.adminToken) {
+    if (isAdminRequest(req)) return null;
+    return new HttpError(403, {
+      ok: false,
+      error: 'ADMIN_REQUIRED',
+      message: '设置或修改账号密码需要管理员令牌（X-Admin-Token 或 Authorization: Bearer <admin token>）',
+    });
+  }
+  if (mirrorConfig.requireLogin) {
+    if (!hasExisting) {
+      return new HttpError(403, {
+        ok: false,
+        error: 'ADMIN_REQUIRED',
+        hint: 'SET_PASSWORD_BY_ADMIN',
+        message: '尚未设置密码的账号不能匿名设置密码；请由管理员用 scripts/set-password.mjs 预置，或配置 MIRROR_ADMIN_TOKEN',
+      });
+    }
+    if (!authSessionFor(req, ctx)) return loginRequiredError();
+    return null;
+  }
+  if (!mirrorConfig.allowOpenRegister) {
+    if (!hasExisting) {
+      return new HttpError(403, {
+        ok: false,
+        error: 'ADMIN_REQUIRED',
+        hint: 'SET_PASSWORD_BY_ADMIN',
+        message: '已关闭开放注册（MIRROR_ALLOW_OPEN_REGISTER=0）；请由管理员预置密码或配置 MIRROR_ADMIN_TOKEN',
+      });
+    }
+    if (!authSessionFor(req, ctx)) return loginRequiredError();
+    return null;
+  }
+  return null;
 }
 
 async function handleAuthApi(req, res, pathname, method) {
@@ -2169,6 +2321,9 @@ async function handleAuthApi(req, res, pathname, method) {
     if (method !== 'POST') return methodNotAllowed(res, ['POST']);
     const body = await readJsonBody(req, JSON_BODY_LIMIT);
     const ctx = authContextFrom(req, body);
+    const hasExisting = accountStore.has(ctx);
+    const accessError = registerAccessError(req, ctx, hasExisting);
+    if (accessError) throw accessError;
     try {
       await accountStore.set(ctx, body.password);
     } catch (error) {
@@ -2198,6 +2353,17 @@ async function handleAuthApi(req, res, pathname, method) {
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
     }
+    // v87-auth: same-(tenant,user) sliding-window failure limit (5 / 5 min).
+    const now = Date.now();
+    let failureKey = '';
+    if (ctx) {
+      pruneLoginFailures(now);
+      failureKey = loginFailureKey(ctx);
+      const existingFailures = pruneLoginFailureEntry(failureKey, now);
+      if (existingFailures && existingFailures.length >= LOGIN_MAX_FAILURES) {
+        throw tooManyAttemptsError(existingFailures, now);
+      }
+    }
     let ok = false;
     if (ctx && typeof body.password === 'string' && body.password.length > 0) {
       try {
@@ -2208,6 +2374,16 @@ async function handleAuthApi(req, res, pathname, method) {
       }
     }
     if (!ok) {
+      if (failureKey) {
+        const failedAt = Date.now();
+        const list = pruneLoginFailureEntry(failureKey, failedAt) || [];
+        list.push(failedAt);
+        loginFailures.set(failureKey, list);
+        if (list.length >= LOGIN_MAX_FAILURES) {
+          logger.warn('[auth] login rate limit reached', { tenantId: ctx.tenantId, userId: ctx.userId });
+          throw tooManyAttemptsError(list, failedAt);
+        }
+      }
       sendJson(res, 401, {
         ok: false,
         error: 'INVALID_CREDENTIALS',
@@ -2215,6 +2391,8 @@ async function handleAuthApi(req, res, pathname, method) {
       });
       return true;
     }
+    // A successful login clears the failure counter for this account.
+    if (failureKey) loginFailures.delete(failureKey);
     const token = createAuthSession(ctx);
     sendJson(res, 200, { ok: true, token, userId: ctx.userId });
     return true;

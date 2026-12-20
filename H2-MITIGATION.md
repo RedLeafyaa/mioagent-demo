@@ -364,3 +364,36 @@ node .lead-chrome-test/v86-h2-uds-relay-test.mjs
 - 本次**未改任何产品代码**；只新增 `H2-MITIGATION.md` 与 `.lead-chrome-test/v86-h2-*.mjs` 四个临时实验脚本。
 - 实验使用临时 `MIRROR_DATA_DIR`、临时 workspace/DSH_HOME/MCP socket 和 fake manager；未读写真实 `.data`，未重启/占用 :8790。
 - 工作区当前已有其他代理的未提交修改（如 `server.js`、`config.js` 等），本报告行号按当前工作区代码；合并/实施前请以最新 HEAD 复核行号。
+
+---
+
+## 8. v87-auth 实施记录（H2-A，2026-12-20）
+
+实施范围（仅认证层 A/D；网络层 C 由 v87-netns 负责，本代理未改 `agent-runner.js`）：
+
+- `mirror-gateway/config.js`：新增 `requireLogin`（`MIRROR_REQUIRE_LOGIN`，默认 false）、`allowOpenRegister`（`MIRROR_ALLOW_OPEN_REGISTER`，默认 true）、`adminToken`（`MIRROR_ADMIN_TOKEN`，不打印）。
+- `mirror-gateway/server.js`：
+  - `enforceMirrorLogin`：有密码账号必须有效登录 token；无密码账号默认开放；`MIRROR_REQUIRE_LOGIN=1` 时无密码也 401 `LOGIN_REQUIRED` + `hint:'SET_PASSWORD_REQUIRED'` + `setupRequired:true`；`/api/mirror/health` 匿名；`/api/auth/*` 不受门限制。
+  - `sessionTokenFromRequest`：`X-Session-Token` → `Authorization: Bearer <account session token>` → `body.token`；不读取/不混用 MCP `X-Mirror-Token`。
+  - `/api/auth/register` 保护：`MIRROR_ADMIN_TOKEN` 设置时要求 `X-Admin-Token` 或 `Authorization: Bearer <admin token>`（SHA-256 + timingSafeEqual）；未设 admin token 时按 `MIRROR_REQUIRE_LOGIN` / `MIRROR_ALLOW_OPEN_REGISTER` 分支（见 `docs/SECURITY.md` §6.1）。默认 demo 兼容：REQUIRE_LOGIN off + ALLOW_OPEN_REGISTER on 时保持开放（含覆盖已有密码）。设置 admin token 后即使有账号登录会话也必须带 admin token（严格按任务要求；如需“登录用户自助改密”可在后续放开）。
+  - `/api/auth/login` 限流：同 `(tenant,user)` 5 次失败/5 分钟 → 429 `TOO_MANY_ATTEMPTS` + `Retry-After`（第 5 次失败即 429）；成功登录清零；内存 Map 上限 5000、按窗口清理；不涉及 register/CLI。
+  - `/api/auth/me`、`/api/auth/logout` 随 `sessionTokenFromRequest` 支持 Bearer。
+- `scripts/set-password.mjs`（新增，零依赖）：`--user <id> [--tenant default] [--password <pw>|--generate] [--data-dir <dir>]`；在动态 import store 前设置 `MIRROR_DATA_DIR`，通过 `AccountStore.set/verify` 写 `accounts.json`（scrypt + 文件锁 + 原子写）；`--generate` 打印生成密码，`--password` 不回显；输出 accounts.json 路径与 `POST /api/auth/login` token 提示（登录 token 只在网关内存，CLI 不签发）。
+- 前端：`web/js/net/api-client.js` artifact 下载改为带 identity headers（含 `X-Session-Token`）的 fetch + Blob + Content-Disposition 文件名触发下载（浏览器返回 `{url:'',filename,size}`，非浏览器返回 blob URL）；新增 `getProof`/`verifyProof` 走 `request()`（自动带 token）；401 `LOGIN_REQUIRED` 保留 `payload`（含 hint/setupRequired）；顶部注释修正。`web/js/app.js`：proxy 对 `SET_PASSWORD_REQUIRED` 打开设置密码 sheet 并在成功后重试原请求（`promptSetPassword` 返回 Promise，取消后按账号抑制并 toast 提示），普通 `LOGIN_REQUIRED` 仍走登录 sheet；`openSetPassword` 改为包装。`web/js/i18n.js` 新增 `settings.passwordSetupHint` / `settings.passwordSetupNeeded`（中英）。
+- 文档：`docs/SECURITY.md` 新增 §6「安全模式」与 §1 表格 H2-A 行；本文件新增 §8。
+
+未改（按约束）：`mirror-gateway/agent-core/agent-runner.js`、`web/js/components/**`（`receipt-card.js`、`artifact-strip.js` 均未改）、`dsh-standalone/**`、`eval/**`；现有 tests 断言未改；未重启 :8790。
+
+验证（2026-12-20）：
+
+- `node .lead-chrome-test/v87-auth-test.mjs`：**49/49** 通过（隔离临时网关，动态端口；默认模式、REQUIRE_LOGIN 无 admin、REQUIRE_LOGIN + admin token、ALLOW_OPEN_REGISTER=0；CLI 预置/生成；限流 5 次/清零/账号隔离；Bearer；artifact/proof mock fetch）。
+- `node tests/run-all.mjs`：**25/25** 通过（新增自包含的 `tests/v87-auth-test.mjs`；`.lead-chrome-test/v87-auth-test.mjs` 是忽略目录中的入口包装，两者均 49/49；原 24 个测试文件全部通过；详见 `tests/test-results.json`）。
+- `node --check`：`server.js`、`config.js`、`scripts/set-password.mjs`、`api-client.js`、`app.js`、`i18n.js` 均通过。
+
+给 lead 的遗留/接线：
+
+1. proof 回退：`receipt-card.js` 未改；其原始 fetch 发 `Authorization: Bearer`，因服务端已接受 Bearer 可用；同时 api-client 已新增 `getProof`/`verifyProof`，receipt-card 会优先走 api-client（自动 X-Session-Token）。无需再改 receipt-card.js。
+2. artifact：`artifact-strip.js` 未改，它已支持 Promise/对象返回（`url && typeof url === 'object' ? url.url : url`）；api-client 在浏览器触发下载并返回 `{url:''}`，window.open 成为 no-op；若后续要改 artifact-strip 可自行 revoke/展示文件名。
+3. 网络层 C（`--unshare-net` + 模型代理 UDS relay）由 v87-netns 负责；`MIRROR_REQUIRE_LOGIN` 默认 off、`MIRROR_ALLOW_OPEN_REGISTER` 默认 on 是为兼容 demo，多租户部署务必按 `docs/SECURITY.md` §6.2 设置。
+4. 安全模式启动日志/health 暂未打印 requireLogin 状态（任务未要求；health 字段未改）；`MIRROR_ADMIN_TOKEN` 已确认不进入 `buildDshEnv`（H1 白名单）。
+5. 前端未构建/未重启 8790；静态 JS 由网关直接服务，浏览器需刷新加载新 `api-client.js`/`app.js`/`i18n.js`。

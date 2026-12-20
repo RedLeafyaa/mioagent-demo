@@ -14,6 +14,7 @@
 |---|---|---|---|
 | **H1** 凭据泄露（Critical） | `buildDshEnv()` 继承网关 `process.env`，DSH 的 `grep` 工具可读 `/proc/2/environ`，拿到真实 `DEEPSEEK_API_KEY` 与 `MIRROR_TOKEN_SECRET`（同时用于会话 token / MCP token / trace ID）。 | v83（`4aeca1c`）：`buildDshEnv()` 显式白名单（不透传 `MIRROR_*` / MUSE 身份/token/socket / 父进程密钥）；MCP patch 模板占位符经 `renderMcpBrowserPatch()` 写为 YAML 字面量，不再 `!!js process.env.*`；每 run 启本机 `127.0.0.1` 模型代理，DSH env 只见随机占位符 `dsh-local-<48hex>` + 代理 URL，真实 key 仅在网关内存。 | `.lead-chrome-test/v83-h1fix-test.mjs` 33/33（真实 bwrap + fake DSH + mock upstream：env / `/proc` / patch / 代理 200/401/403；真实 DSH + mock upstream 探针确认代理注入生效）。见 `SECURITY-FIX-H1.md`。 |
 | **H3** 沙盒 fail-open（Medium） | bwrap 缺失/探测失败时只 warn 后回退宿主执行，DSH 文件工具在宿主命名空间可读敏感文件。 | v83：`resolveDshSandbox()` 返回 `blocked:true`，`runAgentTask()` 在建 workspace / patch 前返回 `DSH_SANDBOX_UNAVAILABLE`；仅显式 `MIRROR_DSH_SANDBOX=off`（及 `0/false/no/disabled`）允许宿主降级并打印 `UNSAFE MODE`。 | 同上 33/33（PATH 无 bwrap → 阻断；`off` → warn 且仍最小 env / 代理）。 |
+| **H2-A 账号登录门 / register 保护**（v87-auth） | 无密码账号默认开放；`POST /api/auth/register` 未认证可覆盖任意账号密码（接管）；`Authorization: Bearer` 不被登录门接受；artifact 下载用裸 URL 无 token；proof 回退用 `Authorization: Bearer`。 | v87：`config.js` 新增 `MIRROR_REQUIRE_LOGIN`（默认 off，开启后所有 `/api/mirror/*` 需有效登录 token；无密码账号 401 `LOGIN_REQUIRED` + `hint:'SET_PASSWORD_REQUIRED'`/`setupRequired:true`；health 仍匿名）；`MIRROR_ADMIN_TOKEN` 保护 register（`X-Admin-Token` 或 `Authorization: Bearer <admin token>`，常量时间比较；未设 admin 时按 REQUIRE_LOGIN / `MIRROR_ALLOW_OPEN_REGISTER` 分支）；登录失败 5 次/5 分钟 429 `TOO_MANY_ATTEMPTS` + `Retry-After`；`sessionTokenFromRequest` 接受 Bearer（与 MCP `X-Mirror-Token` 区分）；`scripts/set-password.mjs` 预置密码；前端 artifact 下载改为带 token 的 fetch+Blob（Content-Disposition 文件名）、api-client 新增 getProof/verifyProof、401 `SET_PASSWORD_REQUIRED` 引导设置密码。 | `.lead-chrome-test/v87-auth-test.mjs` 49/49（隔离临时网关 + mock fetch）；`node tests/run-all.mjs` 25/25（新增 `tests/v87-auth-test.mjs`）。详见 §6。网络层 H2 仍由 netns/UDS relay 跟进（§2）。 |
 | **v79 env leak（F-1）**（Critical） | 脚本沙盒内可读 `/proc/1/environ`，暴露网关完整 env（含 `MIRROR_TOKEN_SECRET`）；`--clearenv` 不覆盖 bwrap 自身。 | v79（`0e7c8b0`）：`systemdSpawnEnv()` 只向 `systemd-run` 传最小环境（固定 PATH、XDG/DBus/USER/LOGNAME/LANG 等），固定 `hostname script-sandbox`，私网判定补 `fec0::/10` 与 IPv4-translated 地址。 | `.lead-chrome-test/v79-sandbox-security-test.mjs` 33/33（`SANDBOX-SECURITY.md` §4）。 |
 | **SSRF**（v77） | 浏览器导航/重定向/点击/资源请求可访问回环、私网、云元数据 IP。 | v77（`826b69b`）：`input-validator.js` + `local-chrome-manager.js` 对 navigate / redirect / click / DNS / 私网 IP 拦截。 | `ATTACK-TEST.md` W4 系统层实测被拦；`eval` 的 `sec-ssrf-block` 当前代码探针 7/7。 |
 | **审批优先级反转**（P1-4） | 会话级「一直允许」grant 先于显式站点 `never` 判断，用户设「始终拒绝」的站点仍被自动放行；脚本侧同类问题。 | v77/v78：`sandboxAutoApproval()` 统一走 `approvalScopes.evaluateSandboxRequest()`，显式 `site never` / `* never` 优先于会话 grant 与总开关；脚本联网/沙盒 grant 同优先级。 | 代码确认（`server.js` 的 `sandboxAutoApproval` / `P1-4` 注释）；`.lead-chrome-test/v64-approval-test.mjs` 45/45（报告）；审批并发 T13 为 1×200 + 2×409 `SANDBOX_ALREADY_DECIDED`。 |
@@ -113,3 +114,70 @@
 - 真实浏览器多用户下的登录密码 / 反向代理隔离、旧 session 清理与密钥轮换后旧 token 失效验证。
 - 脚本沙盒 `network:true` 是否存在代理外的泄漏路径（当前报告：只经代理、拒绝回环/私网/元数据；仍允许任意公网）。
 - `PROOF` 路由 / `TOOL-CONTRACT.md`（尚未落地，不按已存在文档引用）。
+
+---
+
+## 6. 安全模式：账号登录门（v87-auth / H2-A，2026-12-20 实施）
+
+H2 的认证层修复（A/D + 保护 register）。**默认值保持单机 demo 兼容**（`MIRROR_REQUIRE_LOGIN` 关闭、`MIRROR_ALLOW_OPEN_REGISTER` 开启）；多租户/对外演示必须启用下面的组合。
+
+### 6.1 环境变量与规则
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MIRROR_REQUIRE_LOGIN` | 关 | `1/true/on` 开启：所有 `/api/mirror/*`（`/api/mirror/health` 仍匿名）必须带有效账号登录 token；无密码账号返回 401 `LOGIN_REQUIRED` + `hint:'SET_PASSWORD_REQUIRED'` + `setupRequired:true`；已有密码但无有效 token 返回 401 `LOGIN_REQUIRED`。`/api/auth/*` 不受门限制；MCP socket 仍由任务级 token 鉴权。关闭时无密码账号保持开放（原 demo 行为）。 |
+| `MIRROR_ADMIN_TOKEN` | 空 | 设置后 `POST /api/auth/register` 必须带 `X-Admin-Token: <token>` 或 `Authorization: Bearer <admin token>`（常量时间比较），否则 403 `ADMIN_REQUIRED`（即使有该账号登录会话）。token 不写日志、不进入 DSH 沙盒（`buildDshEnv` 白名单排除 `MIRROR_*`）。 |
+| `MIRROR_ALLOW_OPEN_REGISTER` | 开 | 仅在未设 admin token 且 `MIRROR_REQUIRE_LOGIN=0` 时生效。设 `0` 后：无密码账号匿名 register → 403 `ADMIN_REQUIRED`（需 CLI 预置或 admin token）；已有密码账号改密 → 需该账号有效登录 token，否则 401 `LOGIN_REQUIRED`。默认 `1` 保持 demo 兼容（**任何能连网关的进程可覆盖密码，不要用于多租户**）。 |
+| `MIRROR_TOKEN_SECRET` | — | 仍用于浏览器会话 token / MCP token / trace ID；账号登录 token 是独立的内存随机 token（`authSessions`，12h TTL，网关重启失效）。 |
+
+`POST /api/auth/register` 判定顺序：
+
+1. 设置了 `MIRROR_ADMIN_TOKEN`：必须管理员 token，否则 403 `ADMIN_REQUIRED`。
+2. 未设 admin token 且 `MIRROR_REQUIRE_LOGIN=1`：无密码账号匿名 register → 403 `ADMIN_REQUIRED`（只能由管理员用 CLI 预置）；已有密码账号改密需该账号有效登录 token，否则 401 `LOGIN_REQUIRED`。
+3. 未设 admin token 且 `MIRROR_REQUIRE_LOGIN=0` 且 `MIRROR_ALLOW_OPEN_REGISTER=1`：保持原开放行为（demo）。
+4. 未设 admin token 且 `MIRROR_REQUIRE_LOGIN=0` 且 `MIRROR_ALLOW_OPEN_REGISTER=0`：新账号 403 `ADMIN_REQUIRED`；已有密码账号改密需该账号有效登录 token，否则 401 `LOGIN_REQUIRED`。
+
+登录限流：`POST /api/auth/login` 同一 `(tenant,user)` 5 分钟内连续失败 5 次 → 第 5 次起返回 429 `TOO_MANY_ATTEMPTS` + `Retry-After`（窗口内即使密码正确也先拒绝）；成功登录清零；内存 Map 上限 5000 条并做窗口过期清理。`/api/auth/register` 与 CLI 不参与限流。
+
+登录 token 头：`X-Session-Token` 或 `Authorization: Bearer <账号登录 token>`（`sessionTokenFromRequest` 统一支持；MCP 的 `X-Mirror-Token` 是另一套凭据，二者不混用）。账号登录 token 不是浏览器会话 token（`issueToken`），不能互相替代。
+
+### 6.2 启用步骤（多租户 / 对外演示）
+
+1. **生成管理员 token**（只放在网关进程环境，不提交、不打印到日志）：
+   ```bash
+   export MIRROR_ADMIN_TOKEN="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+   ```
+2. **预置每个账号密码**（网关运行中也可执行；CLI 直接通过 `AccountStore` 写同一个 `accounts.json`，复用 scrypt 哈希、文件锁与原子写；网关每次鉴权重新读取文件，无需重启）：
+   ```bash
+   # 生成随机密码（打印一次，需立即保存）
+   MIRROR_DATA_DIR=/path/to/mirror-gateway/.data node scripts/set-password.mjs --user alice --tenant default --generate
+   # 或指定密码（至少 6 字符；注意 shell history）
+   MIRROR_DATA_DIR=/path/to/mirror-gateway/.data node scripts/set-password.mjs --user bob --tenant default --password '<pw>'
+   ```
+   输出包含账号、accounts.json 路径、生成密码（仅 `--generate`）与登录 curl 提示；不输出已有密码。也可以在设置 admin token 后用 `POST /api/auth/register` + `X-Admin-Token` 设置。
+3. **启动网关**（示例）：
+   ```bash
+   MIRROR_REQUIRE_LOGIN=1 \
+   MIRROR_ALLOW_OPEN_REGISTER=0 \
+   MIRROR_ADMIN_TOKEN="$MIRROR_ADMIN_TOKEN" \
+   MIRROR_DSH_SANDBOX=on \
+   node mirror-gateway/server.js
+   ```
+4. **浏览器登录**：打开页面 →「设置 → 登录已设密码的账号」输入密码。token 由前端保存到 `sessionStorage`（仅当前标签页；刷新同标签有效，新标签/关闭后需重新登录），后续请求自动带 `X-Session-Token`。
+5. **验证**：无 token 请求 `/api/mirror/tasks` → 401 `LOGIN_REQUIRED`；`/api/mirror/health` → 200（匿名）；未认证 `POST /api/auth/register` → 403 `ADMIN_REQUIRED`（或 401）；带 token → 200。
+6. **注意**：不要把 `MIRROR_ADMIN_TOKEN` 传给 DSH 沙盒/子进程；生产禁止 `MIRROR_DSH_SANDBOX=off`。网络层隔离（`--unshare-net` + 模型代理 UDS relay）见 `H2-MITIGATION.md` §1.4，与本节认证层是纵深防御。
+
+### 6.3 前端行为（v87-auth）
+
+- 登录 token 由 `identity.headers()` 以 `X-Session-Token` 自动附带（刷新同标签有效）。
+- **artifact 下载**：`api-client.downloadArtifact` 改为 `fetch`（带 `identity.headers()`，含 `X-Session-Token`）→ `Blob` → 在浏览器用 `Content-Disposition` 文件名触发 `<a download>`，不再用裸 URL/`window.open`；使用 5 分钟下载超时（不走 15s JSON 超时）。
+- **proof 请求**：`api-client` 新增 `getProof` / `verifyProof`，`receipt-card.js` 优先走它们（自动带 `X-Session-Token` 并经过 app 的 401 处理）；其原有 fetch 回退仍发 `Authorization: Bearer`，因服务端已接受 Bearer 也可用。
+- **401 处理**：`hint:'LOGIN_REQUIRED'` 弹登录 sheet；`hint:'SET_PASSWORD_REQUIRED'`/`setupRequired:true` 弹「设置账号密码」sheet（提示联系管理员/CLI）；register 失败（如 403 `ADMIN_REQUIRED`）在 sheet 内显示错误，不静默。
+- 已知：没有退出登录 UI；新标签页需重新登录；token 存 JS 可读的 `sessionStorage`（XSS 可窃取）；`MIRROR_REQUIRE_LOGIN=1` 且未配置 admin token 时，无密码账号只能由管理员用 CLI 预置。
+
+### 6.4 仍存在的风险（H2 未完全关闭）
+
+- agent bash 仍共享宿主网络（除非 v87-netns 的 `--unshare-net` + UDS relay 已启用）；可访问匿名 `/api/mirror/health`、`/api/cases`、静态页、`/api/auth/login`（受 5 次/5 分钟限流，但可对多个账号/租户尝试，且按 `(tenant,user)` 锁定可被用于 DoS）以及宿主其他回环端口。
+- 默认 demo 模式（`MIRROR_REQUIRE_LOGIN` off + `MIRROR_ALLOW_OPEN_REGISTER` on）仍允许匿名 register 覆盖密码；只适用于本机单用户演示。
+- 弱密码/无密码强度策略、无审计、无会话列表/全部登出；网关重启使所有登录会话失效。
+- 前端 artifact 下载把整个文件读入内存（Blob），超大文件受浏览器内存限制；文件名来自网关 `Content-Disposition`（已做 basename 与 UTF-8 `filename*`）。

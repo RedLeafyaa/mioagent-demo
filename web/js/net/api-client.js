@@ -1,6 +1,9 @@
 /* ==========================================================================
    MioAgent — REST client for /api/cases and /api/mirror/*
-   Same-origin only. Tokens are passed explicitly and never persisted.
+   Same-origin only. The optional account login token lives in sessionStorage
+   (see state/identity.js) and is attached as X-Session-Token by
+   identity.headers(); explicit per-session browser tokens are passed as
+   Authorization: Bearer by the session methods below.
    ========================================================================== */
 
 export class ApiError extends Error {
@@ -20,9 +23,80 @@ function fallbackMessage(status, code) {
   if (status === 404) return '请求的资源不存在（404）。';
   if (status === 409) return '该操作已被处理过（409）。';
   if (status === 400) return '请求参数无效（400）。';
+  if (status === 429) return '请求过于频繁，请稍后再试（429）。';
   if (status === 503) return '服务暂时不可用（503）。';
   if (status >= 500) return `网关内部错误（${status}）。`;
   return code ? `请求失败（${code}）。` : `请求失败（${status}）。`;
+}
+
+async function readResponsePayload(response) {
+  let text = '';
+  try {
+    text = await response.text();
+  } catch {
+    text = '';
+  }
+  let payload = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+  return { text, payload };
+}
+
+/** Build the ApiError for a non-OK response, preserving payload/code. */
+function errorFromResponse(response, { text, payload }) {
+  const code =
+    payload && typeof payload.error === 'string' && payload.error
+      ? payload.error
+      : `HTTP_${response.status}`;
+  const message =
+    payload && typeof payload.message === 'string' && payload.message
+      ? payload.message
+      : fallbackMessage(response.status, code);
+  // v3.5d/v87-auth: a password-protected account needs a login, and a
+  // REQUIRE_LOGIN account with no password yet needs a password setup. Keep
+  // the payload (including hint/setupRequired) so app.js can route to the
+  // right sheet and show an actionable message.
+  if (response.status === 401 && code === 'LOGIN_REQUIRED') {
+    const setupRequired =
+      (payload && payload.hint === 'SET_PASSWORD_REQUIRED') ||
+      (payload && payload.setupRequired === true);
+    const friendly = message && message !== '此账号需要登录'
+      ? message
+      : setupRequired
+        ? '此账号尚未设置密码，请先设置账号密码后再试。'
+        : '此账号需要登录，请输入密码后再试。';
+    throw new ApiError(friendly, { status: 401, code: 'LOGIN_REQUIRED', payload });
+  }
+  throw new ApiError(message, {
+    status: response.status,
+    code,
+    payload,
+  });
+}
+
+/** Extract a filename from Content-Disposition (filename* preferred). */
+function filenameFromContentDisposition(value) {
+  if (typeof value !== 'string' || !value) return '';
+  const extended = /filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i.exec(value);
+  if (extended) {
+    try {
+      return decodeURIComponent(extended[2].trim().replace(/^"|"$/g, ''));
+    } catch { /* fall through to filename */ }
+  }
+  const plain = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;]+)/i.exec(value);
+  if (plain) return (plain[1] || plain[2] || '').trim();
+  return '';
+}
+
+function basenameOfPath(relPath) {
+  const raw = String(relPath || '').replace(/\\/g, '/');
+  const base = raw.slice(raw.lastIndexOf('/') + 1);
+  return base && base !== '.' && base !== '..' ? base : '';
 }
 
 /**
@@ -132,45 +206,10 @@ export function createApiClient({
         );
       }
 
-      let text = '';
-      try {
-        text = await response.text();
-      } catch {
-        text = '';
-      }
-      let payload = null;
-      if (text) {
-        try {
-          payload = JSON.parse(text);
-        } catch {
-          payload = null;
-        }
-      }
+      const { text, payload } = await readResponsePayload(response);
 
       if (!response.ok) {
-        const code =
-          payload && typeof payload.error === 'string' && payload.error
-            ? payload.error
-            : `HTTP_${response.status}`;
-        const message =
-          payload && typeof payload.message === 'string' && payload.message
-            ? payload.message
-            : fallbackMessage(response.status, code);
-        // v3.5d: a password-protected account needs a login. Keep the payload so
-        // the app can open the login sheet, and make the message actionable.
-        if (response.status === 401 && code === 'LOGIN_REQUIRED') {
-          throw new ApiError(
-            message && message !== '此账号需要登录'
-              ? message
-              : '此账号需要登录，请输入密码后再试。',
-            { status: 401, code: 'LOGIN_REQUIRED', payload },
-          );
-        }
-        throw new ApiError(message, {
-          status: response.status,
-          code,
-          payload,
-        });
+        errorFromResponse(response, { text, payload });
       }
 
       if (payload === null) {
@@ -525,15 +564,86 @@ export function createApiClient({
       return request(`/api/mirror/inbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
 
-    // v3.7 — artifacts (delivery files). Downloads are a plain same-origin URL
-    // so <a href>/window.open work without fetch CORS or token plumbing.
+    // v3.7 — artifacts (delivery files).
     listArtifacts(conversationId) {
       const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
       return request(`/api/mirror/artifacts${query}`);
     },
 
-    downloadArtifact(relPath) {
-      return `/api/mirror/artifacts/download?path=${encodeURIComponent(String(relPath || ''))}`;
+    // v87-auth (H2-A): a bare URL cannot carry X-Session-Token, so a
+    // password-protected account's download would 401. Fetch with the identity
+    // headers, read the response as a Blob, and in a browser trigger a real
+    // download using the Content-Disposition filename. The download uses its
+    // own 5-minute timeout instead of the 15s JSON timeout (large files).
+    // Returns { url:'', filename, size } in a browser so artifact-strip's
+    // window.open(url) is a no-op; returns the blob URL string without a DOM.
+    async downloadArtifact(relPath) {
+      const downloadPath = `/api/mirror/artifacts/download?path=${encodeURIComponent(String(relPath || ''))}`;
+      const headers = { Accept: '*/*' };
+      if (identity && typeof identity.headers === 'function') {
+        for (const [key, value] of Object.entries(identity.headers())) {
+          if (key && value) headers[key] = String(value);
+        }
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => {
+        try { controller.abort(); } catch { /* ignore */ }
+      }, 5 * 60 * 1000);
+      let response;
+      try {
+        response = await fetchImpl(`${baseUrl}${downloadPath}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+          credentials: 'omit',
+          cache: 'no-store',
+        });
+      } catch (error) {
+        if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+          throw new ApiError('下载超时，网关没有及时响应。', { code: 'TIMEOUT', cause: error });
+        }
+        throw new ApiError(
+          '无法连接网关。请确认 mirror-gateway 已在本机启动（默认 http://127.0.0.1:8790）。',
+          { code: 'NETWORK_ERROR', cause: error },
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (!response.ok) {
+        const { text, payload } = await readResponsePayload(response);
+        errorFromResponse(response, { text, payload });
+      }
+      const blob = await response.blob();
+      const filename =
+        filenameFromContentDisposition(response.headers?.get?.('content-disposition')) ||
+        basenameOfPath(relPath) ||
+        'artifact';
+      const canObjectUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+      const objectUrl = canObjectUrl ? URL.createObjectURL(blob) : '';
+      const hasDocument =
+        typeof document !== 'undefined' &&
+        document &&
+        typeof document.createElement === 'function' &&
+        document.body;
+      if (hasDocument && objectUrl) {
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        anchor.rel = 'noopener';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        try {
+          anchor.click();
+        } finally {
+          anchor.remove();
+        }
+        const revokeTimer = setTimeout(() => {
+          try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+        }, 60_000);
+        if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
+        return { url: '', filename, size: blob.size };
+      }
+      return objectUrl || blob;
     },
 
     removeArtifact(relPath) {
@@ -640,6 +750,18 @@ export function createApiClient({
 
     getReceipt(id) {
       return request(`/api/mirror/receipts/${encodeURIComponent(String(id ?? ''))}`);
+    },
+
+    // v87-auth: proof endpoints routed through the normal request() path so the
+    // account token (X-Session-Token) and the app's LOGIN_REQUIRED handling
+    // apply. receipt-card prefers these over its raw-fetch fallback when the
+    // host provides them.
+    getProof(receiptId) {
+      return request(`/api/mirror/receipts/${encodeURIComponent(String(receiptId ?? ''))}/proof`);
+    },
+
+    verifyProof(proof) {
+      return request('/api/mirror/proof/verify', { method: 'POST', body: { proof } });
     },
 
     submitFeedback(body) {

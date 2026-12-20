@@ -464,6 +464,8 @@ const identity = createIdentity();
 // response opens the login sheet (single-flight), then retries that request.
 let loginPromptPromise = null;
 let loginPromptSuppressedFor = '';
+let setPasswordPromptPromise = null;
+let setPasswordPromptSuppressedFor = '';
 const rawApi = createApiClient({ identity });
 const api = new Proxy(rawApi, {
   get(target, property, receiver) {
@@ -477,6 +479,14 @@ const api = new Proxy(rawApi, {
         // The gateway rejected our session: drop the stale client-side token
         // so a cancel followed by Settings shows the explicit login entry.
         identity.setSessionToken('');
+        // v87-auth: an account with no password yet (MIRROR_REQUIRE_LOGIN)
+        // cannot log in; send it to the set-password sheet instead.
+        if (isSetupRequiredError(error)) {
+          return promptSetPassword({ setupRequired: true }).then((ok) => {
+            if (!ok) throw error;
+            return value.apply(target, args);
+          });
+        }
         return promptLogin().then((ok) => {
           if (!ok) throw error;
           return value.apply(target, args);
@@ -958,6 +968,13 @@ function isLoginRequiredError(error) {
   );
 }
 
+/** v87-auth: the gateway says this account has no password yet. */
+function isSetupRequiredError(error) {
+  if (!isLoginRequiredError(error)) return false;
+  const payload = error.payload && typeof error.payload === 'object' ? error.payload : {};
+  return payload.hint === 'SET_PASSWORD_REQUIRED' || payload.setupRequired === true;
+}
+
 /**
  * Show the login sheet for the current account. Single-flight: parallel
  * LOGIN_REQUIRED failures share one prompt. After a cancel, background calls
@@ -1000,6 +1017,7 @@ function promptLogin({ force = false } = {}) {
         const token = result && typeof result.token === 'string' ? result.token : '';
         if (!token) throw new ApiError('登录回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
         identity.setSessionToken(token);
+        setPasswordPromptSuppressedFor = '';
         finish(true);
         toast(t('settings.loggedIn'), 'success');
         sheet.close(true);
@@ -1055,85 +1073,125 @@ function promptLogin({ force = false } = {}) {
   return loginPromptPromise;
 }
 
-/** v3.5d — "设置账号密码": POST /api/auth/register, then keep the new session. */
-function openSetPassword() {
+/**
+ * v87-auth — "设置账号密码": POST /api/auth/register, then keep the new
+ * session. Returns a Promise<boolean> so the api proxy can retry the failed
+ * request after the password has been set (401 LOGIN_REQUIRED with
+ * hint SET_PASSWORD_REQUIRED). Single-flight; after a cancel, background calls
+ * stop re-prompting for this account until a password is set or the user
+ * switches account.
+ */
+function promptSetPassword({ force = false, setupRequired = false } = {}) {
+  if (setPasswordPromptPromise) return setPasswordPromptPromise;
   const userId = identity.getUserId();
-  const passwordInput = el('input', {
-    type: 'password',
-    maxlength: 128,
-    placeholder: t('settings.passwordMinPlaceholder'),
-    attrs: { 'aria-label': t('settings.newPassword'), autocomplete: 'new-password' },
-  });
-  const confirmInput = el('input', {
-    type: 'password',
-    maxlength: 128,
-    placeholder: t('settings.passwordAgainPlaceholder'),
-    attrs: { 'aria-label': t('settings.confirmPassword'), autocomplete: 'new-password' },
-  });
-  const status = el('p', {
-    class: 'sheet-note login-sheet__status',
-    text: t('settings.passwordHint'),
-  });
-  async function submit() {
-    const password = passwordInput.value;
-    if (Array.from(password).length < 6) {
-      status.classList.add('is-error');
-      status.textContent = t('settings.passwordTooShort');
-      return false;
-    }
-    if (password !== confirmInput.value) {
-      status.classList.add('is-error');
-      status.textContent = t('settings.passwordMismatch');
-      return false;
-    }
-    try {
-      const result = await rawApi.registerAccount(userId, password);
-      const token = result && typeof result.token === 'string' ? result.token : '';
-      if (!token) throw new ApiError('设置回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
-      identity.setSessionToken(token);
-      loginPromptSuppressedFor = '';
-      toast(t('settings.passwordSet'), 'success');
-      return true;
-    } catch (error) {
-      status.classList.add('is-error');
-      status.textContent = t('settings.setFailed', { detail: describeApiError(error) });
-      return false;
-    }
+  if (!force && setupRequired && setPasswordPromptSuppressedFor === userId) {
+    toast(t('settings.passwordSetupNeeded'), 'warn');
+    return Promise.resolve(false);
   }
-  confirmInput.addEventListener('keydown', (event) => {
-    if (event.isComposing) return;
-    if (event.key !== 'Enter') return;
-    event.preventDefault();
-    void submit().then((ok) => {
-      if (ok) sheet.close(true);
+  setPasswordPromptPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      setPasswordPromptPromise = null;
+      setPasswordPromptSuppressedFor = value ? '' : userId;
+      resolve(Boolean(value));
+    };
+    const passwordInput = el('input', {
+      type: 'password',
+      maxlength: 128,
+      placeholder: t('settings.passwordMinPlaceholder'),
+      attrs: { 'aria-label': t('settings.newPassword'), autocomplete: 'new-password' },
+    });
+    const confirmInput = el('input', {
+      type: 'password',
+      maxlength: 128,
+      placeholder: t('settings.passwordAgainPlaceholder'),
+      attrs: { 'aria-label': t('settings.confirmPassword'), autocomplete: 'new-password' },
+    });
+    const status = el('p', {
+      class: 'sheet-note login-sheet__status',
+      text: setupRequired ? t('settings.passwordSetupHint') : t('settings.passwordHint'),
+    });
+    async function submit() {
+      const password = passwordInput.value;
+      if (Array.from(password).length < 6) {
+        status.classList.add('is-error');
+        status.textContent = t('settings.passwordTooShort');
+        return false;
+      }
+      if (password !== confirmInput.value) {
+        status.classList.add('is-error');
+        status.textContent = t('settings.passwordMismatch');
+        return false;
+      }
+      try {
+        const result = await rawApi.registerAccount(userId, password);
+        const token = result && typeof result.token === 'string' ? result.token : '';
+        if (!token) throw new ApiError('设置回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
+        identity.setSessionToken(token);
+        loginPromptSuppressedFor = '';
+        setPasswordPromptSuppressedFor = '';
+        toast(t('settings.passwordSet'), 'success');
+        finish(true);
+        sheet.close(true);
+        return true;
+      } catch (error) {
+        status.classList.add('is-error');
+        status.textContent = t('settings.setFailed', { detail: describeApiError(error) });
+        return false;
+      }
+    }
+    confirmInput.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      void submit().then((ok) => {
+        if (ok) sheet.close(true);
+      });
+    });
+    sheet.show({
+      title: t('settings.setPassword'),
+      content: [
+        el(
+          'div',
+          { class: 'login-sheet' },
+          el(
+            'div',
+            { class: 'sheet-field login-sheet__field' },
+            el('label', { text: t('settings.newPassword') }),
+            passwordInput,
+          ),
+          el(
+            'div',
+            { class: 'sheet-field login-sheet__field' },
+            el('label', { text: t('settings.confirmPassword') }),
+            confirmInput,
+          ),
+          status,
+        ),
+      ],
+      footer: [
+        {
+          label: t('common.cancel'),
+          variant: 'btn--secondary',
+          onClick: () => {
+            finish(false);
+            return true;
+          },
+        },
+        { label: t('settings.set'), variant: 'btn--primary', onClick: () => submit() },
+      ],
+      onClose: () => {
+        if (!settled) finish(false);
+      },
     });
   });
-  sheet.show({
-    title: t('settings.setPassword'),
-    content: [
-      el(
-        'div',
-        { class: 'login-sheet' },
-        el(
-          'div',
-          { class: 'sheet-field login-sheet__field' },
-          el('label', { text: t('settings.newPassword') }),
-          passwordInput,
-        ),
-        el(
-          'div',
-          { class: 'sheet-field login-sheet__field' },
-          el('label', { text: t('settings.confirmPassword') }),
-          confirmInput,
-        ),
-        status,
-      ),
-    ],
-    footer: [
-      { label: t('common.cancel'), variant: 'btn--secondary', onClick: () => true },
-      { label: t('settings.set'), variant: 'btn--primary', onClick: () => submit() },
-    ],
-  });
+  return setPasswordPromptPromise;
+}
+
+function openSetPassword() {
+  void promptSetPassword({ force: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -4233,6 +4291,7 @@ function switchUser(next) {
   // v3.5d: a login session belongs to one account; never carry the old token.
   identity.setSessionToken('');
   loginPromptSuppressedFor = '';
+  setPasswordPromptSuppressedFor = '';
   rememberUser(userId);
   const workspace = loadWorkspace(userId);
   const chosen =

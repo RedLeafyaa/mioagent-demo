@@ -186,3 +186,11 @@ sandboxId）。若配置了 `MIRROR_TOKEN`，同时带 `Authorization: Bearer <t
 **部署注意**：`script_run` 的 HTTP 等待可达 460s（审批等待 + 运行 + 余量）。DSH 的
 `mcp-browser.patch.yml` 中 `toolCallTimeoutMs` 必须 ≥ 该值（含余量），否则 DSH 会在
 审批/运行结束前中止工具调用；当前模板为 330000，需由 gateway/agent-runner 侧调大。
+
+### 网络隔离（v87-netns）
+
+DSH 沙盒默认运行在独立网络命名空间（bwrap `--unshare-net`，仅 `lo`），无法访问宿主
+回环/TCP 服务或外网。MCP 子进程与网关之间只走 bind-mount 的 Unix socket
+（`MUSE_MCP_SOCKET=/tmp/mcp-gateway.sock`，`client.js` 用 `http.request({ socketPath })`），
+不依赖网络命名空间，因此浏览器/知识/脚本工具在 netns 内仍可用；模型流量由沙盒内
+`model-relay.mjs` 转发到模型代理 UDS，与 MCP 通道相互独立。详见仓库根目录 `NETNS.md`。
