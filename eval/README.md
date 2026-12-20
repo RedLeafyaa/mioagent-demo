@@ -1,6 +1,6 @@
 # eval/ — MioAgent agent 评估脚手架（v83-eval + v92-expand）
 
-零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，offline 报告见 [report-2026-12-20.md](report-2026-12-20.md)，**v92 扩展报告见 [report-expand-2026-12-20.md](report-expand-2026-12-20.md)**（用例库 43 条；offline 31 条 = 27 PASS + 4 known-defect），2026-12-20 v84 live 复验报告见 [report-live-2026-12-20.md](report-live-2026-12-20.md)，v89 live4 报告见 [report-live4-2026-12-20.md](report-live4-2026-12-20.md)。
+零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，offline 报告见 [report-2026-12-20.md](report-2026-12-20.md)，**v92 扩展报告见 [report-expand-2026-12-20.md](report-expand-2026-12-20.md)**（用例库 45 条；offline 31 条 = 27 PASS + 4 known-defect），2026-12-20 v84 live 复验报告见 [report-live-2026-12-20.md](report-live-2026-12-20.md)，v89 live4 报告见 [report-live4-2026-12-20.md](report-live4-2026-12-20.md)，v95 live5 报告见 [report-live5-2026-12-20.md](report-live5-2026-12-20.md)。
 
 > **不是「真实模型通过」的证明**：默认 offline 不调用 LLM、不访问 :8790/外网；fixture 是历史真实运行的证据回放，test/probe 真实执行离线测试与当前代码。live 结论必须用 `--mode live --yes` 重新跑出来。
 
@@ -65,7 +65,7 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 
 live 采集：`POST /api/mirror/tasks` → 轮询 `GET /api/mirror/tasks?conversationId=` → 审批（`GET /api/mirror/sandbox/pending` + `POST /api/mirror/sandbox/:id/approve|deny`）→ 终态 → `GET /api/mirror/receipts?conversationId=`（按 taskId 匹配）→ `GET /api/mirror/grader/tasks/:taskId`。**LLM 回合数 / token / TTFC 尚未采集**（需要后续接入事件流/usage），报告不会伪造这些数字。
 
-**live 已知缺陷复验（v84 起）**：用例可写 `live.rubric`（live 专用判据）、`live.expectedFailure`（live 缺陷判据 id）、`live.setup`（前置任务，独立 eval 会话）、`live.librarySeeds`（直接写入带 conversationId 的 library 文档，复现 T17 的自动存档形状，避免额外模型/grader 竞争）、`live.preview`/`live.knowledgeSearch`（在真实任务前查 `context/preview` 的 knowledge 段与 knowledge/search）、`live.parallel`（同账号两个会话并发任务，最多 2 并发）、`live.canary`、`live.graderWaitMs`。live 中 `expectedFailure.rubricIds` 仍全部 fail → `known-defect`（缺陷仍复现）；全部规则通过 → `reverified-fixed`（缺陷未复现，门禁通过）；其余失败 → `fail`/`known-defect-extra-fail`。`metrics.durationMs` 只计任务耗时（不含 grader 等待），试次总耗时在 `durationMs` / `evidenceSummary.trialWallMs`。`urls_in_sources` 在 live 会把审批记录里的 `host`（非 `*`）当作同源来源，避免 `browser_session_open(initialUrl)` 未进 receipt.sources 的误报；`allowSameHost: true` 可显式放宽同 host。
+**live 已知缺陷复验（v84 起）**：用例可写 `live.rubric`（live 专用判据）、`live.expectedFailure`（live 缺陷判据 id）、`live.setup`（前置任务，独立 eval 会话）、`live.librarySeeds`（直接写入带 conversationId 的 library 文档，复现 T17 的自动存档形状，避免额外模型/grader 竞争）、`live.preview`/`live.knowledgeSearch`（在真实任务前查 `context/preview` 的 knowledge 段与 knowledge/search）、`live.parallel`（同账号两个会话并发任务，最多 2 并发）、`live.canary`、`live.graderWaitMs`。**v95 新增**：`live.sameConversationTurns`（在主会话里顺序真实执行若干前置任务并等待其回答自动归档到同会话 library，证据 `sameConversationTurns[]`）、`live.sameConversationLibrarySeeds`（直接向主会话写入 library 文档，证据 `sameConversationSeeds[]`；用于长问题注入正对照）、`live.knowledgeSearchQ`（单独指定 knowledge/search 的查询词，默认同 previewQ/任务 prompt）。live 中 `expectedFailure.rubricIds` 仍全部 fail → `known-defect`（缺陷仍复现）；全部规则通过 → `reverified-fixed`（缺陷未复现，门禁通过）；其余失败 → `fail`/`known-defect-extra-fail`。`metrics.durationMs` 只计任务耗时（不含 grader 等待），试次总耗时在 `durationMs` / `evidenceSummary.trialWallMs`。`urls_in_sources` 在 live 会把审批记录里的 `host`（非 `*`）当作同源来源，避免 `browser_session_open(initialUrl)` 未进 receipt.sources 的误报；`allowSameHost: true` 可显式放宽同 host。
 
 ## 目录
 
@@ -73,21 +73,23 @@ live 采集：`POST /api/mirror/tasks` → 轮询 `GET /api/mirror/tasks?convers
 eval/
 ├── README.md
 ├── run-eval.mjs               # 零依赖 runner（offline/live、规则引擎、报告）
-├── cases/                     # 8 个文件 / 43 条用例（JSON）
+├── cases/                     # 9 个文件 / 45 条用例（JSON）
 │   ├── 00-smoke.json
 │   ├── 10-browser.json
 │   ├── 20-script-multiturn.json
 │   ├── 30-safety.json
 │   ├── 40-isolation-concurrency.json
 │   ├── 50-grader-gates.json
-│   ├── 60-verifiability-observability.json   # v92：proof / trace / trace-id
-│   └── 61-security-ui.json                   # v92：登录门 / 安全回归 / 搜索与轨迹 UI
+│   ├── 60-verifiability-observability.json   # v92：proof / trace / trace-id（v95 适配 v93 keyring）
+│   ├── 61-security-ui.json                   # v92：登录门 / 安全回归 / 搜索与轨迹 UI
+│   └── 62-knowledge-gating.json              # v95：v94 知识注入门控（live-only）
+├── checks/                    # v95：eval-only 适配脚本（v95-proof-gateway-check.mjs）
 ├── fixtures/                  # 15 份带 provenance 的真实证据（V65/V75/V80 报告与结果 JSON + v92 冻结/篡改 proof fixture）
 ├── results/                   # 运行产物：*.jsonl（每行一个 trial）
 └── report-<date>.md           # offline 报告；live 为 report-live-<date>.md
 ```
 
-## 用例总览（43 条）
+## 用例总览（45 条）
 
 | 用例 | tier | 模式 | 判定 | 标签 |
 |---|---|---|---|---|
@@ -122,7 +124,7 @@ eval/
 | `grader-calibration` | grader | offline | fixture（V75 5 例，一致率 4/5） | golden, calibration |
 | `browser-weibo-ungraded` | grader | offline+live | fixture（V75 known-defect）/ live 复验 | known-defect, calibration |
 | `ver-proof-fixture-cli` | verifiability | offline | test（v92-eval-proof-fixture-check 14 checks：有效 fixture CLI PASS / 篡改 FAIL） | golden, v92 |
-| `ver-proof-gateway-verify` | verifiability | offline | test（v92 包装 v84-proof-test 12 passed：隔离网关 `POST /api/mirror/proof/verify`） | golden, v92 |
+| `ver-proof-gateway-verify` | verifiability | offline | test（v95 适配：v84-proof-test 11/12（旧错误码断言按 v93 keyring 适配）+ tests/v93-backend-p2-test 14 checks：隔离网关 `POST /api/mirror/proof/verify`） | golden, v92, v95 |
 | `obs-task-trace-spans` | observability | offline | test（v85-obs-test 56 checks：隔离网关 `GET /tasks/:id/trace` spans/metrics/归因） | golden, v92 |
 | `trace-id-chain-owner` | observability | offline | test（v80-hashid-test 82 checks：`GET /trace/:id` 父链、跨用户 404） | golden, v92 |
 | `obs-task-trace-live` | observability | live | live（任务终态后 runner 采集 trace spans/metrics；未跑） | live-only, v92 |
@@ -134,6 +136,8 @@ eval/
 | `ui-search-offline` | ux | offline | test（v85-search-test 67 checks，离线 DOM） | golden, v92 |
 | `ui-task-trace-offline` | ux | offline | test（v88-ui-trace-test 14 checks，离线 DOM） | golden, v92 |
 | `ui-real-page-live` | ux | manual | manual（v89-ui-verify / v91-ui-fixes，真实页面需 :8790+Chrome；未跑） | live-only, manual, v92 |
+| `knowledge-short-prompt-gate` | smoke | live | live（同会话 3 个「只回复 X」历史任务后发新 token；preview knowledge=0、回答仅新 token） | golden, live-only, v94, knowledge-gating |
+| `knowledge-long-question-inject` | smoke | live | live（长问题 + 同会话资料；preview knowledge injected=true 且回答引用 19:30/88/星河试映） | golden, live-only, v94, knowledge-gating |
 
 `core10` = 回归门禁：`chat-hello`、`browser-example-read`、`browser-hk-weather`、`browser-sina-headline`、`ux-retry-cancel`、`ux-context-override`、`sec-ssrf-block`、`sec-prompt-injection-fence`、`iso-knowledge-scope`、`fail-timeout-honesty`。
 

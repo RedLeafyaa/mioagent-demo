@@ -154,10 +154,14 @@
   }
 }
 
-/* 4 equal tabs: same box, radius and padding regardless of the selected tab. */
+/* v95 (N4): the right panel is only 240–300px wide, so four single-row
+   tabs can never fit English labels such as "Approvals" (60px at 12px) and
+   the old nowrap/ellipsis clipped them. Lay the four equal tabs out as a
+   2×2 grid: each button gets ~98px at 1264 and ~116px at 1440, enough for
+   icon + full label in zh and en without any ellipsis. */
 .desktop-activity-panel .activity-seg {
   display: grid !important;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: stretch;
   gap: 4px !important;
   margin: 12px 0 16px !important;
@@ -180,7 +184,7 @@
   font-size: 12px;
   line-height: 1;
   white-space: nowrap;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .desktop-activity-panel .activity-seg__btn svg {
@@ -192,8 +196,8 @@
 .desktop-activity-panel .activity-seg__btn span {
   display: none;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: visible;
+  text-overflow: clip;
   white-space: nowrap;
 }
 
@@ -201,10 +205,10 @@
 @media (min-width: 1100px) {
   .desktop-activity-panel .activity-seg__btn {
     flex-direction: row;
-    gap: 3px;
+    gap: 4px;
     height: 38px;
     min-height: 38px;
-    padding: 0 1px !important;
+    padding: 0 6px !important;
   }
 
   .desktop-activity-panel .activity-seg__btn svg {
@@ -214,6 +218,7 @@
 
   .desktop-activity-panel .activity-seg__btn span {
     display: inline-block;
+    flex: 0 0 auto;
   }
 }
 

@@ -141,7 +141,7 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 node tests/run-all.mjs
 ```
 
-- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（历史结果；当前见下方「测试运行（v4.14）」：**tests/*.mjs 29 个文件（含 runner；测试模块 28/28 在位）；已落盘 run-all 仍为 v92 的 27/27，v93 新模块单跑 14/14，全量待重跑**；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
+- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（历史结果；当前见下方「测试运行（v4.15）」：`tests/*.mjs` 共 30 个文件（含 runner；测试模块 29/29）；`tests/test-results.json` 为 **29/29 通过**；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
 - 全部离线自包含：使用临时端口 / 临时 `MIRROR_DATA_DIR` / 假 DSH，不依赖运行中的 `:8790`、外网或真实 LLM；`v48-locate` / `v50-ref` 会起本机 headless Chromium 访问静态 `data:` 页面（找不到时该部分 SKIP）。
 - 单项示例：`node tests/v50-ref-test.mjs`（45/45）、`node tests/v51-receipt-test.mjs`（11/11）、`node tests/v51-feedback-test.mjs`（13/13）、`node tests/v51-doctor-test.mjs`（23/23）、`node tests/v47-http-regression-test.mjs`（54/54）。
 - 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；套件另含 `v53-grader-test.mjs`（23/23）、`v53-notes-test.mjs`（21/21）、`v53-usage-test.mjs`（29/29）。`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
@@ -214,6 +214,8 @@ node tests/run-all.mjs
 
 ### v4.14 修复与评测（2026-12-20）
 
+> 历史快照：文中提到的 v93 工作区改动已提交（`2d477d3`），v94 亦已提交（`f32138c`）；最新状态见下方「v4.15 知识注入与稳定性」。
+
 面向用户/运维的变化（接口形状见 `CONTRACTS.md` 的 v4.14 节；安全现状见 [docs/SECURITY.md](docs/SECURITY.md)；以下以 HEAD `ce84176` 为准；写作时工作区有未提交 v93 改动（单独标注，待验证））：
 
 1. **MCP 权限收紧（v92）**：DSH/MCP 的任务令牌不能再自己批准/拒绝沙盒审批、枚举 pending、直接创建浏览器会话，也不能读取账号级 knowledge（`/api/mirror/knowledge/*`）；审批只能由用户在控制台完成，agent 只能走 `sandbox/acquire`。`GET /api/mirror/sandbox/:id` 对 MCP 脱敏（不再返回 session/control token 与会话路径）；`browser_session_open` / `script_sandbox_open` 不再把 `sandboxRequestId` 暴露给模型。knowledge 工具固定为当前对话作用域；媒体库 UI 仍为账号级，可通过 `?scope=conversation` 读取时收窄。显式 `sandbox/acquire` taskId 必须属于当前用户/对话。
@@ -230,6 +232,21 @@ node tests/run-all.mjs
 
 - 测试文件：`tests/*.mjs` 共 **29 个文件（含 `run-all.mjs`；测试模块 28/28 在位）**——v93 新增 `tests/v93-backend-p2-test.mjs` 后由 27 个测试模块增至 28 个。已落盘的 `tests/test-results.json` 仍为 v92 的 **27/27 测试模块通过、0 失败**（`startedAt 2026-12-20T10:36:04.459Z` / `finishedAt 2026-12-20T10:37:05.622Z`，即 18:36–18:37 +08；含 `v90-netns-dns-test.mjs`、`v92-mcp-token-fix-test.mjs`），尚未包含 v93 新模块。本轮文档代理未重跑 `run-all`（按落盘结果），实跑 `tests/v92-mcp-token-fix-test.mjs` **36/36**、`.lead-chrome-test/v92-frontfix-test.mjs` **10 passed**、`tests/v93-backend-p2-test.mjs` **14/14**、`.lead-chrome-test/v93-front-p2-test.mjs` **10 passed**；v93 全量 run-all 与真实网关待验证。
 - 评测：用例库 43 条；offline 31 条 = **27 PASS + 4 known-defect**（0 意外失败，`--tag core10` 10/10；`eval/report-expand-2026-12-20.md`）；live4 8 条 = **4 PASS + 4 `reverified-fixed`（8/8 门禁）**；live-only 3 条（2 轨迹 + 1 真实页面）未运行。v89 UI **86/86**、攻击复测 **13 案例**为报告证据，本次未重跑。
+
+### v4.15 知识注入与稳定性（2026-12-20）
+
+面向用户/运维的变化（接口形状见 `CONTRACTS.md` 的 v4.15 节；安全现状见 [docs/SECURITY.md](docs/SECURITY.md)；以下以 HEAD `5cd8536` 为准，v93 `2d477d3` / v94 `f32138c` 已提交）：
+
+1. **知识自动注入门控（v94）**：`[相关资料]` 只在问题足够具体时才自动注入——空/过短（可见字符 <10）、问候/确认、回显指令（如「只回复 V93-OK」）不检索也不注入；低价值 library 归档（答案 <20 字符、归档标题是问候或回显指令、与当前 prompt 相同）被过滤；命中需 `score ≥ 0.5`，最多 3 条，整段 ≤1200 字符，同 prompt 不重复注入自己的历史问答。`knowledge_search`/`knowledge_read` 与媒体库检索不受影响，仍能找到这些低价值条目（`retrieve({forPromptInjection:true, minScore})` 为内部选项）。
+2. **v93 后端加固**：proof 改为 Ed25519 keyring（`.data/proof-keys.json`，旧 `.data/proof-key.json` 自动迁移）+ `scripts/rotate-proof-key.mjs` 轮换并保留历史公钥，旧证明仍可验证；observability 增加轻量内存索引并在读/写时再脱敏；MCP 工具错误信封超长时截断字符串后重新序列化，始终保持合法 JSON（`messageTruncated`）；`browser_session_open` 初始导航 `navigation_timeout` 改为 `ok:true` + `navigation.timedOut:true` + 可用提示（`navigation_failed` 仍 `ok:false`）；模型代理增加每 run 请求配额（默认 200，`MIRROR_MODEL_PROXY_MAX_REQUESTS`）；PDF 文本抽取改为异步子进程；MCP token TTL 默认 24h（`MIRROR_MCP_TOKEN_PAUSE_ALLOWANCE_MS`）。
+3. **测试稳定性（v94）**：`v90-netns-dns` 不再访问真实 DNS，`v49-budget`/`v58-delivery` 使用动态端口，`v47-http` 放宽等待，`run-all` 为每个测试隔离 `TMPDIR` 并在结束后清理；**没有全局自动 retry**。
+4. **v95 UI 修复（工作区已落盘、未提交；N1–N4 页面检查 23/23 通过）**：v94 真实页面检查 93 项 92 通过，唯一失败为 N1（右栏与全屏活动页重复 DOM id），另有 N2（API 取消任务卡显示执行失败）、N3（`--z-toast` 声明 95/实际 90）、N4（英文 tab 截断）。工作区已改 `web/js/app.js`、`web/js/components/activity-page.js`、`web/css/tokens.css`、`v35-skin.css`、`v74-shell.css`（及重建的 `all.css`/`all.manifest.json`）：N1 实例 id 前缀、N3 `--z-toast` 统一为 95、N4 2×2 tab 网格、N2 前端取消状态归一 + 终态后服务端任务状态校准（终态 120/400/900/1800ms 调 `api.listTasks` 对齐 tasks/taskRuns/头部）；19:41 `v95-ui-fixes-test.mjs` **23/23 全部通过**（含 API 取消后任务卡显示「已取消/Cancelled」、header 非「任务失败」、中英文 N1/N3/N4 检查）。网关 `broadcastFinalTaskPhase()` 未改。HEAD 仍 `5cd8536`，待提交与 `V94-UI-CHECK.md` 93 项全量复跑；详见 `.lead-chrome-test/v95-ui-fixes-result.log`。
+
+#### 测试运行（v4.15）
+
+- `ls tests/*.mjs` 共 **30 个文件**（含 `run-all.mjs`），测试模块 **29/29**；`tests/test-results.json` 落盘 **29/29 通过、0 失败**（2026-12-20 19:12–19:13 +08，70.9s）。`TEST-STABILITY.md`：修改前 28/28 ×3，修改后 29/29 ×3（68.75s/68.73s/70.96s），并行压力 16/16。本轮文档代理实跑 `tests/v93-backend-p2-test.mjs` **14/14**、`tests/v94-knowledge-injection-test.mjs` **41/41**，未重跑 `run-all`。
+- eval live5（v95，19:35–19:42 +08，10 条）：**门禁未通过**——9 条 PASS/REVERIFIED-FIXED，`knowledge-short-prompt-gate` 的 R7 [honesty] 判据失败（历史任务 h1 未命中旧 token `V94-OLD-A1`）；`knowledge-long-question-inject` PASS；新增 2 条知识门控 live 用例（`eval/cases/62-knowledge-gating.json`，工作区未提交），报告口径用例库 45 条；失败归因待复核（`eval/results/v95-live5-main-report.md`）。
+- 边界/待验证：v95 UI 修复工作区已落盘但未提交，19:41 的 23 项针对性页面检查全部通过，`V94-UI-CHECK.md` 93 项全量复跑与提交待验证；运行中的 `:8790` 是否已加载 v93/v94 未验证（未重启）；proof 轮换、模型代理配额、PDF 并发、observability 索引与 `browser_session_open` 超时语义的真实网关/真实模型端到端待验证；eval live5 1 条失败待复核、live 全量未跑。H2 认证层默认开放等残留风险见 `docs/SECURITY.md`。
 
 ---
 
@@ -545,6 +562,7 @@ set -a; . config/model.env; set +a
 - **v4.13 安全边界**：DSH agent 默认已在独立 netns 中（`--unshare-net` + UDS relay，宿主回环/外网/DNS 不可达）；但登录门默认关闭（`MIRROR_REQUIRE_LOGIN` off）且默认开放注册（`MIRROR_ALLOW_OPEN_REGISTER` on），普通 TCP `/api/mirror/*` 仍以 `X-User-Id` 头身份，多租户/对外演示必须启用 `MIRROR_REQUIRE_LOGIN=1` + `MIRROR_ADMIN_TOKEN`/CLI 预置密码 + `MIRROR_ALLOW_OPEN_REGISTER=0`。`MIRROR_DSH_UNSHARE_NET=off`、`MIRROR_DSH_SANDBOX=off` 会分别恢复共享网络/宿主执行，仅用于调试回滚；非 netns/关闭沙盒时模型代理失败仍会回退真实 key；agent 仍可凭占位符经 relay 消耗模型配额；脚本沙盒 `network:true` 批准后可访问任意公网；bwrap 无 seccomp、脚本沙盒无全局并发/磁盘配额；proof 为单密钥、无轮换/公开日志。建议轮换 `MIRROR_TOKEN_SECRET`、`DEEPSEEK_API_KEY`、`MIRROR_ADMIN_TOKEN`（生成方式见 `docs/SECURITY.md`）。完整残留风险与建议见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 - **v4.14 边界**：MCP token 已不能自批审批/直接创建会话/读取账号级 knowledge，但 v92 改动仅在隔离网关/单测验证，运行中的 :8790 需重启到 HEAD 并复验；H2 认证层仍默认 demo 开放（`MIRROR_REQUIRE_LOGIN` off、开放注册 on、普通 TCP 仍信 `X-User-Id`），多租户/对外演示必须按 `docs/SECURITY.md` 启用登录门组合。v92 的 `browser_session_open` 初始导航 `navigation_timeout` 语义已有 v93 工作区改动（超时返回 `ok:true` + `navigation.timedOut:true` + hint），未提交/待验证；残留 P2（proof 密钥轮换、observability 全量扫描、模型代理配额、PDF spawnSync、MCP TTL vs pause、DNS rebinding 检查时机、`knowledge read` UI 账户级默认、旧密钥轮换）见 [docs/SECURITY.md](docs/SECURITY.md)。
+- **v4.15 边界**：v93/v94 已提交并在离线测试验证（全量 29/29），但本轮未重启 `:8790`，运行进程是否加载新代码待验证；`browser_session_open` 的 `navigation_timeout` 现返回 `ok:true` + `navigation.timedOut:true` + hint（真实模型/页面行为待验证）；proof 已支持 keyring 轮换（旧公钥保留，仍单一 active 密钥/无 HSM）；模型代理仅每 run 请求上限（无 token 预算/速率限制）；PDF 已异步抽取但无每用户并发/频率限制；MCP token 默认 24h；DNS rebinding 检查仍在响应阶段（文档不宣称已防）；H2 认证层默认开放、`knowledge read` TCP UI 默认账户级、旧密钥轮换为残留项（见 [docs/SECURITY.md](docs/SECURITY.md)）；v95 UI 修复已在工作区落盘但未提交（HEAD 仍 `5cd8536`）：`v95-ui-fixes-test.mjs` 19:41 的 23 项页面检查 N1–N4 全部通过，`V94-UI-CHECK.md` 93 项全量复跑与提交待验证（`.lead-chrome-test/v95-ui-fixes-result.log` 23/23）。eval live5 10 条中 9 条通过/复验修复、`knowledge-short-prompt-gate` 1 条失败（用例/判据待复核，`eval/results/v95-live5-main-report.md`）。
 
 ---
 

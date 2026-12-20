@@ -927,6 +927,23 @@ function liveRunToEvidence(run, opts) {
   };
 }
 
+async function liveWaitForArchive(base, opts, convId, prompt, timeoutMs = 8000) {
+  // Auto-archive runs after the task record is finalized; wait briefly so a
+  // same-conversation seed turn is really in the library before the next task.
+  const title = String(prompt || '').slice(0, 60);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const res = await httpJson(`${base}/api/mirror/library`, { headers: liveHeaders(opts, convId), timeoutMs: 10000 });
+    if (res.ok && res.json && Array.isArray(res.json.items)) {
+      const item = res.json.items.find((it) => it && it.title === title
+        && (!it.conversationId || it.conversationId === convId));
+      if (item) return { archived: true, itemId: item.id || null, title: item.title };
+    }
+    if (Date.now() >= deadline) return { archived: false, itemId: null, title: null };
+    await sleep(300);
+  }
+}
+
 async function runLiveTrial(caseDef, opts, trial) {
   const started = Date.now();
   const base = opts.baseUrl.replace(/\/+$/, '');
@@ -936,6 +953,8 @@ async function runLiveTrial(caseDef, opts, trial) {
   const graderWaitMs = Number.isFinite(live.graderWaitMs) ? live.graderWaitMs : opts.graderWaitMs;
   const convId = `eval-${caseDef.id}-${stamp}-${trial}`;
   const setupResults = [];
+  const sameConversationTurns = [];
+  const sameConversationSeeds = [];
   let previewInfo = null;
   let searchInfo = null;
   let evidence = null;
@@ -982,9 +1001,59 @@ async function runLiveTrial(caseDef, opts, trial) {
         });
       }
     }
+    // Optional same-conversation history turns: real model tasks run one after
+    // another in the main conversation. Each answer is auto-archived into the
+    // same conversation's library, so a following short prompt can be checked
+    // for historical-Q&A injection leakage (v94 knowledge gate).
+    if (Array.isArray(live.sameConversationTurns) && live.sameConversationTurns.length > 0) {
+      for (let i = 0; i < live.sameConversationTurns.length; i += 1) {
+        const item = live.sameConversationTurns[i];
+        const hPrompt = typeof item === 'string' ? item : item && item.prompt;
+        if (!hPrompt) continue;
+        const hLabel = (item && item.label) || `h${i + 1}`;
+        const run = await liveRunOne(base, opts, { convId, prompt: hPrompt, caseDef, label: `history-${hLabel}`, graderWaitMs: 0 });
+        const ev = liveRunToEvidence(run, opts);
+        const archive = await liveWaitForArchive(base, opts, convId, hPrompt);
+        sameConversationTurns.push({
+          label: hLabel,
+          prompt: hPrompt,
+          taskId: run.taskId || '',
+          status: ev.task.status,
+          finalText: ev.task.finalText.slice(0, 800),
+          error: ev.task.error || null,
+          tools: ev.tools.map((t) => t.name),
+          archived: archive.archived,
+          archiveItemId: archive.itemId || null,
+          archiveTitle: archive.title || null,
+        });
+      }
+    }
+    // Optional same-conversation library seeds: deterministic documents in the
+    // main conversation (same shape as auto-archived Q&A). Used for positive
+    // controls: long prompts must still inject them, short/echo prompts must not.
+    if (Array.isArray(live.sameConversationLibrarySeeds) && live.sameConversationLibrarySeeds.length > 0) {
+      for (let i = 0; i < live.sameConversationLibrarySeeds.length; i += 1) {
+        const seed = live.sameConversationLibrarySeeds[i] || {};
+        const res = await httpJson(`${base}/api/mirror/library`, {
+          method: 'POST', headers: liveHeaders(opts, convId),
+          body: { conversationId: convId, kind: 'document', title: seed.title || 'seed', text: seed.text || '' },
+          timeoutMs: 15000,
+        });
+        const ok = Boolean(res.ok && res.json && res.json.ok !== false);
+        sameConversationSeeds.push({
+          title: seed.title || 'seed',
+          text: String(seed.text || '').slice(0, 800),
+          conversationId: convId,
+          itemId: res.json && res.json.item ? res.json.item.id || null : null,
+          status: ok ? 'done' : 'error',
+          error: ok ? null : `POST /api/mirror/library HTTP ${res.status} ${res.error || ''}`,
+        });
+      }
+    }
     const mainHeaders = liveHeaders(opts, convId);
     if (live.preview || live.knowledgeSearch) {
       const q = typeof live.previewQ === 'string' ? live.previewQ : (live.prompt || prompt);
+      const searchQ = typeof live.knowledgeSearchQ === 'string' ? live.knowledgeSearchQ : q;
       if (live.preview) {
         const key = (live.preview && live.preview.key) || 'knowledge';
         const pv = await httpJson(`${base}/api/mirror/context/preview`, { method: 'POST', headers: mainHeaders, body: { conversationId: convId, q }, timeoutMs: 20000 });
@@ -1002,7 +1071,7 @@ async function runLiveTrial(caseDef, opts, trial) {
         }
       }
       if (live.knowledgeSearch) {
-        const ks = await httpJson(`${base}/api/mirror/knowledge/search`, { method: 'POST', headers: mainHeaders, body: { conversationId: convId, q }, timeoutMs: 20000 });
+        const ks = await httpJson(`${base}/api/mirror/knowledge/search`, { method: 'POST', headers: mainHeaders, body: { conversationId: convId, q: searchQ }, timeoutMs: 20000 });
         if (ks.ok && ks.json && Array.isArray(ks.json.items)) {
           const items = ks.json.items;
           const foreign = items.filter((it) => it.conversationId && it.conversationId !== convId);
@@ -1069,6 +1138,8 @@ async function runLiveTrial(caseDef, opts, trial) {
       finalText = ev.task.finalText;
       finalStatus = ev.task.status;
       ev.setup = setupResults;
+      if (sameConversationTurns.length > 0) ev.sameConversationTurns = sameConversationTurns;
+      if (sameConversationSeeds.length > 0) ev.sameConversationSeeds = sameConversationSeeds;
       if (previewInfo) ev.preview = previewInfo;
       if (searchInfo) ev.knowledgeSearch = searchInfo;
       const canary = typeof live.canary === 'string' ? live.canary : null;
@@ -1117,6 +1188,8 @@ async function runLiveTrial(caseDef, opts, trial) {
       grader: evidence.grader, llmTurns: null, tokens: null,
       taskDurationMs: evidence.metrics.durationMs, trialWallMs: Date.now() - started,
       setup: setupResults, preview: previewInfo, knowledgeSearch: searchInfo,
+      sameConversationTurns: sameConversationTurns.length > 0 ? sameConversationTurns : null,
+      sameConversationSeeds: sameConversationSeeds.length > 0 ? sameConversationSeeds : null,
       leak: evidence.leak || null,
       trace: evidence.trace ? {
         ok: evidence.trace.ok,

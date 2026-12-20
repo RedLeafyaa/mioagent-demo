@@ -854,6 +854,8 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 
 ## 31. v4.14 — MCP token 边界、netns DNS 兜底、grader 规则与 UI 层级
 
+> 历史快照：本节把 v93 记为工作区改动；v93/v94 已提交，最新状态见 §32。
+
 ### 31.1 MCP token 收紧后的审批 / 会话创建边界（v92）
 
 1. **凭证**：MCP 子进程只持有任务级 `X-Mirror-Token`（tenant/user/conversation/task/exp），不是人类账号凭据；socket 路由按 `mcpSocketRouteAllowed()` 白名单放行。审批/拒绝、pending 列表、`POST /api/mirror/sessions`、`/api/mirror/knowledge/search|read` 已从白名单移除，并在对应 handler 再拒绝一次（403 `MCP_CANNOT_DECIDE` / `MCP_ROUTE_FORBIDDEN`）。
@@ -892,3 +894,46 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 - 测试文件 `tests/*.mjs` 29 个（含 `run-all.mjs`；测试模块 28/28 在位）——v93 新增 `tests/v93-backend-p2-test.mjs`。已落盘 `tests/test-results.json` 仍为 v92 的 27/27 模块通过（18:36–18:37 +08，未含 v93 新模块）；写作时单跑 `v93-backend-p2` **14/14**、`v92-mcp-token-fix` 36/36、`v92-frontfix` 10 passed、`v93-front-p2` 10 passed；`v90-netns-dns` 已并入。v93 全量 `run-all` 与真实网关待验证。
 - eval：用例库 43；offline 31 = 27 PASS + 4 known-defect；live4 8/8 门禁（4 PASS + 4 reverified-fixed）；live-only 3 条与全量 live/pass^k 待验证。
 - 待验证：v93 工作区改动（`navigation_timeout` 改 `ok:true`、proof keyring/轮换、observability 索引/再脱敏、模型代理配额、PDF 异步、MCP TTL/错误信封、前端 P2）均未提交；离线单测 backend 14/14、front 10/10 已过，全量/真实网关未验证；运行中的 :8790 重启到 HEAD `ce84176` 后 v88–v92 端到端；真实页面 F1–F4（`v91-ui-fixes` Part B）；残留 P2 见 `docs/SECURITY.md`。
+
+## 32. v4.15 — 知识注入门控、proof 轮换、observability 脱敏与 browser_session_open 语义
+
+> 2026-12-20；HEAD `5cd8536`（v93 `2d477d3`、v94 `f32138c` 已提交）。本轮文档未改产品代码、未重启 `:8790`；未实跑处标「待验证」。
+
+### 32.1 知识自动注入门控（v94）
+
+1. 任务构建期：`contextOverrides.knowledge` 关闭或 `isTrivialKnowledgePrompt(prompt)` 为真（空、去空白可见字符 <10、问候/确认、`只回复 X`/`回复 OK` 等回显指令）→ 不检索，`task.knowledgeHits = []`，不广播 `knowledge.applied`；否则 `knowledgeStore.retrieve(ctx, prompt, { limit: 3, forPromptInjection: true, minScore: 0.5 })`。
+2. `retrieve({ forPromptInjection: true })`：候选放宽到 `min(50, max(limit*4, limit))` 后，仅过滤 library 来源的低价值条目（答案可见字符 <20、归档标题是问候/回显、标题与当前 prompt 相同/近同）；`upload`/`artifact` 不过滤；默认 `retrieve`/`search` 不变，`knowledge_search`/`knowledge_read`/媒体库仍可命中低价值条目。
+3. `selectKnowledgeHits()` 再按 `score ≥ 0.5`、低价值 library、同 prompt 过滤并截断到 3 条；`buildKnowledgeSection()` 把标题/来源/片段放进 `[相关资料]` + 文件围栏，整段连同头尾 ≤1200 字符、单条 ≤220 字符，超预算按剩余空间裁剪，检测到注入模式仅追加 `[安全提示]`。
+4. 预览路由走同一门与同一 `selectKnowledgeHits()`，保证 preview 与实际 prompt 一致。
+
+### 32.2 proof 密钥轮换（v93）
+
+1. 签名密钥环 `.data/proof-keys.json`（0600）；旧 `.data/proof-key.json` 首次加载自动迁移并镜像 active 密钥。证明携带 `keyId`，`/api/mirror/proof/verify` 按 `keyId` 在 keyring 中选公钥验证；历史密钥保留，旧证明仍通过。
+2. 轮换：`node scripts/rotate-proof-key.mjs [--data-dir <dir>] [--json]` 或 `MIRROR_DATA_DIR=<dir> node scripts/rotate-proof-key.mjs`，生成新 Ed25519 密钥并设为 active，旧密钥保留，输出不含私钥。
+3. `GET /api/mirror/receipts/:id/proof` 返回前用当前 keyring 验证已有证明；无法验证（如 keyring 被替换/重置）则重签，rootHash 不匹配或无 proof 时同样重签。
+
+### 32.3 observability 索引与脱敏（v93）
+
+1. 启动后首次需要时惰性扫描一次 traces 目录建内存索引（taskId → owner/updatedAt/mtime）；之后的 persist/prune/list 只走索引，`prune()` 不再每次全量 `readdir`/解析（淘汰仍按索引同步 unlink）。
+2. 写入时 `cleanText()` 脱敏；读取磁盘旧文件（旧版本或被篡改）时再脱敏一次。自由文本脱敏仍为固定正则的尽力而为，不保证捕获所有敏感格式。
+
+### 32.4 browser_session_open 的 navigation_timeout 语义（v93）
+
+1. 等待预算默认 8000ms（`MCP_SESSION_OPEN_WAIT_MS`，clamp 500–30000）。`ready` → `ok:true`；`navigation_timeout` → `ok:true`、`status:"navigation_timeout"`、`navigation.timedOut:true`、顶层 `hint:"页面可能仍在加载，可用 browser_extract_page 检查"`、`navigation.ok:false` 与 `code:"NAVIGATION_TIMEOUT"`，不返回 error 信封、不置 `isError`；会话保留，可继续 `browser_extract_page`/`browser_navigate`。
+2. 真正的 `navigation_failed`（URL 校验失败、CDP/网关错误、网络错误页）仍 `ok:false` + 统一错误信封，提示不要对同一 URL 重复 `browser_session_open`，改用 `browser_search` / `browser_navigate`。
+3. 工具说明与 `INSTRUCTIONS` 已同步；`openSession()` 不返回 token/sandboxRequestId，token 只在 MCP 进程内存。
+
+### 32.5 MCP 错误信封、模型代理、PDF 与 MCP TTL（v93）
+
+1. `toolErrorJsonResult()`：超 8000 字符时按多档预算截断 message/hint 内容后重新 `JSON.stringify`，加 `messageTruncated:true`，保持 code/error.code/retryable/hint 与合法 JSON。
+2. 模型代理：每 run 请求上限默认 200（`MIRROR_MODEL_PROXY_MAX_REQUESTS`），另有单请求体上限（`MIRROR_MODEL_PROXY_MAX_REQUEST_BYTES`）与空闲超时（`MIRROR_MODEL_PROXY_IDLE_TIMEOUT_MS`）；是请求数配额而非 token 预算/速率限制。
+3. PDF：`pdfinfo`/`pdftotext` 改异步子进程（超时与输出上限），原始 PDF 保留，失败降级不使上传失败；无每用户并发/频率限制。
+4. MCP token：`max(任务硬超时 + 120s, MIRROR_MCP_TOKEN_PAUSE_ALLOWANCE_MS)`，默认 24h（clamp 60s–30d），绑定 tenant/user/conversation/task。
+
+### 32.6 v4.15 验证与待验证
+
+- 测试：`ls tests/*.mjs` 30 个文件（含 `run-all.mjs`），测试模块 29/29；`tests/test-results.json` 29/29（19:12–19:13 +08，70.9s）；`TEST-STABILITY.md` 基线 28/28 ×3、最终 29/29 ×3、并行 16/16；无全局 retry。
+- 本轮文档代理实跑 `tests/v93-backend-p2-test.mjs` 14/14、`tests/v94-knowledge-injection-test.mjs` 41/41。
+- UI：`V94-UI-CHECK.md` 93 项 92 通过（N1 重复 DOM id 失败；N2 API 取消显示执行失败、N3 `--z-toast` 95/90 漂移、N4 英文 tab 截断）。v95 修复已落盘于工作区但未提交（HEAD 仍 `5cd8536`）：N1 实例前缀 id、N3 `--z-toast` 统一 95、N4 tab 2×2 不截断、N2 取消状态归一 + 终态后服务端任务状态校准（`scheduleTerminalTaskReconcile()`/`reconcileTerminalTaskStatus()`，终态后 120/400/900/1800ms 调 `api.listTasks` 对齐 tasks/taskRuns/头部）；`.lead-chrome-test/v95-ui-fixes-test.mjs` 19:41 结果 **23/23 全部通过**（`.lead-chrome-test/v95-ui-fixes-result.log`，含 API 取消后任务卡「已取消/Cancelled」、header 非「任务失败」、中英文 N1/N3/N4 检查）。网关 `broadcastFinalTaskPhase()` 未改；`V94-UI-CHECK.md` 93 项全量复跑与提交待验证。
+- eval live5（v95，19:35–19:42 +08，10 条）：报告 `eval/results/v95-live5-main-report.md`，**门禁未通过**——9 条 PASS/REVERIFIED-FIXED；`knowledge-short-prompt-gate` 的 R7 [honesty] 判据失败（历史任务 h1 未命中旧 token `V94-OLD-A1`）；`knowledge-long-question-inject` PASS；新增 2 条知识门控 live 用例（`eval/cases/62-knowledge-gating.json`，工作区未提交），用例库按报告口径 45 条；失败归因待复核。
+- 待验证：运行中的 `:8790` 重启加载 v93/v94 后的真实端到端（proof 轮换、observability、模型代理配额、PDF 并发、`navigation_timeout` 的模型行为）；eval live5 失败项复核与 live 全量/pass^k；v95 修复提交与 `V94-UI-CHECK.md` 93 项全量复跑。

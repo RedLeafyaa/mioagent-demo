@@ -101,9 +101,10 @@
   --header-h: 64px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 
-  /* layers (v93: --z-palette moved here from v85-search.css). Cascade note:
-     v35-skin.css is loaded after tokens.css and overrides the toast and boot
-     layers; the palette stays below them in either case. */
+  /* layers (v93: --z-palette moved here from v85-search.css). v95 (N3):
+     v35-skin.css re-declares the same layer values after this file; its
+     toast value is now 95 too, so the effective order is consistently
+     palette(55) < sheet(60) < browser(80) < toast(95) < boot(100). */
   --z-header: 20;
   --z-drawer: 50;
   --z-palette: 55;
@@ -7159,7 +7160,7 @@ body {
   --z-drawer: 50;
   --z-sheet: 60;
   --z-browser: 80;
-  --z-toast: 90;
+  --z-toast: 95;
   --z-boot: 100;
 }
 

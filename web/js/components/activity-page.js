@@ -26,15 +26,51 @@ const TASK_STATUS_KEYS = {
   success: 'activity.taskStatus.done',
   cancelled: 'activity.taskStatus.cancelled',
   canceled: 'activity.taskStatus.cancelled',
+  aborted: 'activity.taskStatus.cancelled',
+  abort: 'activity.taskStatus.cancelled',
+  cancel: 'activity.taskStatus.cancelled',
   error: 'activity.taskStatus.error',
   failed: 'activity.taskStatus.error',
   timeout: 'activity.taskStatus.error',
 };
 
-function taskStatusLabel(status) {
+// v95 (N2): cancellation can arrive in more than one shape. Gateway task
+// records and traces use status 'cancelled' (or ABORTED as the error code),
+// while the final agent.phase broadcast historically carried phase:'error'
+// with code/message ABORTED. Resolve every cancellation shape to 'cancelled'
+// before the label mapping so an API/remote cancel never renders as Failed.
+const CANCEL_TEXT = /^(ABORTED|ABORT|CANCEL|CANCELLED|CANCELED|USER_CANCEL+ED|TASK_CANCEL+ED)$/i;
+
+function isCancelText(value) {
+  return CANCEL_TEXT.test(String(value == null ? '' : value).trim());
+}
+
+/** Normalize a task record (status/cancelled/error/code fields) for display. */
+export function taskDisplayStatus(task) {
+  if (task == null) return '';
+  if (typeof task === 'string') {
+    return isCancelText(task) || /^cancel(?:l)?ed$|^aborted$/i.test(task.trim())
+      ? 'cancelled'
+      : task;
+  }
+  if (typeof task !== 'object') return '';
+  if (task.cancelled === true || task.canceled === true || task.aborted === true) return 'cancelled';
+  const status = String(task.status == null ? '' : task.status).trim();
+  if (isCancelText(status)) return 'cancelled';
+  if (isCancelText(task.errorCode) || isCancelText(task.code) || isCancelText(task.error)) {
+    // A terminal error whose only failure signal is an abort/cancel code is a
+    // cancellation even when the coarse status says error/failed.
+    const lower = status.toLowerCase();
+    if (!lower || lower === 'error' || lower === 'failed' || lower === 'timeout') return 'cancelled';
+  }
+  return status;
+}
+
+export function taskStatusLabel(status) {
   const raw = String(status == null ? '' : status).trim();
   if (!raw) return '';
-  const key = TASK_STATUS_KEYS[raw.toLowerCase()];
+  const normalized = isCancelText(raw) ? 'cancelled' : raw;
+  const key = TASK_STATUS_KEYS[normalized.toLowerCase()];
   return key ? t(key) : raw;
 }
 
@@ -65,7 +101,7 @@ function entriesFor(state, segment) {
         id: `task:${task.taskId}`,
         taskId: task.taskId,
         title: task.title || t('activity.realTask'),
-        body: taskStatusLabel(task.status),
+        body: taskStatusLabel(taskDisplayStatus(task)),
         ts: task.createdAt || Date.now(),
       });
     }
@@ -124,7 +160,16 @@ function entriesFor(state, segment) {
   return entries;
 }
 
-export function createActivityPage(ctx) {
+export function createActivityPage(ctx, options = {}) {
+  // v95 (N1): the desktop right-panel instance and the overlay page are both
+  // mounted at once, so DOM ids must be per-instance. `idPrefix` defaults to
+  // the historical 'activity' ids (desktop panel) and the overlay instance
+  // passes its own prefix; aria-controls / aria-labelledby always reference
+  // ids generated from this same prefix.
+  const rawPrefix = options && typeof options.idPrefix === 'string' ? options.idPrefix.trim() : '';
+  const idPrefix = rawPrefix || 'activity';
+  const tabId = (segmentId) => `${idPrefix}-tab-${segmentId}`;
+  const contentId = `${idPrefix}-content`;
   const closeBtn = el(
     'button',
     {
@@ -184,9 +229,9 @@ export function createActivityPage(ctx) {
         type: 'button',
         attrs: {
           role: 'tab',
-          id: `activity-tab-${segment.id}`,
+          id: tabId(segment.id),
           'aria-selected': String(selected),
-          'aria-controls': 'activity-content',
+          'aria-controls': contentId,
           'aria-label': labelText,
           tabindex: selected ? '0' : '-1',
         },
@@ -224,9 +269,9 @@ export function createActivityPage(ctx) {
   const content = el('div', {
     class: 'activity-content',
     attrs: {
-      id: 'activity-content',
+      id: contentId,
       role: 'tabpanel',
-      'aria-labelledby': 'activity-tab-tasks',
+      'aria-labelledby': tabId('tasks'),
     },
   });
   const scroll = el(
@@ -327,7 +372,7 @@ export function createActivityPage(ctx) {
       button.setAttribute('tabindex', selected ? '0' : '-1');
     }
     if (typeof content.setAttribute === 'function') {
-      content.setAttribute('aria-labelledby', `activity-tab-${id}`);
+      content.setAttribute('aria-labelledby', tabId(id));
     }
     lastKey = '';
     update(ctx.store.getState());

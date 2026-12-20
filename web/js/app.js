@@ -1294,8 +1294,11 @@ function createShell() {
 
   browserCard = createBrowserCard(ctx);
 
-  activityPage = createActivityPage(ctx);
-  desktopActivityPage = createActivityPage(ctx);
+  // v95 (N1): keep each activity-page instance's DOM ids unique. The overlay
+  // page (narrow screens) gets its own prefix; the desktop push panel keeps
+  // the historical 'activity' ids for compatibility.
+  activityPage = createActivityPage(ctx, { idPrefix: 'overlay-activity' });
+  desktopActivityPage = createActivityPage(ctx, { idPrefix: 'activity' });
   drawer = createDrawer(ctx);
   dom.activity.append(activityPage.el);
   dom.desktopActivity.append(desktopActivityPage.el);
@@ -1688,6 +1691,30 @@ function resetConversationRuntime() {
 }
 
 /**
+ * v95 (N2): task records may carry cancellation in `status`, a cancelled
+ * flag, or an ABORTED error (top-level or result.error). Resolve those to the
+ * canonical 'cancelled' display status so the task card never says Failed.
+ */
+function serverTaskDisplayStatus(server) {
+  if (!server || typeof server !== 'object') return '';
+  if (server.cancelled === true || server.canceled === true || server.aborted === true) return 'cancelled';
+  const raw = sanitizeInline(server.status, 40);
+  if (isCancelSignalText(raw)) return 'cancelled';
+  if (
+    isCancelSignalText(server.errorCode) ||
+    isCancelSignalText(server.code) ||
+    isCancelSignalText(server.error) ||
+    isCancelSignalText(server.result && server.result.error)
+  ) {
+    const lower = raw.toLowerCase();
+    if (!lower || lower === 'error' || lower === 'failed' || lower === 'timeout' || lower === 'cancelling') {
+      return 'cancelled';
+    }
+  }
+  return raw;
+}
+
+/**
  * v68 (P2-2): mirror GET /api/mirror/tasks statuses onto state.tasks (the
  * activity page's display list). Tasks created by another tab are added too,
  * so their status is not invisible after a refresh.
@@ -1701,7 +1728,7 @@ function syncTaskStatusesFromServer(tasks) {
     const next = current.tasks.map((task) => {
       const server = list.find((item) => item && item.taskId === task.taskId);
       if (!server) return task;
-      const status = sanitizeInline(server.status, 40) || task.status;
+      const status = serverTaskDisplayStatus(server) || task.status;
       if (status === task.status) return task;
       changed = true;
       return { ...task, status };
@@ -1712,7 +1739,7 @@ function syncTaskStatusesFromServer(tasks) {
       next.push({
         taskId: server.taskId,
         title: sanitizeInline(server.title, 160) || '任务',
-        status: sanitizeInline(server.status, 40) || 'queued',
+        status: serverTaskDisplayStatus(server) || 'queued',
         createdAt: normalizeTimestamp(server.createdAt, Date.now()),
         seq: nextSeq(),
       });
@@ -1720,6 +1747,83 @@ function syncTaskStatusesFromServer(tasks) {
     if (!changed) return {};
     return { tasks: next.slice(-LIMITS.tasks) };
   });
+}
+
+/**
+ * v95 (N2): the gateway can finish a cancelled task with a normal final event
+ * (phase done/error) while its authoritative registry record is cancelled.
+ * The terminal event alone therefore cannot tell whether a remote/API cancel
+ * happened. After any terminal phase, re-read the task list a few times and
+ * let the server status win, then align state.tasks + taskRuns + the header.
+ */
+const TERMINAL_RECONCILE_DELAYS = [120, 400, 900, 1800];
+
+function scheduleTerminalTaskReconcile(taskId, attempt = 0) {
+  const id = sanitizeId(taskId);
+  if (!id) return;
+  if (attempt >= TERMINAL_RECONCILE_DELAYS.length) return;
+  const delay = TERMINAL_RECONCILE_DELAYS[attempt];
+  setTimeout(() => {
+    void reconcileTerminalTaskStatus(id, attempt);
+  }, delay);
+}
+
+async function reconcileTerminalTaskStatus(taskId, attempt = 0) {
+  const state = store.getState();
+  const conversationId = state.activeConversationId;
+  if (!conversationId || state.connection !== 'online') return;
+  try {
+    const payload = await api.listTasks(conversationId);
+    if (!payload || !Array.isArray(payload.tasks)) return;
+    if (store.getState().activeConversationId !== conversationId) return;
+    const server = payload.tasks.find((item) => item && item.taskId === taskId);
+    if (!server) return;
+    const status = serverTaskDisplayStatus(server);
+    if (!['done', 'error', 'failed', 'cancelled'].includes(status)) {
+      scheduleTerminalTaskReconcile(taskId, attempt + 1);
+      return;
+    }
+    syncTaskStatusesFromServer(payload.tasks);
+    if (status === 'cancelled') {
+      updateTaskStatus(taskId, 'cancelled');
+      const now = Date.now();
+      store.setState((current) => {
+        const runs = current.taskRuns || {};
+        const run = runs[taskId];
+        const active = current.activeTaskId === taskId;
+        if (!run && !active) return {};
+        const nextRun = run
+          ? {
+              ...run,
+              terminal: true,
+              outcome: 'cancelled',
+              status: 'cancelled',
+              label: t('timeline.cancelled'),
+              finishedAt: run.finishedAt || now,
+              lastEventAt: now,
+              errorCode: '',
+              errorText: '',
+            }
+          : run;
+        return {
+          ...(nextRun ? { taskRuns: { ...runs, [taskId]: nextRun } } : {}),
+          ...(active ? { agentPhase: 'idle', phaseLabel: t('timeline.cancelled') } : {}),
+        };
+      });
+      if (store.getState().activeTaskId === taskId) {
+        clearPendingUser(taskId);
+        cleanupPendingSandboxCards(taskId);
+      }
+      return;
+    }
+    if (status === 'error' || status === 'failed') {
+      updateTaskStatus(taskId, 'error');
+      return;
+    }
+    if (status === 'done') updateTaskStatus(taskId, 'done');
+  } catch {
+    /* best-effort reconciliation; the terminal event already rendered */
+  }
 }
 
 async function syncConversationTasks() {
@@ -2609,6 +2713,42 @@ function updateTaskStatus(taskId, status) {
   });
 }
 
+/**
+ * v95 (N2): a cancelled task can arrive as phase:'error' with an ABORTED /
+ * TASK_CANCELLED code, or as an explicit cancelled flag/phase. Recognize
+ * those shapes so remote/API cancellations map to the cancelled terminal
+ * state instead of a failed one.
+ */
+function isCancelSignalText(value) {
+  const text = String(value == null ? '' : value).trim().toUpperCase();
+  return (
+    text === 'ABORTED' ||
+    text === 'ABORT' ||
+    text === 'CANCELLED' ||
+    text === 'CANCELED' ||
+    text === 'TASK_CANCELLED' ||
+    text === 'TASK_CANCELED' ||
+    text === 'USER_CANCELLED' ||
+    text === 'USER_CANCELED'
+  );
+}
+
+function isCancellationPhaseMessage(message) {
+  if (!message || typeof message !== 'object') return false;
+  if (message.cancelled === true || message.canceled === true || message.aborted === true) return true;
+  const rawPhase = String(message.phase || '').trim().toLowerCase();
+  if (rawPhase === 'cancelled' || rawPhase === 'canceled' || rawPhase === 'aborted') return true;
+  const status = String(message.status || '').trim().toLowerCase();
+  if (status === 'cancelled' || status === 'canceled' || status === 'aborted') return true;
+  return (
+    isCancelSignalText(message.code) ||
+    isCancelSignalText(message.errorCode) ||
+    isCancelSignalText(message.error) ||
+    isCancelSignalText(message.message) ||
+    isCancelSignalText(message.label)
+  );
+}
+
 // v3.2: tool-level sandbox lifecycle handlers (see handleServerMessage below).
 const sandboxReadyResolutions = new Map();
 
@@ -2863,7 +3003,14 @@ function handleServerMessage(message) {
         'idle', 'planning', 'running', 'browsing', 'awaiting_approval',
         'human_control', 'cancelling', 'done', 'error',
       ];
-      const phase = allowed.includes(message.phase) ? message.phase : 'idle';
+      const rawPhase = allowed.includes(message.phase) ? message.phase : 'idle';
+      const rawPhaseText = String(message.phase || '').trim().toLowerCase();
+      const cancelPhase =
+        rawPhaseText === 'cancelled' ||
+        rawPhaseText === 'canceled' ||
+        rawPhaseText === 'aborted' ||
+        (rawPhase === 'error' && isCancellationPhaseMessage(message));
+      const phase = cancelPhase ? 'cancelled' : rawPhase;
       const labels = {
         idle: '就绪',
         planning: '正在回复',
@@ -2890,12 +3037,44 @@ function handleServerMessage(message) {
       // CORE; it is not the end of the task attempt. Only an explicit final
       // done or an error phase may finish the global phase / flush the queue.
       const isFinal = message.final === true;
-      const endsTask = phase === 'error' || (phase === 'done' && isFinal);
-      const runPatch = applyPhaseEvent(state, message, now);
+      const endsTask = phase === 'error' || (phase === 'done' && isFinal) || phase === 'cancelled';
+      // applyPhaseEvent has no cancelled phase; feed an explicit cancelled/
+      // aborted phase as an error so the run is created/updated, then the
+      // block below rewrites its terminal outcome to cancelled.
+      const runMessage = phase === 'cancelled' && rawPhase !== 'error'
+        ? { ...message, phase: 'error' }
+        : message;
+      const runPatch = applyPhaseEvent(state, runMessage, now);
+      // applyPhaseEvent only knows failed/done; for a cancellation-coded final
+      // event override the run to the cancelled terminal outcome so taskRuns,
+      // the chat timeline and the activity card all agree.
+      if (phase === 'cancelled' && targetTaskId && runPatch && runPatch.taskRuns) {
+        const cancelledRun = runPatch.taskRuns[targetTaskId];
+        if (cancelledRun) {
+          runPatch.taskRuns = {
+            ...runPatch.taskRuns,
+            [targetTaskId]: {
+              ...cancelledRun,
+              terminal: true,
+              outcome: 'cancelled',
+              status: 'cancelled',
+              label:
+                sanitizeInline(message.label, 120) ||
+                (cancelledRun.label && cancelledRun.label !== '发生错误' ? cancelledRun.label : t('timeline.cancelled')),
+              finishedAt: cancelledRun.finishedAt || now,
+              lastEventAt: now,
+              errorCode: '',
+              errorText: '',
+            },
+          };
+        }
+      }
       const nextPatch = { ...runPatch };
       if (ownsGlobal && !lateTerminal && !(phase === 'done' && !isFinal)) {
-        nextPatch.agentPhase = phase;
-        nextPatch.phaseLabel = sanitizeInline(message.label, 120) || labels[phase];
+        nextPatch.agentPhase = phase === 'cancelled' ? 'idle' : phase;
+        nextPatch.phaseLabel = phase === 'cancelled'
+          ? (sanitizeInline(message.label, 120) || t('timeline.cancelled'))
+          : (sanitizeInline(message.label, 120) || labels[phase]);
       }
       if (Object.keys(nextPatch).length) store.setState(nextPatch);
       if (targetTaskId && !lateTerminal) {
@@ -2906,16 +3085,19 @@ function handleServerMessage(message) {
           attachTaskMetaToAgentMessage(targetTaskId, runAfter);
         }
         const taskStatus =
-          phase === 'error'
-            ? 'error'
-            : phase === 'done'
-              ? (isFinal ? 'done' : '')
-              : phase === 'human_control'
-                ? 'running'
-                : phase === 'idle'
-                  ? ''
-                  : phase;
+          phase === 'cancelled'
+            ? 'cancelled'
+            : phase === 'error'
+              ? 'error'
+              : phase === 'done'
+                ? (isFinal ? 'done' : '')
+                : phase === 'human_control'
+                  ? 'running'
+                  : phase === 'idle'
+                    ? ''
+                    : phase;
         if (taskStatus) updateTaskStatus(targetTaskId, taskStatus);
+        if (endsTask) scheduleTerminalTaskReconcile(targetTaskId);
       }
       if (ownsGlobal && !lateTerminal && endsTask) {
         clearPendingUser(targetTaskId);
@@ -6555,6 +6737,22 @@ window.__MUSE_MIRROR__ = {
         kind: item.kind,
         title: item.title,
       })),
+      // v95: read-only task/run summaries for smoke tests (no prompts/tokens).
+      agentPhase: state.agentPhase,
+      phaseLabel: state.phaseLabel,
+      tasks: (state.tasks || []).map((task) => ({
+        taskId: task.taskId,
+        title: task.title,
+        status: task.status,
+      })),
+      taskRuns: Object.fromEntries(
+        Object.entries(state.taskRuns || {}).map(([id, run]) => [
+          id,
+          run
+            ? { status: run.status, outcome: run.outcome, terminal: Boolean(run.terminal), label: run.label }
+            : null,
+        ]),
+      ),
     };
   },
 };
