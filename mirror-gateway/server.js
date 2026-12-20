@@ -185,6 +185,8 @@ const DATA_FILE_NAMES = new Set([
   'trace-index.json',
   // v84-proof: the Ed25519 signing key must stay owner-only.
   'proof-key.json',
+  // v93 (P2-2): Ed25519 keyring (active + historical keys) is owner-only too.
+  'proof-keys.json',
 ]);
 
 function tightenDataDirPermissions() {
@@ -624,7 +626,8 @@ const taskControlStore = new TaskControlStore();
 const planStore = new PlanStore();
 const compactionStore = new CompactionStore();
 // v84-proof: verifiable execution receipts. ProofStore signs each receipt's
-// hash chain with a gateway-local Ed25519 key (.data/proof-key.json, 0600).
+// hash chain with the active key in its Ed25519 keyring
+// (.data/proof-keys.json, 0600; legacy .data/proof-key.json auto-migrated).
 const proofStore = new ProofStore();
 // v85-obs: task-level spans, persisted per task under .data/traces/<taskId>.json.
 const observability = new ObservabilityStore({ dataDir: mirrorConfig.dataDir });
@@ -9004,7 +9007,15 @@ async function handleReceiptProofGet(req, res, id) {
   try { proof = proofStore.get(ctx, id); } catch { proof = null; }
   let expectedRoot = '';
   try { expectedRoot = proofStore.expectedRoot(receipt); } catch { expectedRoot = ''; }
-  if (!proof || !expectedRoot || proof.rootHash !== expectedRoot) {
+  // v93 (P2-2): an existing proof is only reused when it still matches the
+  // receipt AND verifies against the gateway keyring by proof.keyId. When the
+  // keyring was replaced/reset (or the proof is otherwise invalid) re-sign
+  // with the current active key so the verify button keeps working.
+  let proofValid = false;
+  if (proof && expectedRoot && proof.rootHash === expectedRoot) {
+    try { proofValid = proofStore.verify(proof).valid === true; } catch { proofValid = false; }
+  }
+  if (!proofValid) {
     try {
       proof = proofStore.issue(ctx, receipt);
     } catch (error) {
@@ -9026,7 +9037,10 @@ async function handleProofPublicKey(req, res) {
       publicKey: info.publicKey,
       publicKeyFormat: info.publicKeyFormat,
       keyId: info.keyId,
-      note: '私钥仅保存在网关本机 .data/proof-key.json（0600）；此接口只返回公钥。',
+      // v93 (P2-2): active key at top level plus every historical public key
+      // retained in the keyring for verifying proofs signed before rotation.
+      keys: Array.isArray(info.keys) ? info.keys : [],
+      note: '私钥仅保存在网关本机 .data/proof-keys.json（0600，旧版 proof-key.json 自动迁移并镜像当前密钥）；此接口只返回公钥。',
     });
   } catch (error) {
     logger.warn('[proof] public key unavailable', { error: errorText(error) });
@@ -9054,9 +9068,9 @@ async function handleProofVerify(req, res) {
   if (!proof || typeof proof !== 'object' || Array.isArray(proof) || (!hasProofField && !looksLikeRawProof)) {
     throw new HttpError(400, { ok: false, error: 'MISSING_PROOF', message: '请求体需要 proof 对象' });
   }
-  let pinnedKey;
+  let keyMap;
   try {
-    pinnedKey = proofStore.getPublicKey();
+    keyMap = proofStore.getPublicKeyMap();
   } catch (error) {
     logger.warn('[proof] verify unavailable', { error: errorText(error) });
     sendJson(res, 500, { ok: false, error: 'PROOF_KEY_UNAVAILABLE', message: '签名密钥不可用' });
@@ -9064,7 +9078,9 @@ async function handleProofVerify(req, res) {
   }
   let result;
   try {
-    result = verifyProof(proof, { publicKey: pinnedKey });
+    // v93 (P2-2): trust only gateway keyring keys selected by proof.keyId;
+    // the proof's self-carried publicKey is never accepted on its own.
+    result = verifyProof(proof, { publicKeys: keyMap });
   } catch (error) {
     logger.warn('[proof] verify failed', { error: errorText(error) });
     result = { valid: false, reason: 'VERIFY_ERROR' };

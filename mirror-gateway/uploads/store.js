@@ -142,10 +142,10 @@ function writeSecureFile(dir, name, content, realWorkspace) {
  * file) under `<workspace>/uploads/parts/<id>/`. Never throws: an extraction
  * or write failure leaves the original PDF intact and is recorded in metadata.
  */
-function persistPdfExtraction(workspace, id, safeName, relPath, buffer) {
+async function persistPdfExtraction(workspace, id, safeName, relPath, buffer) {
   let extracted;
   try {
-    extracted = extractPdfText(buffer);
+    extracted = await extractPdfText(buffer);
   } catch (error) {
     extracted = { ok: false, reason: 'EXTRACT_FAILED', message: 'PDF 文本抽取失败，已保留原始 PDF。' };
   }
@@ -412,7 +412,7 @@ export class UploadStore {
    *   `path` and `relPath` are both workspace-relative (`uploads/...`), never
    *   a host absolute path (v68 P2-5).
    */
-  save(ctx, { name, mime, dataBase64 } = {}) {
+  async save(ctx, { name, mime, dataBase64 } = {}) {
     if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
       return { ok: false, error: 'INVALID_DATA', message: '缺少檔案內容（dataBase64）' };
     }
@@ -499,7 +499,7 @@ export class UploadStore {
     let pdfSummary;
     if (pdf) {
       try {
-        const meta = persistPdfExtraction(workspace, id, safeName, relPath, buffer);
+        const meta = await persistPdfExtraction(workspace, id, safeName, relPath, buffer);
         pdfSummary = publicPdfSummary(meta);
       } catch {
         pdfSummary = {

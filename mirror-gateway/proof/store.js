@@ -1,7 +1,8 @@
 // v84-proof: durable, owner-scoped storage for signed execution proofs.
 //
 // Layout (mirrors receipt/store.js):
-//   <MIRROR_DATA_DIR>/proof-key.json        Ed25519 keypair, mode 0600
+//   <MIRROR_DATA_DIR>/proof-keys.json       Ed25519 keyring, mode 0600 (v93)
+//   <MIRROR_DATA_DIR>/proof-key.json        legacy/mirror of the active key
 //   <MIRROR_DATA_DIR>/proofs/<receiptId>.json  one self-contained proof
 //
 // A proof file is wrapped as { version, ownerKey, updatedAt, proof }; the
@@ -58,6 +59,11 @@ export class ProofStore {
 
   getPublicKey() {
     return this.signer.getPublicKeyInfo().publicKey;
+  }
+
+  /** Map of keyId -> publicKey for every key in the gateway keyring. */
+  getPublicKeyMap() {
+    return this.signer.getPublicKeyMap();
   }
 
   _fileFor(receiptId) {
@@ -181,13 +187,15 @@ export class ProofStore {
   }
 
   /**
-   * Verify a proof. By default the gateway's pinned public key is required
-   * (a proof signed by an attacker-generated key is rejected). Pass
+   * Verify a proof. By default the gateway keyring is authoritative: the
+   * proof's keyId selects a gateway public key, so old proofs signed by a
+   * rotated (still-retained) key verify while unknown/attacker keyIds are
+   * rejected (the embedded publicKey is never trusted for this check). Pass
    * `{ useProofKey: true }` for portable verification against the embedded key.
    */
   verify(proof, { useProofKey = false } = {}) {
     if (useProofKey) return verifyProof(proof);
-    return verifyProof(proof, { publicKey: this.getPublicKey() });
+    return verifyProof(proof, { publicKeys: this.signer.getPublicKeyMap() });
   }
 }
 

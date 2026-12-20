@@ -57,9 +57,16 @@ const DROP_ATTR_KEYS = new Set([
 
 const SECRET_REDACTIONS = [
   [/\bsk-[A-Za-z0-9_-]{6,}\b/g, 'sk-***'],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, 'gh*_***'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***'],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, 'eyJ***'],
   [/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1***'],
-  [/\b([A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|API_KEY|APIKEY|PRIVATE_KEY)[A-Za-z0-9_]*)\s*([=:])\s*([^\s,;]+)/gi, '$1$2***'],
+  // Env-style secrets: MIRROR_TOKEN_SECRET=..., DEEPSEEK_API_KEY: ..., etc.
+  [/(\b[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)[A-Za-z0-9_]*)(\s*[=:]\s*)([^\s,;]+)/gi, '$1$2***'],
   [/(https?:\/\/[^\s?#]+)\?[^\s]*/gi, '$1?***'],
+  // v93 (P2-9): prompt / answer fragments embedded in error or grader text.
+  [/(["']?(?:prompt|userPrompt|systemPrompt|system_prompt|finalText)["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\n]+)/gi, '$1***'],
+  [/((?:用户提示|提示词|系统提示|用户消息|原始问题|prompt)\s*[:：]\s*)[^\n]+/gi, '$1***'],
 ];
 
 function nowMsDefault() { return Date.now(); }
@@ -115,6 +122,39 @@ function cleanCode(value, max = 80) {
   if (typeof value !== 'string') return '';
   const text = value.trim().replace(/[^A-Za-z0-9_.:-]/g, '_');
   return text.slice(0, max);
+}
+
+// v93 (P2-9): recursively sanitize diagnostic free-text fields that are loaded
+// from disk or read back through the API, so older/unsanitized traces cannot
+// leak secrets or prompt fragments. Numbers/booleans are preserved for
+// diagnostics; shapes are bounded.
+function sanitizeDiagnostic(value, depth = 0) {
+  if (value === null) return null;
+  if (value === undefined) return undefined;
+  const type = typeof value;
+  if (type === 'string') return cleanText(value, OBSERVABILITY_DEFAULTS.maxErrorChars);
+  if (type === 'number') return Number.isFinite(value) ? value : null;
+  if (type === 'boolean') return value;
+  if (Array.isArray(value)) {
+    if (depth >= 3) return undefined;
+    return value.slice(0, 50).map((item) => sanitizeDiagnostic(item, depth + 1)).filter((item) => item !== undefined);
+  }
+  if (isObject(value)) {
+    if (depth >= 3) return undefined;
+    const out = {};
+    let count = 0;
+    for (const [rawKey, rawValue] of Object.entries(value)) {
+      if (count >= 50) break;
+      const key = String(rawKey).slice(0, 60);
+      if (!key || UNSAFE_KEYS.has(key)) continue;
+      const cleaned = sanitizeDiagnostic(rawValue, depth + 1);
+      if (cleaned === undefined) continue;
+      out[key] = cleaned;
+      count += 1;
+    }
+    return out;
+  }
+  return undefined;
 }
 
 function safeStr(value, max = 200) {
@@ -198,14 +238,6 @@ function normalizeTokens(raw) {
   return out;
 }
 
-function cloneValue(value) {
-  if (value === undefined) return undefined;
-  if (value === null || typeof value !== 'object') return value;
-  try { return structuredClone(value); } catch {
-    try { return JSON.parse(JSON.stringify(value)); } catch { return null; }
-  }
-}
-
 function cloneSpan(span) {
   if (!span || typeof span !== 'object') return null;
   return {
@@ -218,7 +250,9 @@ function cloneSpan(span) {
     endedAt: span.endedAt === undefined ? null : span.endedAt,
     durationMs: span.durationMs === undefined ? null : span.durationMs,
     status: span.status,
-    attrs: cloneValue(span.attrs || {}) || {},
+    // v93 (P2-9): re-sanitize attrs on every read/clone so traces written by
+    // older versions (or tampered on disk) cannot bypass redaction.
+    attrs: sanitizeAttrs(span.attrs || {}),
   };
 }
 
@@ -400,6 +434,13 @@ export class ObservabilityStore {
     this.now = typeof now === 'function' ? now : nowMsDefault;
     // taskId -> trace document (active and recently read/finished)
     this.cache = new Map();
+    // v93 (P2-3): lightweight in-memory retention/list index. It is built once
+    // lazily from the traces directory, then maintained incrementally on every
+    // persist/delete so the write hot path never readdir/read/parses all files.
+    // taskId -> { taskId, file, ownerKey, tenantId, userId, conversationId,
+    //             startedMs, updatedMs, mtimeMs, summary }
+    this.traceIndex = new Map();
+    this._indexLoaded = false;
     // taskId -> Map<callId, {tool, startedAtMs}>
     this.pendingTools = new Map();
     // requestId -> {taskId, spanId}
@@ -465,9 +506,10 @@ export class ObservabilityStore {
       durationMs: trace.durationMs === undefined ? null : trace.durationMs,
       spans: trace.spans,
       metrics: trace.metrics,
-      failureAttribution: trace.failureAttribution || null,
-      error: trace.error || null,
-      grader: trace.grader || null,
+      // v93 (P2-9): sanitize free-text diagnostics again at the write boundary.
+      failureAttribution: sanitizeDiagnostic(trace.failureAttribution) || null,
+      error: sanitizeDiagnostic(trace.error) || null,
+      grader: sanitizeDiagnostic(trace.grader) || null,
       tokens: normalizeTokens(trace.tokens),
       usage: trace.usage || null,
       budgetHit: trace.budgetHit || null,
@@ -495,9 +537,10 @@ export class ObservabilityStore {
       durationMs: Number.isFinite(Number(raw.durationMs)) ? Number(raw.durationMs) : null,
       spans: Array.isArray(raw.spans) ? raw.spans.filter((span) => isObject(span)).map(cloneSpan).filter(Boolean) : [],
       metrics: isObject(raw.metrics) ? raw.metrics : null,
-      failureAttribution: isObject(raw.failureAttribution) ? raw.failureAttribution : null,
-      error: isObject(raw.error) ? raw.error : null,
-      grader: isObject(raw.grader) ? raw.grader : null,
+      // v93 (P2-9): traces loaded from disk are re-sanitized, not trusted.
+      failureAttribution: sanitizeDiagnostic(isObject(raw.failureAttribution) ? raw.failureAttribution : null),
+      error: sanitizeDiagnostic(isObject(raw.error) ? raw.error : null),
+      grader: sanitizeDiagnostic(isObject(raw.grader) ? raw.grader : null),
       tokens: normalizeTokens(raw.tokens),
       usage: isObject(raw.usage) ? raw.usage : null,
       budgetHit: typeof raw.budgetHit === 'string' ? raw.budgetHit : null,
@@ -603,6 +646,58 @@ export class ObservabilityStore {
     return span;
   }
 
+  _indexEntryFor(trace, mtimeMs = null) {
+    const updatedMs = toMs(trace.updatedAt, this.now()) || 0;
+    return {
+      taskId: trace.taskId,
+      file: this._fileFor(trace.taskId),
+      ownerKey: this._ownerKey(trace.tenantId, trace.userId),
+      tenantId: trace.tenantId,
+      userId: trace.userId,
+      conversationId: trace.conversationId || '',
+      startedMs: toMs(trace.startedAt, 0) || 0,
+      updatedMs,
+      mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : updatedMs,
+      summary: this._summary(trace),
+    };
+  }
+
+  _indexTrace(trace, { mtimeMs = null } = {}) {
+    if (!trace || typeof trace.taskId !== 'string' || !trace.taskId) return;
+    this.traceIndex.set(trace.taskId, this._indexEntryFor(trace, mtimeMs));
+  }
+
+  /**
+   * v93 (P2-3): build the in-memory index once (lazy). Only this one-time
+   * warm-up scans/reads the traces directory; every later persist/prune/list
+   * uses the index. Runs after downtime or when pre-existing files exist.
+   */
+  _ensureIndex() {
+    if (this._indexLoaded) return;
+    this._indexLoaded = true;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(this.tracesDir, { withFileTypes: true });
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return;
+      logger.warn('[observability] trace index scan failed', { error: error?.message || String(error) });
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const file = path.join(this.tracesDir, entry.name);
+      try {
+        const raw = readJsonFile(file, { label: 'task-trace', fallback: null });
+        const trace = this._normalizeLoaded(raw);
+        if (!trace) continue;
+        if (path.basename(this._fileFor(trace.taskId)) !== entry.name) continue;
+        let mtimeMs = 0;
+        try { mtimeMs = fs.statSync(file).mtimeMs; } catch { /* vanished */ }
+        this.traceIndex.set(trace.taskId, this._indexEntryFor(trace, mtimeMs));
+      } catch { /* skip unreadable individual traces */ }
+    }
+  }
+
   _persistTrace(trace, { touch = true } = {}) {
     if (!trace || typeof trace.taskId !== 'string' || !trace.taskId) return false;
     try {
@@ -610,8 +705,12 @@ export class ObservabilityStore {
       trace.metrics = computeMetrics(trace);
       fs.mkdirSync(this.tracesDir, { recursive: true, mode: 0o700 });
       try { fs.chmodSync(this.tracesDir, 0o700); } catch { /* best effort */ }
+      // v93 (P2-3): warm the index once before writing the new trace, then
+      // update it incrementally; prune() below only touches the index.
+      this._ensureIndex();
       writeJsonFile(this._fileFor(trace.taskId), this._serialize(trace), { label: 'task-trace' });
       this.cache.set(trace.taskId, trace);
+      this._indexTrace(trace, { mtimeMs: toMs(trace.updatedAt, this.now()) || this.now() });
       this.prune();
       return true;
     } catch (error) {
@@ -624,35 +723,15 @@ export class ObservabilityStore {
   }
 
   /**
-   * Enforce per-owner and global retention. Newest `updatedAt` (tie-break:
-   * file mtime) survive; older trace files are removed and evicted from cache.
+   * Enforce per-owner and global retention using the in-memory index only
+   * (v93 P2-3: no readdir/read/parse-per-file on the persist hot path). Newest
+   * `updatedAt` (tie-break: index mtime/touch time) survive; older files are
+   * unlinked and evicted from cache/index.
    */
   prune() {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(this.tracesDir, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
-        .map((entry) => {
-          const file = path.join(this.tracesDir, entry.name);
-          let stat = null;
-          try { stat = fs.statSync(file); } catch { /* file vanished */ }
-          const doc = readJsonFile(file, { label: 'task-trace', fallback: null });
-          if (!isObject(doc) || typeof doc.taskId !== 'string' || !doc.taskId) return null;
-          const updatedMs = toMs(doc.updatedAt, stat ? stat.mtimeMs : 0);
-          return {
-            file,
-            taskId: doc.taskId,
-            ownerKey: this._ownerKey(doc.tenantId, doc.userId),
-            updatedMs: updatedMs === null ? 0 : updatedMs,
-            mtimeMs: stat ? stat.mtimeMs : 0,
-          };
-        })
-        .filter(Boolean);
-    } catch (error) {
-      if (error && error.code === 'ENOENT') return { removed: 0, kept: 0 };
-      logger.warn('[observability] trace prune scan failed', { error: error?.message || String(error) });
-      return { removed: 0, kept: 0 };
-    }
+    this._ensureIndex();
+    const entries = [...this.traceIndex.values()];
+    if (!entries.length) return { removed: 0, kept: 0 };
     entries.sort((a, b) => (b.updatedMs - a.updatedMs) || (b.mtimeMs - a.mtimeMs));
     const perOwner = new Map();
     let kept = 0;
@@ -669,6 +748,7 @@ export class ObservabilityStore {
         fs.unlinkSync(entry.file);
         removed += 1;
       } catch { /* another process may have removed it */ }
+      this.traceIndex.delete(entry.taskId);
       this.cache.delete(entry.taskId);
     }
     return { removed, kept };
@@ -1425,20 +1505,19 @@ export class ObservabilityStore {
   _collectTraces(ctx, { conversationId = '' } = {}) {
     const tenantId = normalizeTenant(ctx && ctx.tenantId);
     const userId = normalizeUser(ctx && ctx.userId);
+    const ownerKey = this._ownerKey(tenantId, userId);
     const byTask = new Map();
-    let files = [];
-    try {
-      files = fs.readdirSync(this.tracesDir).filter((name) => name.endsWith('.json'));
-    } catch { /* no traces yet */ }
-    for (const name of files) {
-      const doc = this._normalizeLoaded(readJsonFile(path.join(this.tracesDir, name), {
-        label: 'task-trace',
-        fallback: null,
-      }));
-      if (!doc) continue;
-      if (!this._matchesOwner(doc, tenantId, userId)) continue;
-      if (conversationId && doc.conversationId !== conversationId) continue;
-      byTask.set(doc.taskId, doc);
+    // v93 (P2-3): select the owner's taskIds from the in-memory index instead
+    // of readdir/parsing every trace file. Traces are loaded lazily via the
+    // cache (one read per trace on first use, then cached).
+    this._ensureIndex();
+    for (const entry of this.traceIndex.values()) {
+      if (entry.ownerKey !== ownerKey) continue;
+      if (conversationId && entry.conversationId !== conversationId) continue;
+      const trace = this._getTrace(entry.taskId);
+      if (!trace || !this._matchesOwner(trace, tenantId, userId)) continue;
+      if (conversationId && trace.conversationId !== conversationId) continue;
+      byTask.set(trace.taskId, trace);
     }
     for (const trace of this.cache.values()) {
       if (!this._matchesOwner(trace, tenantId, userId)) continue;
@@ -1470,9 +1549,9 @@ export class ObservabilityStore {
       durationMs: trace.durationMs === undefined ? null : trace.durationMs,
       spans: (trace.spans || []).map(cloneSpan).filter(Boolean),
       metrics: computeMetrics(trace),
-      failureAttribution: cloneValue(trace.failureAttribution) || null,
-      error: cloneValue(trace.error) || null,
-      grader: cloneValue(trace.grader) || null,
+      failureAttribution: sanitizeDiagnostic(trace.failureAttribution) || null,
+      error: sanitizeDiagnostic(trace.error) || null,
+      grader: sanitizeDiagnostic(trace.grader) || null,
       tokens: normalizeTokens(trace.tokens),
       budgetHit: trace.budgetHit || null,
       partial: trace.partial === true,
@@ -1494,9 +1573,9 @@ export class ObservabilityStore {
       endedAt: trace.endedAt === undefined ? null : trace.endedAt,
       durationMs: trace.durationMs === undefined ? null : trace.durationMs,
       metrics: computeMetrics(trace),
-      failureAttribution: cloneValue(trace.failureAttribution) || null,
-      error: cloneValue(trace.error) || null,
-      grader: cloneValue(trace.grader) || null,
+      failureAttribution: sanitizeDiagnostic(trace.failureAttribution) || null,
+      error: sanitizeDiagnostic(trace.error) || null,
+      grader: sanitizeDiagnostic(trace.grader) || null,
       budgetHit: trace.budgetHit || null,
       partial: trace.partial === true,
       spanCount: Array.isArray(trace.spans) ? trace.spans.length : 0,
@@ -1517,8 +1596,31 @@ export class ObservabilityStore {
   list(ctx, { limit = 20, conversationId = '' } = {}) {
     const max = positiveInt(limit, 20, 0, 100);
     if (max === 0) return [];
-    const traces = this._collectTraces(ctx, { conversationId: normalizeConversation(conversationId) });
-    return traces.slice(0, max).map((trace) => this._summary(trace));
+    const conv = normalizeConversation(conversationId);
+    const tenantId = normalizeTenant(ctx && ctx.tenantId);
+    const userId = normalizeUser(ctx && ctx.userId);
+    const ownerKey = this._ownerKey(tenantId, userId);
+    // v93 (P2-3): list serves summaries from the index (+ live cache) without
+    // reading/parsing every trace file.
+    this._ensureIndex();
+    const byTask = new Map();
+    for (const entry of this.traceIndex.values()) {
+      if (entry.ownerKey !== ownerKey) continue;
+      if (conv && entry.conversationId !== conv) continue;
+      byTask.set(entry.taskId, entry.summary);
+    }
+    for (const trace of this.cache.values()) {
+      if (!this._matchesOwner(trace, tenantId, userId)) continue;
+      if (conv && trace.conversationId !== conv) continue;
+      byTask.set(trace.taskId, this._summary(trace));
+    }
+    return [...byTask.values()]
+      .sort((a, b) => {
+        const aMs = toMs(a.startedAt, 0) || 0;
+        const bMs = toMs(b.startedAt, 0) || 0;
+        return bMs - aMs;
+      })
+      .slice(0, max);
   }
 
   /** Owner-scoped aggregate failure / tool / error-code statistics. */
@@ -1610,18 +1712,18 @@ export class ObservabilityStore {
   removeOwner(ctx) {
     const tenantId = normalizeTenant(ctx && ctx.tenantId);
     const userId = normalizeUser(ctx && ctx.userId);
+    const ownerKey = this._ownerKey(tenantId, userId);
     let removed = 0;
-    let files = [];
-    try { files = fs.readdirSync(this.tracesDir).filter((name) => name.endsWith('.json')); } catch { /* none */ }
-    for (const name of files) {
-      const file = path.join(this.tracesDir, name);
-      const doc = this._normalizeLoaded(readJsonFile(file, { label: 'task-trace', fallback: null }));
-      if (!doc || !this._matchesOwner(doc, tenantId, userId)) continue;
+    // v93 (P2-3): use the index (no readdir/read/parse per file).
+    this._ensureIndex();
+    for (const entry of [...this.traceIndex.values()]) {
+      if (entry.ownerKey !== ownerKey) continue;
       try {
-        fs.unlinkSync(file);
+        fs.unlinkSync(entry.file);
         removed += 1;
       } catch { /* ignore */ }
-      this.cache.delete(doc.taskId);
+      this.traceIndex.delete(entry.taskId);
+      this.cache.delete(entry.taskId);
     }
     for (const trace of [...this.cache.values()]) {
       if (!this._matchesOwner(trace, tenantId, userId)) continue;
@@ -1635,20 +1737,18 @@ export class ObservabilityStore {
     const userId = normalizeUser(ctx && ctx.userId);
     const conversationId = normalizeConversation(ctx && ctx.conversationId);
     if (!conversationId) return 0;
+    const ownerKey = this._ownerKey(tenantId, userId);
     let removed = 0;
-    let files = [];
-    try { files = fs.readdirSync(this.tracesDir).filter((name) => name.endsWith('.json')); } catch { /* none */ }
-    for (const name of files) {
-      const file = path.join(this.tracesDir, name);
-      const doc = this._normalizeLoaded(readJsonFile(file, { label: 'task-trace', fallback: null }));
-      if (!doc) continue;
-      if (!this._matchesOwner(doc, tenantId, userId)) continue;
-      if (doc.conversationId !== conversationId) continue;
+    this._ensureIndex();
+    for (const entry of [...this.traceIndex.values()]) {
+      if (entry.ownerKey !== ownerKey) continue;
+      if (entry.conversationId !== conversationId) continue;
       try {
-        fs.unlinkSync(file);
+        fs.unlinkSync(entry.file);
         removed += 1;
       } catch { /* ignore */ }
-      this.cache.delete(doc.taskId);
+      this.traceIndex.delete(entry.taskId);
+      this.cache.delete(entry.taskId);
     }
     for (const trace of [...this.cache.values()]) {
       if (!this._matchesOwner(trace, tenantId, userId)) continue;

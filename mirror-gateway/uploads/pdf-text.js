@@ -19,7 +19,7 @@
  * timeout, a minimal environment and an output cap, and its output is never
  * executed, only treated as untrusted text.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export const PDF_LIMITS = Object.freeze({
   maxPages: 200,
@@ -41,17 +41,105 @@ function normalizeText(text) {
 }
 
 /**
+ * v93 (P2-6): async child-process runner — keeps the gateway event loop free
+ * while poppler parses an attacker-controlled PDF. Enforces a wall-clock
+ * timeout, an stdout byte cap (code ENOBUFS) and a stderr cap, and mirrors the
+ * result shape of spawnSync ({ error, status, signal, stdout, stderr }) so the
+ * caller's failure classification stays the same.
+ */
+function runProcess(command, args, { input = null, timeoutMs, maxOutputBytes, env } = {}) {
+  return new Promise((resolve) => {
+    let child = null;
+    let settled = false;
+    let error = null;
+    let timer = null;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const MAX_STDERR_BYTES = 1024 * 1024;
+    const finish = (status, signal) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({
+        error,
+        status: typeof status === 'number' ? status : null,
+        signal: signal || null,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    };
+    try {
+      child = spawn(command, args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env,
+      });
+    } catch (spawnError) {
+      error = spawnError;
+      finish(null, null);
+      return;
+    }
+    const terminate = () => {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    };
+    timer = setTimeout(() => {
+      if (!error) {
+        error = Object.assign(new Error(`${command} timed out`), { code: 'ETIMEDOUT' });
+      }
+      terminate();
+    }, Math.max(1, Number(timeoutMs) || PDF_LIMITS.extractTimeoutMs));
+    if (typeof timer.unref === 'function') timer.unref();
+    child.on('error', (childError) => {
+      if (!error) error = childError;
+      finish(null, null);
+    });
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (Number.isFinite(maxOutputBytes) && maxOutputBytes > 0 && stdoutBytes > maxOutputBytes) {
+        if (!error) {
+          error = Object.assign(new Error(`${command} output exceeded ${maxOutputBytes} bytes`), { code: 'ENOBUFS' });
+        }
+        terminate();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (settled) return;
+      if (stderrBytes + chunk.length > MAX_STDERR_BYTES) {
+        const room = Math.max(0, MAX_STDERR_BYTES - stderrBytes);
+        if (room > 0) {
+          stderrChunks.push(chunk.subarray(0, room));
+          stderrBytes += room;
+        }
+        return;
+      }
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+    });
+    child.on('close', (status, signal) => finish(status, signal));
+    if (child.stdin) {
+      // The child may exit before reading all input (e.g. ENOENT/timeout).
+      child.stdin.on('error', () => { /* ignore EPIPE */ });
+      if (input !== null && input !== undefined) child.stdin.end(input);
+      else child.stdin.end();
+    }
+  });
+}
+
+/**
  * Ask poppler's pdfinfo for the page count. Returns a positive integer or null.
  * pdfinfo is optional: when absent/unreadable the caller falls back to counting
  * form-feed page breaks in pdftotext's output.
  */
-function probePageCount(buffer, limits) {
-  const result = spawnSync('pdfinfo', ['-'], {
+async function probePageCount(buffer, limits) {
+  const result = await runProcess('pdfinfo', ['-'], {
     input: buffer,
-    timeout: limits.infoTimeoutMs,
-    maxBuffer: 1024 * 1024,
-    encoding: 'utf8',
-    windowsHide: true,
+    timeoutMs: limits.infoTimeoutMs,
+    maxOutputBytes: 1024 * 1024,
     env: {
       PATH: process.env.PATH || '',
       LANG: 'C.UTF-8',
@@ -71,12 +159,10 @@ function runPdftotext(buffer, limits, { firstPage, lastPage } = {}) {
     args.push('-f', String(firstPage), '-l', String(lastPage));
   }
   args.push('-', '-');
-  return spawnSync('pdftotext', args, {
+  return runProcess('pdftotext', args, {
     input: buffer,
-    timeout: limits.extractTimeoutMs,
-    maxBuffer: limits.maxOutputBytes,
-    encoding: 'utf8',
-    windowsHide: true,
+    timeoutMs: limits.extractTimeoutMs,
+    maxOutputBytes: limits.maxOutputBytes,
     env: {
       PATH: process.env.PATH || '',
       LANG: 'C.UTF-8',
@@ -115,7 +201,7 @@ function errorMessage(result, limits) {
  *   `text` uses form-feed (`\f`) between pages so callers can segment on page
  *   boundaries.
  */
-export function extractPdfText(buffer, options = {}) {
+export async function extractPdfText(buffer, options = {}) {
   const limits = { ...PDF_LIMITS, ...(options && typeof options === 'object' ? options : {}) };
   if (!isPdfBuffer(buffer)) {
     return { ok: false, reason: 'NOT_PDF', message: '不是有效的 PDF（缺少 %PDF- 文件头）。' };
@@ -123,11 +209,11 @@ export function extractPdfText(buffer, options = {}) {
 
   // A cheap first probe tells us whether the extractor exists at all and lets
   // us avoid running it over more than maxPages pages when pdfinfo knows the
-  // page count.
-  const totalPagesProbe = probePageCount(buffer, limits);
+  // page count. Both probes are async (v93 P2-6): no event-loop blocking.
+  const totalPagesProbe = await probePageCount(buffer, limits);
   const tooManyPages = totalPagesProbe !== null && totalPagesProbe > limits.maxPages;
 
-  const result = runPdftotext(buffer, limits, tooManyPages
+  const result = await runPdftotext(buffer, limits, tooManyPages
     ? { firstPage: 1, lastPage: limits.maxPages }
     : undefined);
   if (result.error || result.status !== 0) {

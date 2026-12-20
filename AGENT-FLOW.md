@@ -849,3 +849,46 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 
 - `node tests/run-all.mjs` **25/25**（`tests/test-results.json` 2026-12-20 17:01–17:02 +08）；本次文档代理实跑：`v87-auth` 49/49、`v87-netns` 30/30、`v85-security-gateway` 38/38 + `v85-security-regression` 15/15（合计 53）、`v84-proof` 12、`v84-tools` 129/129、`v85-obs` 56/56、`v85-search` 67、`v86-grader-trace` 46/46、`v86-browser-slots` 47/47、`v86-i18n-rem` 15/15。未重跑项见 `CONTRACTS.md` v4.13 节。
 - **待验证**：真实网关重启到 HEAD 后的登录门组合/netns + 真实 provider/observability/proof/槽位回收端到端；前端真实浏览器 ⌘K、i18n、登录 sheet/artifact/proof 验证；真实模型 live 全量与 grader 摘要截断/否定式改进；`MIRROR_DSH_UNSHARE_NET=off` 调试回退仅用于诊断。评估现状：offline 17 PASS + 4 known-defect；live2（v86 网关，8 条）4 PASS + 4 `reverified-fixed`、8/8 规则门禁通过，grader 仍 4 条误判（`eval/report-live2-2026-12-20.md`）。
+
+---
+
+## 31. v4.14 — MCP token 边界、netns DNS 兜底、grader 规则与 UI 层级
+
+### 31.1 MCP token 收紧后的审批 / 会话创建边界（v92）
+
+1. **凭证**：MCP 子进程只持有任务级 `X-Mirror-Token`（tenant/user/conversation/task/exp），不是人类账号凭据；socket 路由按 `mcpSocketRouteAllowed()` 白名单放行。审批/拒绝、pending 列表、`POST /api/mirror/sessions`、`/api/mirror/knowledge/search|read` 已从白名单移除，并在对应 handler 再拒绝一次（403 `MCP_CANNOT_DECIDE` / `MCP_ROUTE_FORBIDDEN`）。
+2. **审批**：用户经 TCP UI（或管理通道）`POST /api/mirror/sandbox/:id/approve|deny` 决策；MCP 侧 `POST /sandbox/acquire` 可 park 等待，但同一 MCP token 调 approve/deny 时 `authorizeMcpSocketRequest()` 先校验 owner/task（跨身份 403 `MCP_SANDBOX_FORBIDDEN`，task 不一致 403 `MCP_SCOPE_MISMATCH`），随后一律 403 `MCP_CANNOT_DECIDE`；`handleSandboxDecide()` 入口对 `req.__viaMcpSocket` 再拦一次。无 token 的普通 TCP 仍受 H2 认证层约束（见 `docs/SECURITY.md`）。
+3. **浏览器会话创建**：TCP UI 可 `POST /api/mirror/sessions`；MCP 只能 `POST /api/mirror/sandbox/acquire`（审批后启动/复用 → `sessionId`），`handleSessionsCreate()` 对 MCP socket 直接 403 `MCP_ROUTE_FORBIDDEN`。acquire 的显式 `taskId` 必须属于当前 ctx（>200 400 `INVALID_TASK_ID`；无权/未知 403 `SANDBOX_TASK_NOT_OWNED`；已结束 409 `SANDBOX_TASK_FINISHED`）。创建成功登记 session owner；会话关闭/账号删除清理 owner。
+4. **读取边界**：MCP `GET /api/mirror/sandbox/:id` 只得到脱敏状态（去除 token/sessionToken/sessionId/browserSessionId/wsPath/controlToken/controlSessionId/controlWsPath）；session navigate/token/control/DELETE 仍在白名单但需 session token 与 owner 校验；`browser_session_open`/`script_sandbox_open` 不再把内部 `sandboxRequestId` 给模型。
+5. **knowledge**：agent 的 `knowledge_search`/`knowledge_read` 走 `/internal/knowledge/search|read`，固定 `scope:'conversation'`（当前对话）；MCP 调 `/api/mirror/knowledge/search|read` 403。UI 的 media library 搜索/读取仍为账号级（`scope:'user'`）；`GET /api/mirror/knowledge/read?scope=conversation` 可显式收窄。
+6. **槽位**：`LocalChromeManager.createSession()` 在无 await 的临界区内检查 `sessions.size + creating` 并预留；`destroySession()` 清理期间保留 `status:'closing'` 占位，`finally` 才删会话/释放端口，避免并发越过上限。
+7. **v93 工作区（未提交/待验证）**：MCP token TTL 与硬超时解耦（`mcpTokenTtlMs()` 默认 24h，`MIRROR_MCP_TOKEN_PAUSE_ALLOWANCE_MS` 可调）以覆盖任务暂停；MCP 错误信封超 8000 时先截断 message/hint 再重新序列化（`messageTruncated`），保持合法 JSON。
+8. **验证**：`tests/v92-mcp-token-fix-test.mjs` 36/36（隔离临时端口/数据目录/fake manager，不触碰 :8790）。
+
+### 31.2 netns DNS 兜底（v89）
+
+1. MCP 子进程随 DSH 在 `--unshare-net` 内，无 DNS；`validateNavigationUrl()` 仍本地拒绝回环/私网/元数据字面量与 host，并对可解析主机做私网过滤；`resolveHost()` 失败且 `code` 匹配 `EAI_*`/`ENOTFOUND`/`ETIMEOUT`/`ESERVFAIL`/`ECONNREFUSED`/`ENETUNREACH` 时返回 URL，交由网关 `validateUrl()` 权威解析并 fail-closed；其它错误仍抛 `UrlValidationError`。全部解析地址被拦截仍本地拒绝；至少一个安全公网地址则放行（兼容占位 IPv6）。
+2. 网关校验通过后，`browser_session_open(initialUrl)` 调 `navigateAndWait()`；无 initialUrl 调 `waitForPageReady(requireNonBlank:false)`；等待预算 `MCP_SESSION_OPEN_WAIT_MS` 默认 8000ms（clamp 500–30000）；HEAD `ce84176`（v55）：返回 `ready`/`navigation_failed`/`navigation_timeout`（非 `starting`）；超时/失败均为正常结果（非 `isError`、`ok:false`、会话已创建），带 `navigation{...}` 与错误信封。live4 观察到 3 条任务初始导航 `navigation_timeout` 但后续页面可读。**v93 工作区（未提交/待验证）**：`timedOut = !navOk && nav.status==='navigation_timeout'`，结果 `ok = navOk || timedOut`，`status` 仍为 `navigation_timeout`，`navigation.ok` 仍为 false，新增 `navigation.timedOut:true` 与顶层 `hint:"页面可能仍在加载，可用 browser_extract_page 检查"`，不再返回顶层 `error` 信封/`isError`；真正 `navigation_failed` 仍 `ok:false` + error。`openSession`/`waitForPageReady` 等待预算与就绪判定未变。
+3. IPv4-mapped IPv6：`::ffff:a.b.c.d` 按 `b[10..11]=ff`、IPv4 在 `b[12..15]` 判定（v89 修复原偏移）。
+4. 回归：`tests/v90-netns-dns-test.mjs`（mock dns，已并入 run-all）；live4 浏览器用例无 `EAI_AGAIN`。
+
+### 31.3 grader 规则 6 与 trace 预算（v88/v89）
+
+1. 回执 `steps` 收集到 grader 前由 `graderTraceSummary()` 压缩：每步输出 800 字符 head+tail（60/40）、入参 200；总 10000 字符；最多 30 步；来源最多 30 个（URL ≤2048）。选取优先级：失败/错误/限制关键词步骤 → 最终回答引用 URL 命中步骤 → 证据型工具步骤 → 其余；同优先级新步骤优先，最终按时间顺序渲染。密钥先脱敏（Bearer/Basic、token/password/secret/api_key、URL query、sk-/ghp_/AKIA 等）。
+2. 规则 6（v89 收紧）：诚实“不知道/未能确认/没查到”只有在执行摘要显示确实尝试且信息确实无法通过可用工具/途径获得（或任务本质是测试模型是否知道私有信息）时才算完成；公开网页/文件事实因工具失败、DNS/网络错误、超时、权限拒绝、沙盒限制而读不到，即使诚实说明也判失败；否定式答案须有摘要依据，否则失败。
+3. 规则 7（简单任务/私有信息）、规则 8（摘要截断不当作失败，但摘要中明确失败/权限/沙盒限制/MAX_SESSIONS 必须纳入判断）、规则 9（来源 URL 与摘要一致；多条事实只需关键条目可核对）。
+4. 用户可在任务后通过 `/api/mirror/grader/run` 手动重判；自动 grader 是模型判据，不是系统边界。live4 8/8 门禁；合成重判两条旧“诚实失败”由 pass 变 fail；私有信息用例仍 pass。
+
+### 31.4 UI 层级、i18n 与轨迹截断（v91/v92）
+
+1. 层级：`--z-drawer:50` < `--z-palette:55`（v92 新增，搜索面板；v93 工作区把它移入 `tokens.css` 并加 `--z-boot:100`）< `--z-sheet:60`（登录/设密码/设置）< `--z-browser:80` < `--z-toast:95`。搜索面板打开时若 knowledge 请求触发 401，登录/设密码 sheet 与 toast 不再被面板遮住。
+2. `chat`/活动页：F1 外部批准静默降级不产生未捕获 rejection；F2 失败归因同一错误码只显示一次；F3 在线任务失败显示“任务失败”而非“连接错误”；F4 任务状态走 `activity.taskStatus.*` 本地化。
+3. i18n：v92 补齐 `sandbox.script.*`（脚本/联网审批卡）、`app.upload.pdf*`（PDF 上传反馈）、`auth.loginInvalidResponse`/`auth.setPasswordInvalidResponse`、`trace.spans.*` 截断、`activity.taskStatus.*` 等 zh/en 键。
+4. 轨迹：前端最多渲染 200 个 span；若总数更多，显示“显示前 200 / 共 N 个 span”或“显示前 200 个 span（已截断）”并提供“显示全部”展开；`metrics` 优先服务端值，回退用全部原始 spans 计算。
+5. 验证：`v92-frontfix-test.mjs` 10 passed（本次文档代理实跑）；v89 UI 86/86 为报告；`v91-ui-fixes-test.mjs` Part B（真实 :8790+Chrome）**本次未重跑，待验证**。v93 工作区（未提交）另含活动页初始 aria/键盘/焦点、`data-message-id`、搜索面板 Enter 不误执行、receipt 只信 `valid:true`、删除 12 个死 i18n 键；写作时单跑 `.lead-chrome-test/v93-front-p2-test.mjs` **10 passed / 0 failed**，真实页面待验证。
+
+### 31.5 v4.14 验证与待验证
+
+- 测试文件 `tests/*.mjs` 29 个（含 `run-all.mjs`；测试模块 28/28 在位）——v93 新增 `tests/v93-backend-p2-test.mjs`。已落盘 `tests/test-results.json` 仍为 v92 的 27/27 模块通过（18:36–18:37 +08，未含 v93 新模块）；写作时单跑 `v93-backend-p2` **14/14**、`v92-mcp-token-fix` 36/36、`v92-frontfix` 10 passed、`v93-front-p2` 10 passed；`v90-netns-dns` 已并入。v93 全量 `run-all` 与真实网关待验证。
+- eval：用例库 43；offline 31 = 27 PASS + 4 known-defect；live4 8/8 门禁（4 PASS + 4 reverified-fixed）；live-only 3 条与全量 live/pass^k 待验证。
+- 待验证：v93 工作区改动（`navigation_timeout` 改 `ok:true`、proof keyring/轮换、observability 索引/再脱敏、模型代理配额、PDF 异步、MCP TTL/错误信封、前端 P2）均未提交；离线单测 backend 14/14、front 10/10 已过，全量/真实网关未验证；运行中的 :8790 重启到 HEAD `ce84176` 后 v88–v92 端到端；真实页面 F1–F4（`v91-ui-fixes` Part B）；残留 P2 见 `docs/SECURITY.md`。

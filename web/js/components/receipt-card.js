@@ -1588,7 +1588,9 @@ export function createReceiptCard(ctx) {
     }
     const result = asObject(verified);
     return {
-      valid: Boolean(result && (result.valid === true || (result.valid === undefined && result.ok === true))),
+      // v93 (P2-4): only an explicit verify verdict of valid:true counts.
+      // {ok:true} alone is not proof that verification passed.
+      valid: Boolean(result && result.valid === true),
       reason: result && result.reason ? String(result.reason) : '',
       rootHash: result && result.rootHash ? String(result.rootHash) : (proof.rootHash || ''),
     };

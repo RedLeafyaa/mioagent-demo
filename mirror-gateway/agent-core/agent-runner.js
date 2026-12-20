@@ -71,9 +71,10 @@ const DELIVERY_STATE_DIR = path.join(DSH_TMP_DIR, 'delivery');
 
 // v82-gateway-auth: the MCP child talks to the gateway over a filesystem Unix
 // socket with a per-task HMAC capability token. The token is bound to
-// (tenantId, userId, conversationId, taskId) and expires shortly after the
-// task hard timeout, so even if the agent reads its own token from env it can
-// only reach its own conversation/task on the MCP socket. Format:
+// (tenantId, userId, conversationId, taskId); v93 (P2-7) gives it a long
+// wall-clock TTL (decoupled from the pausable hard timeout), so even if the
+// agent reads its own token from env it can only reach its own
+// conversation/task on the MCP socket. Format:
 //   base64url(JSON{v,tenantId,userId,conversationId,taskId,exp}) + '.' +
 //   base64url(HMAC-SHA256(secret, payload))[:32]
 // The secret is MIRROR_TOKEN_SECRET (shared with auth.js in the gateway
@@ -114,6 +115,8 @@ const MCP_ENV_TOKEN_SUFFIX = '@@';
 // pointing the DSH model transport at a tiny gateway-owned loopback proxy that
 // injects the upstream Authorization header. DSH receives only a random
 // per-run placeholder as DEEPSEEK_API_KEY.
+// v93 (P2-5): per-run defaults; overridable via env for tests/operators.
+const MODEL_PROXY_MAX_REQUESTS = 200;
 const MODEL_PROXY_MAX_REQUEST_BYTES = 160 * 1024 * 1024;
 const MODEL_PROXY_IDLE_TIMEOUT_MS = 300_000;
 const MODEL_PROXY_ALLOWED_METHODS = new Set(['GET', 'POST', 'DELETE', 'HEAD']);
@@ -142,6 +145,39 @@ function mcpTokenSecret() {
 
 function mcpTokenSign(body) {
   return crypto.createHmac('sha256', mcpTokenSecret()).update(body).digest('base64url').slice(0, MCP_TOKEN_SIG_CHARS);
+}
+
+function envPositiveInt(name, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return Math.min(Math.floor(n), max);
+}
+
+const MCP_TOKEN_PAUSE_ALLOWANCE_ENV = 'MIRROR_MCP_TOKEN_PAUSE_ALLOWANCE_MS';
+const MCP_TOKEN_PAUSE_ALLOWANCE_DEFAULT_MS = 24 * 60 * 60 * 1000;
+const MCP_TOKEN_BASE_MARGIN_MS = 120_000;
+
+/**
+ * v93 (P2-7): the hard task timeout is suspended while paused (SIGSTOP), but
+ * the MCP token's wall-clock `exp` cannot follow pause/resume without a
+ * renewal endpoint. Decouple the token TTL from the short task timeout: give
+ * it a long wall-clock lifetime (default 24h, env override) so a long pause
+ * does not expire every MCP tool call. The token stays bound to
+ * (tenant,user,conversation,task) and is only injected into this run.
+ */
+export function mcpTokenTtlMs(timeoutMs) {
+  const base = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.floor(Number(timeoutMs))
+    : 0;
+  const allowance = envPositiveInt(
+    MCP_TOKEN_PAUSE_ALLOWANCE_ENV,
+    MCP_TOKEN_PAUSE_ALLOWANCE_DEFAULT_MS,
+    60_000,
+    30 * 24 * 60 * 60 * 1000,
+  );
+  return Math.max(base + MCP_TOKEN_BASE_MARGIN_MS, allowance);
 }
 
 /**
@@ -261,8 +297,15 @@ function modelProxySocketPath() {
  * the provider key. Exfiltration of arbitrary URLs is blocked by the path
  * allowlist.
  */
-function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true, forceTcp = false } = {}) {
+export function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true, forceTcp = false } = {}) {
   return new Promise((resolve, reject) => {
+    // v93 (P2-5): per-run request quota + single-request size/duration limits.
+    const proxyLimits = {
+      maxRequests: envPositiveInt('MIRROR_MODEL_PROXY_MAX_REQUESTS', MODEL_PROXY_MAX_REQUESTS, 1, 100_000),
+      maxRequestBytes: envPositiveInt('MIRROR_MODEL_PROXY_MAX_REQUEST_BYTES', MODEL_PROXY_MAX_REQUEST_BYTES, 64, 512 * 1024 * 1024),
+      idleTimeoutMs: envPositiveInt('MIRROR_MODEL_PROXY_IDLE_TIMEOUT_MS', MODEL_PROXY_IDLE_TIMEOUT_MS, 50, 3_600_000),
+    };
+    let requestCount = 0;
     let upstream;
     try {
       upstream = new URL(upstreamBaseURL);
@@ -319,8 +362,15 @@ function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true,
         return;
       }
       const declaredLength = Number(req.headers['content-length'] || 0);
-      if (Number.isFinite(declaredLength) && declaredLength > MODEL_PROXY_MAX_REQUEST_BYTES) {
+      if (Number.isFinite(declaredLength) && declaredLength > proxyLimits.maxRequestBytes) {
         rejectRequest(413, 'MODEL_PROXY_REQUEST_TOO_LARGE');
+        return;
+      }
+      // v93 (P2-5): count every authenticated, allowlisted request forwarded
+      // for this run; exceeding the per-task quota fails closed with 429.
+      requestCount += 1;
+      if (requestCount > proxyLimits.maxRequests) {
+        rejectRequest(429, 'MODEL_PROXY_QUOTA_EXCEEDED');
         return;
       }
       const targetPath = `${upstreamRootPath}${pathname.slice(3)}${parsed.search || ''}`;
@@ -370,7 +420,7 @@ function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true,
       let rejected = false;
       req.on('data', (chunk) => {
         received += chunk.length;
-        if (received > MODEL_PROXY_MAX_REQUEST_BYTES && !rejected) {
+        if (received > proxyLimits.maxRequestBytes && !rejected) {
           rejected = true;
           try { upstreamReq.destroy(); } catch { /* ignore */ }
           if (!res.headersSent) sendJson(413, 'MODEL_PROXY_REQUEST_TOO_LARGE');
@@ -378,7 +428,7 @@ function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp = true,
           try { req.destroy(); } catch { /* ignore */ }
         }
       });
-      upstreamReq.setTimeout(MODEL_PROXY_IDLE_TIMEOUT_MS, () => {
+      upstreamReq.setTimeout(proxyLimits.idleTimeoutMs, () => {
         try { upstreamReq.destroy(new Error('MODEL_PROXY_UPSTREAM_TIMEOUT')); } catch { /* ignore */ }
         if (!res.headersSent) sendJson(504, 'MODEL_PROXY_UPSTREAM_TIMEOUT');
         else { try { res.destroy(); } catch { /* ignore */ } }
@@ -1697,7 +1747,9 @@ export async function runAgentTask(opts = {}) {
     userId,
     conversationId,
     taskId: mcpTaskId,
-    ttlMs: timeout + 120_000,
+    // v93 (P2-7): decoupled from the short hard timeout so a long pause
+    // (which suspends the hard timeout timer) does not expire MCP tools.
+    ttlMs: mcpTokenTtlMs(timeout),
   });
   const mcpEnv = {
     MUSE_BROWSER_SESSION_ID: typeof extraEnv?.MUSE_BROWSER_SESSION_ID === 'string' ? extraEnv.MUSE_BROWSER_SESSION_ID : '',

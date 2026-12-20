@@ -2,7 +2,7 @@
    MioAgent v2 — activity & tasks page (full-screen, no bottom nav)
    ========================================================================== */
 
-import { el, clear, svgIcon, formatRelative, formatClock } from '../utils/dom.js';
+import { el, clear, svgIcon, formatClock } from '../utils/dom.js';
 import { t } from '../i18n.js';
 import { createTaskTracePanel } from './task-trace.js';
 
@@ -66,7 +66,6 @@ function entriesFor(state, segment) {
         taskId: task.taskId,
         title: task.title || t('activity.realTask'),
         body: taskStatusLabel(task.status),
-        meta: [task.taskId, formatRelative(task.createdAt)],
         ts: task.createdAt || Date.now(),
       });
     }
@@ -77,7 +76,6 @@ function entriesFor(state, segment) {
         id: `prompt:${message.id}`,
         title: message.text.slice(0, 80),
         body: t('activity.submitted'),
-        meta: [formatRelative(message.ts)],
         ts: message.ts,
       });
     }
@@ -88,7 +86,6 @@ function entriesFor(state, segment) {
         id: `approval:${approval.approvalId}`,
         title: approval.summary || t('activity.sentinelApproval'),
         body: approval.action || '',
-        meta: [approval.risk || 'L1', approval.status || 'pending', formatRelative(approval.receivedAt)],
         ts: approval.receivedAt || Date.now(),
       });
     }
@@ -98,7 +95,6 @@ function entriesFor(state, segment) {
       id: 'permission-control',
       title: t('activity.browserControl'),
       body: state.owner === 'human' ? t('activity.browserHuman') : t('activity.browserAgent'),
-      meta: [state.owner === 'human' ? 'human' : 'agent'],
       ts: Date.now(),
     });
     const health = state.health;
@@ -109,7 +105,6 @@ function entriesFor(state, segment) {
       body: health
         ? `${health.mode} · browserAvailable=${Boolean(health.browserAvailable)} · Docker=${Boolean(health.dockerAvailable)} · DSH=${Boolean(health.dshReady)}`
         : t('activity.healthUnknown'),
-      meta: [health ? health.mode : 'unknown'],
       ts: Date.now(),
     });
   } else {
@@ -122,7 +117,6 @@ function entriesFor(state, segment) {
         id: `activity:${item.id}`,
         title: item.message,
         body: '',
-        meta: [item.level || 'info', formatClock(item.ts)],
         ts: item.ts,
       });
     }
@@ -171,6 +165,10 @@ export function createActivityPage(ctx) {
   const nameNode = el('div', { class: 'activity-name', text: 'MioAgent' });
   const statusNode = el('p', { class: 'activity-status', text: t('activity.ready') });
 
+  // v93 (P2-6): the initial tab must be marked selected on first render (the
+  // old code hardcoded aria-selected="false" on all four tabs), and each tab
+  // now points at the shared tabpanel and participates in roving tabindex.
+  let activeSegment = 'tasks';
   const segButtons = new Map();
   const segBar = el(
     'div',
@@ -178,12 +176,20 @@ export function createActivityPage(ctx) {
   );
   for (const segment of SEGMENTS) {
     const labelText = t(segment.labelKey);
+    const selected = segment.id === activeSegment;
     const button = el(
       'button',
       {
         class: 'activity-seg__btn',
         type: 'button',
-        attrs: { role: 'tab', 'aria-selected': 'false', 'aria-label': labelText },
+        attrs: {
+          role: 'tab',
+          id: `activity-tab-${segment.id}`,
+          'aria-selected': String(selected),
+          'aria-controls': 'activity-content',
+          'aria-label': labelText,
+          tabindex: selected ? '0' : '-1',
+        },
         on: { click: () => setSegment(segment.id) },
       },
       svgIcon(segment.icon, 18),
@@ -192,8 +198,37 @@ export function createActivityPage(ctx) {
     segButtons.set(segment.id, button);
     segBar.append(button);
   }
+  segBar.addEventListener('keydown', (event) => {
+    const key = String((event && event.key) || '');
+    if (key !== 'ArrowRight' && key !== 'ArrowLeft' && key !== 'Home' && key !== 'End') return;
+    const ids = SEGMENTS.map((segment) => segment.id);
+    let index = ids.indexOf(activeSegment);
+    if (index < 0) index = 0;
+    if (key === 'ArrowRight') index = (index + 1) % ids.length;
+    else if (key === 'ArrowLeft') index = (index - 1 + ids.length) % ids.length;
+    else if (key === 'Home') index = 0;
+    else if (key === 'End') index = ids.length - 1;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    const next = ids[index];
+    setSegment(next);
+    const button = segButtons.get(next);
+    if (button && typeof button.focus === 'function') {
+      try {
+        button.focus();
+      } catch {
+        /* ignore */
+      }
+    }
+  });
 
-  const content = el('div', { class: 'activity-content' });
+  const content = el('div', {
+    class: 'activity-content',
+    attrs: {
+      id: 'activity-content',
+      role: 'tabpanel',
+      'aria-labelledby': 'activity-tab-tasks',
+    },
+  });
   const scroll = el(
     'div',
     { class: 'activity-page' },
@@ -206,7 +241,6 @@ export function createActivityPage(ctx) {
   );
   const root = el('section', { class: 'view', 'aria-label': t('activity.title') }, scroll);
 
-  let activeSegment = 'tasks';
   let lastKey = '';
   let lastName = '';
   let lastStatus = '';
@@ -219,15 +253,41 @@ export function createActivityPage(ctx) {
     tracePanel = null;
   }
 
+  function focusNode(node) {
+    if (!node || typeof node.focus !== 'function') return;
+    try {
+      node.focus();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function focusTraceButton(taskId) {
+    const id = String(taskId || '');
+    if (!id) return;
+    let target = null;
+    try {
+      const buttons = [...content.querySelectorAll('.activity-card__trace-btn')];
+      target = buttons.find((button) => button && button.dataset && button.dataset.taskId === id) || null;
+    } catch {
+      target = null;
+    }
+    focusNode(target);
+  }
+
   function closeTrace() {
     if (!openTraceTaskId && !tracePanel) return;
+    const taskId = openTraceTaskId;
     destroyTracePanel();
     openTraceTaskId = '';
     lastKey = '';
     update(ctx.store.getState());
+    // v93 (P2-6): closing rebuilds the cards, so put focus back on the
+    // "view trace" button that opened the panel.
+    focusTraceButton(taskId);
   }
 
-  function toggleTrace(taskId, title) {
+  function toggleTrace(taskId) {
     const id = String(taskId || '');
     if (!id) return;
     if (openTraceTaskId === id) {
@@ -238,12 +298,20 @@ export function createActivityPage(ctx) {
     openTraceTaskId = id;
     tracePanel = createTaskTracePanel(ctx.api, {
       taskId: id,
-      title: title || '',
       onClose: closeTrace,
     });
     lastKey = '';
     update(ctx.store.getState());
     void tracePanel.load();
+    // v93 (P2-6): the clicked button is replaced by update(); move focus into
+    // the newly opened panel so keyboard/screen-reader users stay in context.
+    let closeBtn = null;
+    try {
+      closeBtn = tracePanel.el.querySelector('.task-trace__close');
+    } catch {
+      closeBtn = null;
+    }
+    focusNode(closeBtn);
   }
 
   function setSegment(id) {
@@ -254,7 +322,12 @@ export function createActivityPage(ctx) {
     }
     activeSegment = id;
     for (const [key, button] of segButtons) {
-      button.setAttribute('aria-selected', String(key === id));
+      const selected = key === id;
+      button.setAttribute('aria-selected', String(selected));
+      button.setAttribute('tabindex', selected ? '0' : '-1');
+    }
+    if (typeof content.setAttribute === 'function') {
+      content.setAttribute('aria-labelledby', `activity-tab-${id}`);
     }
     lastKey = '';
     update(ctx.store.getState());
@@ -279,11 +352,12 @@ export function createActivityPage(ctx) {
             {
               class: 'activity-card__trace-btn',
               type: 'button',
+              dataset: { taskId: entry.taskId },
               attrs: {
                 'aria-expanded': String(expanded),
                 'aria-label': t('trace.openAria', { title: entry.title }),
               },
-              on: { click: () => toggleTrace(entry.taskId, entry.title) },
+              on: { click: () => toggleTrace(entry.taskId) },
             },
             svgIcon('activity', 12),
             el('span', { text: expanded ? t('trace.hide') : t('trace.open') }),

@@ -239,3 +239,17 @@
 - 离线套件：`node tests/run-all.mjs` **25/25** 文件通过（`tests/test-results.json` 2026-12-20 17:01–17:02 +08）。本次文档代理实跑专项：v87-auth 49/49、v87-netns 30/30、v85-security 53（38+15）、v84-proof 12、v84-tools 129/129、v85-obs 56/56、v85-search 67、v86-grader-trace 46/46、v86-browser-slots 47/47、v86-i18n-rem 15/15。
 - 评估：offline 17 PASS + 4 known-defect；live2（v86 网关，8 条）4 PASS + 4 `reverified-fixed`、8/8 规则门禁通过，grader 仍 4 条误判（摘要截断/否定式）；真实模型 live 全量（30 条）与 pass^k 待验证（`eval/report-live2-2026-12-20.md`）。
 - 仍未完成 / 待验证：真实网关重启到 HEAD 后的 v87 端到端（登录门组合、netns + 真实 provider、proof/observability 路由、槽位回收）；前端真实浏览器下的 ⌘K/i18n/登录/artifact/proof 验证；H2 剩余项（默认 demo 登录门关闭/开放注册、模型占位符配额、脚本 `network:true` 任意公网、bwrap 无 seccomp/磁盘配额、proof 单密钥无轮换）；`start-dsh.sh` 跟随版本指针未接线（v4.11 遗留）。详见 `docs/SECURITY.md`。
+
+---
+
+## 8. v4.14 状态追加（2026-12-20）
+
+- 已完成并提交（HEAD `ce84176`，v4.14 段；覆盖 v88–v92）：
+  - v88 `9309a71`：grader trace 预算（每步 800 head+tail、总 10000、30 步、优先级选取）、规则 6–9、浏览器槽位压力回收/stale socket 清理、任务轨迹 UI。
+  - v89 `2789fbc` / v90 `e879769`：MCP client netns DNS 延后（网关 SSRF 权威）与 IPv4-mapped IPv6 偏移修复、规则 6 收紧、沙盒无网络提示；v89 报告（live3、V89-UI-VERIFY 86/86、ATTACK-RETEST 13 案例）。
+  - v91 `f167479`：v89 UI F1–F4 修复；live4 报告（8/8 门禁：4 PASS + 4 reverified-fixed）。
+  - v92 `ce84176`：MCP token 收紧（不能自批/建会话/账号级 knowledge；GET 脱敏；内部 knowledge conversation scope；显式 taskId 归属）；槽位容量原子化；session owner 清理；模型结果去除 sandboxRequestId；前端 z-index 55/60/95、i18n 补齐、轨迹截断提示；eval 扩展（用例库 43/offline 31）。
+- 文档已同步：`CONTRACTS.md` v4.14 节、`README.md`「v4.14 修复与评测」、`AGENT-FLOW.md` §31、`docs/SECURITY.md`（v4.14 基线/残留 P2/已验证清单）、本文件。
+- 测试：`tests/*.mjs` 29 个文件（含 `run-all.mjs`；测试模块 28/28 在位，v93 新增 `tests/v93-backend-p2-test.mjs`）；已落盘 `tests/test-results.json` 仍为 v92 的 27/27 模块通过（18:36–18:37 +08）；本轮文档代理实跑 `v92-mcp-token-fix` 36/36、`v92-frontfix` 10 passed、`v93-backend-p2` 14/14、`v93-front-p2` 10 passed；未重跑全量 `run-all`。
+- 评估：offline 31 条 = 27 PASS + 4 known-defect；live4 8/8 门禁；live-only 3 条与 live 全量/pass^k 待验证。
+- 待验证：v93 工作区改动（未提交；离线单测 backend 14/14、front 10/10 已跑，全量/真实网关待验证）——`browser_session_open` 超时改 `ok:true` + `navigation.timedOut:true` + hint；proof keyring/`scripts/rotate-proof-key.mjs`；observability 索引/再脱敏；模型代理每 run 配额；PDF 异步子进程；MCP TTL 默认 24h/错误信封合法 JSON；前端 z-index 归位/死 i18n/无障碍/焦点/搜索 Enter/receipt 验证——需提交后测试并重启复验；运行中的 :8790 重启到 HEAD `ce84176` 后的 v92 端到端；`v91-ui-fixes` 真实页面复验；`docs/SECURITY.md` v4.14 残留 P2（proof 密钥轮换、observability 全量扫描、模型代理配额、PDF spawnSync、MCP TTL vs pause、DNS rebinding 检查时机、H2 认证默认开放、knowledge read UI 账户级默认、旧密钥轮换等）。

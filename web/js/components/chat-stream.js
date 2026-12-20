@@ -498,6 +498,10 @@ function userActions(message) {
 }
 
 function messageNode(message, state) {
+  // v93 (P2-7): expose the message id so search-palette can locate the exact
+  // bubble instead of relying on a text-prefix fallback.
+  const messageId = message && message.id != null ? String(message.id) : '';
+  const idProp = messageId ? { dataset: { messageId } } : {};
   if (message.role === 'system') {
     const cls =
       message.kind === 'error'
@@ -505,7 +509,7 @@ function messageNode(message, state) {
         : message.kind === 'preview'
           ? 'msg__system is-preview'
           : 'msg__system';
-    return el('div', { class: 'msg msg--system' }, el('div', { class: cls, text: message.text }));
+    return el('div', { class: 'msg msg--system', ...idProp }, el('div', { class: cls, text: message.text }));
   }
   if (message.role === 'user') {
     const body = el('div', { class: 'msg__body' });
@@ -515,7 +519,7 @@ function messageNode(message, state) {
     }
     if (message.pending) body.append(el('div', { class: 'msg__sending', text: t('msg.stillSending') }));
     body.append(userActions(message));
-    return el('div', { class: 'msg msg--user' }, body);
+    return el('div', { class: 'msg msg--user', ...idProp }, body);
   }
 
   const body = el('div', { class: 'msg__body' });
@@ -562,7 +566,7 @@ function messageNode(message, state) {
       }),
     );
   }
-  return el('div', { class: 'msg msg--agent' }, body);
+  return el('div', { class: 'msg msg--agent', ...idProp }, body);
 }
 
 const TOOL_LABELS = [

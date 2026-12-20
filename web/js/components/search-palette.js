@@ -932,6 +932,19 @@ export function createSearchPalette(ctx, options = {}) {
       return;
     }
     if (key === 'Enter') {
+      // v93 (P2-7): Tab moves focus to the close button; Enter must activate
+      // that focused control (native click) instead of running the current
+      // result. Only handle Enter when focus is on the search input itself
+      // (or no focus owner is tracked in a minimal shim).
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const target =
+        event.target && event.target !== document ? event.target : active;
+      const focusedControl =
+        target &&
+        target !== input &&
+        target !== document.body &&
+        target !== document.documentElement;
+      if (focusedControl) return;
       if (flat.length && flat[activeIndex]) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
         if (typeof event.stopPropagation === 'function') event.stopPropagation();

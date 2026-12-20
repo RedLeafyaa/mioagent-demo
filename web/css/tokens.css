@@ -100,12 +100,16 @@
   --header-h: 64px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 
-  /* layers */
+  /* layers (v93: --z-palette moved here from v85-search.css). Cascade note:
+     v35-skin.css is loaded after tokens.css and overrides the toast and boot
+     layers; the palette stays below them in either case. */
   --z-header: 20;
   --z-drawer: 50;
+  --z-palette: 55;
   --z-sheet: 60;
   --z-browser: 80;
   --z-toast: 95;
+  --z-boot: 100;
 }
 
 @media (prefers-reduced-motion: reduce) {

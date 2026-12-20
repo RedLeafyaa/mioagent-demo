@@ -681,7 +681,7 @@ function errorDetail(error) {
  * and swaps to the rendered timeline once `api.getTaskTrace(taskId)` resolves.
  *
  * @param {{getTaskTrace?:Function}|null} api
- * @param {{taskId:string,title?:string,onClose?:Function}} [options]
+ * @param {{taskId:string,onClose?:Function}} [options]
  * @returns {{el:HTMLElement,load:Function,retry:Function,destroy:Function}}
  */
 export function createTaskTracePanel(api, options = {}) {
@@ -694,9 +694,38 @@ export function createTaskTracePanel(api, options = {}) {
   let seq = 0;
 
   function render() {
+    // v93 (P2-6): loading -> ready/error re-renders replace the close button.
+    // If focus was on that button, move it to the new one so keyboard users
+    // are not dropped back to <body> when getTaskTrace resolves.
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const refocusClose = Boolean(
+      active &&
+        typeof host.contains === 'function' &&
+        host.contains(active) &&
+        active.classList &&
+        typeof active.classList.contains === 'function' &&
+        active.classList.contains('task-trace__close'),
+    );
+    const restoreCloseFocus = () => {
+      if (!refocusClose) return;
+      let button = null;
+      try {
+        button = host.querySelector('.task-trace__close');
+      } catch {
+        button = null;
+      }
+      if (button && typeof button.focus === 'function') {
+        try {
+          button.focus();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
     clear(host);
     if (phase === 'ready' && trace) {
       host.append(renderTaskTrace(trace, { taskId, onClose: opts.onClose }));
+      restoreCloseFocus();
       return;
     }
     if (phase === 'loading') {
@@ -709,6 +738,7 @@ export function createTaskTracePanel(api, options = {}) {
           taskId,
         }),
       );
+      restoreCloseFocus();
       return;
     }
     if (phase === 'error') {
@@ -723,6 +753,7 @@ export function createTaskTracePanel(api, options = {}) {
           taskId,
         }),
       );
+      restoreCloseFocus();
       return;
     }
     if (phase === 'unavailable') {
@@ -736,6 +767,7 @@ export function createTaskTracePanel(api, options = {}) {
           taskId,
         }),
       );
+      restoreCloseFocus();
       return;
     }
     host.append(
@@ -748,6 +780,7 @@ export function createTaskTracePanel(api, options = {}) {
         taskId,
       }),
     );
+    restoreCloseFocus();
   }
 
   async function load() {
