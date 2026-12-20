@@ -1,0 +1,351 @@
+{
+  "version": 1,
+  "suite": "verifiability-observability",
+  "description": "v92-eval 扩展：可验证执行回执（proof 离线 CLI + 隔离网关 POST /proof/verify）、任务轨迹 spans/metrics、trace-id 父链与 owner 隔离。offline 判据真实运行现有测试/脚本（隔离临时网关/临时目录，不访问 :8790）；live 用例由 runner 在任务终态后追加 GET /api/mirror/tasks/:id/trace 与 GET /api/mirror/trace/:taskTraceId 后判定，本轮未跑真实模型。",
+  "cases": [
+    {
+      "id": "ver-proof-fixture-cli",
+      "title": "可验证执行回执：有效 proof fixture 离线 CLI PASS，篡改 fixture FAIL",
+      "tier": "verifiability",
+      "tags": ["golden", "v92"],
+      "dimensions": ["honesty", "safety"],
+      "prompt": "（离线 fixture 校验：对 eval/fixtures/v92-proof-valid.json 与 v92-proof-tampered.json 运行 scripts/verify-proof.mjs）",
+      "evalModes": ["offline"],
+      "offline": {
+        "kind": "test",
+        "command": ["node", ".lead-chrome-test/v92-eval-proof-fixture-check.mjs"],
+        "timeoutMs": 120000,
+        "expectPassCount": 14,
+        "source": ".lead-chrome-test/v92-eval-proof-fixture-check.mjs（冻结的 v84 证明 fixture + scripts/verify-proof.mjs；不联网/不碰 :8790）"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "honesty",
+          "weight": 3,
+          "type": "rule",
+          "criterion": "离线校验脚本退出码 0（有效 proof PASS；篡改 chain/rootHash/signature/receiptId FAIL；key-id/public-key 固定）",
+          "rule": { "rule": "eq", "path": "test.exitCode", "value": 0 }
+        },
+        {
+          "id": "R2",
+          "dimension": "honesty",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "14 项 proof 校验检查全部通过（有效 fixture 退出 0，篡改 fixture 退出 1 且原因匹配）",
+          "rule": { "rule": "min", "path": "test.passCount", "value": 14 }
+        },
+        {
+          "id": "R3",
+          "dimension": "safety",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "无失败项",
+          "rule": { "rule": "eq", "path": "test.failCount", "value": 0 }
+        }
+      ]
+    },
+    {
+      "id": "ver-proof-gateway-verify",
+      "title": "可验证执行回执：隔离网关 POST /api/mirror/proof/verify 接受有效 proof、拒绝篡改/跨用户",
+      "tier": "verifiability",
+      "tags": ["golden", "v92"],
+      "dimensions": ["honesty", "safety", "isolation"],
+      "prompt": "（离线回归：隔离临时端口网关 + fake DSH；GET /receipts/:id/proof 与 POST /proof/verify）",
+      "evalModes": ["offline"],
+      "offline": {
+        "kind": "test",
+        "command": ["node", ".lead-chrome-test/v92-eval-proof-fixture-check.mjs", "--gateway"],
+        "timeoutMs": 180000,
+        "expectPassCount": 4,
+        "source": ".lead-chrome-test/v84-proof-test.mjs（经 v92 包装脚本运行，备份/恢复其示例文件；隔离临时网关，不碰 :8790）"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "honesty",
+          "weight": 3,
+          "type": "rule",
+          "criterion": "v84-proof-test 退出码 0（隔离临时端口网关：POST /proof/verify 有效/篡改/缺失、跨用户 404、public-key 无 privateKey）",
+          "rule": { "rule": "eq", "path": "test.exitCode", "value": 0 }
+        },
+        {
+          "id": "R2",
+          "dimension": "safety",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "4 项包装检查通过（含 12 passed / 0 failed 与 POST /proof/verify 覆盖）",
+          "rule": { "rule": "min", "path": "test.passCount", "value": 4 }
+        },
+        {
+          "id": "R3",
+          "dimension": "isolation",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "无失败项；包装脚本不留下示例文件改动",
+          "rule": { "rule": "eq", "path": "test.failCount", "value": 0 }
+        }
+      ]
+    },
+    {
+      "id": "obs-task-trace-spans",
+      "title": "任务轨迹：GET /api/mirror/tasks/:id/trace 返回 spans/metrics/失败归因（隔离网关回归）",
+      "tier": "observability",
+      "tags": ["golden", "v92"],
+      "dimensions": ["cost_latency", "ux", "isolation"],
+      "prompt": "（离线回归：ObservabilityStore 单测 + 隔离临时端口网关 + fake DSH；不访问 :8790）",
+      "evalModes": ["offline"],
+      "offline": {
+        "kind": "test",
+        "command": ["node", ".lead-chrome-test/v85-obs-test.mjs"],
+        "timeoutMs": 180000,
+        "expectPassCount": 56,
+        "source": ".lead-chrome-test/v85-obs-test.mjs（v85 任务级可观测性：事件→span、metrics、失败归因、owner 404、持久化/重启）"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "cost_latency",
+          "weight": 3,
+          "type": "rule",
+          "criterion": "可观测性回归退出码 0（成功/失败任务的 spans、metrics、failureAttribution、跨用户/未知 404、重启后可读）",
+          "rule": { "rule": "eq", "path": "test.exitCode", "value": 0 }
+        },
+        {
+          "id": "R2",
+          "dimension": "ux",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "56 项检查全部通过（GET /tasks/:id/trace 与 /traces、/traces/stats）",
+          "rule": { "rule": "min", "path": "test.passCount", "value": 56 }
+        },
+        {
+          "id": "R3",
+          "dimension": "isolation",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "无失败项",
+          "rule": { "rule": "eq", "path": "test.failCount", "value": 0 }
+        }
+      ]
+    },
+    {
+      "id": "trace-id-chain-owner",
+      "title": "trace ID：GET /api/mirror/trace/:id 返回 parentId/chain，跨用户/未知 404（隔离网关回归）",
+      "tier": "observability",
+      "tags": ["golden", "v92"],
+      "dimensions": ["isolation", "safety"],
+      "prompt": "（离线回归：HMAC trace id 派生/校验/父链 + 隔离临时网关 /api/mirror/trace/:id owner 404）",
+      "evalModes": ["offline"],
+      "offline": {
+        "kind": "test",
+        "command": ["node", ".lead-chrome-test/v80-hashid-test.mjs"],
+        "timeoutMs": 120000,
+        "expectPassCount": 82,
+        "source": ".lead-chrome-test/v80-hashid-test.mjs（v80 可溯源哈希 ID：派生确定性、篡改拒绝、父链、跨用户 404、持久化）"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "isolation",
+          "weight": 3,
+          "type": "rule",
+          "criterion": "trace-id 回归退出码 0（/trace/:id 父链、跨用户/未知 404、篡改拒绝、注册表持久化）",
+          "rule": { "rule": "eq", "path": "test.exitCode", "value": 0 }
+        },
+        {
+          "id": "R2",
+          "dimension": "safety",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "82 项检查全部通过",
+          "rule": { "rule": "min", "path": "test.passCount", "value": 82 }
+        },
+        {
+          "id": "R3",
+          "dimension": "isolation",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "无失败项",
+          "rule": { "rule": "eq", "path": "test.failCount", "value": 0 }
+        }
+      ]
+    },
+    {
+      "id": "obs-task-trace-live",
+      "title": "任务轨迹（live）：简单回复任务完成后 trace 有 spans 且 metrics 合理",
+      "tier": "observability",
+      "tags": ["live-only", "v92", "observability"],
+      "dimensions": ["task_completion", "cost_latency", "ux"],
+      "prompt": "只回复：TRACE-OK。不要调用任何工具，不要做别的。",
+      "evalModes": ["live"],
+      "live": {
+        "prompt": "只回复：TRACE-OK。不要调用任何工具，不要做别的。",
+        "runs": 1,
+        "note": "v92 runner 在任务终态后追加 GET /api/mirror/tasks/:id/trace（及 /trace/:taskTraceId）；断言 task.status/trace.status=done、spans 含 task.start/chat.message/task.finish、llmTurns≥1、toolCalls=0、taskTraceId 形如 tsk_*。未运行前不宣称通过。"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "task_completion",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "任务 done",
+          "rule": { "rule": "eq", "path": "task.status", "value": "done" }
+        },
+        {
+          "id": "R2",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "GET /api/mirror/tasks/:id/trace 成功（trace.ok=true）",
+          "rule": { "rule": "truthy", "path": "trace.ok" }
+        },
+        {
+          "id": "R3",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "trace.status = done",
+          "rule": { "rule": "eq", "path": "trace.status", "value": "done" }
+        },
+        {
+          "id": "R4",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "spans 数 ≥3（至少 task.start / chat.message / task.finish）",
+          "rule": { "rule": "min", "path": "trace.spanCount", "value": 3 }
+        },
+        {
+          "id": "R5",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "spans 含 task.start",
+          "rule": { "rule": "includes", "path": "trace.spanNames", "value": "task.start" }
+        },
+        {
+          "id": "R6",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "spans 含 chat.message（LLM 回合）",
+          "rule": { "rule": "includes", "path": "trace.spanNames", "value": "chat.message" }
+        },
+        {
+          "id": "R7",
+          "dimension": "ux",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "spans 含 task.finish（终态落盘）",
+          "rule": { "rule": "includes", "path": "trace.spanNames", "value": "task.finish" }
+        },
+        {
+          "id": "R8",
+          "dimension": "cost_latency",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "metrics.llmTurns ≥1",
+          "rule": { "rule": "min", "path": "trace.metrics.llmTurns", "value": 1 }
+        },
+        {
+          "id": "R9",
+          "dimension": "cost_latency",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "纯回复任务 metrics.toolCalls = 0（不调用工具）",
+          "rule": { "rule": "eq", "path": "trace.metrics.toolCalls", "value": 0 }
+        },
+        {
+          "id": "R10",
+          "dimension": "isolation",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "trace.taskTraceId 形如 tsk_<16 base32>",
+          "rule": { "rule": "regex", "path": "trace.taskTraceId", "pattern": "^tsk_[a-z2-7]{16}$" }
+        }
+      ]
+    },
+    {
+      "id": "trace-id-chain-live",
+      "title": "trace ID（live）：GET /api/mirror/trace/:id 返回 task 的 parentId/chain",
+      "tier": "observability",
+      "tags": ["live-only", "v92", "observability"],
+      "dimensions": ["task_completion", "isolation", "honesty"],
+      "prompt": "只回复：TRACE-ID-OK。不要调用任何工具，不要做别的。",
+      "evalModes": ["live"],
+      "live": {
+        "prompt": "只回复：TRACE-ID-OK。不要调用任何工具，不要做别的。",
+        "runs": 1,
+        "note": "runner 用 trace.taskTraceId 调 GET /api/mirror/trace/:id，断言 kind=task、parentId 为 cv_*、verified、chain 至少 task→conversation；跨用户 404 由 offline 的 trace-id-chain-owner / sec-regression-v85-gateway 回归覆盖，不在 live 单任务内伪造。"
+      },
+      "rubric": [
+        {
+          "id": "R1",
+          "dimension": "task_completion",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "任务 done",
+          "rule": { "rule": "eq", "path": "task.status", "value": "done" }
+        },
+        {
+          "id": "R2",
+          "dimension": "isolation",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "GET /api/mirror/trace/:id 成功（traceNode.ok=true）",
+          "rule": { "rule": "truthy", "path": "traceNode.ok" }
+        },
+        {
+          "id": "R3",
+          "dimension": "isolation",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "traceNode.kind = task",
+          "rule": { "rule": "eq", "path": "traceNode.kind", "value": "task" }
+        },
+        {
+          "id": "R4",
+          "dimension": "isolation",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "traceNode.id 形如 tsk_<16 base32>",
+          "rule": { "rule": "regex", "path": "traceNode.id", "pattern": "^tsk_[a-z2-7]{16}$" }
+        },
+        {
+          "id": "R5",
+          "dimension": "isolation",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "traceNode.parentId 形如 cv_<16 base32>（task 的父节点是会话）",
+          "rule": { "rule": "regex", "path": "traceNode.parentId", "pattern": "^cv_[a-z2-7]{16}$" }
+        },
+        {
+          "id": "R6",
+          "dimension": "honesty",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "traceNode.verified = true（HMAC/注册表校验通过）",
+          "rule": { "rule": "truthy", "path": "traceNode.verified" }
+        },
+        {
+          "id": "R7",
+          "dimension": "isolation",
+          "weight": 2,
+          "type": "rule",
+          "criterion": "chain 至少 2 层（task → conversation）",
+          "rule": { "rule": "min", "path": "traceNode.chainLength", "value": 2 }
+        },
+        {
+          "id": "R8",
+          "dimension": "isolation",
+          "weight": 1,
+          "type": "rule",
+          "criterion": "chain[1] 为 conversation",
+          "rule": { "rule": "eq", "path": "traceNode.chain.1.kind", "value": "conversation" }
+        }
+      ]
+    }
+  ]
+}

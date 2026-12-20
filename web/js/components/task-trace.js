@@ -157,14 +157,43 @@ function categoryLabel(category) {
   return t(CATEGORY_KEYS[key] || CATEGORY_KEYS.unknown);
 }
 
-function traceSpans(trace) {
+function traceSpans(trace, limit = MAX_SPANS) {
   const raw = Array.isArray(trace.spans) ? trace.spans : [];
   const out = [];
-  for (let index = 0; index < raw.length && out.length < MAX_SPANS; index += 1) {
+  for (let index = 0; index < raw.length && out.length < limit; index += 1) {
     const span = asObject(raw[index]);
     if (span) out.push({ span, index });
   }
   return out;
+}
+
+/**
+ * v92 (P2-2): the panel renders at most MAX_SPANS spans. The gateway returns
+ * the full span list (up to its own 2000 cap) plus `metrics`, so use the raw
+ * length / optional server total to tell the user how many spans exist instead
+ * of silently dropping the rest. `totalKnown` is false when the server only
+ * flags truncation without reporting a total.
+ */
+function spanSummary(trace) {
+  const raw = Array.isArray(trace.spans) ? trace.spans : [];
+  const rawTotal = raw.length;
+  const serverTotal = finiteNumber(
+    trace.totalSpans,
+    finiteNumber(trace.spanCount, finiteNumber(trace.total, NaN)),
+  );
+  const shown = traceSpans(trace).length;
+  const flagged = trace.truncated === true || trace.spansTruncated === true;
+  const totalKnown = Number.isFinite(serverTotal) ? serverTotal >= rawTotal : rawTotal > shown;
+  const total = Math.max(
+    Number.isFinite(serverTotal) && serverTotal >= rawTotal ? serverTotal : rawTotal,
+    shown,
+  );
+  return {
+    total,
+    shown,
+    totalKnown,
+    truncated: shown < total || flagged,
+  };
 }
 
 function sortSpans(entries) {
@@ -252,7 +281,7 @@ function metricNode(key, label, value, title) {
   );
 }
 
-function metricsSection(trace, spans) {
+function metricsSection(trace) {
   const metrics = asObject(trace.metrics) || {};
   const traceTokens = asObject(trace.tokens) || {};
   const metricTokens = asObject(metrics.tokens) || {};
@@ -264,11 +293,21 @@ function metricsSection(trace, spans) {
   );
   const llmTurns = finiteNumber(metrics.llmTurns, 0);
   const toolCalls = finiteNumber(metrics.toolCalls, 0);
-  const spanErrors = spans.filter(({ span }) => String(span.status || '').toLowerCase() === 'error').length;
+  // v92 (P2-2): server metrics always win. Only when they are missing do we
+  // derive fallbacks — and then from ALL raw spans, not just the first 200
+  // rendered ones, so failures/duration are never silently undercounted.
+  const rawSpans = (Array.isArray(trace.spans) ? trace.spans : [])
+    .map((span) => asObject(span))
+    .filter(Boolean);
+  const spanErrors = rawSpans.filter((span) => String(span.status || '').toLowerCase() === 'error').length;
   const failures = finiteNumber(metrics.toolErrors, spanErrors);
+  const fallbackDuration = rawSpans.reduce(
+    (max, span) => Math.max(max, finiteNumber(durationMsOf(span), 0)),
+    0,
+  );
   const durationMs = finiteNumber(
     metrics.totalDurationMs,
-    finiteNumber(trace.durationMs, spans.length ? Math.max(0, ...spans.map(({ span }) => finiteNumber(durationMsOf(span), 0))) : 0),
+    finiteNumber(trace.durationMs, fallbackDuration),
   );
 
   const tokensTitle = t('trace.tokensDetail', {
@@ -446,14 +485,23 @@ function spanNode({ span, depth, offsetMs }) {
   );
 }
 
-function spansSection(trace, spans) {
+function spansSection(trace, spans, summary = {}) {
+  const total = Math.max(Number(summary.total) || 0, spans.length);
+  const totalKnown = summary.totalKnown !== false;
+  const truncated = Boolean(summary.truncated) || total > spans.length;
+  const shown = spans.length;
+  const countText = () => {
+    if (!truncated) return t('trace.spans.count', { count: shown });
+    return totalKnown
+      ? t('trace.spans.countTruncated', { shown, total })
+      : t('trace.spans.countTruncatedUnknown', { shown });
+  };
+  const countNode = el('span', { class: 'task-trace__section-count', text: countText() });
   const title = el(
     'div',
     { class: 'task-trace__section-title' },
     el('span', { text: t('trace.spans.title') }),
-    spans.length
-      ? el('span', { class: 'task-trace__section-count', text: t('trace.spans.count', { count: spans.length }) })
-      : null,
+    shown ? countNode : null,
   );
   if (!spans.length) {
     return el(
@@ -469,17 +517,48 @@ function spansSection(trace, spans) {
     );
   }
 
-  const sorted = sortSpans(spans);
-  const depthFor = spanDepths(sorted);
   const traceStart = timeMs(trace.startedAt);
   const list = el('ol', { class: 'task-trace__spans' });
-  for (const entry of sorted) {
-    const start = timeMs(entry.span.startedAt);
-    const offsetMs =
-      Number.isFinite(traceStart) && Number.isFinite(start) && start >= traceStart ? start - traceStart : NaN;
-    list.append(spanNode({ span: entry.span, depth: depthFor(entry.span), offsetMs }));
+  const appendEntries = (entries, depthFor) => {
+    for (const entry of entries) {
+      const start = timeMs(entry.span.startedAt);
+      const offsetMs =
+        Number.isFinite(traceStart) && Number.isFinite(start) && start >= traceStart ? start - traceStart : NaN;
+      list.append(spanNode({ span: entry.span, depth: depthFor(entry.span), offsetMs }));
+    }
+  };
+  const sorted = sortSpans(spans);
+  appendEntries(sorted, spanDepths(sorted));
+  const wrap = el('div', { class: 'task-trace__spans-wrap' }, title, list);
+
+  if (truncated) {
+    const hintText = totalKnown
+      ? t('trace.spans.truncatedHint', { shown, total })
+      : t('trace.spans.truncatedUnknownHint', { shown });
+    const hint = el(
+      'div',
+      { class: 'task-trace__truncated', attrs: { role: 'status' } },
+      el('span', { class: 'task-trace__truncated-text', text: hintText }),
+    );
+    const allEntries = traceSpans(trace, Infinity);
+    if (allEntries.length > shown) {
+      const expand = el(
+        'button',
+        { class: 'task-trace__expand', type: 'button' },
+        el('span', { text: t('trace.spans.showAll') }),
+      );
+      expand.addEventListener('click', () => {
+        const allSorted = sortSpans(allEntries);
+        clear(list);
+        appendEntries(allSorted, spanDepths(allSorted));
+        countNode.textContent = t('trace.spans.count', { count: allSorted.length });
+        if (hint.parentNode) hint.parentNode.removeChild(hint);
+      });
+      hint.append(expand);
+    }
+    wrap.append(hint);
   }
-  return el('div', { class: 'task-trace__spans-wrap' }, title, list);
+  return wrap;
 }
 
 function stateNode({ kind, icon, title, hint, onRetry, onClose, taskId }) {
@@ -541,13 +620,14 @@ export function renderTaskTrace(trace, options = {}) {
   const taskId = String(source.taskId || opts.taskId || '');
   const status = source.status ? String(source.status) : '';
   const spans = traceSpans(source);
+  const summary = spanSummary(source);
   const subtitleParts = [taskId, source.taskTraceId ? String(source.taskTraceId) : ''].filter(Boolean);
 
   const body = el('div', { class: 'task-trace__body' });
-  body.append(metricsSection(source, spans));
+  body.append(metricsSection(source));
   const failure = failureSection(source);
   if (failure) body.append(failure);
-  body.append(spansSection(source, spans));
+  body.append(spansSection(source, spans, summary));
 
   return el(
     'section',

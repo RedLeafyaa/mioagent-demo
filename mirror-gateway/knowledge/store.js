@@ -1090,9 +1090,13 @@ export class KnowledgeStore {
   /**
    * Read a source's original text by indexed sourceId. Never accepts paths:
    * the sourceId must already be present in the current user's index.
+   * v92 (P1-1): optional `scope: 'conversation'` restricts the source to the
+   * caller's current conversation (matching search/retrieve). The default
+   * stays `'user'` to preserve the existing UI/library behavior for callers
+   * that do not pass a scope; the agent/MCP path always passes conversation.
    * @returns {Promise<{ok:true,source:{sourceId,sourceType,title,conversationId,text},truncated:boolean,totalChars:number}|{ok:false,error:string,message:string}>}
    */
-  async read(ctx, sourceId, { maxChars = 4000, offset = 0 } = {}) {
+  async read(ctx, sourceId, { maxChars = 4000, offset = 0, scope = 'user' } = {}) {
     const sid = typeof sourceId === 'string' ? sourceId.trim() : '';
     if (!SOURCE_ID_RE.test(sid)) {
       return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
@@ -1101,6 +1105,15 @@ export class KnowledgeStore {
     const source = entry.sources.get(sid);
     if (!source) {
       return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+    }
+    if (normalizeScope(scope) === 'conversation') {
+      const currentConv = conversationOf(ctx);
+      const currentDir = currentConv ? safeSegment(currentConv, 'default') : '';
+      const srcConv = typeof source.conversationId === 'string' ? source.conversationId : '';
+      const allowed = srcConv !== '' && (srcConv === currentConv || (currentDir !== '' && srcConv === currentDir));
+      if (!allowed) {
+        return { ok: false, error: 'NOT_FOUND', message: '找不到这份资料' };
+      }
     }
 
     let text = '';

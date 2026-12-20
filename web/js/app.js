@@ -982,6 +982,15 @@ function toast(message, kind = 'info') {
 }
 
 const sheet = createSheet();
+// v92 (P1-1): a sheet (login / set-password / settings) is the topmost modal.
+// Closing the global search palette whenever any sheet opens guarantees the
+// 401 login guidance triggered from a knowledge search is visible and usable
+// instead of sitting underneath the palette layer.
+const showSheet = sheet.show.bind(sheet);
+sheet.show = (options) => {
+  closeSearchPalette();
+  return showSheet(options);
+};
 const confirmDialog = createConfirmDialog();
 dom.sheet.append(sheet.el);
 dom.dialog.append(confirmDialog.el);
@@ -1054,7 +1063,7 @@ function promptLogin({ force = false } = {}) {
       try {
         const result = await rawApi.loginAccount(userId, password);
         const token = result && typeof result.token === 'string' ? result.token : '';
-        if (!token) throw new ApiError('登录回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
+        if (!token) throw new ApiError(t('auth.loginInvalidResponse'), { code: 'INVALID_RESPONSE' });
         identity.setSessionToken(token);
         setPasswordPromptSuppressedFor = '';
         finish(true);
@@ -1167,7 +1176,7 @@ function promptSetPassword({ force = false, setupRequired = false } = {}) {
       try {
         const result = await rawApi.registerAccount(userId, password);
         const token = result && typeof result.token === 'string' ? result.token : '';
-        if (!token) throw new ApiError('设置回应不完整，请重试。', { code: 'INVALID_RESPONSE' });
+        if (!token) throw new ApiError(t('auth.setPasswordInvalidResponse'), { code: 'INVALID_RESPONSE' });
         identity.setSessionToken(token);
         loginPromptSuppressedFor = '';
         setPasswordPromptSuppressedFor = '';
@@ -2603,12 +2612,12 @@ function updateTaskStatus(taskId, status) {
 // v3.2: tool-level sandbox lifecycle handlers (see handleServerMessage below).
 const sandboxReadyResolutions = new Map();
 
-function registerSandboxSessionFromPayload(payload, label = '沙盒浏览器') {
+function registerSandboxSessionFromPayload(payload, label = t('app.sandbox.browserLabel')) {
   const session = sessionFromPayload(payload, label);
   const existing = getLocalSession(session.sessionId);
   if (existing && existing.token === session.token) return session;
   registerSession(session);
-  addActivity('info', `沙盒已启动 ${shortId(session.sessionId, 8)}`, { source: 'server' });
+  addActivity('info', t('app.sandbox.started', { id: shortId(session.sessionId, 8) }), { source: 'server' });
   refreshSessions();
   refreshHealth();
   if (window.matchMedia && window.matchMedia('(min-width: 1100px)').matches) {
@@ -2651,7 +2660,7 @@ async function resolveSandboxReadyCredentials(requestId) {
       try {
         const payload = await api.getSandboxRequest(id);
         if (!payload || payload.ok === false) {
-          throw new ApiError('沙盒请求不存在或不可读。', { code: 'INVALID_RESPONSE' });
+          throw new ApiError(t('app.sandbox.requestUnreadable'), { code: 'INVALID_RESPONSE' });
         }
         // Never register credentials into a different user/conversation when
         // the user switched while this request was in flight.
@@ -2664,13 +2673,16 @@ async function resolveSandboxReadyCredentials(requestId) {
         const sessionId = sanitizeId(payload.sessionId);
         const token = sanitizeToken(payload.token);
         if (sessionId && token) {
-          registerSandboxSessionFromPayload(payload, '沙盒浏览器');
+          registerSandboxSessionFromPayload(payload, t('app.sandbox.browserLabel'));
           return payload;
         }
         const ended = ['denied', 'expired', 'cancelled'].includes(String(payload.status || ''));
         lastError = ended
-          ? sandboxCredentialError('SANDBOX_REQUEST_ENDED', `沙盒请求已结束（${payload.status}）`)
-          : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', '会话凭证尚未就绪');
+          ? sandboxCredentialError(
+              'SANDBOX_REQUEST_ENDED',
+              t('app.sandbox.credentialRequestEnded', { status: payload.status }),
+            )
+          : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', t('app.sandbox.credentialsNotReady'));
         if (ended) break;
       } catch (error) {
         // getSandboxRequest() rejection is fully caught here; the loop retries
@@ -2680,7 +2692,7 @@ async function resolveSandboxReadyCredentials(requestId) {
     }
     throw lastError instanceof Error
       ? lastError
-      : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', '沙盒会话凭证获取失败');
+      : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', t('app.sandbox.credentialsFailed'));
   })();
   const handled = pending.then(
     (payload) => payload,
@@ -2698,8 +2710,9 @@ async function resolveSandboxReadyCredentials(requestId) {
       // surfacing; external/other-page approvals stay silent.
       if (!expectedDegradation && localApproval) {
         try {
-          addActivity('error', `无法获取沙盒会话凭证：${describeApiError(error)}`, { source: 'server' });
-          toast(`沙盒已批准，但获取会话凭证失败：${describeApiError(error)}`, 'error');
+          const detail = describeApiError(error);
+          addActivity('error', t('app.sandbox.credentialLookupFailed', { detail }), { source: 'server' });
+          toast(t('app.sandbox.approvedCredentialFailed', { detail }), 'error');
         } catch {
           /* a notification failure must not turn into an unhandled rejection */
         }
@@ -2724,14 +2737,18 @@ function onSandboxReady(message) {
   // control channel does not, so fall back to GET /api/mirror/sandbox/:id.
   if (sessionId && token) {
     try {
-      registerSandboxSessionFromPayload({ ...payload, sessionId, token }, '沙盒浏览器');
+      registerSandboxSessionFromPayload({ ...payload, sessionId, token }, t('app.sandbox.browserLabel'));
     } catch (error) {
-      addActivity('error', `沙盒会话注册失败：${describeApiError(error)}`, { source: 'server' });
+      addActivity(
+        'error',
+        t('app.sandbox.registerFailed', { detail: describeApiError(error) }),
+        { source: 'server' },
+      );
     }
     return;
   }
   if (!requestId) {
-    addActivity('warn', '沙盒已批准，但事件缺少 requestId，无法获取会话凭证。', { source: 'server' });
+    addActivity('warn', t('app.sandbox.missingRequestId'), { source: 'server' });
     return;
   }
   // Never leave a rejecting promise behind: the resolver degrades silently.
@@ -2746,7 +2763,7 @@ function onSandboxIdle(message) {
   store.setState((state) => ({
     sandboxIdle: { sessionId, ttlSec, minutes, at: Date.now() },
   }));
-  addActivity('info', `沙盒空闲保留中 · ${minutes} 分钟后可自动回收`, { source: 'server' });
+  addActivity('info', t('app.sandbox.idle', { minutes }), { source: 'server' });
 }
 
 // v63 (P1-5): see state/dedup.js. The key includes type + taskId + entity id +
@@ -4288,6 +4305,9 @@ function ensureSearchPalette() {
 }
 
 function openSearchPalette(query) {
+  // v92 (P1-1): never open search underneath a modal sheet (the palette's own
+  // open() also enforces this for the Ctrl/Cmd+K shortcut).
+  if (sheet.isOpen && sheet.isOpen()) return;
   const state = store.getState();
   if (state.ui && state.ui.drawerOpen) updateUi({ drawerOpen: false });
   ensureSearchPalette().open(query);
@@ -6107,11 +6127,11 @@ ctx.actions = {
   uploadAttachment: async (file) => {
     try {
       if (!file || typeof file.name !== 'string') {
-        toast('无效的附件。', 'warn');
+        toast(t('app.upload.invalidAttachment'), 'warn');
         return null;
       }
       if (file.size > 8 * 1024 * 1024) {
-        toast('附件不能超过 8MB。', 'warn');
+        toast(t('app.upload.tooLarge'), 'warn');
         return null;
       }
       const dataBase64 = await new Promise((resolve, reject) => {
@@ -6121,7 +6141,7 @@ ctx.actions = {
           const comma = result.indexOf(',');
           resolve(comma >= 0 ? result.slice(comma + 1) : result);
         };
-        reader.onerror = () => reject(new Error('读取文件失败。'));
+        reader.onerror = () => reject(new Error(t('app.upload.readFailed')));
         reader.readAsDataURL(file);
       });
       const payload = await api.uploadFile({
@@ -6131,22 +6151,41 @@ ctx.actions = {
       });
       const uploaded = payload && payload.file;
       if (!uploaded || typeof uploaded.path !== 'string' || !uploaded.path) {
-        throw new ApiError('上传回应缺少文件路径。', { code: 'INVALID_RESPONSE' });
+        throw new ApiError(t('app.upload.missingPath'), { code: 'INVALID_RESPONSE' });
       }
+      const name = uploaded.name || file.name;
       const pdf = uploaded.pdf && typeof uploaded.pdf === 'object' ? uploaded.pdf : null;
       if (pdf && pdf.status === 'extracted') {
-        const cut = pdf.truncated
-          ? `，超出上限的部分未处理（${pdf.truncatedPages ? `后 ${pdf.truncatedPages} 页` : ''}${pdf.truncatedChars ? `${pdf.truncatedPages ? '、' : ''}超长文本` : ''}）`
-          : '';
-        toast(`已上传附件 ${uploaded.name || file.name}（PDF 已抽取文本：${pdf.extractedPages || 0}/${pdf.pages || 0} 页${cut}）。`, 'success');
+        let cut = '';
+        if (pdf.truncated) {
+          const parts = [];
+          if (pdf.truncatedPages) parts.push(t('app.upload.pdfCutPages', { pages: pdf.truncatedPages }));
+          if (pdf.truncatedChars) parts.push(t('app.upload.pdfCutChars'));
+          if (parts.length) cut = t('app.upload.pdfCut', { detail: parts.join(t('app.upload.pdfCutJoin')) });
+        }
+        toast(
+          t('app.upload.pdfExtracted', {
+            name,
+            extracted: pdf.extractedPages || 0,
+            pages: pdf.pages || 0,
+            cut,
+          }),
+          'success',
+        );
       } else if (pdf && pdf.status === 'no_extractor') {
-        toast(`已上传 ${uploaded.name || file.name}，但服务器未安装 PDF 文本抽取工具（pdftotext）；建议转成 .txt 后上传。`, 'warn');
+        toast(t('app.upload.pdfNoExtractor', { name }), 'warn');
       } else if (pdf && pdf.status === 'empty') {
-        toast(`已上传 ${uploaded.name || file.name}，但未从 PDF 提取到文本（可能是扫描件，当前不支持 OCR）。`, 'warn');
+        toast(t('app.upload.pdfEmpty', { name }), 'warn');
       } else if (pdf && pdf.status === 'failed') {
-        toast(`已上传 ${uploaded.name || file.name}，但 PDF 文本抽取失败：${pdf.message || '请转成 .txt 后上传。'}`, 'warn');
+        toast(
+          t('app.upload.pdfFailed', {
+            name,
+            message: pdf.message || t('app.upload.pdfFailedFallback'),
+          }),
+          'warn',
+        );
       } else {
-        toast(`已上传附件 ${uploaded.name || file.name}。`, 'success');
+        toast(t('app.upload.uploaded', { name }), 'success');
       }
       return {
         name: uploaded.name || file.name,
@@ -6156,7 +6195,7 @@ ctx.actions = {
         displayName: uploaded.displayName || file.name,
       };
     } catch (error) {
-      toast(`上传失败：${describeApiError(error)}`, 'error');
+      toast(t('app.upload.failed', { detail: describeApiError(error) }), 'error');
       return null;
     }
   },

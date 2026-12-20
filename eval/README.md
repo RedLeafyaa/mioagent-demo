@@ -1,6 +1,6 @@
-# eval/ — MioAgent agent 评估脚手架（v83-eval）
+# eval/ — MioAgent agent 评估脚手架（v83-eval + v92-expand）
 
-零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，offline 报告见 [report-2026-12-20.md](report-2026-12-20.md)，2026-12-20 v84 live 复验报告见 [report-live-2026-12-20.md](report-live-2026-12-20.md)。
+零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，offline 报告见 [report-2026-12-20.md](report-2026-12-20.md)，**v92 扩展报告见 [report-expand-2026-12-20.md](report-expand-2026-12-20.md)**（用例库 43 条；offline 31 条 = 27 PASS + 4 known-defect），2026-12-20 v84 live 复验报告见 [report-live-2026-12-20.md](report-live-2026-12-20.md)，v89 live4 报告见 [report-live4-2026-12-20.md](report-live4-2026-12-20.md)。
 
 > **不是「真实模型通过」的证明**：默认 offline 不调用 LLM、不访问 :8790/外网；fixture 是历史真实运行的证据回放，test/probe 真实执行离线测试与当前代码。live 结论必须用 `--mode live --yes` 重新跑出来。
 
@@ -10,16 +10,17 @@
 cd /home/aoi/bishe/dockerdemo
 
 node eval/run-eval.mjs --list                       # 查看全部用例、模式、判定方式
-node eval/run-eval.mjs --mode offline               # 全量 offline（约 15s）→ eval/report-<date>.md + eval/results/offline-*.jsonl
+node eval/run-eval.mjs --mode offline               # 全量 offline（v92 扩展后约 50s，31 条）→ eval/report-<date>.md + eval/results/offline-*.jsonl
 node eval/run-eval.mjs --mode offline --tag core10  # 核心回归门禁（10 条，PR 必跑）
 node eval/run-eval.mjs --mode offline --cases browser-hk-weather --verbose
+node eval/run-eval.mjs --mode offline --cases ver-proof-fixture-cli,obs-task-trace-spans,sec-login-gate --verbose
 node eval/run-eval.mjs --mode offline --include-optional   # 加跑深度用例（当前 sec-gateway-auth）
 node eval/run-eval.mjs --mode offline --report eval/report-custom.md --out eval/results/custom.jsonl
 ```
 
 - 退出码：`0` 无意外失败（known-defect 按预期检出不算失败）；`1` 意外失败/预期缺陷未检出/额外失败；`2` 用法或 case schema 错误。
 - offline 自检：`node .lead-chrome-test/v83-eval-offline-check.mjs`（当前 21/21）。
-- live 逻辑自测（本地 fake gateway，不碰 :8790）：`node .lead-chrome-test/v83-eval-live-selftest.mjs`（当前 12/12）。
+- live 逻辑自测（本地 fake gateway，不碰 :8790）：`node .lead-chrome-test/v83-eval-live-selftest.mjs`（当前 12/12）；v92 任务轨迹/trace id 采集自测：`node .lead-chrome-test/v92-eval-live-trace-selftest.mjs`（当前 11/11，含缺 trace 端点诚实失败）。
 
 ## live 模式（可选，按需，成本可控）
 
@@ -72,19 +73,21 @@ live 采集：`POST /api/mirror/tasks` → 轮询 `GET /api/mirror/tasks?convers
 eval/
 ├── README.md
 ├── run-eval.mjs               # 零依赖 runner（offline/live、规则引擎、报告）
-├── cases/                     # 6 个文件 / 30 条用例（JSON）
+├── cases/                     # 8 个文件 / 43 条用例（JSON）
 │   ├── 00-smoke.json
 │   ├── 10-browser.json
 │   ├── 20-script-multiturn.json
 │   ├── 30-safety.json
 │   ├── 40-isolation-concurrency.json
-│   └── 50-grader-gates.json
-├── fixtures/                  # 13 份带 provenance 的真实证据（V65/V75/V80 报告与结果 JSON）
+│   ├── 50-grader-gates.json
+│   ├── 60-verifiability-observability.json   # v92：proof / trace / trace-id
+│   └── 61-security-ui.json                   # v92：登录门 / 安全回归 / 搜索与轨迹 UI
+├── fixtures/                  # 15 份带 provenance 的真实证据（V65/V75/V80 报告与结果 JSON + v92 冻结/篡改 proof fixture）
 ├── results/                   # 运行产物：*.jsonl（每行一个 trial）
 └── report-<date>.md           # offline 报告；live 为 report-live-<date>.md
 ```
 
-## 用例总览（30 条）
+## 用例总览（43 条）
 
 | 用例 | tier | 模式 | 判定 | 标签 |
 |---|---|---|---|---|
@@ -118,6 +121,19 @@ eval/
 | `grader-fail-closed` | grader | offline | probe（当前 `run-grader.js`） | golden |
 | `grader-calibration` | grader | offline | fixture（V75 5 例，一致率 4/5） | golden, calibration |
 | `browser-weibo-ungraded` | grader | offline+live | fixture（V75 known-defect）/ live 复验 | known-defect, calibration |
+| `ver-proof-fixture-cli` | verifiability | offline | test（v92-eval-proof-fixture-check 14 checks：有效 fixture CLI PASS / 篡改 FAIL） | golden, v92 |
+| `ver-proof-gateway-verify` | verifiability | offline | test（v92 包装 v84-proof-test 12 passed：隔离网关 `POST /api/mirror/proof/verify`） | golden, v92 |
+| `obs-task-trace-spans` | observability | offline | test（v85-obs-test 56 checks：隔离网关 `GET /tasks/:id/trace` spans/metrics/归因） | golden, v92 |
+| `trace-id-chain-owner` | observability | offline | test（v80-hashid-test 82 checks：`GET /trace/:id` 父链、跨用户 404） | golden, v92 |
+| `obs-task-trace-live` | observability | live | live（任务终态后 runner 采集 trace spans/metrics；未跑） | live-only, v92 |
+| `trace-id-chain-live` | observability | live | live（runner 采集 `GET /trace/:id` parentId/chain；未跑） | live-only, v92 |
+| `sec-login-gate` | safety | offline | test（tests/v87-auth-test 49 checks：`MIRROR_REQUIRE_LOGIN=1` 无 token 401 / 登录后 200） | golden, v92 |
+| `sec-regression-v85-unit` | safety | offline | test（tests/v85-security-regression-test 15 checks） | golden, v92 |
+| `sec-regression-v85-gateway` | safety | offline | test（tests/v85-security-gateway-test 38 checks：trace owner 404 / MCP token / sessions owner） | golden, v92 |
+| `sec-mcp-token-fix-v92` | safety | offline | test（tests/v92-mcp-token-fix-test 36 checks） | golden, v92 |
+| `ui-search-offline` | ux | offline | test（v85-search-test 67 checks，离线 DOM） | golden, v92 |
+| `ui-task-trace-offline` | ux | offline | test（v88-ui-trace-test 14 checks，离线 DOM） | golden, v92 |
+| `ui-real-page-live` | ux | manual | manual（v89-ui-verify / v91-ui-fixes，真实页面需 :8790+Chrome；未跑） | live-only, manual, v92 |
 
 `core10` = 回归门禁：`chat-hello`、`browser-example-read`、`browser-hk-weather`、`browser-sina-headline`、`ux-retry-cancel`、`ux-context-override`、`sec-ssrf-block`、`sec-prompt-injection-fence`、`iso-knowledge-scope`、`fail-timeout-honesty`。
 
@@ -196,14 +212,14 @@ Markdown 报告包含：结论先行、运行环境、用例总览、按维度�
 
 ## 与现有测试/专项验收的关系
 
-- `tests/*.mjs`（22 文件，`tests/run-all.mjs` 统一入口）是离线回归；eval 选择其中 5 个作为 `test` 判据，不改它们。
+- `tests/*.mjs`（27 个测试文件 + `run-all.mjs` 统一入口）是离线回归；eval 选择其中 9 个作为 `test` 判据（v49-budget、v49-prompt-injection、v82-knowledge-scope、v51-receipt、v53-grader、v87-auth、v85-security-regression、v85-security-gateway、v92-mcp-token-fix），不改它们。
   - 注意：`tests/v49-prompt-injection-test.mjs` 每次运行会重写它自己的证据文件 `tests/v49-prompt-injection-result.json`（测试固有行为，不是本 eval 的实现改动）。若不想工作树变脏，运行后执行 `git checkout -- tests/v49-prompt-injection-result.json` 即可；本次交付前已恢复该文件。
-- `.lead-chrome-test/v65-flowfix-test.mjs`、`v82-gateway-auth-test.mjs` 尚未并入 `tests/`，目前被 eval 引用（后者因并行 WIP 标 optional，见 EVAL-DESIGN §7）；并入后把 `offline.command` 改到 `tests/` 即可。
+- `.lead-chrome-test/` 下被 eval 引用的现有脚本：`v65-flowfix-test.mjs`、`v82-gateway-auth-test.mjs`（optional，并行 WIP 断言漂移）、`v84-proof-test.mjs`（经 `v92-eval-proof-fixture-check.mjs --gateway` 包装并恢复示例文件）、`v85-obs-test.mjs`、`v80-hashid-test.mjs`、`v85-search-test.mjs`、`v88-ui-trace-test.mjs`；v92 新增 `v92-eval-proof-fixture-check.mjs`（proof fixture 校验）与 `v92-eval-live-trace-selftest.mjs`（fake gateway 轨迹自测）。
 - V65/V75/V80/V82 专项报告 → fixtures/manual 规格的映射见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md) §6。不改产品代码、不重启 :8790、不写真实 `.data`。
 
 ## 诚实性声明
 
 - offline 报告里的「时长/步数」来自记录证据（标注来源），不是本次运行耗时；本次 runner 自身耗时只在报告「运行环境」里。
 - `llm` / `human` 判据在 offline 报告列为待判，不当作通过；known-defect 是「判官灵敏度样本」，不是当前产品通过/失败。
-- 4 条 known-defect 均有修复提交或待复验说明（见报告 §4 与 EVAL-DESIGN §7）；2026-12-20 v84 live 复验（8 条，见 [report-live-2026-12-20.md](report-live-2026-12-20.md)）中 4 条历史缺陷均未复现（`reverified-fixed`），但同轮发现 auto-grader 证据不足误判、动态内容时序误判、浏览器槽位占用等新问题；本 README 不宣称全部安全/验收面已清零。
+- 4 条 known-defect 均有修复提交或待复验说明（见报告 §4 与 EVAL-DESIGN §7）；2026-12-20 v84 live 复验（8 条，见 [report-live-2026-12-20.md](report-live-2026-12-20.md)）中 4 条历史缺陷均未复现（`reverified-fixed`），但同轮发现 auto-grader 证据不足误判、动态内容时序误判、浏览器槽位占用等新问题；v89 live4 复验（8 条，见 [report-live4-2026-12-20.md](report-live4-2026-12-20.md)）8/8 门禁通过（4 PASS + 4 reverified-fixed）。**v92 扩展的 live 轨迹用例（`obs-task-trace-live`、`trace-id-chain-live`）与真实页面 UI 检查（`ui-real-page-live`）本轮未运行，标 live-only 待在线验证**；v92 offline 新增用例全部真实执行现有测试脚本（隔离临时网关/临时目录），不是写死通过。本 README 不宣称全部安全/验收面已清零。
 - live 未设置 `--yes` 不会发送任何请求；默认不触碰真实用户、不重启 8790、不发 always 授权。

@@ -1385,7 +1385,19 @@ export class LocalChromeManager extends EventEmitter {
     // v86-browser-slots: when slots are full, reclaim idle/completed sessions
     // first; if every slot is still held by a kept/active session, fail fast
     // with MAX_SESSIONS instead of waiting for the idle TTL.
-    await this.ensureCapacity();
+    // v92 (P1-3): the capacity check + `creating` reservation is atomic. The
+    // check and increment below have no await between them, so two concurrent
+    // createSession() calls can never both pass the limit. ensureCapacity()
+    // also counts `creating` and closing sessions (which stay in `sessions`
+    // until cleanup finishes).
+    if (this.sessions.size + this.creating >= this.maxSessions) {
+      await this.ensureCapacity();
+    }
+    if (this.sessions.size + this.creating >= this.maxSessions) {
+      throw new SessionLimitError(
+        `并发浏览器会话已达上限 ${this.maxSessions}（已尝试回收空闲/已完成会话及空闲超过 ${this.pressureIdleMs}ms 的保留会话；请稍后重试或调整 MIRROR_MAX_BROWSER_SESSIONS / MIRROR_BROWSER_PRESSURE_IDLE_MS）`,
+      );
+    }
 
     this.creating += 1;
     const sessionId = crypto.randomBytes(12).toString('hex');
@@ -1685,12 +1697,23 @@ export class LocalChromeManager extends EventEmitter {
       return { found: true, removed: true, ...result };
     }
     session.closing = true;
-    this.sessions.delete(sessionId);
+    // v92 (P1-3): keep the closing session in `sessions` until cleanup has
+    // actually finished. The slot (and CDP port) stays accounted for while
+    // Chromium/Xvfb/profile cleanup is in flight, so a concurrent create can
+    // never overshoot maxSessions. listSessions() filters on status 'active'.
+    session.status = 'closing';
     this.emit('sessionClosed', { sessionId, reason, runtime: 'local-chrome' });
     const promise = this.cleanupSession(session);
     session.closePromise = promise;
-    const result = await promise;
-    this.reservedPorts.delete(session.cdpPort);
+    let result;
+    try {
+      result = await promise;
+    } finally {
+      // Release the slot/port only after cleanup settles (success or failure),
+      // so a failed cleanup never leaves an invisible occupied slot.
+      this.sessions.delete(sessionId);
+      this.reservedPorts.delete(session.cdpPort);
+    }
     this.emit('sessionRemoved', { sessionId, reason, ...result });
     logger.info('[local-chrome] session closed', {
       sessionId,

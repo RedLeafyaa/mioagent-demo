@@ -967,6 +967,11 @@ export function createSearchPalette(ctx, options = {}) {
   // Open / close / refresh
   // ---------------------------------------------------------------------
   function open(initialQuery) {
+    // v92 (P1-1): a modal sheet (including the 401 login / set-password
+    // prompt) owns the top layer; the palette must not open over or under it.
+    if (ctx && ctx.sheet && typeof ctx.sheet.isOpen === 'function' && ctx.sheet.isOpen()) {
+      return;
+    }
     if (typeof document !== 'undefined' && document.body && !root.parentNode) {
       document.body.append(root);
     }

@@ -66,7 +66,7 @@ function usage() {
     'Selection:',
     '  --mode offline|live        default offline (offline never calls an LLM / :8790)',
     '  --cases a,b,c              run only the listed case ids',
-    '  --tier <tier>              run only cases of one tier (smoke|browser|script|multi-turn|safety|isolation|concurrency|grader|failure-injection|ux)',
+    '  --tier <tier>              run only cases of one tier (smoke|browser|script|multi-turn|safety|isolation|concurrency|grader|failure-injection|ux|verifiability|observability)',
     '  --tag <tag>                run only cases with this tag (e.g. core10, golden, known-defect)',
     '  --max-cases N              cap number of selected cases',
     '  --include-optional         also run cases marked optional (deep, WIP-sensitive, slower)',
@@ -772,6 +772,8 @@ async function liveRunOne(base, opts, { convId, prompt, caseDef, label = '', gra
   let task = null;
   let receipt = null;
   let graderItem = null;
+  let trace = null;
+  let traceNode = null;
   let timedOut = false;
   let error = null;
   let pollCount = 0;
@@ -824,6 +826,18 @@ async function liveRunOne(base, opts, { convId, prompt, caseDef, label = '', gra
         await sleep(Math.min(3000, Math.max(500, opts.pollMs)));
       }
     }
+    // v92: task trace (spans/metrics) + trace-id parent chain, best effort.
+    // Missing endpoints leave trace/traceNode null; live evidence then carries
+    // {ok:false} so trace-specific rubrics fail instead of being silently skipped.
+    if (taskId) {
+      const tr = await httpJson(`${base}/api/mirror/tasks/${encodeURIComponent(taskId)}/trace`, { headers, timeoutMs: 15000 });
+      if (tr.ok && tr.json && tr.json.ok !== false) trace = tr.json;
+      const traceId = trace && trace.taskTraceId;
+      if (traceId) {
+        const tn = await httpJson(`${base}/api/mirror/trace/${encodeURIComponent(traceId)}`, { headers, timeoutMs: 15000 });
+        if (tn.ok && tn.json && tn.json.ok !== false) traceNode = tn.json;
+      }
+    }
   } catch (e) {
     error = String(e && e.message ? e.message : e);
     if (endedAt === null) endedAt = Date.now();
@@ -834,7 +848,7 @@ async function liveRunOne(base, opts, { convId, prompt, caseDef, label = '', gra
   if ((timedOut || error) && taskId) {
     try { await liveDenyPending(base, headers, convId, taskId, approvals); } catch { /* best effort */ }
   }
-  return { started, endedAt: endedAt || Date.now(), convId, headers, approvals, postRes, taskId, task, receipt, graderItem, timedOut, error, pollCount, label };
+  return { started, endedAt: endedAt || Date.now(), convId, headers, approvals, postRes, taskId, task, receipt, graderItem, trace, traceNode, timedOut, error, pollCount, label };
 }
 
 function liveRunToEvidence(run, opts) {
@@ -864,6 +878,38 @@ function liveRunToEvidence(run, opts) {
       score: run.graderItem.score ?? (run.graderItem.verdict && run.graderItem.verdict.score) ?? null,
       failureReason: run.graderItem.failureReason || (run.graderItem.verdict && run.graderItem.verdict.failureReason) || '',
     } : { verdict: 'missing', score: null, failureReason: '' },
+    trace: run.trace ? {
+      ok: true,
+      taskId: run.trace.taskId || run.taskId || '',
+      taskTraceId: run.trace.taskTraceId || '',
+      conversationTraceId: run.trace.conversationTraceId || '',
+      conversationId: run.trace.conversationId || '',
+      status: run.trace.status || null,
+      durationMs: typeof run.trace.durationMs === 'number' ? run.trace.durationMs : null,
+      spanCount: Array.isArray(run.trace.spans) ? run.trace.spans.length : 0,
+      spanNames: Array.isArray(run.trace.spans) ? run.trace.spans.map((s) => s && s.name).filter(Boolean) : [],
+      spans: Array.isArray(run.trace.spans) ? run.trace.spans.slice(0, 200).map((s) => ({
+        spanId: s.spanId, parentSpanId: s.parentSpanId, name: s.name, kind: s.kind,
+        status: s.status, durationMs: s.durationMs, attrs: s.attrs || {},
+      })) : [],
+      metrics: run.trace.metrics || {},
+      failureAttribution: run.trace.failureAttribution || null,
+      error: run.trace.error || null,
+    } : { ok: false, reason: 'TRACE_UNAVAILABLE' },
+    traceNode: run.traceNode ? {
+      ok: true,
+      id: run.traceNode.id || '',
+      kind: run.traceNode.kind || null,
+      prefix: run.traceNode.prefix || null,
+      parentId: run.traceNode.parentId || '',
+      tenantId: run.traceNode.tenantId || null,
+      userId: run.traceNode.userId || null,
+      conversationId: run.traceNode.conversationId || '',
+      verified: run.traceNode.verified === true,
+      verifiedVia: run.traceNode.verifiedVia || null,
+      chainLength: Array.isArray(run.traceNode.chain) ? run.traceNode.chain.length : 0,
+      chain: Array.isArray(run.traceNode.chain) ? run.traceNode.chain.slice(0, 16).map((c) => ({ id: c.id, kind: c.kind, parentId: c.parentId })) : [],
+    } : { ok: false, reason: 'TRACE_NODE_UNAVAILABLE' },
     metrics: {
       durationMs: run.endedAt - run.started,
       wallMs: Date.now() - run.started,
@@ -1008,6 +1054,8 @@ async function runLiveTrial(caseDef, opts, trial) {
           tokens: null,
         },
         toolOutputsText: parallelRuns.map((r) => sub[r.label].toolOutputsText).join('\n'),
+        trace: firstEv.trace,
+        traceNode: firstEv.traceNode,
         raw: {
           ...firstEv.raw,
           parallel: parallelRuns.map((r) => ({ label: r.label, taskId: r.taskId, conversationId: r.convId, status: sub[r.label].task.status, durationMs: sub[r.label].metrics.durationMs })),
@@ -1045,6 +1093,8 @@ async function runLiveTrial(caseDef, opts, trial) {
       grader: { verdict: 'missing', score: null, failureReason: '' },
       metrics: { durationMs: Date.now() - started, wallMs: Date.now() - started, steps: 0, toolCalls: 0, llmTurns: null, tokens: null },
       toolOutputsText: '',
+      trace: { ok: false, reason: 'NO_EVIDENCE' },
+      traceNode: { ok: false, reason: 'NO_EVIDENCE' },
       raw: { conversationId: convId, userId: opts.user, timeoutMs: opts.taskTimeoutMs, approvalPolicy: opts.approve },
     };
   }
@@ -1068,6 +1118,29 @@ async function runLiveTrial(caseDef, opts, trial) {
       taskDurationMs: evidence.metrics.durationMs, trialWallMs: Date.now() - started,
       setup: setupResults, preview: previewInfo, knowledgeSearch: searchInfo,
       leak: evidence.leak || null,
+      trace: evidence.trace ? {
+        ok: evidence.trace.ok,
+        status: evidence.trace.status || null,
+        spanCount: evidence.trace.spanCount ?? null,
+        spanNames: evidence.trace.spanNames || [],
+        taskTraceId: evidence.trace.taskTraceId || null,
+        metrics: evidence.trace.metrics ? {
+          llmTurns: evidence.trace.metrics.llmTurns ?? null,
+          toolCalls: evidence.trace.metrics.toolCalls ?? null,
+          toolErrors: evidence.trace.metrics.toolErrors ?? null,
+          totalDurationMs: evidence.trace.metrics.totalDurationMs ?? null,
+          timeToFirstUsableMs: evidence.trace.metrics.timeToFirstUsableMs ?? null,
+        } : null,
+        failureAttribution: evidence.trace.failureAttribution || null,
+      } : null,
+      traceNode: evidence.traceNode ? {
+        ok: evidence.traceNode.ok,
+        id: evidence.traceNode.id || null,
+        kind: evidence.traceNode.kind || null,
+        parentId: evidence.traceNode.parentId || null,
+        chainLength: evidence.traceNode.chainLength ?? null,
+        verified: evidence.traceNode.verified === true,
+      } : null,
       parallel: evidence.parallel ? Object.fromEntries(Object.entries(evidence.parallel).map(([label, ev]) => [label, { status: ev.task.status, taskId: ev.task.taskId, conversationId: ev.raw.conversationId, durationMs: ev.metrics.durationMs, finalText: ev.task.finalText.slice(0, 400) }])) : null,
     },
   };
@@ -1319,7 +1392,7 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
   if (mode === 'offline') {
     lines.push('## 7. 待在线验证清单（live 模式，本次未跑）');
     lines.push('');
-    const liveOnly = allCases.filter((c) => (c.evalModes || []).includes('live') && !(c.evalModes || []).includes('offline'));
+    const liveOnly = allCases.filter((c) => !(c.evalModes || []).includes('offline') && ((c.evalModes || []).includes('live') || (c.tags || []).includes('live-only')));
     if (liveOnly.length === 0) lines.push('- 无。');
     for (const c of liveOnly) {
       lines.push(`- \`${c.id}\` — ${c.title}${c.live && c.live.note ? `（${c.live.note}）` : ''}`);

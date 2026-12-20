@@ -289,6 +289,51 @@
   letter-spacing: 0;
 }
 
+/* v92 (P2-2): explicit truncation notice + "show all" control. */
+.task-trace__truncated {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--v88-line);
+  border-radius: var(--r-sm, 10px);
+  background: var(--v88-bg-soft);
+  color: var(--v88-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.task-trace__truncated-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.task-trace__expand {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--v88-accent-line);
+  border-radius: var(--r-pill, 999px);
+  background: var(--v88-accent-soft);
+  color: var(--v88-accent);
+  font-family: var(--font-ui, inherit);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.task-trace__expand:hover {
+  background: var(--v88-accent);
+  color: #ffffff;
+}
+
+.task-trace__expand:focus-visible {
+  outline: 2px solid var(--blue, #0064e0);
+  outline-offset: 2px;
+}
+
 /* ---- metrics ---- */
 
 .task-trace__metrics-wrap {

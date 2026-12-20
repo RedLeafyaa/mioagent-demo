@@ -3,10 +3,19 @@
    + desktop drawer de-duplication (search is no longer a drawer surface).
    ========================================================================== */
 
+/* v92 (P1-1) — layer tokens. The palette sits above the drawer (--z-drawer: 50)
+   but below sheets (--z-sheet: 60) and toasts (--z-toast: 95/90), so a 401
+   login / set-password sheet and toast feedback are never hidden by search.
+   Kept here because tokens.css is outside this fix's write scope; the value
+   intentionally matches the existing token scale. */
+:root {
+  --z-palette: 55;
+}
+
 .search-palette-layer {
   position: fixed;
   inset: 0;
-  z-index: 200;
+  z-index: var(--z-palette, 55);
   display: none;
   align-items: flex-start;
   justify-content: center;

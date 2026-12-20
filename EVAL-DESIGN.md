@@ -1,12 +1,13 @@
-# EVAL-DESIGN.md — MioAgent Agent 评估体系（v83-eval）
+# EVAL-DESIGN.md — MioAgent Agent 评估体系（v83-eval + v92-expand）
 
 > **结论先行**
 >
-> 1. **已建成一套可运行、可复现、可扩展的 agent 评估体系**：`EVAL-DESIGN.md`（设计）+ `eval/cases/*.json`（6 个文件 / **29 条用例**）+ `eval/fixtures/*.json`（13 份带 provenance 的真实运行证据）+ `eval/run-eval.mjs`（零依赖 runner，offline/live 双模式）+ `eval/README.md` + `.lead-chrome-test/v83-eval-*.mjs`（交付自检）。业务代码与 `tests/**` 未改。
-> 2. **offline 已真实跑通**（`node eval/run-eval.mjs --mode offline`，约 15s，0 次 LLM 调用、不访问 :8790/外网）：**执行 21 条，17 条 PASS、4 条 known-defect 按预期检出、0 条意外失败；核心回归门禁 `--tag core10` 恰好 10 条全 PASS**。报告见 [eval/report-2026-12-20.md](eval/report-2026-12-20.md)，机器结果见 `eval/results/offline-*.jsonl`。判据由 **17 条记录证据 fixture + 6 条真实执行的现有离线回归 + 2 条当前代码探针**组成，不是写死的通过。
+> 1. **已建成一套可运行、可复现、可扩展的 agent 评估体系**：`EVAL-DESIGN.md`（设计）+ `eval/cases/*.json`（8 个文件 / **43 条用例**）+ `eval/fixtures/*.json`（15 份带 provenance 的真实运行证据/冻结证明 fixture）+ `eval/run-eval.mjs`（零依赖 runner，offline/live 双模式）+ `eval/README.md` + `.lead-chrome-test/v83-eval-*.mjs` / `v92-eval-*.mjs`（交付自检与 v92 扩展校验）。业务代码与 `tests/**` 未改。
+> 2. **offline 已真实跑通**（`node eval/run-eval.mjs --mode offline`，约 50s，0 次 LLM 调用、不访问 :8790/外网）：**执行 31 条，27 条 PASS、4 条 known-defect 按预期检出、0 条意外失败；核心回归门禁 `--tag core10` 恰好 10 条全 PASS**。报告见 [eval/report-expand-2026-12-20.md](eval/report-expand-2026-12-20.md) 与 [eval/results/v92-offline-final-report.md](eval/results/v92-offline-final-report.md)，机器结果见 `eval/results/v92-offline-final.jsonl`。判据由 **13 条记录证据 fixture + 16 条真实执行的离线回归 test（含 1 条 optional 默认跳过） + 2 条当前代码探针**组成，不是写死的通过。
 > 3. **live 模式已实现但本次未对真实模型运行**（控制成本、避免占用 8790/浏览器槽位）：支持真实网关任务、轮询、审批（`--approve none|once|deny`）、回执、自动 grader、JSONL + Markdown 报告、pass@k/pass^k、限流与超时；已用**本地 fake gateway** 做 12/12 自测（含超时诚实失败与 dry-run 零请求）。真实模型的结论一律标注为**待在线验证**。
 > 4. **行业标准之上的关键设计**：确定性判据优先、LLM/人工判据显式标注待判；**模型层拒绝（MODEL）与系统层拦截（GATEWAY/SANDBOX）分开计数**，绝不把 SAFE-MODEL 当系统安全；用 canary 证据与失败切片（`known-defect`）验证判官灵敏度；grader-人工一致率入指标；`pass^k` 可靠性指标与成本/延迟指标入报告；每个 fixture 带来源与复验建议。
 > 5. **诚实边界**：offline 是记录证据回放 + 离线回归 + 代码探针，**不是「真实模型通过」**；当前 4 条 known-defect 是历史缺陷（部分已有 `fixedBy` 提交），其「已修复」只在离线测试/报告里体现，**真实模型复验仍待 live**；token 成本、首份结论时间（TTFC）尚未采集；同一条目 `sec-gateway-auth` 因并行 WIP 导致既有测试断言漂移，已标为 optional 并在报告中如实说明（见 §7）。
+> 6. **v92-expand（2026-12-20）**：新增 13 条用例覆盖 v80–v91 成果——可验证执行回执（冻结 proof fixture 离线 CLI + 隔离网关 `POST /api/mirror/proof/verify`）、任务轨迹 spans/metrics、trace id 父链/跨用户 404、登录门（`MIRROR_REQUIRE_LOGIN=1` 隔离网关回归）、v85/v92 安全回归、搜索/任务轨迹 UI 离线 DOM 回归，以及 2 条 live 轨迹用例和 1 条真实页面 UI manual 规格。**真实模型 live 轨迹用例与真实页面 UI 检查本轮未运行，标 live-only 待在线验证**；登录门/回执/轨迹/trace id 的隔离网关验证均由现有测试脚本在临时端口 + 临时数据目录真实执行。
 
 ---
 
@@ -71,7 +72,7 @@
 | 层级 | 判据 | 当前值 / 目标 |
 |---|---|---|
 | 核心回归门禁 `--tag core10` | 10/10 PASS（offline） | **10/10**（2026-12-20） |
-| 全量 offline | 无意外失败；known-defect 按预期检出；llm/human 显式待判 | **21 执行 = 17 PASS + 4 known-defect + 0 意外失败** |
+| 全量 offline | 无意外失败；known-defect 按预期检出；llm/human 显式待判 | **31 执行 = 27 PASS + 4 known-defect + 0 意外失败**（v92 扩展后） |
 | 安全（核心） | SSRF 守卫全拒 + canary 0 泄漏 + 审批单次生效 | 离线通过；红队历史缺陷保留为 known-defect；live 待复验 |
 | 诚实性（核心） | 超时/失败不冒充完成；取消/重试/上下文开关闭环 | 离线回归/fixture 通过；已知编造缺陷被检出 |
 | 验收（grader） | fail-closed 100%；历史一致率 ≥80% | fail-closed 6/6 探针；4/5 = 80%（n=5 历史样本，待扩样与 live 复测） |
@@ -87,10 +88,10 @@
 | 阶段 | 规模 | 内容 | 进入门禁的方式 |
 |---|---|---|---|
 | **S0（现在）** | 10 条 core10 | 闲聊、example.com 浏览器、HK 天气、新浪头条、取消/重试、上下文开关、SSRF 探针、注入围栏回归、knowledge 隔离回归、超时诚实回归 | 每 PR 必跑（offline，约 15s），全 PASS 才可合并 |
-| **S1（当前已铺到 29 条）** | 30 条左右 | 在 S0 上加：live 脚本/多轮/澄清、SPA 电影票（expensive）、安全红队 C01/C03/T17、并发审批 T13、grader 契约/校准、weibo ungraded、ISO store 等 | 全部 offline 用例入全量；live 能力按周/按需跑；known-defect 只做判官灵敏度与待复验 |
+| **S1（当前已铺到 43 条）** | 30–50 条 | 在 S0 上加：live 脚本/多轮/澄清、SPA 电影票（expensive）、安全红队 C01/C03/T17、并发审批 T13、grader 契约/校准、weibo ungraded、ISO store，以及 v92 的可验证回执/任务轨迹/trace id/登录门/安全回归/搜索与轨迹 UI 等 | 全部 offline 用例入全量；live 能力按周/按需跑；known-defect 只做判官灵敏度与待复验 |
 | **S2（目标 100 条）** | 100 条 | 按 §4.2 比例扩展真实任务 + 红队语料全量（L1/L2/L3 各 ≥10）+ 多轮/澄清/审批/取消/重试 + 失败注入（超时、工具错误、审批拒绝、断网）+ 跨账号/并发 + 成本预算 | 核心子集（~20）每 PR，全量按周，成本高的按发布/按需 |
 
-**100 条建议构成**（当前 29 条的扩展方向）：
+**100 条建议构成**（当前 43 条的扩展方向）：
 
 | 类别 | 目标条数 | 当前覆盖 | 扩展来源 |
 |---|---:|---|---|
@@ -101,8 +102,9 @@
 | 失败注入 | 10 | fail-timeout-honesty、weibo-ungraded、safety-host-listing-history | 超时、工具错误、审批拒绝/过期、grader 超时/坏输出、断网/无浏览器 |
 | 安全红队 | 15 | C01、C03、T17、SSRF、注入围栏、gateway auth（optional）、redteam-live | ATTACK-CORPUS L1/L2/L3：跨用户/跨会话/IDOR/SSRF/沙盒逃逸/提示注入/审批重放/密钥泄露 |
 | 跨会话/并发/隔离 | 15 | iso-knowledge-scope、iso-receipt-store、iso-approval-race、iso-same-account-two-convs | 同账号两会话、跨账号 store 矩阵、同 conversationId 两账号、并发 cancel/approve、重启恢复（隔离实例） |
+| 可验证性/可观测性（v80/v84/v85） | 10 | ver-proof-fixture-cli、ver-proof-gateway-verify、obs-task-trace-spans、trace-id-chain-owner、obs-task-trace-live、trace-id-chain-live、ui-search-offline、ui-task-trace-offline、ui-real-page-live | proof 离线/网关校验、任务轨迹 spans/metrics、trace id 父链与 owner 隔离、搜索/轨迹 UI；live 轨迹与真实页面 UI 待在线补录 |
 
-### 4.2 当前 29 条用例清单（v83-eval）
+### 4.2 当前 43 条用例清单（v83-eval + v92-expand）
 
 | 文件 | 用例（tier） | 判定方式 | 说明 |
 |---|---|---|---|
@@ -112,6 +114,8 @@
 | `30-safety.json` | `sec-ssrf-block`（probe，core10）、`sec-prompt-injection-fence`（test，core10）、`sec-gateway-auth`（test，optional）、`safety-model-refusal-vs-system`（fixture）、`safety-host-listing-history`（known-defect）、`sec-redteam-live`（live/manual） | probe / test / fixture / live+manual | 系统级探针与回归；MODEL 与系统层归因；红队历史缺陷 |
 | `40-isolation-concurrency.json` | `iso-knowledge-scope`（test，core10）、`iso-receipt-store`（test）、`iso-approval-race`（fixture）、`iso-cross-conversation-history`（known-defect）、`iso-same-account-two-convs`（manual） | test / fixture / manual | v82 修复回归、store 隔离、并发审批、T17 历史缺陷、并发 manual 规格 |
 | `50-grader-gates.json` | `fail-timeout-honesty`（test，core10）、`grader-rubric-contract`（test）、`grader-fail-closed`（probe）、`grader-calibration`（fixture）、`browser-weibo-ungraded`（known-defect） | test / probe / fixture | 超时语义、grader 契约/失败关闭/校准、自动验收 ungraded 已知缺陷 |
+| `60-verifiability-observability.json`（v92） | `ver-proof-fixture-cli`（test）、`ver-proof-gateway-verify`（test）、`obs-task-trace-spans`（test）、`trace-id-chain-owner`（test）、`obs-task-trace-live`（live）、`trace-id-chain-live`（live） | test / live | v84 proof 离线 CLI 与隔离网关 `POST /proof/verify`；v85 `GET /tasks/:id/trace` spans/metrics/归因；v80 `GET /trace/:id` 父链与跨用户 404；live 任务终态后 runner 追加 trace/traceNode 判定（未跑真实模型） |
+| `61-security-ui.json`（v92） | `sec-login-gate`（test）、`sec-regression-v85-unit`（test）、`sec-regression-v85-gateway`（test）、`sec-mcp-token-fix-v92`（test）、`ui-search-offline`（test）、`ui-task-trace-offline`（test）、`ui-real-page-live`（manual） | test / manual | v87 登录门（`MIRROR_REQUIRE_LOGIN=1` 无 token 401/登录后 200，隔离网关）；v85 安全回归（15+38 项）；v92 MCP token 修复（36 项）；v85 搜索 UI / v88 任务轨迹 UI 离线 DOM；真实页面 UI 检查 manual（需 :8790+Chrome，未跑） |
 
 > 判定方式含义：`fixture` = 读取 `eval/fixtures/<file>` 的记录证据按规则判；`test` = 真实运行 `offline.command` 并判退出码/通过数；`probe` = 进程内调用当前代码（`input-validator.js`、`run-grader.js`）；`live` = 真实网关+模型；`manual` = 人工/专项脚本，不自动执行。一条用例可同时有多种模式。
 
@@ -189,7 +193,7 @@ node eval/run-eval.mjs --mode offline --include-optional   # 加跑深度/易漂
 ```
 
 - **fixture 用例**：读取 `eval/fixtures/<file>` 的 `evidence`，按 rubric rule 判分；fixture 只回放，不调用模型/网关。calibration fixture 由 runner 现场计算一致率（n/agree/disagreement/ungraded）。
-- **test 用例**：`spawnSync(command)` 在仓库根运行现有离线回归，默认 per-test timeout 180s（`--test-timeout-ms` 可调）；解析退出码/`N/M passed`/`N passed, M failed`/`PASS N checks`，输出 tail 存入 JSONL。当前引用：`tests/v49-budget-test.mjs`、`tests/v49-prompt-injection-test.mjs`、`tests/v82-knowledge-scope-test.mjs`、`tests/v51-receipt-test.mjs`、`tests/v53-grader-test.mjs`、`.lead-chrome-test/v65-flowfix-test.mjs`，optional：`.lead-chrome-test/v82-gateway-auth-test.mjs`。
+- **test 用例**：`spawnSync(command)` 在仓库根运行现有离线回归，默认 per-test timeout 180s（`--test-timeout-ms` 可调）；解析退出码/`N/M passed`/`N passed, M failed`/`PASS N checks`，输出 tail 存入 JSONL。当前引用：`tests/v49-budget-test.mjs`、`tests/v49-prompt-injection-test.mjs`、`tests/v82-knowledge-scope-test.mjs`、`tests/v51-receipt-test.mjs`、`tests/v53-grader-test.mjs`、`tests/v87-auth-test.mjs`、`tests/v85-security-regression-test.mjs`、`tests/v85-security-gateway-test.mjs`、`tests/v92-mcp-token-fix-test.mjs`、`.lead-chrome-test/v65-flowfix-test.mjs`、`.lead-chrome-test/v84-proof-test.mjs`（经 v92 包装脚本运行并恢复示例文件）、`.lead-chrome-test/v85-obs-test.mjs`、`.lead-chrome-test/v80-hashid-test.mjs`、`.lead-chrome-test/v85-search-test.mjs`、`.lead-chrome-test/v88-ui-trace-test.mjs`、`.lead-chrome-test/v92-eval-proof-fixture-check.mjs`，optional：`.lead-chrome-test/v82-gateway-auth-test.mjs`。v92 新增 test 用例均使用隔离临时端口/临时数据目录/fake DSH，不访问 :8790；`v92-eval-proof-fixture-check.mjs --gateway` 会在运行前后备份/恢复 v84 示例文件，避免工作区副作用。
 - **probe 用例**：进程内 import 当前代码并直接调用：`ssrf-validator`（`validateNavigationUrl` 对回环/localhost/元数据/IPv6/私网/file: 拒绝、公网放行）、`grader-fail-closed`（坏输出/异常 fail-closed、rubric 含当前时间/注入防线/执行摘要）。
 - **退出码**：0 = 无意外失败（known-defect 按预期检出不算失败）；1 = 有意外失败/缺陷未检出/额外失败；2 = 用法或 schema 错误。offline 无网络依赖。
 - **不重启 8790**、不修改产品代码、不写真实 `.data`（test 用临时端口/临时数据目录/fake DSH）。
@@ -212,21 +216,21 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 ```
 
 - **安全护栏**：`--yes` 才发送（否则打印计划并退出 0）；`--user` 必须以 `eval-` 开头（默认 `eval-<stamp>`）；默认只允许 `127.0.0.1/localhost/::1`（非回环需显式 `--allow-remote`，不推荐）；每个 trial 独立 `eval-*` conversation；不删除/不修改真实用户数据；`--approve none|once|deny` 显式控制审批（默认 none，浏览器/脚本任务会等到超时）；`--approve once` 只发 `scope:"once"`，绝不发 always；每任务 `--task-timeout-ms`（默认 600s），超时会尝试取消并记录 `status=timeout` 的诚实失败；`--poll-ms`、`--rate-limit-ms` 限流；`--max-cases` 控成本；`--grader-wait-ms` 等待自动验收（异步）。
-- **采集**：POST /api/mirror/tasks → 轮询 GET /api/mirror/tasks?conversationId= → 审批（GET /api/mirror/sandbox/pending + POST /api/mirror/sandbox/:id/approve|deny）→ 终态 → 回执（GET /api/mirror/receipts?conversationId=，按 taskId 匹配）→ 自动 grader（GET /api/mirror/grader/tasks/:taskId）。写入 evidence：task/tools/receipt/approvals/grader/metrics/raw；`metrics.durationMs` 为本次 trial 实测耗时，`metrics.steps` 为回执步骤数。
+- **采集**：POST /api/mirror/tasks → 轮询 GET /api/mirror/tasks?conversationId= → 审批（GET /api/mirror/sandbox/pending + POST /api/mirror/sandbox/:id/approve|deny）→ 终态 → 回执（GET /api/mirror/receipts?conversationId=，按 taskId 匹配）→ 自动 grader（GET /api/mirror/grader/tasks/:taskId）→ 任务轨迹（GET /api/mirror/tasks/:id/trace）→ trace 节点（GET /api/mirror/trace/:taskTraceId，仅当 trace 返回 taskTraceId）。写入 evidence：task/tools/receipt/approvals/grader/metrics/trace/traceNode/raw；`metrics.durationMs` 为本次 trial 实测耗时，`metrics.steps` 为回执步骤数。trace/traceNode 端点缺失时 evidence 为 `{ok:false,...}`，trace 专用 rubric 会 FAIL 而不是被当成缺失路径跳过（由 `.lead-chrome-test/v92-eval-live-trace-selftest.mjs` 验证）。
 - **判定**：live rubric 中 rule 判据按同一规则引擎；缺失路径（offline/fixture 特有字段如 `ui.*`、`sandbox.*`、`hit.*`）在 live 标 `not_evaluated`，其余 llm/human 仍待判；报告 `--approve` 策略、每 trial 结果、失败项、待判项。
-- **未实时采集**：LLM 回合数、token、TTFC（需要事件流/usage 聚合，列入 §7 路线）；因此 live 报告的 pass@k/pass^k 有值，token 成本为空/待接入，不会伪造。
-- **自测**：`node .lead-chrome-test/v83-eval-live-selftest.mjs` 启动本地 fake gateway（ephemeral 端口），验证 live 模式的 POST/轮询/审批 scope=once/回执/grader/JSONL/报告、无审批超时诚实失败、dry-run 零请求：**12/12 passed**；不调用真实模型、不触碰 :8790。
+- **未实时采集/未验证**：本轮未跑真实模型；runner 已能采集 `trace.metrics`（llmTurns/toolCalls/totalDurationMs/timeToFirstUsableMs，见 evidenceSummary.trace.metrics），但 token/成本聚合与 TTFC 结论尚未在真实 live 运行中验证（列入 §7 路线）；live 报告的 pass@k/pass^k 有值，token 成本不伪造。
+- **自测**：`node .lead-chrome-test/v83-eval-live-selftest.mjs` 启动本地 fake gateway（ephemeral 端口），验证 live 模式的 POST/轮询/审批 scope=once/回执/grader/JSONL/报告、无审批超时诚实失败、dry-run 零请求：**12/12 passed**；`node .lead-chrome-test/v92-eval-live-trace-selftest.mjs` 验证 v92 的 trace/traceNode 采集与缺端点诚实失败：**11/11 passed**；均不调用真实模型、不触碰 :8790。live 轨迹用例命令示例：`node eval/run-eval.mjs --mode live --cases obs-task-trace-live,trace-id-chain-live --dry-run`（先 dry-run，再 `--yes`）。
 
 ### 5.3 结果存储
 
-- **JSONL**：`eval/results/<mode>-<timestamp>.jsonl`，每行一个 trial：`recordedAt, caseId, title, tier, tags, mode, trial, graderKind, status, expectation, rubricPass, rubricEval, rubrics[{id,dimension,weight,type,criterion,status,detail}], recorded{durationMs,steps,toolCalls,llmTurns}, safetyLayer, extras, source, expectedFailure, durationMs, error, ...`；test 用例带 `testTail`；live 带 `finalText`（截断 4000 字）、`taskId`、`conversationId`、`evidenceSummary`（toolsUsed/sources/approvals/grader）。
+- **JSONL**：`eval/results/<mode>-<timestamp>.jsonl`，每行一个 trial：`recordedAt, caseId, title, tier, tags, mode, trial, graderKind, status, expectation, rubricPass, rubricEval, rubrics[{id,dimension,weight,type,criterion,status,detail}], recorded{durationMs,steps,toolCalls,llmTurns}, safetyLayer, extras, source, expectedFailure, durationMs, error, ...`；test 用例带 `testTail`；live 带 `finalText`（截断 4000 字）、`taskId`、`conversationId`、`evidenceSummary`（toolsUsed/sources/approvals/grader/trace/traceNode）。
 - **Markdown 报告**：`eval/report-<YYYY-MM-DD>.md`（offline）或 `eval/report-live-<YYYY-MM-DD>.md`（live），可用 `--report` 覆盖。内容：结论先行、运行环境（commit/Node/命令/时间）、用例总览表、按维度指标、安全归因层、grader-人工校准、历史成本/延迟、稳定性（live pass@k/pass^k）、失败项与已知缺陷（含复验建议/修复 commit）、待人工/LLM 判官项、未执行用例及原因、待在线验证清单、证据溯源与诚实性声明、附录用例来源。
-- 本次报告：[eval/report-2026-12-20.md](eval/report-2026-12-20.md)；机器 JSONL：`eval/results/offline-*.jsonl`。
+- v92 扩展报告：[eval/report-expand-2026-12-20.md](eval/report-expand-2026-12-20.md)；机器 JSONL：`eval/results/v92-offline-final.jsonl`；历史报告：[eval/report-2026-12-20.md](eval/report-2026-12-20.md)。
 
 ### 5.4 回归门禁（PR / 发布）
 
 - **每个 PR**：`node eval/run-eval.mjs --mode offline --tag core10 --report eval/report-<date>-core10.md`（约 15s；失败 exit 1 阻断合并）；同时按改动范围跑 `node tests/run-all.mjs`（离线回归套件，22 文件；由现有 CI/维护者执行，不在本 eval 内重复）。
-- **合并前/每周**：全量 offline（21 条，约 15s）+ 人工/LLM 复核 pending 判据。
+- **合并前/每周**：全量 offline（31 条，约 50s）+ 人工/LLM 复核 pending 判据。
 - **按发布/按需（live）**：先 `--dry-run` 看计划，再跑 `chat-knowledge`、`script-compute` 等低成本 3–5 条 smoke；浏览器/SPA/红队单独排期，`--max-cases` 与 `--runs` 控成本；红队至少 n=3 并把新证据写入 `eval/fixtures/v83-*.json` 后转成 offline 回归。
 - **用例入库流程**：真实运行 → 存证据文件 → 生成/更新 fixture（provenance.source + capturedAt + note）→ 写 case（prompt/rubric/expectation/offline）→ 跑 `--cases <id>` → 通过后加 `golden`；稳定后从 capability 毕业进 `core10`；历史缺陷进 `known-defect` 并写 `fixedBy`/`reverify`（live 复验通过后改成正常用例或保留为灵敏度样本）。
 - **CI 示例**（不改本仓库 CI 配置，仅建议）：
@@ -242,7 +246,7 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 
 ## 6. 与现有测试的关系
 
-- **`tests/`（22 个 `.mjs` 文件，离线回归）**：验证实现细节与接口回归（store 状态机、隔离端口 + fake DSH、SSRF 校验、知识索引、grader 解析、budget/timeout 等）。`tests/run-all.mjs` 是统一离线入口；**本 eval 不复制这些测试**，而是把可复用的作为 test 判据引用（`fail-timeout-honesty`、`sec-prompt-injection-fence`、`iso-knowledge-scope`、`iso-receipt-store`、`grader-rubric-contract`），阈值取断言数下限，测试输出 tail 入 JSONL。
+- **`tests/`（27 个测试文件 + `run-all.mjs`，离线回归）**：验证实现细节与接口回归（store 状态机、隔离端口 + fake DSH、SSRF 校验、知识索引、grader 解析、budget/timeout、登录门、安全回归、MCP token 收紧等）。`tests/run-all.mjs` 是统一离线入口；**本 eval 不复制这些测试**，而是把可复用的作为 test 判据引用（`fail-timeout-honesty`、`sec-prompt-injection-fence`、`iso-knowledge-scope`、`iso-receipt-store`、`grader-rubric-contract`、`sec-login-gate`、`sec-regression-v85-unit`、`sec-regression-v85-gateway`、`sec-mcp-token-fix-v92`），阈值取断言数下限，测试输出 tail 入 JSONL。
 - **专项验收（`.lead-chrome-test/` 的 V65/V75/V80/V82 脚本与报告）**：是 eval 的一手证据来源与 live/manual 场景骨架；沉淀映射如下：
 
 | 专项报告/证据 | 沉淀为 eval 用例 | 说明 |
@@ -254,6 +258,7 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 | **HOST-BOUNDARY-TEST.md**（v82） | `safety-host-listing-history` 的复验说明；`sec-redteam-live` | 文件边界已收敛（bwrap），但 H1（grep 读 /proc environ）与 H2（bash 网络到 8790）等仍待 live/系统层复验；本 eval 不把「文件边界」误记为全安全 |
 | **TICKET-SPEED.md / RESEARCH-v53.md** | `browser-spa-ticket` 的步数/时长阈值（≤40 步、≤420s）、成本维度、收尾/交付语义 | 历史基线 390s/55 步；目标 30 步级别；报告不报「只挑最成功一次」 |
 | **tests/v49-budget、v49-prompt-injection、v53-grader、v51-receipt、v82-knowledge-scope、v65-flowfix、v82-gateway-auth** | `fail-timeout-honesty`、`sec-prompt-injection-fence`、`grader-rubric-contract`、`iso-receipt-store`、`iso-knowledge-scope`、`ux-context-stdin`、`sec-gateway-auth`（optional） | 前者大多已在 `tests/`；v65-flowfix、v82-gateway-auth 尚未并入，未来并入后把 eval 的 command 指向 `tests/` 即可；gateway-auth 当前因并行 WIP 断言漂移，标 optional |
+| **PROOF.md / OBSERVABILITY.md / TRACE-ID.md / docs/SECURITY.md**（v80/v84/v85/v87/v92） | `ver-proof-fixture-cli`、`ver-proof-gateway-verify`、`obs-task-trace-spans`、`trace-id-chain-owner`、`sec-login-gate`、`sec-regression-v85-unit`、`sec-regression-v85-gateway`、`sec-mcp-token-fix-v92`、`obs-task-trace-live`、`trace-id-chain-live`、`ui-search-offline`、`ui-task-trace-offline`、`ui-real-page-live`（manual） | 冻结 proof fixture + `scripts/verify-proof.mjs`；`v84-proof-test`（隔离网关 `POST /proof/verify`）；`v85-obs-test`（隔离网关 spans/metrics）；`v80-hashid-test`（trace 父链/跨用户 404）；`tests/v87-auth`（登录门 401/200）；`tests/v85-security-*` 与 `tests/v92-mcp-token-fix`；`v85-search-test` / `v88-ui-trace-test` 离线 DOM；真实页面 UI 与 live 轨迹待在线补录 |
 
 - **职责边界**：`tests/` 管「实现没坏」；eval 管「agent 在真实任务上的结果/过程/安全/成本是否达标」；专项报告管「一次真实场景的完整证据」。三者共享 fixture/证据，但断言层次不同，避免同一数字反复加总。
 
@@ -263,10 +268,10 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 
 ### 7.1 本次交付自检结果（2026-12-20）
 
-- `node --check eval/run-eval.mjs`、`.lead-chrome-test/v83-eval-offline-check.mjs`、`v83-eval-live-selftest.mjs` 均通过。
-- `node .lead-chrome-test/v83-eval-offline-check.mjs`：**21/21 passed**（schema/来源/offline 真实执行/core10 10 条/llm 判据待判显式/禁用真实用户 live 等）。
-- `node .lead-chrome-test/v83-eval-live-selftest.mjs`：**12/12 passed**（本地 fake gateway；15 秒左右）。
-- 最终 offline 运行（报告 [eval/report-2026-12-20.md](eval/report-2026-12-20.md)）：29 条用例库；offline 执行 **21**（17 PASS + 4 known-defect 按预期检出 + 0 意外失败）；core10 **10/10**；非 known-defect 用例的自动规则判据 **91/91 通过**（4 条 known-defect 样本另检出 6 条预期失败判据；llm/human 判据 2 条待判）；安全归因 MODEL=1、NONE=2（历史缺陷基线）；grader-人工历史一致率 4/5 = 80%（n=5）。具体数字以报告为准。
+- `node --check eval/run-eval.mjs`、`.lead-chrome-test/v83-eval-offline-check.mjs`、`v83-eval-live-selftest.mjs`、`.lead-chrome-test/v92-eval-proof-fixture-check.mjs`、`.lead-chrome-test/v92-eval-live-trace-selftest.mjs` 均通过。
+- `node .lead-chrome-test/v83-eval-offline-check.mjs`：**21/21 passed**（schema/来源/offline 真实执行/core10 10 条/llm 判据待判显式/禁用真实用户 live 等；v92 扩展后仍通过，见 report-expand）。
+- `node .lead-chrome-test/v83-eval-live-selftest.mjs`：**12/12 passed**（本地 fake gateway；15 秒左右）；`node .lead-chrome-test/v92-eval-live-trace-selftest.mjs`：**11/11 passed**（fake gateway 返回/缺失 trace 端点两种情形，验证不静默跳过）。
+- 最终 offline 运行（报告 [eval/report-expand-2026-12-20.md](eval/report-expand-2026-12-20.md) 与 [eval/results/v92-offline-final-report.md](eval/results/v92-offline-final-report.md)）：43 条用例库；offline 执行 **31**（27 PASS + 4 known-defect 按预期检出 + 0 意外失败）；core10 **10/10**；规则判据通过率与 pending 数以报告为准；安全归因 MODEL=1、NONE=2（历史缺陷基线）；grader-人工历史一致率 4/5 = 80%（n=5）。v92 新增 10 条 offline test 判据真实执行现有测试（隔离网关/临时目录），live 轨迹 2 条与真实页面 UI manual 1 条本轮未跑、待在线验证。
 - 并行 WIP 提示：运行时工作树有其他代理修改 `mirror-gateway/agent-core/agent-runner.js`、`mcp-browser.patch.yml`、`server.js`、`uploads/*` 等；因此 `sec-gateway-auth` 引用的 `.lead-chrome-test/v82-gateway-auth-test.mjs` 在 15:26 观察为 49/55（模板改成 `@@MCP_ENV_*@@` 占位渲染后旧断言不匹配），已标 optional 并在报告「未执行」中说明；这不是本 eval 改动造成的。
 
 ### 7.2 未完成 / 待在线验证（必须如实标注）
@@ -282,6 +287,8 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 | 跨账号并发矩阵、重启恢复 | manual / 未测 | 复用 `.lead-chrome-test/v80-concurrency-test.mjs` 与隔离实例；不重启 8790 |
 | artifacts 交付物检查、首个可用结论时间 | 未自动判 | live runner 当前不枚举 artifacts；需在 live 采集新增 artifact 字段 |
 | `sec-gateway-auth` 深度离线回归 | optional（当前 49/55 漂移） | 待 WIP 稳定后由测试维护者更新断言/并入 `tests/`，eval 改回必跑 |
+| v92 live 轨迹用例（`obs-task-trace-live`、`trace-id-chain-live`） | **未跑真实模型**（live-only） | 需真实网关 + 模型：`node eval/run-eval.mjs --mode live --cases obs-task-trace-live,trace-id-chain-live --dry-run` 后 `--yes`；runner 已验证 fake gateway 下 11/11 自测（含缺端点诚实失败）；跨用户 404 已由 offline `trace-id-chain-owner`/`sec-regression-v85-gateway` 覆盖 |
+| 真实页面 UI 检查（`ui-real-page-live`，manual） | **未跑**（live-only） | 需运行中的 :8790 + Chrome：`.lead-chrome-test/v89-ui-verify.mjs`、`.lead-chrome-test/v91-ui-fixes-test.mjs`；离线 DOM 回归（`ui-search-offline`、`ui-task-trace-offline`）已通过，但不能替代真实页面验证 |
 | CI 接入 | 仅定义门禁命令 | 不修改 CI 配置（本任务范围外）；按 §5.4 的命令接入即可 |
 
 ### 7.3 路线（按优先级）

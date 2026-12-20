@@ -57,13 +57,13 @@ function scriptMetadata(request) {
 
 function scriptReasonDefault(kind) {
   return kind === 'script.network'
-    ? '脚本想访问网络，需要你确认联网范围。'
-    : 'MioAgent 想在此对话的受限脚本沙盒中运行代码。';
+    ? t('sandbox.script.reasonNetwork')
+    : t('sandbox.script.reasonSandbox');
 }
 
 function languageLabel(value) {
   const raw = String(value == null ? '' : value).trim().slice(0, 32);
-  if (!raw) return '未指定';
+  if (!raw) return t('sandbox.script.languageUnspecified');
   return LANGUAGE_LABELS[raw.toLowerCase()] || raw;
 }
 
@@ -89,20 +89,26 @@ function networkModeKind(network) {
 
 function networkModeLabel(network) {
   const mode = networkModeKind(network);
-  if (mode === 'allowlist') return '联网白名单';
-  if (mode === 'full') return '完整出网（需单独审批）';
-  return '默认断网';
+  if (mode === 'allowlist') return t('sandbox.script.networkAllowlist');
+  if (mode === 'full') return t('sandbox.script.networkFull');
+  return t('sandbox.script.networkNone');
 }
 
 function scriptLimitsText(script) {
   const parts = [];
   const timeoutMs = Number(script.timeoutMs);
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    parts.push(timeoutMs % 1000 === 0 ? `超时 ${timeoutMs / 1000} 秒` : `超时 ${Math.round(timeoutMs)} 毫秒`);
+    parts.push(
+      timeoutMs % 1000 === 0
+        ? t('sandbox.script.timeoutSeconds', { seconds: timeoutMs / 1000 })
+        : t('sandbox.script.timeoutMs', { ms: Math.round(timeoutMs) }),
+    );
   }
   const memoryMb = Number(script.memoryMb);
-  if (Number.isFinite(memoryMb) && memoryMb > 0) parts.push(`内存 ${Math.round(memoryMb)} MB`);
-  parts.push(`网络：${networkModeLabel(script.network)}`);
+  if (Number.isFinite(memoryMb) && memoryMb > 0) {
+    parts.push(t('sandbox.script.memoryMb', { mb: Math.round(memoryMb) }));
+  }
+  parts.push(t('sandbox.script.networkPart', { mode: networkModeLabel(script.network) }));
   return parts.join(' · ');
 }
 
@@ -163,19 +169,19 @@ function codePreviewNode(script) {
   if (!preview.text) {
     return el('p', {
       class: 'sandbox-card__script-empty',
-      text: '未提供代码预览（卡内不会执行任何代码）。',
+      text: t('sandbox.script.noPreview'),
     });
   }
   const label = preview.truncated
-    ? `代码预览（已截断，仅展示前 ${MAX_CODE_PREVIEW} 个字符，不会在此执行）`
-    : '代码预览（仅展示，不会在此执行）';
+    ? t('sandbox.script.previewTruncated', { n: MAX_CODE_PREVIEW })
+    : t('sandbox.script.previewLabel');
   return el(
     'div',
     { class: 'sandbox-card__code-wrap' },
     el('div', { class: 'sandbox-card__code-label', text: label }),
     el(
       'pre',
-      { class: 'sandbox-card__code', attrs: { 'aria-label': '代码预览' } },
+      { class: 'sandbox-card__code', attrs: { 'aria-label': t('sandbox.script.previewAria') } },
       el('code', { text: preview.text }),
     ),
   );
@@ -184,15 +190,15 @@ function codePreviewNode(script) {
 function codeHashRow(script) {
   const hash = String(script.codeSha256 == null ? '' : script.codeSha256).trim().slice(0, 128);
   if (!hash) return null;
-  return scriptDetailRow('代码 SHA-256', hash.length > 16 ? `${hash.slice(0, 16)}…` : hash, hash);
+  return scriptDetailRow(t('sandbox.script.codeHash'), hash.length > 16 ? `${hash.slice(0, 16)}…` : hash, hash);
 }
 
 function buildScriptDetails(script) {
   return el(
     'div',
     { class: 'sandbox-card__script' },
-    scriptDetailRow('语言', languageLabel(script.language)),
-    scriptDetailRow('限制', scriptLimitsText(script)),
+    scriptDetailRow(t('sandbox.script.language'), languageLabel(script.language)),
+    scriptDetailRow(t('sandbox.script.limits'), scriptLimitsText(script)),
     codeHashRow(script),
     codePreviewNode(script),
   );
@@ -201,15 +207,15 @@ function buildScriptDetails(script) {
 function buildScriptNetworkDetails(script) {
   const host = scriptNetworkHost(script);
   const mode = networkModeKind(script.network);
-  let label = '联网范围';
-  let value = '完整出网';
-  let note = '完整出网可访问本机、内网与公网，请仅在你信任该脚本时允许。';
+  let label = t('sandbox.script.networkScope');
+  let value = t('sandbox.script.networkFullValue');
+  let note = t('sandbox.script.networkFullNote');
   if (host) {
-    label = '联网目标';
+    label = t('sandbox.script.networkTarget');
     value = host;
     note = mode === 'full'
-      ? '完整出网：可访问本机、内网与公网，请仅在你信任该脚本时允许。'
-      : '仅该主机；不等于完整出网。';
+      ? t('sandbox.script.networkFullNoteHost')
+      : t('sandbox.script.networkHostNote');
   }
   const children = [
     el(
@@ -224,7 +230,7 @@ function buildScriptNetworkDetails(script) {
     ),
     el('p', { class: 'sandbox-card__network-note', text: note }),
   ];
-  if (script.language) children.push(scriptDetailRow('语言', languageLabel(script.language)));
+  if (script.language) children.push(scriptDetailRow(t('sandbox.script.language'), languageLabel(script.language)));
   const hashRow = codeHashRow(script);
   if (hashRow) children.push(hashRow);
   if (scriptPreview(script).text) children.push(codePreviewNode(script));
@@ -233,8 +239,8 @@ function buildScriptNetworkDetails(script) {
 
 function scriptScopeNote(kind) {
   return kind === 'script.network'
-    ? '「仅此一次」只允许本次运行联网；「一直允许」仅在当前对话内生效，脚本沙盒回收后需重新确认。'
-    : '「仅此一次」只在本次运行创建临时沙盒，运行结束后销毁；「一直允许」在当前对话内复用脚本沙盒，回收后需重新确认。';
+    ? t('sandbox.script.scopeNoteNetwork')
+    : t('sandbox.script.scopeNoteSandbox');
 }
 
 /** v64: welcome the request's validity window for display. */
@@ -327,7 +333,7 @@ export function createSandboxCard(request, api) {
     class: cardClass,
     attrs: {
       'aria-label': isScript
-        ? kind === 'script.network' ? '脚本联网申请' : '脚本沙盒申请'
+        ? kind === 'script.network' ? t('sandbox.script.ariaNetwork') : t('sandbox.script.ariaSandbox')
         : t('sandbox.aria'),
       'data-request-id': requestId,
       'data-kind': kind,
@@ -335,9 +341,9 @@ export function createSandboxCard(request, api) {
   });
 
   const titleText = kind === 'script.network'
-    ? '允许脚本联网？'
+    ? t('sandbox.script.titleNetwork')
     : kind === 'script'
-      ? 'MioAgent 想运行脚本'
+      ? t('sandbox.script.titleSandbox')
       : t('sandbox.title');
   const titleIcon = kind === 'script.network' ? 'globe' : kind === 'script' ? 'terminal' : 'plug';
   const title = el('div', { class: 'sandbox-card__title' }, svgIcon(titleIcon, 16), el('span', { text: titleText }));
@@ -371,11 +377,13 @@ export function createSandboxCard(request, api) {
     const metaItems = [];
     if (taskId) metaItems.push(el('span', { text: t('sandbox.task', { id: taskId.slice(0, 8) }) }));
     const subagent = String(script.subagentId || script.subagentName || '').trim().slice(0, 48);
-    if (subagent) metaItems.push(el('span', { text: `子代理归属：${subagent}` }));
+    if (subagent) metaItems.push(el('span', { text: t('sandbox.script.subagent', { name: subagent }) }));
     metaItems.push(el('span', { text: validityText(request) }));
     metaItems.push(el('span', { text: t('sandbox.scope') }));
     metaItems.push(el('span', {
-      text: kind === 'script.network' ? '批准后才放行脚本联网' : '批准后才创建受限脚本沙盒',
+      text: kind === 'script.network'
+        ? t('sandbox.script.metaNetwork')
+        : t('sandbox.script.metaSandbox'),
     }));
     meta = el('div', { class: 'sandbox-card__meta' }, ...metaItems);
     const details = kind === 'script.network'
@@ -441,19 +449,23 @@ export function createSandboxCard(request, api) {
     card.classList.add(`is-${outcome}`);
     if (outcome === 'approved') {
       status.textContent = isScript
-        ? kind === 'script.network' ? '已批准 · 正在允许脚本联网…' : '已批准 · 正在启动脚本沙盒…'
+        ? kind === 'script.network'
+          ? t('sandbox.script.approvedNetwork')
+          : t('sandbox.script.approvedSandbox')
         : t('sandbox.approved');
       // v64: once approved, the pending approval card is no longer needed.
       // Remove it from the stream/active map; the browser card takes over.
       setTimeout(removeCard, 0);
     } else if (outcome === 'denied') {
       status.textContent = isScript
-        ? kind === 'script.network' ? '已拒绝 · 未允许联网，已告知智能体。' : '已拒绝 · 未创建脚本沙盒，未运行脚本。'
+        ? kind === 'script.network'
+          ? t('sandbox.script.deniedNetwork')
+          : t('sandbox.script.deniedSandbox')
         : t('sandbox.denied');
     } else if (outcome === 'expired') {
       // v64 (FLOW-REVIEW #2): expiry is not a user denial and must say so.
       status.textContent = isScript
-        ? '已过期 · 未运行任何脚本；需要时可重新发起任务。'
+        ? t('sandbox.script.expired')
         : t('sandbox.expired');
     } else {
       status.textContent = t('sandbox.stale');
@@ -650,7 +662,7 @@ export function mountPendingSandboxRequests(items, api = null, options = {}) {
       if (card) mounted += 1;
       else {
         skipped += 1;
-        if (!error) error = new Error('审批卡容器或 API 尚未就绪');
+        if (!error) error = new Error(t('sandbox.script.uiNotReady'));
       }
     } catch (err) {
       if (!error) error = err;

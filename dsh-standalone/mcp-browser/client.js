@@ -409,7 +409,9 @@ export async function openSession({ viewport, quality } = {}) {
     throw new GatewayError('沙盒申请未返回 sessionId', { code: 'BAD_RESPONSE' });
   }
   rememberSession(data.sessionId, data.token);
-  // Strip token / tokenExpiresAt from what the model sees. Token stays in map.
+  // Strip token / tokenExpiresAt / internal request id from what the model
+  // sees. Token stays in map; the sandbox request id is an internal approval
+  // correlation field the model has no use for (v92 P1-2).
   return {
     ok: true,
     sessionId: data.sessionId,
@@ -420,7 +422,6 @@ export async function openSession({ viewport, quality } = {}) {
     viewport: data.viewport || null,
     quality: quality || data.quality || 'normal',
     ...(data.reused ? { reused: true } : {}),
-    ...(data.sandboxRequestId ? { sandboxRequestId: data.sandboxRequestId } : {}),
   };
 }
 
@@ -825,7 +826,8 @@ export async function scriptSandboxOpen({ reason } = {}) {
       : null,
     ...(Array.isArray(merged.networkHostGrants) ? { networkHostGrants: merged.networkHostGrants } : {}),
     ...(merged.reused === true ? { reused: true } : {}),
-    ...(merged.sandboxRequestId ? { sandboxRequestId: merged.sandboxRequestId } : {}),
+    // v92 (P1-2): sandboxRequestId stays an internal approval correlation id,
+    // never part of the model-visible tool result.
   };
 }
 
