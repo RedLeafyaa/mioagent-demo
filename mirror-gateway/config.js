@@ -128,6 +128,16 @@ export function loadConfig(env = process.env) {
     if (Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535) port = parsedPort;
   }
   const host = firstString(env, ['MIRROR_HOST', 'HOST']) || '127.0.0.1';
+  // v82-gateway-auth: the MCP child (and only the MCP child) talks to the
+  // gateway over a filesystem Unix socket carrying a task-scoped HMAC token.
+  // Default location is <MIRROR_ROOT>/.tmp/mcp-gateway.sock. Non-default
+  // ports get their own file so ephemeral test gateways can never unlink or
+  // steal a live gateway's socket.
+  const explicitMcpSocket = firstString(env, ['MIRROR_MCP_SOCKET']);
+  const defaultMcpSocketName = port === 8790 ? 'mcp-gateway.sock' : `mcp-gateway-${port}.sock`;
+  const mcpSocket = explicitMcpSocket
+    ? path.resolve(explicitMcpSocket)
+    : path.join(root, '.tmp', defaultMcpSocketName);
   const webRoot = resolveDir(
     firstString(env, ['MIRROR_WEB_ROOT', 'WEB_ROOT']),
     path.join(root, 'web'),
@@ -164,6 +174,7 @@ export function loadConfig(env = process.env) {
     // network / product shell
     port,
     host,
+    mcpSocket,
     webRoot,
     serveWeb,
     // shared feature switches

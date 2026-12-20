@@ -62,7 +62,7 @@ import {
 // v79: a script sandbox mounts the same per-conversation workspace the agent
 // already uses. Static import is safe (no top-level side effects) and keeps
 // the workspace path contract in one place.
-import { ensureWorkspaceDir, getWorkspacesRoot } from './agent-core/agent-runner.js';
+import { ensureWorkspaceDir, getWorkspacesRoot, verifyMcpToken } from './agent-core/agent-runner.js';
 import { ConnectorStore } from './connectors/store.js';
 import { diagnoseConnectors } from './connectors/doctor.js';
 // v3.5 personalization / data stores (each isolated by tenant+user).
@@ -129,6 +129,9 @@ const PORT = mirrorConfig.port;
 const HOST = mirrorConfig.host;
 const WEB_ROOT = mirrorConfig.webRoot;
 const SERVE_WEB = mirrorConfig.serveWeb;
+// v82-gateway-auth: gateway Unix socket dedicated to the MCP child. It is
+// token-gated, route-restricted and identity-forced (see authorizeMcpSocketRequest).
+const MCP_SOCKET = mirrorConfig.mcpSocket;
 const BRIDGE_TOKEN = mirrorConfig.bridgeToken;
 const JSON_BODY_LIMIT = 64 * 1024;
 const INTERNAL_TOKEN = mirrorConfig.internalToken;
@@ -294,6 +297,180 @@ function notFoundApi(res) {
   sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '未知 API' });
 }
 
+// ----- v82-gateway-auth: MCP Unix-socket credentials -----
+//
+// The MCP child connects over a filesystem Unix socket with X-Mirror-Token =
+// base64url(payload).HMAC(payload)[:32]. The payload binds tenant/user/
+// conversation/task/exp. On this listener the token is the ONLY source of
+// identity: X-User-Id / X-Tenant-Id / X-Conversation-Id / X-Task-Id are
+// validated for consistency and then overwritten from the token.
+
+function mcpHeaderString(req, name) {
+  const value = req?.headers?.[name];
+  if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0].trim() : '';
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// Path allowlist for the MCP socket. Only the routes the MCP browser/script
+// tools actually need are reachable; user-level/session-level data routes
+// (/api/mirror/tasks, connectors, receipts, library, memory, ...), /api/auth/*
+// and every static/unknown path are refused.
+function mcpSocketRouteAllowed(pathname, method) {
+  const m = String(method || 'GET').toUpperCase();
+  if (pathname === '/api/mirror/sandbox/acquire') return m === 'POST';
+  if (pathname === '/api/mirror/sandbox/pending') return m === 'GET';
+  if (/^\/api\/mirror\/sandbox\/[^/]+\/(approve|deny)$/.test(pathname)) return m === 'POST';
+  if (/^\/api\/mirror\/sandbox\/[^/]+$/.test(pathname)) return m === 'GET';
+  if (pathname === '/api/mirror/sessions') return m === 'POST';
+  if (/^\/api\/mirror\/sessions\/[^/]+\/(navigate|token|control)$/.test(pathname)) return m === 'POST';
+  if (/^\/api\/mirror\/sessions\/[^/]+$/.test(pathname)) return m === 'DELETE';
+  if (/^\/internal\/browser\/[^/]+\/(evaluate|action)$/.test(pathname)) return m === 'POST';
+  if (pathname === '/internal/knowledge/search' || pathname === '/internal/knowledge/read') return m === 'POST';
+  if (pathname === '/api/mirror/knowledge/search') return m === 'POST';
+  if (pathname === '/api/mirror/knowledge/read') return m === 'GET';
+  if (/^\/api\/mirror\/script-sandbox\/(open|run|close|upload)$/.test(pathname)) return m === 'POST';
+  if (pathname === '/api/mirror/script-sandbox/pending' || pathname === '/api/mirror/script-sandbox/status') return m === 'GET';
+  if (pathname === '/api/mirror/models') return m === 'GET';
+  if (pathname === '/api/mirror/context/preview') return m === 'POST';
+  return false;
+}
+
+function mcpOwnerMatches(token, owner) {
+  return Boolean(
+    owner &&
+    owner.tenantId === token.tenantId &&
+    owner.userId === token.userId &&
+    (owner.conversationId || '') === token.conversationId,
+  );
+}
+
+// Validate a body field against the token (called from readJsonBody so every
+// route that accepts JSON is covered without touching individual handlers).
+function enforceMcpTokenBody(req, body) {
+  const token = req && req.__mcpToken;
+  if (!token || !body || typeof body !== 'object') return;
+  const reject = (code, message) => {
+    throw new HttpError(403, { ok: false, error: code, message });
+  };
+  const convRaw = body.conversationId;
+  if (convRaw !== undefined && convRaw !== null && String(convRaw) !== '' && String(convRaw) !== token.conversationId) {
+    reject('MCP_SCOPE_MISMATCH', '请求的 conversationId 与 MCP 令牌不一致');
+  }
+  const taskRaw = body.taskId;
+  const bodyTask = taskRaw === undefined || taskRaw === null ? '' : String(taskRaw).trim();
+  if (bodyTask && bodyTask !== (token.taskId || '')) {
+    reject('MCP_SCOPE_MISMATCH', '请求的 taskId 与 MCP 令牌不一致');
+  }
+  // Task-bound routes must carry the token's task when the token has one.
+  let pathname = '';
+  try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch { /* keep */ }
+  if (token.taskId && !bodyTask && /^\/api\/mirror\/(sandbox\/acquire|script-sandbox\/(open|run|upload))$/.test(pathname)) {
+    reject('MCP_SCOPE_MISMATCH', '该路由必须携带与 MCP 令牌一致的 taskId');
+  }
+}
+
+async function authorizeMcpSocketRequest(req, pathname, url) {
+  const raw = mcpHeaderString(req, 'x-mirror-token');
+  if (!raw) {
+    throw new HttpError(401, {
+      ok: false,
+      error: 'MCP_TOKEN_REQUIRED',
+      message: 'MCP socket 请求必须携带 X-Mirror-Token',
+    });
+  }
+  const verified = verifyMcpToken(raw);
+  if (!verified.ok) {
+    throw new HttpError(403, {
+      ok: false,
+      error: verified.code || 'MCP_TOKEN_INVALID',
+      message: verified.message || 'MCP 令牌无效',
+    });
+  }
+  const token = verified.payload;
+  const method = (req.method || 'GET').toUpperCase();
+  if (!mcpSocketRouteAllowed(pathname, method)) {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'MCP_ROUTE_FORBIDDEN',
+      message: '该路由不允许通过 MCP socket 访问',
+    });
+  }
+  // Any explicit identity header must agree with the token; whether or not it
+  // is present, the handler only ever sees token-derived identity below.
+  const check = (name, expected) => {
+    const actual = mcpHeaderString(req, name);
+    if (actual && actual !== expected) {
+      throw new HttpError(403, {
+        ok: false,
+        error: 'MCP_IDENTITY_MISMATCH',
+        message: '请求身份头与 MCP 令牌不一致',
+      });
+    }
+  };
+  check('x-user-id', token.userId);
+  check('x-tenant-id', token.tenantId);
+  check('x-conversation-id', token.conversationId);
+  check('x-task-id', token.taskId || '');
+  // Query-scoped conversation/task must match the token as well.
+  if (url && url.searchParams) {
+    for (const key of ['conversationId', 'taskId']) {
+      const value = url.searchParams.get(key);
+      if (value === null || value === '') continue;
+      const expected = key === 'conversationId' ? token.conversationId : (token.taskId || '');
+      if (value !== expected) {
+        throw new HttpError(403, {
+          ok: false,
+          error: 'MCP_SCOPE_MISMATCH',
+          message: `请求的 ${key} 与 MCP 令牌不一致`,
+        });
+      }
+    }
+  }
+  // Browser session routes and internal browser tools must reference a
+  // session owned by this token's (tenant, user, conversation).
+  let match = /^\/internal\/browser\/([^/]+)\/(?:evaluate|action)$/.exec(pathname)
+    || /^\/api\/mirror\/sessions\/([^/]+)(?:\/(?:navigate|token|control))?$/.exec(pathname);
+  if (match) {
+    const sessionId = decodeParam(match[1]);
+    const owner = sandboxStore.ownerForSession(sessionId) || getLocalStateForSession(sessionId);
+    if (!mcpOwnerMatches(token, owner)) {
+      throw new HttpError(403, {
+        ok: false,
+        error: 'MCP_SESSION_FORBIDDEN',
+        message: '浏览器会话不属于当前 MCP 令牌的会话身份',
+      });
+    }
+  }
+  // Sandbox approval GET/decide: owner and task must match the token.
+  match = /^\/api\/mirror\/sandbox\/([^/]+)(?:\/(approve|deny))?$/.exec(pathname);
+  if (match && !['acquire', 'pending', 'request', 'control'].includes(match[1])) {
+    const record = sandboxStore.getUnsafe(decodeParam(match[1]));
+    if (record) {
+      if (!mcpOwnerMatches(token, record)) {
+        throw new HttpError(403, {
+          ok: false,
+          error: 'MCP_SANDBOX_FORBIDDEN',
+          message: '沙盒请求不属于当前 MCP 令牌的会话身份',
+        });
+      }
+      if ((record.taskId || '') !== (token.taskId || '')) {
+        throw new HttpError(403, {
+          ok: false,
+          error: 'MCP_SCOPE_MISMATCH',
+          message: '沙盒请求的 taskId 与 MCP 令牌不一致',
+        });
+      }
+    }
+  }
+  // Force token-derived identity for every downstream handler.
+  req.headers['x-user-id'] = token.userId;
+  req.headers['x-tenant-id'] = token.tenantId;
+  req.headers['x-conversation-id'] = token.conversationId;
+  if (token.taskId) req.headers['x-task-id'] = token.taskId;
+  else delete req.headers['x-task-id'];
+  req.__mcpToken = token;
+}
+
 function readJsonBody(req, limit) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -329,6 +506,14 @@ function readJsonBody(req, limit) {
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
         reject(new HttpError(400, { ok: false, error: 'INVALID_JSON', message: '请求体必须是 JSON 对象' }));
         return;
+      }
+      if (req.__viaMcpSocket) {
+        try {
+          enforceMcpTokenBody(req, parsed);
+        } catch (error) {
+          reject(error);
+          return;
+        }
       }
       resolve(parsed);
     });
@@ -837,6 +1022,29 @@ const pendingSandboxTasks = new Map();
 // requestId -> {resolve,reject,timer,ctx} for MCP-driven sandbox.acquire calls.
 // A tool-level acquire parks until a human approves/denies (or TTL expires).
 const pendingAcquires = new Map();
+
+// v82 (F-SESSIONS-LIST): the sessions list must only show the caller's own
+// browser sessions. Ownership is recorded at every createSession() call site
+// and keyed by (tenantId, userId).
+const sessionOwnerKeys = new Map();
+function sessionOwnerKey(ctx) {
+  const t = ctx && typeof ctx.tenantId === 'string' && ctx.tenantId ? ctx.tenantId : 'default';
+  const u = ctx && typeof ctx.userId === 'string' && ctx.userId ? ctx.userId : 'default';
+  return `${t}\u0000${u}`;
+}
+function rememberSessionOwner(session, ctx) {
+  try {
+    const sid = session && typeof session.sessionId === 'string' ? session.sessionId : '';
+    if (sid && ctx) sessionOwnerKeys.set(sid, sessionOwnerKey(ctx));
+  } catch { /* best effort */ }
+}
+function filterOwnedSessions(sessions, ctx) {
+  const key = sessionOwnerKey(ctx);
+  return (Array.isArray(sessions) ? sessions : []).filter(
+    (item) => item && sessionOwnerKeys.get(item.sessionId) === key,
+  );
+}
+
 const agentControllers = new Map(); // taskId -> AbortController
 // v44-back P1-1: taskId -> live pause/resume handle. Created at task start so
 // a pause requested before the DSH child exists still parks it on spawn;
@@ -1357,6 +1565,7 @@ function registerDockerSessionWithBridge(session) {
 
 async function handleSessionsCreate(req, res) {
   const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
   const viewportResult = validateViewport(body.viewport);
   if (!viewportResult.ok) {
     throw new HttpError(400, { ok: false, error: 'INVALID_VIEWPORT', message: viewportResult.message });
@@ -3003,6 +3212,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       userId: ctx.userId,
       tenantId: ctx.tenantId,
       conversationId: ctx.conversationId,
+      taskId: task.taskId,
       ...(promptPrefix ? { promptPrefix } : {}),
       ...(modelOverride ? { model: modelOverride } : {}),
       ...(connectorPatchPath ? { connectorPatchPath } : {}),
@@ -3045,6 +3255,8 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
         // v64 (P1-2): the MCP child binds sandbox.acquire to this task so its
         // pending request is revoked when the task ends or is cancelled.
         MUSE_TASK_ID: task.taskId,
+        // v82-gateway-auth: runAgentTask mints a task-scoped MCP token from
+        // this id (bound to tenant/user/conversation/task).
         ...(browserSessionId ? { MUSE_BROWSER_SESSION_ID: browserSessionId } : {}),
         ...(typeof browserToken === 'string' && browserToken ? { MUSE_BROWSER_SESSION_TOKEN: browserToken } : {}),
       },
@@ -3654,6 +3866,7 @@ async function startApprovedSandboxTask(requestId) {
         customQuality: qualityResult.customQuality,
       });
       registerDockerSessionWithBridge(session);
+      rememberSessionOwner(session, ctx);
     } else {
       manager.touch(session.sessionId);
     }
@@ -5944,7 +6157,7 @@ async function handleKnowledgeSearch(req, res) {
   if (!q) {
     throw new HttpError(400, { ok: false, error: 'INVALID_QUERY', message: 'q 必须是非空字符串' });
   }
-  const result = await knowledgeStore.search(ctx, q, { limit: body.limit });
+  const result = await knowledgeStore.search(ctx, q, { limit: body.limit, scope: 'user' });
   sendJson(res, 200, { ok: true, items: result.items, stats: result.stats });
 }
 
@@ -6600,6 +6813,7 @@ async function handleSandboxAcquire(req, res) {
         quality: 'normal',
       });
       registerDockerSessionWithBridge(session);
+      rememberSessionOwner(session, ctx);
     }
   } catch (error) {
     const mapped = createErrorToHttp(error);
@@ -7224,6 +7438,12 @@ function isLoopback(req) {
 //   - otherwise only loopback callers are allowed, and a valid session token
 //     bound to the requested sessionId is also accepted.
 function authorizeInternal(req, sessionId) {
+  // v82-gateway-auth: requests arriving on the MCP Unix socket already passed
+  // authorizeMcpSocketRequest (task token, route allowlist, identity override
+  // and browser-session ownership). Their peer is a Unix socket, not a
+  // loopback TCP address, so the legacy loopback check below would wrongly
+  // reject them when MIRROR_INTERNAL_TOKEN is unset.
+  if (req.__viaMcpSocket) return;
   if (INTERNAL_TOKEN) {
     const bearer = parseBearerToken(req.headers.authorization);
     const header = typeof req.headers['x-internal-token'] === 'string'
@@ -8022,7 +8242,10 @@ async function handleApi(req, res, pathname, method) {
   // v3.5d: a password-protected (tenant, user) must present a valid session
   // token for /api/mirror/*. /api/mirror/health was handled above anonymously,
   // and accounts without a password keep the original X-User-Id behaviour.
-  if (pathname.startsWith('/api/mirror/')) {
+  // v82-gateway-auth: the MCP socket already authenticates the identity with a
+  // gateway-issued, task-scoped HMAC token; don't additionally require an
+  // interactive account password session on that internal channel.
+  if (pathname.startsWith('/api/mirror/') && !req.__viaMcpSocket) {
     enforceMirrorLogin(req);
   }
   if (pathname === '/api/cases') {
@@ -8030,7 +8253,10 @@ async function handleApi(req, res, pathname, method) {
     return sendJson(res, 200, casesResponse());
   }
   if (pathname === '/api/mirror/sessions') {
-    if (method === 'GET') return sendJson(res, 200, { sessions: manager.listSessions() });
+    if (method === 'GET') {
+      const ctx = userContextFrom(req, {});
+      return sendJson(res, 200, { sessions: filterOwnedSessions(manager.listSessions(), ctx) });
+    }
     if (method === 'POST') return handleSessionsCreate(req, res);
     return methodNotAllowed(res, ['GET', 'POST']);
   }
@@ -8475,6 +8701,54 @@ const server = http.createServer((req, res) => {
   void handleRequest(req, res);
 });
 
+// v82-gateway-auth: a second listener on a filesystem Unix socket dedicated to
+// the MCP child. It reuses the same request handler but marks every request
+// req.__viaMcpSocket = true, which activates the token gate + route allowlist
+// + identity override in authorizeMcpSocketRequest(). The socket is chmod 0600
+// and its parent directory 0700, so only the gateway OS user can connect.
+let mcpSocketServer = null;
+
+function startMcpSocketServer() {
+  if (!MCP_SOCKET) return;
+  try {
+    fs.mkdirSync(path.dirname(MCP_SOCKET), { recursive: true, mode: 0o700 });
+    try {
+      const st = fs.lstatSync(MCP_SOCKET);
+      if (st.isSocket()) fs.unlinkSync(MCP_SOCKET);
+    } catch { /* absent or not a socket */ }
+  } catch (error) {
+    logger.warn('[gateway] mcp socket prepare failed', { socket: MCP_SOCKET, error: errorText(error) });
+    return;
+  }
+  mcpSocketServer = http.createServer((req, res) => {
+    req.__viaMcpSocket = true;
+    void handleRequest(req, res);
+  });
+  mcpSocketServer.on('error', (error) => {
+    logger.error('[gateway] mcp socket server error', { socket: MCP_SOCKET, error: errorText(error) });
+  });
+  mcpSocketServer.listen(MCP_SOCKET, () => {
+    try { fs.chmodSync(MCP_SOCKET, 0o600); } catch { /* best effort */ }
+    logger.info('[gateway] mcp socket listening', { socket: MCP_SOCKET });
+  });
+}
+
+function stopMcpSocketServer() {
+  if (mcpSocketServer) {
+    try {
+      mcpSocketServer.close();
+      mcpSocketServer.closeIdleConnections?.();
+    } catch { /* ignore */ }
+    mcpSocketServer = null;
+  }
+  if (MCP_SOCKET) {
+    try {
+      const st = fs.lstatSync(MCP_SOCKET);
+      if (st.isSocket()) fs.unlinkSync(MCP_SOCKET);
+    } catch { /* ignore */ }
+  }
+}
+
 async function handleRequest(req, res) {
   const method = req.method || 'GET';
   let pathname = '/';
@@ -8487,6 +8761,12 @@ async function handleRequest(req, res) {
       return;
     }
     pathname = url.pathname;
+
+    if (req.__viaMcpSocket) {
+      // v82-gateway-auth: token gate + route allowlist + identity override
+      // happen before any route handler sees the request.
+      await authorizeMcpSocketRequest(req, pathname, url);
+    }
 
     if (pathname === '/internal/bridge/events') {
       if (method !== 'POST') {
@@ -8712,6 +8992,7 @@ async function shutdown(signal) {
   } catch {
     // ignore
   }
+  try { stopMcpSocketServer(); } catch { /* ignore */ }
   const forceTimer = setTimeout(() => {
     try {
       server.closeAllConnections?.();
@@ -8776,6 +9057,10 @@ server.listen(PORT, HOST, () => {
     bridge: bridge.configured ? bridge.baseUrl : 'disabled',
     node: process.versions.node,
   });
+  // v82-gateway-auth: expose the MCP-only Unix socket only after the TCP
+  // listener actually bound, so a failed second gateway on the same port can
+  // never unlink/steal the live gateway's socket.
+  startMcpSocketServer();
 });
 
 export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes, buildPromptPrefix, traceService };

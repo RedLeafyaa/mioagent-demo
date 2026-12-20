@@ -13,9 +13,16 @@
 // returned value. The model only ever sees sessionId / wsPath / status.
 
 import net from 'node:net';
+import http from 'node:http';
 import dns from 'node:dns/promises';
 
 const GATEWAY_URL = (process.env.MIRROR_GATEWAY_URL || 'http://127.0.0.1:8790').replace(/\/+$/, '');
+// v82-gateway-auth: when launched by agent-core inside the task sandbox the MCP
+// child talks to the gateway over a filesystem Unix socket with a task-scoped
+// capability token (MUSE_MCP_TOKEN -> X-Mirror-Token). No MUSE_MCP_SOCKET
+// keeps the legacy fetch + X-User-Id path used by offline/fake tests.
+const MCP_SOCKET = typeof process.env.MUSE_MCP_SOCKET === 'string' ? process.env.MUSE_MCP_SOCKET.trim() : '';
+const MCP_TOKEN = typeof process.env.MUSE_MCP_TOKEN === 'string' ? process.env.MUSE_MCP_TOKEN.trim() : '';
 // Optional override Bearer token for the internal /internal/browser/* endpoints.
 // When absent, the per-session token captured at session creation is used.
 const INTERNAL_TOKEN = typeof process.env.MIRROR_TOKEN === 'string' && process.env.MIRROR_TOKEN
@@ -150,8 +157,50 @@ function authHeaders(sessionId, { internal = false, identity = false } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level fetch
+// Low-level transport (HTTP fetch, or Unix socket when MUSE_MCP_SOCKET is set)
 // ---------------------------------------------------------------------------
+
+// Minimal HTTP-over-Unix-socket POST/GET. Returns the same surface request()
+// uses from fetch: { ok, status, text() }.
+function socketRequest({ method, path: requestPath, headers, body, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    const req = http.request(
+      {
+        socketPath: MCP_SOCKET,
+        path: requestPath,
+        method,
+        headers: { ...headers, ...(MCP_TOKEN ? { 'X-Mirror-Token': MCP_TOKEN } : {}) },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const status = res.statusCode || 0;
+          finish(resolve, {
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', (error) => finish(reject, error));
+      },
+    );
+    req.setTimeout(timeoutMs || REQUEST_TIMEOUT_MS, () => {
+      const error = new Error('timeout');
+      error.name = 'TimeoutError';
+      req.destroy(error);
+    });
+    req.on('error', (error) => finish(reject, error));
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
 
 // v4.2: a browser task can outlive the 300s session token TTL. The gateway
 // exposes a renewal endpoint that accepts an HMAC-valid but EXPIRED token, so
@@ -162,18 +211,12 @@ async function renewSessionToken(sessionId) {
   const expired = tokenFor(sessionId);
   if (!expired) return false;
   try {
-    const response = await fetch(
-      `${GATEWAY_URL}/api/mirror/sessions/${encodeURIComponent(sessionId)}/token`,
-      {
-        method: 'POST',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${expired}` },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      },
+    const data = await request(
+      'POST',
+      `/api/mirror/sessions/${encodeURIComponent(sessionId)}/token`,
+      { sessionId, noRenewal: true, timeoutMs: REQUEST_TIMEOUT_MS },
     );
-    const text = await response.text();
-    let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
-    if (!response.ok || data?.ok !== true || typeof data.token !== 'string') return false;
+    if (data?.ok !== true || typeof data.token !== 'string') return false;
     rememberSession(sessionId, data.token);
     return true;
   } catch {
@@ -190,7 +233,7 @@ function isTokenExpired(response, data) {
   return response.status === 401 && data?.error === 'TOKEN_EXPIRED';
 }
 
-async function request(method, path, { body, sessionId, internal = false, identity = false, timeoutMs } = {}) {
+async function request(method, path, { body, sessionId, internal = false, identity = false, timeoutMs, noRenewal = false } = {}) {
   const url = GATEWAY_URL + path;
   let renewed = false;
   // Two attempts at most: the original request and one after token renewal.
@@ -199,19 +242,30 @@ async function request(method, path, { body, sessionId, internal = false, identi
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response;
     try {
-      response = await fetch(url, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        // sandbox/acquire waits for a human decision (up to 5 min); allow a
-        // per-call timeout override instead of the default 30s tool timeout.
-        signal: AbortSignal.timeout(timeoutMs || REQUEST_TIMEOUT_MS),
-      });
+      if (MCP_SOCKET) {
+        response = await socketRequest({
+          method,
+          path,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          timeoutMs: timeoutMs || REQUEST_TIMEOUT_MS,
+        });
+      } else {
+        response = await fetch(url, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          // sandbox/acquire waits for a human decision (up to 5 min); allow a
+          // per-call timeout override instead of the default 30s tool timeout.
+          signal: AbortSignal.timeout(timeoutMs || REQUEST_TIMEOUT_MS),
+        });
+      }
     } catch (error) {
       const detail = error?.name === 'TimeoutError'
         ? '请求超时'
         : error?.message || '网络错误';
-      throw new GatewayError(`无法连接 mirror-gateway（${GATEWAY_URL}）：${detail}`, {
+      const target = MCP_SOCKET ? `mirror-gateway socket（${MCP_SOCKET}）` : `mirror-gateway（${GATEWAY_URL}）`;
+      throw new GatewayError(`无法连接 ${target}：${detail}`, {
         code: 'GATEWAY_UNREACHABLE',
       });
     }
@@ -224,7 +278,7 @@ async function request(method, path, { body, sessionId, internal = false, identi
       data = {};
     }
     if (!response.ok) {
-      if (!renewed && sessionId && isTokenExpired(response, data)) {
+      if (!renewed && !noRenewal && sessionId && isTokenExpired(response, data)) {
         renewed = true;
         if (await renewSessionToken(sessionId)) continue;
       }
@@ -994,4 +1048,7 @@ export async function validateNavigationUrl(input) {
 export const gatewayInfo = Object.freeze({
   gatewayUrl: GATEWAY_URL,
   hasInternalTokenOverride: Boolean(INTERNAL_TOKEN),
+  transport: MCP_SOCKET ? 'unix-socket' : 'http',
+  socketPath: MCP_SOCKET || null,
+  hasMcpToken: Boolean(MCP_TOKEN),
 });

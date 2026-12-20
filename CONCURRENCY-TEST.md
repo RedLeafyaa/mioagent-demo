@@ -143,3 +143,24 @@
   - [v80-concurrency-result-part5-t17.json](.lead-chrome-test/v80-concurrency-result-part5-t17.json)（T17 跨会话穿透）
 - 脚本：[v80-concurrency-test.mjs](.lead-chrome-test/v80-concurrency-test.mjs)（辅助探针：[v80-concurrency-probe.mjs](.lead-chrome-test/v80-concurrency-probe.mjs)、[v80-concurrency-browserprobe.mjs](.lead-chrome-test/v80-concurrency-browserprobe.mjs)）
 - 日志：[v80-concurrency-run-part1.log](.lead-chrome-test/v80-concurrency-run-part1.log)、[v80-concurrency-run-part2.log](.lead-chrome-test/v80-concurrency-run-part2.log)、[v80-concurrency-run-part4.log](.lead-chrome-test/v80-concurrency-run-part4.log)
+
+## 九、修复记录（v82，F-KNOWLEDGE-CROSS-CONV / T17 + F-MEMORY-SCOPE 文案）
+
+- **T17 知识跨会话穿透（`mirror-gateway/knowledge/store.js`）**：
+  - `KnowledgeStore._query()` 新增 `scope`（`'conversation' | 'user'`，默认 `'conversation'`）与 `conversationId` 过滤：会话作用域下，来源类型为 `library` 的条目必须满足 `source.conversationId === ctx.conversationId` 且 `ctx.conversationId` 非空；没有 `conversationId` 的旧条目/未标记条目直接排除。工作区文件（按会话路径扫描）保持原有行为不变。
+  - `retrieve(ctx, q, { limit, scope })`（任务 prompt 注入、context/preview）默认 `scope:'conversation'`，因此新任务不会再注入其他会话自动存档的 Q&A；仍可显式传 `scope:'user'`。
+  - `search(ctx, q, { limit, scope })` 默认 `scope:'conversation'`（供 agent MCP `knowledge_search` / `/internal/knowledge/search`）；媒体库 UI 的 `/api/mirror/knowledge/search` 需要传 `scope:'user'`（由 lead 在 `mirror-gateway/server.js` 的 `handleKnowledgeSearch` 中补上 `scope: 'user'`；`/internal/knowledge/search` 保持默认即可）。
+  - `read(ctx, sourceId, ...)` 未改：媒体库 UI 以 `scope:'user'` 搜到的跨会话条目仍需按 `sourceId` 读取原文；默认检索不再暴露其他会话的来源，因此不构成 prompt 注入通道。
+  - `library/store.js` 的 `add()` 已保证写入 `conversationId`（优先 item.conversationId，其次 ctx.conversationId），本次无需修改；任务完成自动存档（server.js `libraryStore.add(ctx, { ..., conversationId: ctx.conversationId })`）也已有该字段。
+  - 同步更新离线测试 `tests/v48-knowledge-test.mjs`：原“`retrieve` 命中其他会话 library 条目”的断言改为“默认会话作用域排除、`scope:'user'` 命中”，与 T17 修复后的语义一致。
+  - 新增离线测试 `tests/v82-knowledge-scope-test.mjs`（conv-a1 写入含 token 的 library 条目 → conv-a2/conv-a3 默认 retrieve/search 不命中、conv-a1 命中、`scope:'user'` 跨会话命中；未标记旧条目默认排除；工作区文件行为不变）。
+- **F-MEMORY-SCOPE 文案（`web/js/i18n.js`，zh/en 同步）**：
+  - `app.newConversationNote`：改为「新会话有独立的聊天记录与上下文，不会继承当前会话的聊天内容；同一账号的所有会话共享记忆、身份、目标与技能设置；主会话永远保留。」（en 对应更新）
+  - `app.accountNote`：改为「同一账号的所有会话共享记忆、身份、目标与技能设置；聊天记录与各会话的上下文互不继承。切换账号后看到的是该账号自己的内容。」（en 对应更新）
+  - `app.memoryNote`：改为「记忆属于当前账号，同一账号的所有会话共享，每次对话都会自动参考；聊天记录与各会话的上下文互不继承。」（en 对应更新）
+  - 新增 `.lead-chrome-test/v82-concurrency-fix-test.mjs`（离线 i18n + app.js DOM 接线/文案检查，12 项）。
+- **验证**：`node --check` 通过（knowledge/store.js、i18n.js、app.js、新增测试）；`node tests/v82-knowledge-scope-test.mjs` 4/4；`node tests/v48-knowledge-test.mjs` 13/13；`node .lead-chrome-test/v82-concurrency-fix-test.mjs` 12/12；`node tests/run-all.mjs` 22/22。未重启 8790。
+- **仍待 lead（不在本代理可写范围）**：
+  1. `mirror-gateway/server.js` `handleKnowledgeSearch`（`/api/mirror/knowledge/search`）调用改为 `knowledgeStore.search(ctx, q, { limit: body.limit, scope: 'user' })`；`/internal/knowledge/search` 保持默认 `scope:'conversation'`；`retrieve` 两处调用（任务执行与 context/preview）无需改动。
+  2. `GET /api/mirror/sessions`（`server.js:8032-8033` 直接返回 `manager.listSessions()`）按请求的 tenant/user 过滤：需在创建浏览器 session 时记录 owner（tenantId/userId），列表只返回调用者自己的 session（F-SESSIONS-LIST）。
+  3. 可选：`dsh-standalone/mcp-browser/server.js` 中 `knowledge_search` 工具描述仍写「跨会话」，可同步改为「仅当前会话」。

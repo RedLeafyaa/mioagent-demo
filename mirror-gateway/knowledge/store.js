@@ -2,10 +2,20 @@
  * mirror-gateway/knowledge/store.js
  *
  * Per-(tenant, user) personal knowledge index (v4.8 / INNOVATION-v47 §3.3):
- * cross-conversation text retrieval over
+ * text retrieval over
  *   1. libraryStore.list(ctx) items that carry text (library docs / answers), and
  *   2. text files inside the user's TENANT-scoped workspace root
  *      `.agent-workspaces/<safe tenant>/<safe user>/<safe conversation>/`.
+ *
+ * v82 (F-KNOWLEDGE-CROSS-CONV / T17): queries are conversation-scoped by
+ * default. `retrieve()` (prompt injection) and `search()` (agent MCP tool /
+ * internal route) only return library items whose `conversationId` matches
+ * `ctx.conversationId`; legacy/unmarked library items without a conversation
+ * are excluded instead of leaking across chats. Workspace files keep their
+ * existing per-conversation-path behaviour. Only the explicit `scope: 'user'`
+ * option (used by the media-library UI search, where the user actively
+ * searches all of their own material) widens the library source to every
+ * conversation of the same tenant+user.
  *      The pre-tenant legacy layout `.agent-workspaces/<safe user>/...` is
  *      opt-in and marked: only the literal `default` tenant may scan it, and
  *      only when the legacy user dir carries an explicit `.legacy-workspace`
@@ -132,6 +142,13 @@ function conversationOf(ctx) {
 
 function ownerKey(ctx) {
   return `${tenantOf(ctx)}\u0000${userOf(ctx)}`;
+}
+
+// v82: retrieval scope. `conversation` (default) keeps prompt injection and
+// the agent knowledge tool inside the current chat; `user` is the explicit
+// media-library scope that spans every conversation of the same account.
+function normalizeScope(value) {
+  return value === 'user' ? 'user' : 'conversation';
 }
 
 // Cache is keyed per conversation because _build orders the current
@@ -916,17 +933,35 @@ export class KnowledgeStore {
     };
   }
 
-  /** Score and rank one user's chunks against `query`. Returns hit array. */
-  _query(entry, query, { limit, snippetLen }) {
+  /**
+   * Score and rank one user's chunks against `query`. Returns hit array.
+   *
+   * v82 (T17): `scope: 'conversation'` (default) hides library items that
+   * belong to another conversation or carry no conversation id at all, so a
+   * task prompt / MCP search in one chat never sees Q&A archived by another.
+   * Workspace files keep the existing behaviour. `scope: 'user'` returns all
+   * library items of the account (media-library UI search).
+   */
+  _query(entry, query, { limit, snippetLen, scope = 'conversation', conversationId = '' }) {
     const tokens = queryTokensFor(query);
     if (!tokens.length || !entry.N) return [];
     const { chunks, df, N, sources } = entry;
     const bestBySource = new Map();
     const required = Math.min(2, tokens.length);
+    const resolvedScope = normalizeScope(scope);
+    const currentConv = typeof conversationId === 'string' ? conversationId : '';
+    // Library entries are session-bound: conversation scope requires an exact
+    // match, and unmarked/legacy entries (no conversationId) never cross chats.
+    const sourceVisible = (source) => {
+      if (resolvedScope === 'user') return true;
+      if (source.sourceType !== 'library') return true;
+      return currentConv !== '' && source.conversationId === currentConv;
+    };
 
     for (const chunk of chunks) {
       const source = sources.get(chunk.sourceId);
       if (!source) continue;
+      if (!sourceVisible(source)) continue;
       let score = 0;
       let matched = 0;
       const matchedTokens = [];
@@ -1009,24 +1044,45 @@ export class KnowledgeStore {
 
   /**
    * Retrieve top fragments for a task prompt.
+   * v82 (T17): defaults to `scope: 'conversation'` (current chat only).
+   * @param {object} ctx
+   * @param {string} query
+   * @param {{limit?:number, scope?:'conversation'|'user'}} [options]
    * @returns {Promise<{hits:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
    */
-  async retrieve(ctx, query, { limit = 4 } = {}) {
+  async retrieve(ctx, query, { limit = 4, scope = 'conversation' } = {}) {
     const max = clampInt(limit, 4, 1, 20);
     const entry = await this._ensureIndex(ctx);
-    const rawHits = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.retrieve });
+    const rawHits = this._query(entry, query, {
+      limit: max,
+      snippetLen: SNIPPET_LEN.retrieve,
+      scope: normalizeScope(scope),
+      conversationId: conversationOf(ctx),
+    });
     const hits = await this._filterAvailable(ctx, entry, rawHits);
     return { hits, stats: publicStats(entry) };
   }
 
   /**
-   * Media-library search (shorter snippets, never full text).
+   * Search indexed material (shorter snippets, never full text).
+   * v82 (T17): defaults to `scope: 'conversation'` (agent MCP
+   * knowledge_search / internal route). The media-library UI route passes
+   * `scope: 'user'` to search all of the account's own conversations.
+   * @param {object} ctx
+   * @param {string} query
+   * @param {{limit?:number, scope?:'conversation'|'user'}} [options]
    * @returns {Promise<{items:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
    */
-  async search(ctx, query, { limit = 10 } = {}) {
+  async search(ctx, query, { limit = 10, scope = 'conversation' } = {}) {
     const max = clampInt(limit, 10, 1, 50);
+    const resolvedScope = normalizeScope(scope);
     const entry = await this._ensureIndex(ctx);
-    const rawItems = this._query(entry, query, { limit: max, snippetLen: SNIPPET_LEN.search });
+    const rawItems = this._query(entry, query, {
+      limit: max,
+      snippetLen: SNIPPET_LEN.search,
+      scope: resolvedScope,
+      conversationId: conversationOf(ctx),
+    });
     const items = await this._filterAvailable(ctx, entry, rawItems);
     return { items, stats: publicStats(entry) };
   }

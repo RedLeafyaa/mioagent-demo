@@ -166,8 +166,13 @@ try {
   const rCross = await store.retrieve(alice, '行程单');
   assert.ok(rCross.hits.some((h) => h.title === 'notes.md' && h.conversationId === 'conv-b'), 'cross-conversation retrieval');
 
+  // v82 (T17): prompt retrieval is conversation-scoped, so the conv-old library
+  // item is not injected into conv-a; the explicit user scope (media-library
+  // UI search) still finds it.
   const rLib = await store.retrieve(alice, '季度里程碑');
-  assert.ok(rLib.hits.some((h) => h.title === '项目周报' && h.sourceType === 'library'), 'library source indexed');
+  assert.ok(!rLib.hits.some((h) => h.title === '项目周报'), 'foreign-conversation library excluded from conversation retrieval');
+  const rLibUser = await store.retrieve(alice, '季度里程碑', { scope: 'user' });
+  assert.ok(rLibUser.hits.some((h) => h.title === '项目周报' && h.sourceType === 'library'), 'library source indexed under user scope');
 
   const rUpload = await store.retrieve(alice, '周报');
   assert.ok(rUpload.hits.some((h) => h.title === 'uploads/abc-周报.txt' && h.sourceType === 'upload'), 'uploads sourceType');
@@ -234,7 +239,7 @@ try {
   assert.equal(firstPart.truncated, true);
   assert.equal(firstPart.source.text + secondPart.source.text, full.source.text.slice(0, 20), 'offset pagination');
 
-  const libHit = rLib.hits.find((h) => h.sourceType === 'library');
+  const libHit = rLibUser.hits.find((h) => h.sourceType === 'library');
   const libRead = await store.read(alice, libHit.sourceId, { maxChars: 4000 });
   assert.equal(libRead.ok, true);
   assert.equal(libRead.source.sourceType, 'library');

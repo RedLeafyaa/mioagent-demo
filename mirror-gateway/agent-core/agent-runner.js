@@ -67,6 +67,109 @@ const DSH_TMP_DIR = path.join(DSH_HOME, 'tmp');
 // once the file reports finalizing / its soft deadline has passed.
 const DELIVERY_STATE_DIR = path.join(DSH_TMP_DIR, 'delivery');
 
+// v82-gateway-auth: the MCP child talks to the gateway over a filesystem Unix
+// socket with a per-task HMAC capability token. The token is bound to
+// (tenantId, userId, conversationId, taskId) and expires shortly after the
+// task hard timeout, so even if the agent reads its own token from env it can
+// only reach its own conversation/task on the MCP socket. Format:
+//   base64url(JSON{v,tenantId,userId,conversationId,taskId,exp}) + '.' +
+//   base64url(HMAC-SHA256(secret, payload))[:32]
+// The secret is MIRROR_TOKEN_SECRET (shared with auth.js in the gateway
+// process); when unset a process-local random secret is used so issue+verify
+// still agree inside one gateway process.
+const MCP_SOCKET_ENV = 'MUSE_MCP_SOCKET';
+const MCP_TOKEN_ENV = 'MUSE_MCP_TOKEN';
+// Inside the bwrap sandbox the gateway socket is mounted here (same filesystem
+// path is not visible: the project root's .tmp is hidden).
+const MCP_SANDBOX_SOCKET = '/tmp/mcp-gateway.sock';
+const MCP_TOKEN_SECRET_ENV = 'MIRROR_TOKEN_SECRET';
+const MCP_TOKEN_SIG_CHARS = 32;
+const MCP_TOKEN_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const MCP_TOKEN_CONV_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+let mcpFallbackSecret = null;
+
+function mcpTokenSecret() {
+  const fromEnv = process.env[MCP_TOKEN_SECRET_ENV];
+  if (typeof fromEnv === 'string' && fromEnv.length > 0) return Buffer.from(fromEnv, 'utf8');
+  if (!mcpFallbackSecret) mcpFallbackSecret = crypto.randomBytes(32);
+  return mcpFallbackSecret;
+}
+
+function mcpTokenSign(body) {
+  return crypto.createHmac('sha256', mcpTokenSecret()).update(body).digest('base64url').slice(0, MCP_TOKEN_SIG_CHARS);
+}
+
+/**
+ * Issue a scoped MCP gateway capability token. Exported for tests and server.js.
+ * @param {{tenantId?:string,userId?:string,conversationId:string,taskId?:string,ttlMs?:number,nowMs?:number}} options
+ */
+export function issueMcpToken({
+  tenantId = 'default',
+  userId = 'default',
+  conversationId,
+  taskId = '',
+  ttlMs = 600_000,
+  nowMs = Date.now(),
+} = {}) {
+  if (typeof conversationId !== 'string' || !conversationId) {
+    throw new Error('issueMcpToken requires conversationId');
+  }
+  const ttl = Number.isFinite(Number(ttlMs)) ? Number(ttlMs) : 0;
+  const exp = Math.floor((Number(nowMs) + ttl) / 1000);
+  const payload = {
+    v: 1,
+    tenantId: String(tenantId),
+    userId: String(userId),
+    conversationId: String(conversationId),
+    taskId: typeof taskId === 'string' ? taskId : '',
+    exp,
+  };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return { token: `${body}.${mcpTokenSign(body)}`, payload };
+}
+
+/** Verify an MCP gateway token. Never throws. */
+export function verifyMcpToken(token, { nowMs = Date.now() } = {}) {
+  const invalid = (message = 'MCP 令牌无效') => ({ ok: false, code: 'MCP_TOKEN_INVALID', message });
+  try {
+    if (typeof token !== 'string' || !token.trim() || token.length > 4096) {
+      return { ok: false, code: 'MCP_TOKEN_REQUIRED', message: '缺少 MCP 令牌' };
+    }
+    const parts = token.trim().split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return invalid('MCP 令牌格式错误');
+    const [body, signature] = parts;
+    const expected = mcpTokenSign(body);
+    if (signature.length !== expected.length) return invalid('MCP 令牌签名无效');
+    const a = Buffer.from(signature, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return invalid('MCP 令牌签名无效');
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    } catch {
+      return invalid('MCP 令牌载荷无法解析');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.v !== 1) {
+      return invalid('MCP 令牌载荷不完整');
+    }
+    if (
+      typeof payload.tenantId !== 'string' || !MCP_TOKEN_ID_RE.test(payload.tenantId) ||
+      typeof payload.userId !== 'string' || !MCP_TOKEN_ID_RE.test(payload.userId) ||
+      typeof payload.conversationId !== 'string' || !MCP_TOKEN_CONV_RE.test(payload.conversationId) ||
+      typeof payload.taskId !== 'string' || payload.taskId.length > 200 ||
+      typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)
+    ) {
+      return invalid('MCP 令牌载荷字段非法');
+    }
+    if (nowMs >= payload.exp * 1000) {
+      return { ok: false, code: 'MCP_TOKEN_EXPIRED', message: 'MCP 令牌已过期' };
+    }
+    return { ok: true, payload };
+  } catch {
+    return invalid();
+  }
+}
+
 // v81-dsh-sandbox: launch the WHOLE DSH process tree (headless CLI, its file
 // tools, the managed bash tool and the MCP browser child) inside a bubblewrap
 // mount namespace. The agent can only see the read-only system/runtime plus
@@ -491,7 +594,11 @@ export function buildDshSandboxArgs(options = {}) {
   const sandboxHome = options.sandboxHome || DSH_SANDBOX_HOME;
   const args = [
     // Explicit namespaces: PID is separate (host processes / /proc/<pid> are
-    // invisible), while the network stays shared for the gateway + MCP tools.
+    // invisible). The network stays shared: the DSH model transport must reach
+    // the LLM API over TCP (v82 probe: plain --unshare-net fails with
+    // "DeepSeek Messages transport failed"). The gateway control plane is
+    // therefore isolated by the Unix socket + task-scoped HMAC token below,
+    // not by a network namespace.
     '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
     '--unshare-cgroup', '--share-net',
     '--hostname', 'dsh-sandbox',
@@ -508,6 +615,18 @@ export function buildDshSandboxArgs(options = {}) {
   // Private PID namespace: /proc/1 inside is the sandbox reaper, never the
   // host gateway process, and the agent cannot enumerate host processes.
   args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', sandboxHome);
+
+  // v82-gateway-auth: expose the gateway's MCP Unix socket inside the sandbox
+  // at a fixed path (MUSE_MCP_SOCKET points here). Only the socket inode is
+  // mounted; the host .tmp directory and every TCP gateway port stay outside.
+  const mcpSocket = typeof options.mcpSocket === 'string' && options.mcpSocket
+    ? path.resolve(options.mcpSocket)
+    : mirrorConfig.mcpSocket;
+  if (mcpSocket) {
+    let st = null;
+    try { st = lstatSync(mcpSocket); } catch { /* gateway may not have started it yet */ }
+    if (st && (st.isSocket() || st.isFile())) args.push('--bind', mcpSocket, MCP_SANDBOX_SOCKET);
+  }
 
   const veil = options.veil && typeof options.veil === 'object' ? options.veil : null;
 
@@ -868,6 +987,7 @@ export async function runAgentTask(opts = {}) {
     tenantId = 'default',
     userId = 'default',
     conversationId = `conv-${Date.now().toString(36)}`,
+    taskId: taskIdOption,
     permissionMode = 'workspace-write',
     approvalPolicy = 'ask',
     extraPatchPath,
@@ -1034,6 +1154,23 @@ export async function runAgentTask(opts = {}) {
   args.push('-'); // read task from stdin
 
   const env = buildDshEnv(extraEnv || {});
+  // v82-gateway-auth: mint the task-scoped MCP gateway token and point the
+  // MCP child at the Unix socket (inside-sandbox path when bwrap is active).
+  // The token expires after the hard timeout + 2 minutes of margin.
+  {
+    const mcpTaskId = typeof taskIdOption === 'string' && taskIdOption
+      ? taskIdOption
+      : (typeof extraEnv?.MUSE_TASK_ID === 'string' ? extraEnv.MUSE_TASK_ID : '');
+    const issued = issueMcpToken({
+      tenantId,
+      userId,
+      conversationId,
+      taskId: mcpTaskId,
+      ttlMs: timeout + 120_000,
+    });
+    env[MCP_TOKEN_ENV] = issued.token;
+    env[MCP_SOCKET_ENV] = sandboxDecision.enabled ? MCP_SANDBOX_SOCKET : mirrorConfig.mcpSocket;
+  }
   // v58-delivery: publish the budget to the DSH + MCP browser children.
   // The env names deliberately avoid DSH's credential scrub pattern
   // (/KEY|PASSWORD|SECRET|TOKEN/i) so they survive into the MCP child.
