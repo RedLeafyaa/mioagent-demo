@@ -1,10 +1,12 @@
 // v49-budget verification: time-budget prompt + soft deadline + timeout
 // last-text fallback + task-control 'failed' status.
 // Run: node tests/v49-budget-test.mjs
-// Uses a fake DSH binary and an ISOLATED temp gateway (port 8796 / V49_TEST_PORT,
-// temp MIRROR_DATA_DIR). Never touches the real 8790 gateway or a real browser.
+// Uses a fake DSH binary and an ISOLATED temp gateway (OS-assigned free port,
+// or V49_TEST_PORT override, temp MIRROR_DATA_DIR). Never touches the real 8790
+// gateway or a real browser.
 import fs from 'node:fs';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,7 +14,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO = path.resolve(__dirname, '..');
-const PORT = Number(process.env.V49_TEST_PORT || 8796);
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+// v94 stability: port 8796 was fixed and could be occupied by a stale isolate
+// gateway or a parallel test run. Use an OS-assigned port unless overridden.
+const PORT = process.env.V49_TEST_PORT ? Number(process.env.V49_TEST_PORT) : await freePort();
+if (!Number.isInteger(PORT) || PORT <= 0) throw new Error(`invalid V49_TEST_PORT: ${process.env.V49_TEST_PORT}`);
+if (PORT === 8790) throw new Error('refusing to use the live gateway port 8790');
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const EARLIER_TEXT = '我先打开官网看看。';
@@ -249,7 +265,9 @@ try {
   }
 }
 
-fs.rmSync(tmpDir, { recursive: true, force: true });
+try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* best effort */ }
 const failed = results.filter((r) => !r.ok);
 console.log(`\n== v49-budget test: ${results.length - failed.length}/${results.length} passed ==`);
-if (failed.length) process.exit(1);
+// Exit explicitly so a leaked handle (e.g. a stuck child pipe) can never hang
+// the suite until the runner timeout after all assertions/cleanup have run.
+process.exit(failed.length ? 1 : 0);

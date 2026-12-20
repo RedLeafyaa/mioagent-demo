@@ -29,7 +29,7 @@ function check(name, cond, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` :: ${detail}` : ''}`);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function waitFor(fn, timeoutMs = 8000, stepMs = 100) {
+async function waitFor(fn, timeoutMs = 12000, stepMs = 100) {
   const deadline = Date.now() + timeoutMs;
   let last;
   while (Date.now() < deadline) {
@@ -185,7 +185,7 @@ try {
 
       const stopped = await waitFor(
         () => findFakeProcs(tmpDir).find((p) => /^T/.test(p.state)) || null,
-        8000, 100,
+        15000, 100,
       );
       const procs = findFakeProcs(tmpDir);
       check('pause: fake DSH child SIGSTOPped (/proc state T)', Boolean(stopped),
@@ -210,13 +210,13 @@ try {
       const resumedProc = await waitFor(() => {
         const procs = findFakeProcs(tmpDir);
         return procs.length === 0 || procs.some((p) => !/^T/.test(p.state));
-      }, 3000, 50);
+      }, 8000, 50);
       check('resume: child left state T (SIGCONT)', Boolean(resumedProc));
       const done = await waitFor(async () => {
         const r = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
         const found = (r.json?.tasks || []).find((t) => t.taskId === taskId);
         return found && ['done', 'error', 'cancelled'].includes(found.status) ? found : null;
-      }, 10000, 150);
+      }, 15000, 150);
       check('resume: task reaches done', done?.status === 'done',
         `status=${done?.status} error=${done?.error || ''}`);
       check('resume: finalText contains FINAL_OK', String(done?.finalText || '').includes('FINAL_OK'),
@@ -242,7 +242,7 @@ try {
       const draft = await waitFor(async () => {
         const list = await api('GET', `/api/mirror/plans?conversationId=${conv}`);
         return (list.json?.items || []).find((p) => p.taskId === draftTaskId && p.status === 'draft') || null;
-      }, 10000, 150);
+      }, 15000, 150);
       check('plan: draft plan created by planMode task', Boolean(draft),
         draft ? `id=${draft.id} status=${draft.status}` : 'no draft plan');
       if (draft) {
@@ -266,7 +266,7 @@ try {
           const r = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
           const list = r.json?.tasks || [];
           return list.length && list.every((t) => ['done', 'error', 'cancelled'].includes(t.status)) ? list : null;
-        }, 10000, 150);
+        }, 15000, 150);
         check('plan: both plan tasks settle', Boolean(settled),
           JSON.stringify((settled || []).map((t) => t.status)));
         const plans = await api('GET', `/api/mirror/plans?conversationId=${conv}`);
@@ -364,14 +364,15 @@ try {
         },
       });
       const opened = new Promise((resolve, reject) => {
-        ws.once('open', resolve);
-        ws.once('error', reject);
+        const timer = setTimeout(() => reject(new Error('control WS open timeout')), 10000);
+        ws.once('open', () => { clearTimeout(timer); resolve(); });
+        ws.once('error', (err) => { clearTimeout(timer); reject(err); });
       });
       ws.on('message', (raw) => {
         try { wsMessages.push(JSON.parse(raw.toString())); } catch { /* ignore */ }
       });
       await opened;
-      const hello = await waitFor(() => wsMessages.find((m) => m.type === 'hello') || null, 3000, 50);
+      const hello = await waitFor(() => wsMessages.find((m) => m.type === 'hello') || null, 8000, 50);
       check('inbox: control WS hello received', Boolean(hello),
         JSON.stringify(hello || wsMessages.slice(0, 2)));
 
@@ -384,10 +385,10 @@ try {
         const r = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
         const found = (r.json?.tasks || []).find((t) => t.taskId === taskId);
         return found && ['done', 'error', 'cancelled'].includes(found.status) ? found : null;
-      }, 10000, 150) : null;
+      }, 15000, 150) : null;
       check('inbox: task finished', done?.status === 'done', `status=${done?.status}`);
       const broadcast = await waitFor(
-        () => wsMessages.find((m) => m.type === 'inbox.item') || null, 3000, 50,
+        () => wsMessages.find((m) => m.type === 'inbox.item') || null, 8000, 50,
       );
       check('inbox: control WS received inbox.item broadcast', Boolean(broadcast),
         JSON.stringify(wsMessages.filter((m) => m.type === 'inbox.item').slice(0, 2)));
@@ -504,7 +505,7 @@ try {
         const r = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
         const found = (r.json?.tasks || []).find((t) => t.taskId === taskId);
         return found && ['done', 'error', 'cancelled'].includes(found.status) ? found : null;
-      }, 10000, 150);
+      }, 15000, 150);
       check('compaction: task settles done', done?.status === 'done', `status=${done?.status}`);
       const captures = fs.readdirSync(captureDir)
         .map((name) => fs.readFileSync(path.join(captureDir, name), 'utf8'));

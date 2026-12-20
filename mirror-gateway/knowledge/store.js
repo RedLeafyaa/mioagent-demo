@@ -112,6 +112,88 @@ const SNIPPET_LEN = Object.freeze({ retrieve: 240, search: 140 });
 const SOURCE_PREFIX = Object.freeze({ library: 'lib', upload: 'upl', artifact: 'art' });
 const SOURCE_ID_RE = /^(lib|upl|art)_[0-9a-f]{16}$/;
 
+// v94 (knowledge injection relevance): auto-injected [相关资料] must not be
+// polluted by trivial historical Q&A ("只回复 V93-OK" -> "V93-OK").
+// The minimum is counted in visible (non-whitespace) characters and stays low
+// enough for real Chinese questions such as "澳门今晚有什么电影场次" (11 chars),
+// while echo instructions are rejected by pattern at any length.
+const KNOWLEDGE_PROMPT_MIN_CHARS = 10;
+const ARCHIVE_ANSWER_MIN_CHARS = 20;
+
+/** Number of non-whitespace characters. */
+function visibleChars(text) {
+  return Array.from(String(text || '').replace(/\s+/g, '')).length;
+}
+
+const CHITCHAT_PROMPT_RE = /^(?:你好|您好|嗨|哈喽|hi|hello|hey|ok|okay|好的|好|嗯|哦|谢谢|多谢|thanks|thankyou|thx|在吗|在不在|收到|明白|了解|测试|test|继续|重试|停止|取消|确认|是的|对)[!！。.，,~～?？…\s]*$/i;
+
+/**
+ * "只回复 X" / "回复 OK" style echo instructions. Deliberately narrow: a bare
+ * "回复…" only counts when the payload is a short literal token, so a real
+ * request such as "回复这封邮件的要点并给出英文版本" is not treated as echo.
+ */
+function isEchoInstruction(text) {
+  const s = String(text || '').replace(/[\s"'“”‘’「」『』《》]+/g, '');
+  if (!s) return false;
+  if (/^(?:请|麻烦)?(?:只需要?|只要|只需)?只(?:回复|回答|输出|说|重复|发)/.test(s)) return true;
+  if (/^(?:请|麻烦)?(?:只需要?|只要|只需)(?:回复|回答|输出|说|重复|发)/.test(s)) return true;
+  const m = s.match(/^(?:请|麻烦)?(?:回复|回答|输出)\s*[:：]?\s*(.+)$/);
+  if (!m) return false;
+  const payload = m[1].replace(/[。.!！]+$/g, '');
+  const chars = Array.from(payload);
+  if (!chars.length || chars.length > 20) return false;
+  if (/[，,；;。.！!？?]/.test(payload)) return false;
+  if (/^[\x20-\x7E]+$/.test(payload)) return true;
+  return Array.from(payload).filter((ch) => /\p{Script=Han}/u.test(ch)).length <= 8;
+}
+
+/**
+ * v94: current task prompt gate for [相关资料] auto-injection. True for empty
+ * prompts, very short prompts, pure greetings/acks and echo-only instructions.
+ * Only prompt injection skips these; knowledge_search is unaffected.
+ */
+export function isTrivialKnowledgePrompt(text) {
+  const raw = typeof text === 'string' ? text : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (visibleChars(trimmed) < KNOWLEDGE_PROMPT_MIN_CHARS) return true;
+  if (CHITCHAT_PROMPT_RE.test(trimmed)) return true;
+  if (isEchoInstruction(trimmed)) return true;
+  return false;
+}
+
+/**
+ * v94: historical prompt (auto-archived library title) that should not be
+ * auto-injected. Deliberately does NOT reject short titles in general, because
+ * a manually saved document may legitimately have a short title with long
+ * useful content; the answer-length check handles short answers separately.
+ */
+export function isLowValueArchiveTitle(title) {
+  const raw = typeof title === 'string' ? title.trim() : '';
+  if (!raw) return false;
+  if (CHITCHAT_PROMPT_RE.test(raw)) return true;
+  return isEchoInstruction(raw);
+}
+
+/** v94: normalise a prompt/title for the "same prompt rerun" guard. */
+export function normalizePromptForCompare(text) {
+  return String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+/** v94: true when `title` names the very same task prompt as `prompt`. */
+export function promptsNearlySame(title, prompt) {
+  const a = normalizePromptForCompare(title);
+  const b = normalizePromptForCompare(prompt);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const min = Math.min(a.length, b.length);
+  if (min < 20) return false;
+  // Server auto-archive titles are the prompt clipped to 60 chars; also treat
+  // a longer prompt that starts with the archived title (or vice versa) as the
+  // same task being re-run.
+  return a.startsWith(b) || b.startsWith(a);
+}
+
 // --- small helpers ---------------------------------------------------------
 
 /** Restrict a path segment the same way agent-runner does (safeSegment). */
@@ -942,9 +1024,10 @@ export class KnowledgeStore {
    * Workspace files keep the existing behaviour. `scope: 'user'` returns all
    * library items of the account (media-library UI search).
    */
-  _query(entry, query, { limit, snippetLen, scope = 'conversation', conversationId = '' }) {
+  _query(entry, query, { limit, snippetLen, scope = 'conversation', conversationId = '', minScore = MIN_SCORE }) {
     const tokens = queryTokensFor(query);
     if (!tokens.length || !entry.N) return [];
+    const threshold = Number.isFinite(Number(minScore)) ? Math.max(0, Number(minScore)) : MIN_SCORE;
     const { chunks, df, N, sources } = entry;
     const bestBySource = new Map();
     const required = Math.min(2, tokens.length);
@@ -981,7 +1064,7 @@ export class KnowledgeStore {
       }
 
       if (matched < required) continue;
-      if (score < MIN_SCORE) continue;
+      if (score < threshold) continue;
 
       const previous = bestBySource.get(chunk.sourceId);
       if (previous && previous.score >= score) continue;
@@ -1043,22 +1126,82 @@ export class KnowledgeStore {
   }
 
   /**
+   * v94: drop low-value library Q&A from auto-injection only.
+   * A library item is excluded when its answer is too short (< 20 visible
+   * chars), its archived prompt/title is a greeting/ack or echo instruction
+   * ("只回复 V93-OK"), or the title is the very prompt being run again.
+   * Workspace files (user uploads/artifacts) are never dropped here, and the
+   * default retrieve()/search() paths stay untouched so knowledge_search and
+   * the media library can still find low-value entries.
+   */
+  _filterInjectionHits(ctx, entry, query, hits, max) {
+    let libraryItems = [];
+    try {
+      libraryItems = this.libraryStore && typeof this.libraryStore.list === 'function'
+        ? this.libraryStore.list(ctx)
+        : [];
+    } catch {
+      libraryItems = [];
+    }
+    const byId = new Map();
+    for (const item of Array.isArray(libraryItems) ? libraryItems : []) {
+      if (item && typeof item.id === 'string' && item.id) byId.set(item.id, item);
+    }
+    const out = [];
+    for (const hit of hits) {
+      if (out.length >= max) break;
+      if (!hit) continue;
+      if (hit.sourceType !== 'library') {
+        out.push(hit);
+        continue;
+      }
+      const source = entry.sources.get(hit.sourceId);
+      const item = source ? byId.get(source.sourceRef) : null;
+      const answer = item ? String(item.text || '').trim() : '';
+      const title = item && typeof item.title === 'string' && item.title
+        ? item.title
+        : String(hit.title || '');
+      if (item) {
+        if (visibleChars(answer) < ARCHIVE_ANSWER_MIN_CHARS) continue;
+      } else {
+        // Library item vanished from the store between build and query: fall
+        // back to the hit's own snippet so injection still fails closed.
+        if (visibleChars(String(hit.snippet || '')) < ARCHIVE_ANSWER_MIN_CHARS) continue;
+      }
+      if (isLowValueArchiveTitle(title)) continue;
+      if (promptsNearlySame(title, query)) continue;
+      out.push(hit);
+    }
+    return out;
+  }
+
+  /**
    * Retrieve top fragments for a task prompt.
    * v82 (T17): defaults to `scope: 'conversation'` (current chat only).
+   * v94: `forPromptInjection: true` adds the auto-injection-only library filter
+   * and lets callers raise the score threshold; the defaults are unchanged.
    * @param {object} ctx
    * @param {string} query
-   * @param {{limit?:number, scope?:'conversation'|'user'}} [options]
+   * @param {{limit?:number, scope?:'conversation'|'user', minScore?:number, forPromptInjection?:boolean}} [options]
    * @returns {Promise<{hits:Array<{sourceId,sourceType,title,conversationId,snippet,score}>, stats:{documents,chunks,indexedAt}}>}
    */
-  async retrieve(ctx, query, { limit = 4, scope = 'conversation' } = {}) {
+  async retrieve(ctx, query, { limit = 4, scope = 'conversation', minScore = MIN_SCORE, forPromptInjection = false } = {}) {
     const max = clampInt(limit, 4, 1, 20);
+    const threshold = Number.isFinite(Number(minScore)) ? Math.max(0, Number(minScore)) : MIN_SCORE;
     const entry = await this._ensureIndex(ctx);
-    const rawHits = this._query(entry, query, {
-      limit: max,
+    // Over-fetch a little when injection filtering is on so dropped low-value
+    // hits do not starve the remaining budget.
+    const candidateLimit = forPromptInjection ? Math.min(50, Math.max(max * 4, max)) : max;
+    let rawHits = this._query(entry, query, {
+      limit: candidateLimit,
       snippetLen: SNIPPET_LEN.retrieve,
       scope: normalizeScope(scope),
       conversationId: conversationOf(ctx),
+      minScore: threshold,
     });
+    if (forPromptInjection) {
+      rawHits = this._filterInjectionHits(ctx, entry, query, rawHits, max);
+    }
     const hits = await this._filterAvailable(ctx, entry, rawHits);
     return { hits, stats: publicStats(entry) };
   }

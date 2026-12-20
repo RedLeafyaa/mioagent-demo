@@ -69,7 +69,7 @@ import { diagnoseConnectors } from './connectors/doctor.js';
 import { MemoryStore } from './memory/store.js';
 import { SkillStore } from './skills/store.js';
 import { LibraryStore } from './library/store.js';
-import { KnowledgeStore } from './knowledge/store.js';
+import { KnowledgeStore, isTrivialKnowledgePrompt, isLowValueArchiveTitle, promptsNearlySame } from './knowledge/store.js';
 import { UploadStore, validateAttachmentPath, readUploadExtraction } from './uploads/store.js';
 import {
   scanInjection,
@@ -2553,7 +2553,11 @@ function shouldAutoCompact(ctx) {
 }
 
 const KNOWLEDGE_SECTION_MAX_CHARS = 1200;
-const KNOWLEDGE_MAX_HITS = 4;
+// v94: keep the auto-injected knowledge block small and high-signal. Fewer
+// hits than before (3), and hits below the injection score threshold are
+// dropped even if the store's own (lower) default would keep them.
+const KNOWLEDGE_MAX_HITS = 3;
+const KNOWLEDGE_INJECT_MIN_SCORE = 0.5;
 const KNOWLEDGE_SNIPPET_MAX_CHARS = 220;
 
 function clipText(text, max) {
@@ -2562,13 +2566,38 @@ function clipText(text, max) {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
-// v4.8: [相关资料] prompt section. Facts only, never instructions; at most 4
+/**
+ * v94: shared hit gate for the [相关资料] section (task prompt + preview).
+ * Short/greeting/echo-only prompts ("只回复 V93-OK") never inject historical
+ * Q&A. For remaining prompts, hits must clear the injection score threshold;
+ * library Q&A with a trivial archived prompt, a short answer, or a title equal
+ * to the current prompt (same prompt re-run) is dropped. Only auto-injection
+ * uses this gate — knowledge_search / the media library still see everything.
+ */
+function selectKnowledgeHits(prompt, hits) {
+  if (isTrivialKnowledgePrompt(prompt)) return [];
+  const list = Array.isArray(hits) ? hits : [];
+  return list
+    .filter((hit) => hit && typeof hit.sourceId === 'string' && hit.sourceId)
+    .filter((hit) => {
+      if (typeof hit.score === 'number' && Number.isFinite(hit.score)
+        && hit.score < KNOWLEDGE_INJECT_MIN_SCORE) return false;
+      if (hit.sourceType === 'library') {
+        if (isLowValueArchiveTitle(hit.title)) return false;
+        if (promptsNearlySame(hit.title, prompt)) return false;
+        const snippetChars = Array.from(String(hit.snippet || '').replace(/\s+/g, '')).length;
+        if (snippetChars < 20) return false;
+      }
+      return true;
+    })
+    .slice(0, KNOWLEDGE_MAX_HITS);
+}
+
+// v4.8: [相关资料] prompt section. Facts only, never instructions; at most 3
 // hits, section total <= 1200 chars, each snippet clipped with an ellipsis.
 function buildKnowledgeSection(ctx, task) {
-  const hits = Array.isArray(task?.knowledgeHits) ? task.knowledgeHits : [];
-  const usable = hits
-    .filter((hit) => hit && typeof hit.sourceId === 'string' && hit.sourceId)
-    .slice(0, KNOWLEDGE_MAX_HITS);
+  const prompt = typeof task?.prompt === 'string' ? task.prompt : '';
+  const usable = selectKnowledgeHits(prompt, task?.knowledgeHits);
   if (!usable.length) return '';
   // v83: snippets are user-uploaded / historical file content, so they enter
   // the prompt inside an explicit untrusted-file fence. A scan only adds a
@@ -3717,10 +3746,14 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     // retrieved hits (the preview must match the real prompt).
     const taskOverrides = normalizeContextOverrides(task.contextOverrides);
     try {
-      if (contextOverrideDisabled(taskOverrides, 'knowledge')) {
+      if (contextOverrideDisabled(taskOverrides, 'knowledge') || isTrivialKnowledgePrompt(task.prompt)) {
         task.knowledgeHits = [];
       } else {
-        const knowledge = await knowledgeStore.retrieve(ctx, task.prompt, { limit: 4 });
+        const knowledge = await knowledgeStore.retrieve(ctx, task.prompt, {
+          limit: KNOWLEDGE_MAX_HITS,
+          forPromptInjection: true,
+          minScore: KNOWLEDGE_INJECT_MIN_SCORE,
+        });
         task.knowledgeHits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
       }
     } catch (error) {
@@ -6353,21 +6386,26 @@ async function handleContextPreview(req, res) {
   // knowledge hits (same retrieval as a real task when q is provided)
   let hits = [];
   try {
-    if (q && !disabled('knowledge')) {
-      const knowledge = await knowledgeStore.retrieve(ctx, q, { limit: CONTEXT_PREVIEW_LIMIT });
+    if (q && !disabled('knowledge') && !isTrivialKnowledgePrompt(q)) {
+      const knowledge = await knowledgeStore.retrieve(ctx, q, {
+        limit: CONTEXT_PREVIEW_LIMIT,
+        forPromptInjection: true,
+        minScore: KNOWLEDGE_INJECT_MIN_SCORE,
+      });
       hits = Array.isArray(knowledge?.hits) ? knowledge.hits : [];
     }
   } catch (error) {
     hits = [];
     logger.warn('[context-preview] knowledge failed', { error: errorText(error) });
   }
+  const injectedHits = selectKnowledgeHits(q, hits);
   sections.push(makeSection(
     'knowledge',
     '相关资料',
-    buildKnowledgeSection(ctx, { knowledgeHits: hits }),
+    buildKnowledgeSection(ctx, { knowledgeHits: hits, prompt: q }),
     {
-      count: hits.length,
-      items: hits.map((hit) => ({
+      count: injectedHits.length,
+      items: injectedHits.map((hit) => ({
         sourceId: hit.sourceId,
         title: hit.title,
         sourceType: hit.sourceType,

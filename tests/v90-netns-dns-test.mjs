@@ -232,10 +232,33 @@ await check('client: private/loopback literals and non-http schemes still reject
   assert.equal(dnsCalled, 0, 'literal/scheme checks never invoke DNS');
 });
 
-await check('client: real public URL returns (live WSL DNS or deferred DNS failure)', async () => {
-  // With working DNS example.com resolves public; with no DNS the EAI_AGAIN
-  // path returns the URL too. Either way navigation is no longer blocked.
-  assert.equal(await validateNavigationUrl('https://example.com/a'), 'https://example.com/a');
+await check('client: both public-DNS and DNS-failure paths return the URL (offline mocked resolver)', async () => {
+  // v94 stability: this used to call the live resolver. With working DNS
+  // example.com resolved public, with no DNS EAI_AGAIN deferred, but on a
+  // slow/flaky WSL resolver the lookup exceeded the client's 3s timeout and
+  // threw "DNS 解析超时" (INVALID_URL), failing an unrelated full run.
+  // Exercise both production paths against a mocked resolver instead so the
+  // suite is deterministic and never touches a real DNS server.
+  let calls = 0;
+  await withDns(async (hostname) => {
+    calls += 1;
+    assert.equal(hostname, 'example.com');
+    return publicLookup();
+  }, async () => {
+    assert.equal(await validateNavigationUrl('https://example.com/a'), 'https://example.com/a');
+    assert.equal(await validateNavigationUrl('https://example.com'), 'https://example.com/');
+  });
+  await withDns(async () => {
+    calls += 1;
+    const err = new Error('getaddrinfo EAI_AGAIN example.com');
+    err.code = 'EAI_AGAIN';
+    err.errno = -3008;
+    throw err;
+  }, async () => {
+    assert.equal(await validateNavigationUrl('https://example.com/a'), 'https://example.com/a');
+    assert.equal(await validateNavigationUrl('https://example.com'), 'https://example.com/');
+  });
+  assert.equal(calls, 4, 'all four validations used the mocked resolver');
 });
 
 // ------------------------------------------------------------------- grader

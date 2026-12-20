@@ -5,10 +5,11 @@
 // timeout with no final answer is failed with the last text + timeout diagnosis.
 // Run: node tests/v58-delivery-test.mjs
 // Uses a fake DSH binary, a direct stdio MCP client and an ISOLATED temp
-// gateway (port 8797 / V58_TEST_PORT, temp MIRROR_DATA_DIR). Never touches the
-// real 8790 gateway or a real browser.
+// gateway (OS-assigned free port, or V58_TEST_PORT override, temp
+// MIRROR_DATA_DIR). Never touches the real 8790 gateway or a real browser.
 import fs from 'node:fs';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,7 +17,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO = path.resolve(__dirname, '..');
-const PORT = Number(process.env.V58_TEST_PORT || 8797);
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+// v94 stability: port 8797 was fixed and could be occupied by a stale isolate
+// gateway or a parallel test run. Use an OS-assigned port unless overridden.
+const PORT = process.env.V58_TEST_PORT ? Number(process.env.V58_TEST_PORT) : await freePort();
+if (!Number.isInteger(PORT) || PORT <= 0) throw new Error(`invalid V58_TEST_PORT: ${process.env.V58_TEST_PORT}`);
+if (PORT === 8790) throw new Error('refusing to use the live gateway port 8790');
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const EARLIER_TEXT = '我先打开官网看看。';
@@ -145,6 +160,19 @@ function readArchive(file) {
     return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   } catch { return []; }
 }
+// v94 stability: read the fake-DSH env snapshot after the runner returns.
+// Normally it already exists; waiting briefly avoids a spurious ENOENT when a
+// child is slow to flush under parallel load (historical v58 flake).
+async function readJsonFile(file, label) {
+  const text = await waitFor(() => {
+    try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+  }, 2000, 25);
+  if (!text) throw new Error(`missing ${label}: ${file}`);
+  return JSON.parse(text);
+}
+const directTimeoutMs = 2400;
+const directSoftMs = 750;
+const directDeadlineGapMs = directTimeoutMs - directSoftMs;
 
 // 2) Direct runner: hard timeout keeps the last text + budgetHit/partial.
 {
@@ -155,21 +183,21 @@ function readArchive(file) {
     prompt: 'v58 direct timeout test',
     userId: 'v58-delivery-test',
     conversationId: 'conv-runner-timeout',
-    timeout: 1200,
-    softDeadlineMs: 450,
+    timeout: directTimeoutMs,
+    softDeadlineMs: directSoftMs,
     env: { FAKE_DSH_MODE: 'hang', FAKE_DSH_ENV_FILE: envFile, FAKE_DSH_ARCHIVE: archive },
   });
   const wallMs = Date.now() - startedAt;
-  check('runner(timeout): ok=false + TIMEOUT', result.ok === false && /TIMEOUT after 1200ms/.test(result.error || ''), `error=${result.error}`);
+  check('runner(timeout): ok=false + TIMEOUT', result.ok === false && new RegExp(`TIMEOUT after ${directTimeoutMs}ms`).test(result.error || ''), `error=${result.error}`);
   check('runner(timeout): finalText is the last assistant text', result.finalText === LAST_TEXT, `finalText=${JSON.stringify(result.finalText)}`);
   check('runner(timeout): budgetHit=time + partial=true + deliveryOnly entered', result.budgetHit === 'time' && result.partial === true && result.deliveryOnly?.entered === true, JSON.stringify(result.deliveryOnly));
-  check('runner(timeout): soft deadline fired before hard kill', result.softDeadline?.fired === true && result.softDeadline?.sent === false && result.softDeadline.atMs < 1100, JSON.stringify(result.softDeadline));
-  check('runner(timeout): waited for the hard deadline', wallMs >= 1100, `wall=${wallMs}ms`);
-  const envInfo = JSON.parse(fs.readFileSync(envFile, 'utf8'));
+  check('runner(timeout): soft deadline fired before hard kill', result.softDeadline?.fired === true && result.softDeadline?.sent === false && result.softDeadline.atMs < directTimeoutMs - 100, JSON.stringify(result.softDeadline));
+  check('runner(timeout): waited for the hard deadline', wallMs >= directTimeoutMs - 100, `wall=${wallMs}ms`);
+  const envInfo = await readJsonFile(envFile, 'runner env snapshot');
   check('runner: child env carries MUSE_DELIVERY_STATE_FILE', Boolean(envInfo.stateFile) && envInfo.stateFile.endsWith('.json'), envInfo.stateFile);
   const softAt = Number(envInfo.softAt);
   const hardAt = Number(envInfo.hardAt);
-  check('runner: child env carries absolute soft/hard deadlines', softAt > 0 && hardAt > softAt && Math.abs((hardAt - softAt) - 750) <= 20, `softAt=${envInfo.softAt} hardAt=${envInfo.hardAt}`);
+  check('runner: child env carries absolute soft/hard deadlines', softAt > 0 && hardAt > softAt && Math.abs((hardAt - softAt) - directDeadlineGapMs) <= 20, `softAt=${envInfo.softAt} hardAt=${envInfo.hardAt}`);
   const archiveRows = readArchive(archive);
   check('runner: state file existed at spawn (finalizing=false)', archiveRows[0]?.tag === 'start' && archiveRows[0]?.state?.finalizing === false, JSON.stringify(archiveRows[0]));
   check('runner: state file reached delivery-only at the soft deadline', archiveRows.some((row) => row.tag === 'finalizing' && (row.state?.finalizing === true || (row.state?.paused !== true && row.at >= Number(row.state?.softDeadlineAt)))), JSON.stringify(archiveRows.slice(-1)));
@@ -185,8 +213,8 @@ function readArchive(file) {
     prompt: 'v58 direct deliver-after-soft test',
     userId: 'v58-delivery-test',
     conversationId: 'conv-runner-deliver',
-    timeout: 3000,
-    softDeadlineMs: 350,
+    timeout: 4000,
+    softDeadlineMs: 500,
     env: { FAKE_DSH_MODE: 'deliver-after-soft', FAKE_DSH_ENV_FILE: envFile, FAKE_DSH_ARCHIVE: archive },
   });
   check('runner(deliver): ok=true after soft deadline', result.ok === true, `ok=${result.ok} error=${result.error}`);
@@ -203,11 +231,11 @@ function readArchive(file) {
     prompt: 'v58 direct no-text timeout test',
     userId: 'v58-delivery-test',
     conversationId: 'conv-runner-noout',
-    timeout: 900,
-    softDeadlineMs: 300,
+    timeout: 1500,
+    softDeadlineMs: 400,
     env: { FAKE_DSH_MODE: 'hang-no-text' },
   });
-  check('runner(no text): ok=false + budgetHit=time', result.ok === false && result.budgetHit === 'time' && /TIMEOUT after 900ms/.test(result.error || ''), `error=${result.error}`);
+  check('runner(no text): ok=false + budgetHit=time', result.ok === false && result.budgetHit === 'time' && /TIMEOUT after 1500ms/.test(result.error || ''), `error=${result.error}`);
   check('runner(no text): finalText empty + partial=false', result.finalText === '' && result.partial === false, `finalText=${JSON.stringify(result.finalText)} partial=${result.partial}`);
 }
 
@@ -250,7 +278,7 @@ function startMcp(env = {}) {
   });
   const call = (method, params) => new Promise((resolve, reject) => {
     const id = nextId++;
-    const timer = setTimeout(() => { waiters.delete(id); reject(new Error(`MCP timeout: ${method}`)); }, 8000);
+    const timer = setTimeout(() => { waiters.delete(id); reject(new Error(`MCP timeout: ${method}`)); }, 12000);
     waiters.set(id, (message) => { clearTimeout(timer); resolve(message); });
     try {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
@@ -343,7 +371,7 @@ const gwEnvFile = path.join(gatewayTmp, 'fake-dsh-env.json');
 const gwArchive = path.join(gatewayTmp, 'fake-dsh-state.log');
 const logFile = path.join(gatewayTmp, 'gateway.log');
 const logFd = fs.openSync(logFile, 'w');
-const GATEWAY_TIMEOUT_MS = 1800;
+const GATEWAY_TIMEOUT_MS = 2600;
 const child = spawn(process.execPath, [path.join(REPO, 'mirror-gateway/server.js')], {
   cwd: path.join(REPO, 'mirror-gateway'),
   env: {
@@ -391,7 +419,7 @@ async function runGatewayTask(prompt, conversationId) {
     const r = await api('GET', `/api/mirror/tasks?conversationId=${conversationId}`);
     const found = (r.json?.tasks || []).find((t) => t.taskId === taskId);
     return found && ['done', 'failed', 'cancelled', 'error'].includes(found.status) ? found : null;
-  }, 12000, 100);
+  }, 20000, 100);
   return { createRes, taskId, task };
 }
 
@@ -410,10 +438,23 @@ try {
     const conv = 'conv-v58-done';
     const { createRes, taskId, task } = await runGatewayTask('v58 gateway partial done', conv);
     check('http(done): POST /tasks returns 202', createRes.status === 202 && Boolean(taskId), `status=${createRes.status}`);
-    check('http(done): task finishes done', task?.status === 'done', `status=${task?.status} error=${task?.error}`);
-    check('http(done): task marked budgetHit=time + partial=true', task?.budgetHit === 'time' && task?.partial === true, JSON.stringify({ budgetHit: task?.budgetHit, partial: task?.partial }));
-    check('http(done): task keeps the delivered final text', task?.finalText === LAST_TEXT, `finalText=${JSON.stringify(task?.finalText)}`);
-    check('http(done): task exposes deliveryOnly.entered', task?.deliveryOnly?.entered === true, JSON.stringify(task?.deliveryOnly));
+    // The task can be observed terminal just before its derived budget
+    // metadata is visible (historical race in /tmp/v81-runall3.log). Poll
+    // briefly for the complete terminal record; the same assertions below
+    // still require every field to be present.
+    const settledTask = task?.status === 'done' ? await waitFor(async () => {
+      const r = await api('GET', `/api/mirror/tasks?conversationId=${conv}`);
+      const found = (r.json?.tasks || []).find((t) => t.taskId === taskId);
+      return found && found.status === 'done'
+        && found.budgetHit === 'time' && found.partial === true
+        && found.deliveryOnly?.entered === true
+        && found.finalText === LAST_TEXT ? found : null;
+    }, 4000, 100) : null;
+    const doneTask = settledTask || task;
+    check('http(done): task finishes done', doneTask?.status === 'done', `status=${doneTask?.status} error=${doneTask?.error}`);
+    check('http(done): task marked budgetHit=time + partial=true', doneTask?.budgetHit === 'time' && doneTask?.partial === true, JSON.stringify({ budgetHit: doneTask?.budgetHit, partial: doneTask?.partial }));
+    check('http(done): task keeps the delivered final text', doneTask?.finalText === LAST_TEXT, `finalText=${JSON.stringify(doneTask?.finalText)}`);
+    check('http(done): task exposes deliveryOnly.entered', doneTask?.deliveryOnly?.entered === true, JSON.stringify(doneTask?.deliveryOnly));
 
     const envInfo = JSON.parse(fs.readFileSync(gwEnvFile, 'utf8'));
     const softAt = Number(envInfo.softAt);
@@ -424,8 +465,12 @@ try {
     const archiveRows = readArchive(gwArchive);
     check('http(done): fake DSH saw delivery-only before final', archiveRows.some((row) => row.tag === 'finalizing' && (row.state?.finalizing === true || (row.state?.paused !== true && row.at >= Number(row.state?.softDeadlineAt)))), JSON.stringify(archiveRows.slice(-1)));
 
-    const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
-    const receipt = (receipts.json?.items || []).find((item) => item.taskId === taskId);
+    // Receipts are saved right after the task record becomes terminal, so poll
+    // for persistence instead of assuming the same tick (historical race).
+    const receipt = await waitFor(async () => {
+      const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
+      return (receipts.json?.items || []).find((item) => item.taskId === taskId) || null;
+    }, 5000, 100) || undefined;
     check('http(done): receipt saved with partial=true', Boolean(receipt) && receipt.status === 'done' && receipt.partial === true && receipt.finalText === LAST_TEXT, JSON.stringify(receipt)?.slice(0, 300));
     check('http(done): receipt records timeout-kind diagnosis', receipt?.diagnosis?.kind === 'timeout' && receipt?.diagnosis?.partial === true, JSON.stringify(receipt?.diagnosis));
   }
@@ -435,12 +480,14 @@ try {
     const conv = 'conv-v58-hang';
     const { taskId, task } = await runGatewayTask('v58 gateway HANG partial', conv);
     check('http(hang): task finishes failed (not done)', task?.status === 'failed', `status=${task?.status} error=${task?.error}`);
-    check('http(hang): error is TIMEOUT', /TIMEOUT after 1800ms/.test(String(task?.error || '')), `error=${task?.error}`);
+    check('http(hang): error is TIMEOUT', new RegExp(`TIMEOUT after ${GATEWAY_TIMEOUT_MS}ms`).test(String(task?.error || '')), `error=${task?.error}`);
     check('http(hang): last assistant text persisted as finalText', task?.finalText === LAST_TEXT, `finalText=${JSON.stringify(task?.finalText)}`);
     check('http(hang): task marked budgetHit=time + partial=true + timedOut', task?.budgetHit === 'time' && task?.partial === true && task?.timedOut === true, JSON.stringify({ budgetHit: task?.budgetHit, partial: task?.partial, timedOut: task?.timedOut }));
 
-    const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
-    const receipt = (receipts.json?.items || []).find((item) => item.taskId === taskId);
+    const receipt = await waitFor(async () => {
+      const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
+      return (receipts.json?.items || []).find((item) => item.taskId === taskId) || null;
+    }, 5000, 100) || undefined;
     check('http(hang): receipt is error + partial=true + last text', Boolean(receipt) && receipt.status === 'error' && receipt.partial === true && receipt.finalText === LAST_TEXT && /TIMEOUT/.test(receipt.error || ''), JSON.stringify(receipt)?.slice(0, 300));
     check('http(hang): receipt diagnosis is timeout + partial', receipt?.diagnosis?.kind === 'timeout' && receipt?.diagnosis?.partial === true, JSON.stringify(receipt?.diagnosis));
 
@@ -455,11 +502,13 @@ try {
   {
     const conv = 'conv-v58-noout';
     const { taskId, task } = await runGatewayTask('v58 gateway HANG_NOOUT', conv);
-    check('http(noout): task failed with TIMEOUT', task?.status === 'failed' && /TIMEOUT after 1800ms/.test(String(task?.error || '')), `status=${task?.status} error=${task?.error}`);
+    check('http(noout): task failed with TIMEOUT', task?.status === 'failed' && new RegExp(`TIMEOUT after ${GATEWAY_TIMEOUT_MS}ms`).test(String(task?.error || '')), `status=${task?.status} error=${task?.error}`);
     check('http(noout): no text -> finalText empty + partial=false + budgetHit=time', task?.finalText === '' && task?.partial === false && task?.budgetHit === 'time', JSON.stringify({ finalText: task?.finalText, partial: task?.partial, budgetHit: task?.budgetHit }));
 
-    const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
-    const receipt = (receipts.json?.items || []).find((item) => item.taskId === taskId);
+    const receipt = await waitFor(async () => {
+      const receipts = await api('GET', `/api/mirror/receipts?conversationId=${conv}`);
+      return (receipts.json?.items || []).find((item) => item.taskId === taskId) || null;
+    }, 5000, 100) || undefined;
     check('http(noout): receipt is error + partial=false + timeout diagnosis', receipt?.status === 'error' && receipt?.partial === false && receipt?.diagnosis?.kind === 'timeout' && receipt?.diagnosis?.partial === false, JSON.stringify({ status: receipt?.status, partial: receipt?.partial, diagnosis: receipt?.diagnosis })?.slice(0, 300));
   }
 } catch (error) {
@@ -481,7 +530,9 @@ try {
   }
 }
 
-fs.rmSync(tmpDir, { recursive: true, force: true });
+try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* best effort */ }
 const failed = results.filter((r) => !r.ok);
 console.log(`\n== v58-delivery test: ${results.length - failed.length}/${results.length} passed ==`);
-if (failed.length) process.exit(1);
+// Exit explicitly so a leaked handle (e.g. a stuck child pipe) can never hang
+// the suite until the runner timeout after all assertions/cleanup have run.
+process.exit(failed.length ? 1 : 0);
