@@ -742,3 +742,45 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 - 离线总套件：`node tests/run-all.mjs` → **18/18**（既有套件；本次 v69 运行结果见 `tests/test-results.json`）。
 - 专项（`.lead-chrome-test/`，尚未并入 `run-all`）：`v66-p1fix-test.mjs` **50/50**、`v67-footer-test.mjs` **6 passed**、`v68-datap2-test.mjs` **28/28**、`v68-frontp2-test.mjs` **12 checks**、`v68-portable-test.mjs` **66/66**、`v69-wiring-test.mjs`（账号删除 / 备份 / doctor / 前端接线 **19/19**）。以上为 2026-12-19 16:52–16:53 +08 实际运行结果。
 - **待验证**：真实浏览器多用户删除账号 / 切换 / 旧数据迁移；真实模型下的 footer 失败态与重试视觉；真实容器 / 跨机器部署的内核；账号删除是否关闭该用户内存中的浏览器会话（当前未做）；控制 token 的会话归属校验；多实例共享 `.data` 的并发写。
+
+---
+
+## 29. v4.11/v4.12 — 可升级运行时、凭据与沙盒边界、MCP 能力令牌、上传安全与可溯源 ID
+
+### 29.1 DSH 运行时升级（v72；v4.11）
+
+- `agent-runner.js` 每次 spawn 通过 `dsh-runtime.js` 的 `resolveDshBin()` 解析版本（`MIRROR_DSH_BIN` → 指针 `current` → legacy `.dsh-runtime`）；`dsh-standalone/scripts/update-dsh.mjs` 安装到 `.dsh-runtimes/<version>/` 并以 tmp+fsync+rename 原子切换 `.dsh-runtime.json`，切换前用临时 `DSH_HOME` 跑兼容性预检（`--version` / `--help` / headless flags / `web --help`）；失败不改指针。health 返回 `dshVersion` 与 `dshRuntime:{bin,source}`。
+
+### 29.2 DSH agent 沙盒与模型代理（v81/v83）
+
+1. `runAgentTask` 先调 `resolveDshSandbox()`。bwrap 不可用 → `blocked:true` → 直接返回 `ok:false`、`DSH_SANDBOX_UNAVAILABLE`（不建 workspace、不 spawn）；仅 `MIRROR_DSH_SANDBOX=off` 才走宿主并 warn「UNSAFE MODE」。
+2. 外层 bwrap 以只读根 + 隐藏宿主 home / `.data` / `.git` / `model.env` / 其他 workspace / DSH sessions，`--share-net`（**不隔离网络**），工作区可写，私有 `/tmp`。
+3. `buildDshEnv()` 显式白名单（不含 `MIRROR_*` 与 MUSE 身份/token/socket）；需要模型的 run 启动本机 `127.0.0.1` 模型代理，DSH env 只拿占位符 key + 代理 baseURL，且 `llm-deepseek` overlay patch 指向代理；代理只放行 `/v1/messages` / `/v1/files*` 并注入真实 key。代理/补丁渲染失败时回退直接注入真实 key 并 warn。
+4. 生成 MCP patch：模板占位符经 `renderMcpBrowserPatch()` 写成 YAML 字面量（含 `MUSE_MCP_TOKEN` / `MUSE_MCP_SOCKET` / 身份 / 任务 / 浏览器 session / delivery 文件），子进程从 patch env 读取，DSH 节点 env 不再携带。
+5. MCP 子进程用 `MUSE_MCP_TOKEN` 作为 `X-Mirror-Token` 调网关 Unix socket（宿主侧默认 `<root>/.tmp/mcp-gateway.sock`，DSH 沙盒内为 `/tmp/mcp-gateway.sock`）。网关 socket 监听器只接受白名单路由，校验 token、覆盖身份头、校验 body/query 的 conversationId/taskId 与 session/审批归属。
+
+### 29.3 脚本沙盒审批（v79/v81）
+
+`script_run`（或 `script_sandbox_open`）在对话没有沙盒时经网关创建 `kind:'script'` 审批请求并阻塞等待（最长约 5 分钟）；用户在前端审批卡点批准/拒绝 → `POST /api/mirror/sandbox/:id/approve|deny`（脚本侧也可查 `GET /api/mirror/script-sandbox/pending` / `status`）→ 批准后创建/复用 bwrap 沙盒。运行默认 `network:false` 断网；`network:"allowlist"` 走白名单；`network:true` 额外弹 `kind:'script.network'` 审批（scope 可为本对话记住），批准后经 egress 代理（拒绝回环/私网/元数据，允许任意公网）。拒绝/超时/任务结束返回 `SANDBOX_DENIED` / `SANDBOX_REQUEST_EXPIRED` / `SANDBOX_TASK_FINISHED` / `NETWORK_DENIED`；沙盒约 10 分钟空闲回收，会话/账号删除时销毁；`script-audit.jsonl` 记录运行与 trace ID。
+
+### 29.4 上传安全与 PDF（v83）
+
+`POST /api/mirror/uploads` → 校验文件头（声明 PDF 但非 `%PDF-` → 400 `INVALID_PDF`）→ 存原文件（0600）→ PDF 走 `pdftotext`（200 页 / 20 万字符上限）→ 切成 part 写入 `uploads/parts/<id>/` 并进入 knowledge 索引；无 `pdftotext` 时 `no_extractor` 降级。任务创建时对 `attachments[].path` 调 `validateAttachmentPath()`（仅当前会话 `uploads/` 直接子文件，拒越权/嵌套/symlink → 400 `INVALID_ATTACHMENT_PATH`）。prompt 的 `[附件]` 只列路径/页数/分段并声明是数据不是指令；`[相关资料]` 命中与 preview 片段包 `UNTRUSTED_FILE_CONTENT` 围栏。
+
+### 29.5 可溯源 ID 与回溯（v80）
+
+任务/消息/沙盒/审批/回执/grader/知识来源创建时由 `trace-id.js` 派生 HMAC ID 并写入 trace 注册表（`trace-index.json`，LRU/TTL），响应与 WS 事件带 trace 字段；`GET /api/mirror/trace/:id` 按 owner 查节点与 `chain`；会话/账号删除清理节点。
+
+### 29.6 knowledge 作用域与 sessions 过滤（v82）
+
+- 任务注入 / context preview / MCP knowledge 检索默认 `scope:'conversation'`（library 条目按 `conversationId` 过滤，未标记旧条目排除），媒体库页面搜索 `scope:'user'` 跨会话；`read()` 仍按 sourceId 读原文。
+- `GET /api/mirror/sessions` 按调用者 (tenant,user) 过滤（owner 在创建 session 时记录在进程内存）。
+
+### 29.7 一层子代理（v79）
+
+`subagent-guard.js` 在 depth ≥ 1 时 deny `subagent` / `subagent_fork` / `workflow` / `ralph` 并注入 `maxDepth=1`；子代理共享父对话 MCP 进程、conversation/task 与沙盒。**待验证**：真实运行中 guard 与 workflow 工具的超时/拒绝交互仅做了隔离 headless 冒烟（`SUBAGENT-DESIGN.md`）。
+
+### 29.8 proof / verify 与工具契约（未落地 / 进行中）
+
+- 截至 HEAD `4aeca1c` 无 `/api/mirror/proof*` 路由与 `PROOF.md` / `TOOL-CONTRACT.md`；现有证据链是可溯源 ID + 回执（receipt）/ grader / 脚本审计，不提供独立的「执行证明」或外部可验证签名。
+- 并行在途 v84-tools：`dsh-standalone/mcp-browser/client.js` 增加幂等/只读调用的有界传输重试（maxRetries 2 / backoff 300,900ms / 总窗口 3000ms）与 `X-Request-Id`，副作用调用不重试；其注释引用的 `TOOL-CONTRACT.md` 尚未落地，合并前不作为既有契约引用。工作区另有 `mirror-gateway/proof/{chain,sign}.js` 尚未接入网关路由，同样按「进行中」处理。

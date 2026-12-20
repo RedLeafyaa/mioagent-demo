@@ -215,3 +215,12 @@
 ---
 
 *本文是路线图，不是冻结契约；任何接口形状以 `CONTRACTS.md` 为准，任何“已完成”需要本次或后续真实/隔离验证证据支撑。*
+
+---
+
+## 6. v4.10–v4.12 状态追加（2026-12-20）
+
+- 已完成并提交（HEAD `4aeca1c`，v4.12 段）：可溯源哈希 ID 与 `GET /api/mirror/trace/:id`；MCP 网关 Unix socket + 任务级 `X-Mirror-Token`（路由白名单、identity 来自 token）；knowledge 会话作用域（`scope:'user'` 例外）与 sessions owner 过滤；DSH agent bwrap 文件沙盒、env 白名单、MCP patch 字面量、本地模型代理占位 key、`MIRROR_DSH_SANDBOX` fail-closed；脚本沙盒 `/proc/1/environ` 修复与 `network:true` egress 代理；上传 PDF 抽取/分段、附件路径校验、不可信文件围栏；`eval/` 评估框架（29 用例、offline 17 PASS + 4 known-defect）；一层子代理限制。
+- 文档已同步：`CONTRACTS.md` v4.12 节、`README.md`「v4.10–v4.12 安全与评测」、`AGENT-FLOW.md` §29、新增 `docs/SECURITY.md`。
+- 离线套件：`node tests/run-all.mjs` **22/22** 文件通过（2026-12-20 15:33–15:34 +08，`tests/test-results.json`）。
+- 仍未完成 / 待验证（承接 `docs/SECURITY.md`）：H2（DSH agent bash 共享宿主网络 + 网关普通 API 仍信 `X-User-Id` 头）；模型代理失败回退真实 key；脚本 `network:true` 允许任意公网；无 seccomp / 磁盘配额；多租户需登录密码 / 反向代理并轮换 `MIRROR_TOKEN_SECRET`、`DEEPSEEK_API_KEY`；`PROOF` 路由 / `TOOL-CONTRACT.md` 未落地；真实模型 live eval 全量未跑（工作区已有未提交最小 live：2 用例 PASS、llm 判据待判）；真实网关重启后的端到端未验收；`start-dsh.sh` 跟随版本指针未接线（v4.11 遗留）。

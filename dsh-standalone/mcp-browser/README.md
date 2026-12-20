@@ -42,11 +42,35 @@ DSH 会把这些工具注册为 `mcp__<serverName>__<tool>`，例如
 | `script_sandbox_status` | 无 | 只读查询当前对话脚本沙盒（是否存在、workspace、限制、networkGrant/白名单 host 授权、runCount、最近使用时间）；不触发审批。 |
 
 所有浏览器工具都可省略 `sessionId`：自动复用本进程最近打开的会话（单进程单用户/会话）。
-所有错误均以 MCP 标准 `isError:true` 返回，不会导致 server 崩溃。
+所有失败的工具调用均以 MCP 标准 `isError:true` 返回，不会导致 server 崩溃；content 是
+统一错误信封 JSON（`ok:false` + `error:{code,message,retryable,hint}`，同时保留顶层
+`code`/`message`/`hint`/`retryable` 兼容字段）。完整契约、错误码表与重试规则见
+[`TOOL-CONTRACT.md`](./TOOL-CONTRACT.md)。
 脚本工具被拒（`SANDBOX_DENIED` / `NETWORK_DENIED` / `INVALID_LIMIT` 等）会返回
-`isError:true` 的结构化 JSON（`code` + `hint`），提示 agent 如实告知用户、不要换个
-说法重试或绕过；而脚本真实执行后的 `NONZERO_EXIT` / `TIMEOUT` / `MEMORY_LIMIT` 等
-（带 `failureKind`/`exitCode`）是正常工具结果，不是 `isError`。
+`isError:true` 的结构化错误信封（`error.code` + `error.retryable` + `error.hint`），提示
+agent 如实告知用户、不要换个说法重试或绕过；而脚本真实执行后的
+`NONZERO_EXIT` / `TIMEOUT` / `MEMORY_LIMIT` 等（带 `failureKind`/`exitCode`）是正常
+工具结果，不是 `isError`。`browser_session_open` 创建会话成功但初始导航失败是
+`ok:false` 的部分失败（仍不是 `isError`），同样带 `error` 信封与 `navigation` 详情。
+
+### 工具错误契约与有界重试（v84）
+
+- **错误信封**：`isError:true`，text 为 JSON
+  `{ok:false, code, message, retryable, hint, error:{code, detailCode?, message, retryable, hint}}`。
+  机器消费请读 `error.code`（规范分类，闭合集合：`INVALID_ARGUMENT`、`NAVIGATION_BLOCKED`、
+  `NAVIGATION_FAILED`、`NAVIGATION_TIMEOUT`、`TIME_UP`、`SANDBOX_DENIED`、
+  `SANDBOX_REQUEST_EXPIRED`、`SANDBOX_TASK_FINISHED`、`NETWORK_DENIED`、
+  `NETWORK_REQUEST_EXPIRED`、`NETWORK_REQUEST_CANCELLED`、`STALE_REF`、`SELECTOR_NOT_FOUND`、
+  `AMBIGUOUS_MATCH`、`ACTION_FAILED`、`BROWSER_UNAVAILABLE`、`SESSION_REQUIRED`、`TIMEOUT`、
+  `INTERNAL`、`SCRIPT_SANDBOX_CLOSED`、`SEARCH_FAILED`），以及 `error.retryable` / `error.hint`。
+  顶层 `code` 保留网关/旧版细分码（如 `INVALID_LANGUAGE`、`STALE_REF`、`SANDBOX_DENIED`）。
+- **有界重试**：仅对**只读/幂等**网关调用（evaluate、locate/find/screenshot、knowledge
+  search/read、script-sandbox status）在传输层自动重试：网络错误、超时、HTTP 408/502/503/504，
+  最多 2 次（总 3 次尝试），退避 300ms / 900ms，重试阶段墙钟 < 3s；每次尝试携带同一个
+  `X-Request-Id`。4xx 业务错误（400 INVALID_*、403 SANDBOX_DENIED/NETWORK_DENIED、409、
+  `STALE_REF` 等）不重试。`sandbox/acquire`、navigate、`script-sandbox/open|run|close`、
+  session DELETE 等有副作用的调用**不会自动重试**（网关未对这些路由实现幂等键，重试可能
+  重复创建沙盒/执行脚本）；401 的 token 续期是一次显式认证恢复，不是传输重试。
 
 ## 环境变量
 
@@ -152,9 +176,12 @@ sandboxId）。若配置了 `MIRROR_TOKEN`，同时带 `Authorization: Bearer <t
 
 **错误映射（MCP 侧）**：网关 4xx/`ok:false` 且不是"已执行结果"的错误（`SANDBOX_DENIED`
 / `SANDBOX_REQUEST_EXPIRED` / `NETWORK_DENIED` / `INVALID_LIMIT` / ...）→ 工具
-`isError:true` + `{ok:false, code, message, hint}`；`hint` 明确要求如实告知用户、
-不要换个说法/换域名重试。已执行的 `ok:false` 结果（带 `failureKind`/`exitCode`）→
-正常工具结果（非 `isError`），由模型根据 `exitCode`/`failureKind`/`network.requests` 判断。
+`isError:true` + 统一错误信封
+`{ok:false, code, message, retryable, hint, error:{code, detailCode?, message, retryable, hint}}`；
+`hint` 明确要求如实告知用户、不要换个说法/换域名重试。`SANDBOX_DENIED` / `NETWORK_DENIED` /
+审批超时 / 任务结束等均为 `retryable:false`，且脚本 `open`/`run`/`close` 在传输层不会被自动重试
+（有副作用，避免重复建沙盒或重复执行代码）。已执行的 `ok:false` 结果（带 `failureKind`/
+`exitCode`）→ 正常工具结果（非 `isError`），由模型根据 `exitCode`/`failureKind`/`network.requests` 判断。
 
 **部署注意**：`script_run` 的 HTTP 等待可达 460s（审批等待 + 运行 + 余量）。DSH 的
 `mcp-browser.patch.yml` 中 `toolCallTimeoutMs` 必须 ≥ 该值（含余量），否则 DSH 会在

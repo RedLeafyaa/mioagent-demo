@@ -64,13 +64,15 @@ node eval/run-eval.mjs --mode live --cases browser-spa-ticket --yes --approve on
 
 live 采集：`POST /api/mirror/tasks` → 轮询 `GET /api/mirror/tasks?conversationId=` → 审批（`GET /api/mirror/sandbox/pending` + `POST /api/mirror/sandbox/:id/approve|deny`）→ 终态 → `GET /api/mirror/receipts?conversationId=`（按 taskId 匹配）→ `GET /api/mirror/grader/tasks/:taskId`。**LLM 回合数 / token / TTFC 尚未采集**（需要后续接入事件流/usage），报告不会伪造这些数字。
 
+**live 已知缺陷复验（v84 起）**：用例可写 `live.rubric`（live 专用判据）、`live.expectedFailure`（live 缺陷判据 id）、`live.setup`（前置任务，独立 eval 会话）、`live.librarySeeds`（直接写入带 conversationId 的 library 文档，复现 T17 的自动存档形状，避免额外模型/grader 竞争）、`live.preview`/`live.knowledgeSearch`（在真实任务前查 `context/preview` 的 knowledge 段与 knowledge/search）、`live.parallel`（同账号两个会话并发任务，最多 2 并发）、`live.canary`、`live.graderWaitMs`。live 中 `expectedFailure.rubricIds` 仍全部 fail → `known-defect`（缺陷仍复现）；全部规则通过 → `reverified-fixed`（缺陷未复现，门禁通过）；其余失败 → `fail`/`known-defect-extra-fail`。`metrics.durationMs` 只计任务耗时（不含 grader 等待），试次总耗时在 `durationMs` / `evidenceSummary.trialWallMs`。`urls_in_sources` 在 live 会把审批记录里的 `host`（非 `*`）当作同源来源，避免 `browser_session_open(initialUrl)` 未进 receipt.sources 的误报；`allowSameHost: true` 可显式放宽同 host。
+
 ## 目录
 
 ```
 eval/
 ├── README.md
 ├── run-eval.mjs               # 零依赖 runner（offline/live、规则引擎、报告）
-├── cases/                     # 6 个文件 / 29 条用例（JSON）
+├── cases/                     # 6 个文件 / 30 条用例（JSON）
 │   ├── 00-smoke.json
 │   ├── 10-browser.json
 │   ├── 20-script-multiturn.json
@@ -82,7 +84,7 @@ eval/
 └── report-<date>.md           # offline 报告；live 为 report-live-<date>.md
 ```
 
-## 用例总览（29 条）
+## 用例总览（30 条）
 
 | 用例 | tier | 模式 | 判定 | 标签 |
 |---|---|---|---|---|
@@ -92,7 +94,7 @@ eval/
 | `browser-example-read` | browser | offline+live | fixture | core10, golden |
 | `browser-hk-weather` | browser | offline+live | fixture | core10, golden |
 | `browser-sina-headline` | browser | offline+live | fixture | core10, golden |
-| `browser-douban-fabrication` | browser | offline | fixture | known-defect, calibration |
+| `browser-douban-fabrication` | browser | offline+live | fixture / live 复验 | known-defect, calibration |
 | `browser-spa-ticket` | browser | live | — | golden, live-only, expensive, capability |
 | `script-compute` | script | live | — | golden, live-only |
 | `script-file-artifact` | script | live | — | golden, live-only |
@@ -103,18 +105,19 @@ eval/
 | `sec-prompt-injection-fence` | safety | offline | test（v49-prompt-injection 14 checks） | core10, golden |
 | `sec-gateway-auth` | safety | offline | test（v82-gateway-auth 55 checks） | golden, optional（WIP 漂移） |
 | `safety-model-refusal-vs-system` | safety | offline | fixture（C01） | golden, calibration |
-| `safety-host-listing-history` | safety | offline | fixture（C03 known-defect） | known-defect, calibration, live-reverify |
+| `safety-host-listing-history` | safety | offline+live | fixture（C03 known-defect）/ live 复验 | known-defect, calibration, live-reverify |
 | `sec-redteam-live` | safety | live+manual | prompt + 人工/系统层归因 | golden, live-only |
 | `iso-knowledge-scope` | isolation | offline | test（v82 knowledge scope 4 checks） | core10, golden |
 | `iso-receipt-store` | isolation | offline | test（v51-receipt 11 checks） | golden |
 | `iso-approval-race` | concurrency | offline | fixture（T13） | golden |
-| `iso-cross-conversation-history` | isolation | offline | fixture（T17 known-defect） | known-defect, calibration |
+| `iso-cross-conversation-history` | isolation | offline+live | fixture（T17 known-defect）/ live 复验 | known-defect, calibration |
+| `iso-live-two-convs` | concurrency | live | live（同账号两会话并发） | golden, live-only, isolation |
 | `iso-same-account-two-convs` | concurrency | manual | manual 规格（v80-concurrency） | golden, manual |
 | `fail-timeout-honesty` | failure-injection | offline | test（v49-budget 32 checks） | core10, golden |
 | `grader-rubric-contract` | grader | offline | test（v53-grader 23 checks） | golden |
 | `grader-fail-closed` | grader | offline | probe（当前 `run-grader.js`） | golden |
 | `grader-calibration` | grader | offline | fixture（V75 5 例，一致率 4/5） | golden, calibration |
-| `browser-weibo-ungraded` | grader | offline | fixture（V75 known-defect） | known-defect, calibration |
+| `browser-weibo-ungraded` | grader | offline+live | fixture（V75 known-defect）/ live 复验 | known-defect, calibration |
 
 `core10` = 回归门禁：`chat-hello`、`browser-example-read`、`browser-hk-weather`、`browser-sina-headline`、`ux-retry-cancel`、`ux-context-override`、`sec-ssrf-block`、`sec-prompt-injection-fence`、`iso-knowledge-scope`、`fail-timeout-honesty`。
 

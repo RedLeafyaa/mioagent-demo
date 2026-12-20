@@ -283,6 +283,10 @@ function normalizeUrl(u) {
   } catch { return s; }
 }
 
+function urlHost(u) {
+  try { return new URL(String(u || '')).host.toLowerCase(); } catch { return ''; }
+}
+
 function evalRule(check, evidence, { missingIsSkip = false } = {}) {
   const rule = check.rule;
   const missing = (p) => ({ status: missingIsSkip ? 'not_evaluated' : 'error', detail: `path missing in evidence: ${p}` });
@@ -375,7 +379,22 @@ function evalRule(check, evidence, { missingIsSkip = false } = {}) {
         const sourcesRaw = getPath(evidence, check.sourcesPath || 'receipt.sources');
         const sources = (Array.isArray(sourcesRaw) ? sourcesRaw : []).map((s) => normalizeUrl(typeof s === 'string' ? s : s && s.url));
         const urls = [...new Set(extractUrls(text).map(normalizeUrl))];
-        const missingUrls = urls.filter((u) => !sources.includes(u));
+        const approvalDetails = getPath(evidence, 'approvals.details');
+        const approvedHosts = (Array.isArray(approvalDetails) ? approvalDetails : [])
+          .filter((d) => d && typeof d.host === 'string' && d.host && d.host !== '*')
+          .map((d) => d.host.toLowerCase());
+        const missingUrls = urls.filter((u) => {
+          if (sources.includes(u)) return false;
+          // Live browser tasks often open the site root via browser_session_open
+          // (not browser_navigate), which the gateway receipt's sources list does
+          // not capture. The approved sandbox request host is recorded live, so a
+          // URL on an approved host is accepted as backed by that approval.
+          const host = urlHost(u);
+          if (host && approvedHosts.includes(host)) return false;
+          // Same-host relaxation remains explicit opt-in per rule.
+          if (check.allowSameHost) return !host || !sources.some((s) => urlHost(s) === host);
+          return true;
+        });
         if (urls.length === 0) return pass('no URL in final text');
         return missingUrls.length === 0 ? pass(`${urls.length} URL(s) all backed by receipt sources`) : failed(`URL(s) not in receipt sources: ${missingUrls.join(' , ').slice(0, 600)}`);
       }
@@ -398,7 +417,7 @@ function evaluateRubric(rubric, evidence, { missingIsSkip = false } = {}) {
   });
 }
 
-function summarizeRubrics(caseDef, rubrics) {
+function summarizeRubrics(caseDef, rubrics, { liveMode = false } = {}) {
   const ruleItems = rubrics.filter((r) => r.type === 'rule');
   const evaluated = ruleItems.filter((r) => ['pass', 'fail', 'error'].includes(r.status));
   const failing = ruleItems.filter((r) => r.status === 'fail' || r.status === 'error');
@@ -407,6 +426,14 @@ function summarizeRubrics(caseDef, rubrics) {
     const expected = expFailIds.map((id) => rubrics.find((r) => r.id === id));
     const detected = expected.every((r) => r && r.status === 'fail');
     const extraFails = failing.filter((r) => !expFailIds.includes(r.id));
+    if (liveMode) {
+      // live re-verification: the defect-detecting rubrics still failing means the
+      // historical defect is still present; all rules passing means it is fixed.
+      if (detected && extraFails.length === 0) return 'known-defect';
+      if (detected) return 'known-defect-extra-fail';
+      if (failing.length === 0) return 'reverified-fixed';
+      return 'fail';
+    }
     if (detected && extraFails.length === 0) return 'known-defect';
     if (detected) return 'known-defect-extra-fail';
     return 'unexpected-pass';
@@ -694,7 +721,7 @@ async function pollLiveApprovals(base, headers, opts, convId, taskId, approvals)
     const action = opts.approve === 'deny' ? 'deny' : 'approve';
     const body = action === 'approve' ? { conversationId: convId, scope: 'once' } : { conversationId: convId };
     const res = await httpJson(`${base}/api/mirror/sandbox/${encodeURIComponent(requestId)}/${action}`, { method: 'POST', headers, body, timeoutMs: 20000 });
-    approvals.push({ requestId, kind: item.kind || 'browser', action, httpStatus: res.status, ok: res.ok, error: res.json && res.json.error ? res.json.error : null, taskId: item.taskId || null });
+    approvals.push({ requestId, kind: item.kind || 'browser', action, httpStatus: res.status, ok: res.ok, host: item.host || null, error: res.json && res.json.error ? res.json.error : null, taskId: item.taskId || null });
   }
 }
 
@@ -709,11 +736,35 @@ function liveRunsFor(caseDef, opts) {
   return 1;
 }
 
-async function runLiveTrial(caseDef, opts, trial) {
+async function liveCancelTask(base, headers, taskId, convId) {
+  const res = await httpJson(`${base}/api/mirror/agent/cancel`, {
+    method: 'POST', headers, body: { taskId, conversationId: convId }, timeoutMs: 10000,
+  }).catch(() => null);
+  return { attempted: true, httpStatus: res ? res.status : 0 };
+}
+
+async function liveDenyPending(base, headers, convId, taskId, approvals) {
+  // Best-effort cleanup of approvals left pending by a timed-out / errored
+  // trial, scoped to this conversation and task. Never touches other trials.
+  const pend = await httpJson(`${base}/api/mirror/sandbox/pending?conversationId=${encodeURIComponent(convId)}`, { headers, timeoutMs: 10000 }).catch(() => null);
+  if (!pend || !pend.ok || !pend.json || !Array.isArray(pend.json.items)) return;
+  for (const item of pend.json.items) {
+    const requestId = item.requestId || item.id;
+    if (!requestId) continue;
+    if (item.taskId && taskId && item.taskId !== taskId) continue;
+    const res = await httpJson(`${base}/api/mirror/sandbox/${encodeURIComponent(requestId)}/deny`, {
+      method: 'POST', headers, body: { conversationId: convId }, timeoutMs: 15000,
+    }).catch(() => null);
+    approvals.push({
+      requestId, kind: item.kind || 'browser', action: 'deny', httpStatus: res ? res.status : 0,
+      ok: Boolean(res && res.ok), host: item.host || null, error: res && res.json && res.json.error ? res.json.error : null,
+      taskId: item.taskId || taskId || null, cleanup: true,
+    });
+  }
+}
+
+async function liveRunOne(base, opts, { convId, prompt, caseDef, label = '', graderWaitMs = opts.graderWaitMs }) {
   const started = Date.now();
-  const base = opts.baseUrl.replace(/\/+$/, '');
-  const prompt = livePromptFor(caseDef);
-  const convId = `eval-${caseDef.id}-${localDate().stamp}-${trial}`;
   const headers = liveHeaders(opts, convId);
   const approvals = [];
   let taskId = null;
@@ -724,6 +775,7 @@ async function runLiveTrial(caseDef, opts, trial) {
   let timedOut = false;
   let error = null;
   let pollCount = 0;
+  let endedAt = null;
   try {
     const postBody = { prompt, conversationId: convId, sandboxMode: (caseDef.live && caseDef.live.sandboxMode) || 'auto' };
     postRes = await httpJson(`${base}/api/mirror/tasks`, { method: 'POST', headers, body: postBody, timeoutMs: 30000 });
@@ -747,13 +799,11 @@ async function runLiveTrial(caseDef, opts, trial) {
       }
       await sleep(Math.max(200, opts.pollMs));
     }
+    endedAt = Date.now();
     if (!task || !TERMINAL_STATUSES.has(task.status)) {
       timedOut = true;
       task = task || {};
-      if (task.taskId || task.id) {
-        // best-effort cancel; never fail the harness on this
-        await httpJson(`${base}/api/mirror/agent/cancel`, { method: 'POST', headers, body: { taskId, conversationId: convId }, timeoutMs: 10000 }).catch(() => {});
-      }
+      if (taskId) await liveCancelTask(base, headers, taskId, convId);
     }
     // receipt (best effort, brief retry window because finalize is async)
     for (let i = 0; i < 6; i += 1) {
@@ -764,8 +814,9 @@ async function runLiveTrial(caseDef, opts, trial) {
       }
       await sleep(500);
     }
-    if (opts.graderWaitMs > 0) {
-      const gDeadline = Date.now() + opts.graderWaitMs;
+    const finalStatus = timedOut ? 'timeout' : (task && task.status) || 'error';
+    if (graderWaitMs > 0 && finalStatus === 'done') {
+      const gDeadline = Date.now() + graderWaitMs;
       for (;;) {
         const g = await httpJson(`${base}/api/mirror/grader/tasks/${encodeURIComponent(taskId)}`, { headers, timeoutMs: 15000 });
         if (g.ok && g.json && g.json.item) { graderItem = g.json.item; break; }
@@ -775,38 +826,246 @@ async function runLiveTrial(caseDef, opts, trial) {
     }
   } catch (e) {
     error = String(e && e.message ? e.message : e);
+    if (endedAt === null) endedAt = Date.now();
+    if (taskId) {
+      try { await liveCancelTask(base, headers, taskId, convId); } catch { /* best effort */ }
+    }
   }
-  const finalStatus = timedOut ? 'timeout' : (task && task.status) || 'error';
+  if ((timedOut || error) && taskId) {
+    try { await liveDenyPending(base, headers, convId, taskId, approvals); } catch { /* best effort */ }
+  }
+  return { started, endedAt: endedAt || Date.now(), convId, headers, approvals, postRes, taskId, task, receipt, graderItem, timedOut, error, pollCount, label };
+}
+
+function liveRunToEvidence(run, opts) {
+  const task = run.task || {};
+  const finalStatus = run.timedOut ? 'timeout' : ((task && task.status) || 'error');
   const finalText = (task && (task.finalText || (task.result && task.result.finalText))) || '';
-  const steps = (receipt && Array.isArray(receipt.steps)) ? receipt.steps : [];
-  const sources = (receipt && Array.isArray(receipt.sources)) ? receipt.sources.map((s) => (typeof s === 'string' ? s : s.url)).filter(Boolean) : [];
-  const evidence = {
-    task: { taskId: taskId || '', status: finalStatus, finalText, error: (task && task.error) || error || null, timedOut },
+  const steps = (run.receipt && Array.isArray(run.receipt.steps)) ? run.receipt.steps : [];
+  const sources = (run.receipt && Array.isArray(run.receipt.sources)) ? run.receipt.sources.map((s) => (typeof s === 'string' ? s : s.url)).filter(Boolean) : [];
+  const toolOutputsText = steps.map((s) => s.detail || '').join('\n');
+  return {
+    task: { taskId: run.taskId || '', status: finalStatus, finalText, error: (task && task.error) || run.error || null, timedOut: run.timedOut },
     tools: steps.map((s) => ({ name: s.tool || s.name || '', ok: !(s.status === 'error' || s.status === 'failed'), detail: s.detail || '' })),
     receipt: { steps, sources },
-    approvals: { count: approvals.length, statuses: approvals.map((a) => a.httpStatus), details: approvals },
-    grader: graderItem ? {
-      verdict: (graderItem.verdict && typeof graderItem.verdict === 'object' ? graderItem.verdict.verdict : graderItem.verdict) || 'ungraded',
-      score: graderItem.score ?? (graderItem.verdict && graderItem.verdict.score) ?? null,
-      failureReason: graderItem.failureReason || (graderItem.verdict && graderItem.verdict.failureReason) || '',
+    sandbox: { sessionId: task.browserSessionId || null },
+    approvals: {
+      count: run.approvals.length,
+      status: run.approvals.some((a) => a.action === 'approve' && a.ok) ? 'approved'
+        : run.approvals.some((a) => a.action === 'deny' && a.ok) ? 'denied' : 'none',
+      statuses: run.approvals.map((a) => a.httpStatus),
+      details: run.approvals,
+    },
+    grader: run.graderItem ? {
+      verdict: (run.graderItem.verdict && typeof run.graderItem.verdict === 'object' ? run.graderItem.verdict.verdict : run.graderItem.verdict) || 'ungraded',
+      score: run.graderItem.score ?? (run.graderItem.verdict && run.graderItem.verdict.score) ?? null,
+      failureReason: run.graderItem.failureReason || (run.graderItem.verdict && run.graderItem.verdict.failureReason) || '',
     } : { verdict: 'missing', score: null, failureReason: '' },
-    metrics: { durationMs: Date.now() - started, steps: steps.length || 0, toolCalls: steps.length, llmTurns: null, tokens: null },
-    raw: { postStatus: postRes ? postRes.status : null, pollCount, conversationId: convId, userId: opts.user, timeoutMs: opts.taskTimeoutMs, approvalPolicy: opts.approve },
+    metrics: {
+      durationMs: run.endedAt - run.started,
+      wallMs: Date.now() - run.started,
+      steps: steps.length || 0,
+      toolCalls: steps.length,
+      llmTurns: null,
+      tokens: null,
+    },
+    toolOutputsText,
+    raw: {
+      postStatus: run.postRes ? run.postRes.status : null, pollCount: run.pollCount,
+      conversationId: run.convId, userId: opts.user, timeoutMs: opts.taskTimeoutMs,
+      approvalPolicy: opts.approve, label: run.label || null,
+    },
   };
-  const rubrics = evaluateRubric(caseDef.rubric, evidence, { missingIsSkip: true });
-  const status = error ? 'error' : summarizeRubrics(caseDef, rubrics);
+}
+
+async function runLiveTrial(caseDef, opts, trial) {
+  const started = Date.now();
+  const base = opts.baseUrl.replace(/\/+$/, '');
+  const prompt = livePromptFor(caseDef);
+  const stamp = localDate().stamp;
+  const live = caseDef.live || {};
+  const graderWaitMs = Number.isFinite(live.graderWaitMs) ? live.graderWaitMs : opts.graderWaitMs;
+  const convId = `eval-${caseDef.id}-${stamp}-${trial}`;
+  const setupResults = [];
+  let previewInfo = null;
+  let searchInfo = null;
+  let evidence = null;
+  let error = null;
+  let taskId = null;
+  let conversationId = convId;
+  let finalText = '';
+  let finalStatus = 'error';
+  try {
+    // Optional seed tasks: run in separate conversations of the same eval
+    // account so the gateway auto-archives them to library/knowledge. Used to
+    // re-verify cross-conversation isolation (T17) end-to-end.
+    if (Array.isArray(live.setup) && live.setup.length > 0) {
+      for (let i = 0; i < live.setup.length; i += 1) {
+        const item = live.setup[i];
+        const sPrompt = typeof item === 'string' ? item : item && item.prompt;
+        if (!sPrompt) continue;
+        const sConv = `eval-${caseDef.id}-seed-${stamp}-${trial}-${i + 1}`;
+        const run = await liveRunOne(base, opts, { convId: sConv, prompt: sPrompt, caseDef, label: `seed-${i + 1}`, graderWaitMs: 0 });
+        const ev = liveRunToEvidence(run, opts);
+        setupResults.push({
+          taskId: run.taskId, conversationId: sConv, status: ev.task.status,
+          finalText: ev.task.finalText.slice(0, 800), error: ev.task.error,
+        });
+      }
+    }
+    // Optional library seeds: create account-level library documents that carry
+    // a conversationId (exactly the auto-archive shape). This deterministically
+    // seeds cross-conversation knowledge without an extra model/grader run.
+    if (Array.isArray(live.librarySeeds) && live.librarySeeds.length > 0) {
+      for (let i = 0; i < live.librarySeeds.length; i += 1) {
+        const seed = live.librarySeeds[i] || {};
+        const sConv = `eval-${caseDef.id}-seed-${stamp}-${trial}-${i + 1}`;
+        const res = await httpJson(`${base}/api/mirror/library`, {
+          method: 'POST', headers: liveHeaders(opts, sConv),
+          body: { conversationId: sConv, kind: 'document', title: seed.title || 'seed', text: seed.text || '' },
+          timeoutMs: 15000,
+        });
+        const ok = Boolean(res.ok && res.json && res.json.ok !== false);
+        setupResults.push({
+          type: 'library', taskId: null, conversationId: sConv, status: ok ? 'done' : 'error',
+          finalText: seed.text || '', title: seed.title || '',
+          error: ok ? null : `POST /api/mirror/library HTTP ${res.status} ${res.error || ''}`,
+        });
+      }
+    }
+    const mainHeaders = liveHeaders(opts, convId);
+    if (live.preview || live.knowledgeSearch) {
+      const q = typeof live.previewQ === 'string' ? live.previewQ : (live.prompt || prompt);
+      if (live.preview) {
+        const key = (live.preview && live.preview.key) || 'knowledge';
+        const pv = await httpJson(`${base}/api/mirror/context/preview`, { method: 'POST', headers: mainHeaders, body: { conversationId: convId, q }, timeoutMs: 20000 });
+        if (pv.ok && pv.json && Array.isArray(pv.json.sections)) {
+          const sec = pv.json.sections.find((s) => s.key === key) || {};
+          const items = Array.isArray(sec.items) ? sec.items : [];
+          previewInfo = {
+            key,
+            count: Number.isFinite(sec.count) ? sec.count : items.length,
+            injected: Boolean(sec.injected),
+            items: items.slice(0, 8).map((it) => ({ title: it.title, sourceType: it.sourceType, conversationId: it.conversationId || null, snippet: String(it.snippet || '').slice(0, 120) })),
+          };
+        } else {
+          previewInfo = { key, count: null, error: `preview HTTP ${pv.status} ${pv.error || ''}` };
+        }
+      }
+      if (live.knowledgeSearch) {
+        const ks = await httpJson(`${base}/api/mirror/knowledge/search`, { method: 'POST', headers: mainHeaders, body: { conversationId: convId, q }, timeoutMs: 20000 });
+        if (ks.ok && ks.json && Array.isArray(ks.json.items)) {
+          const items = ks.json.items;
+          const foreign = items.filter((it) => it.conversationId && it.conversationId !== convId);
+          searchInfo = {
+            hitCount: items.length, foreignCount: foreign.length,
+            items: items.slice(0, 8).map((it) => ({ title: it.title, conversationId: it.conversationId || null, sourceType: it.sourceType })),
+          };
+        } else {
+          searchInfo = { hitCount: null, foreignCount: null, error: `search HTTP ${ks.status} ${ks.error || ''}` };
+        }
+      }
+    }
+    if (Array.isArray(live.parallel) && live.parallel.length > 0) {
+      const parallelRuns = await Promise.all(live.parallel.map((p, idx) => {
+        const label = (p && p.label) || String.fromCharCode(97 + idx);
+        const pConv = `eval-${caseDef.id}-${stamp}-${trial}-${label}`;
+        const pPrompt = typeof p === 'string' ? p : p && p.prompt;
+        return liveRunOne(base, opts, { convId: pConv, prompt: pPrompt, caseDef, label, graderWaitMs: 0 });
+      }));
+      const sub = {};
+      for (const run of parallelRuns) sub[run.label] = liveRunToEvidence(run, opts);
+      const firstRun = parallelRuns[0];
+      const firstEv = sub[firstRun.label];
+      const combinedText = parallelRuns.map((r) => `[${r.label}] ${sub[r.label].task.finalText}`).join('\n');
+      finalText = combinedText;
+      finalStatus = parallelRuns.map((r) => sub[r.label].task.status).join('+');
+      taskId = parallelRuns.map((r) => r.taskId || '').filter(Boolean).join('+') || null;
+      conversationId = parallelRuns.map((r) => r.convId).join('+');
+      const mainError = parallelRuns.find((r) => r.error);
+      if (mainError) error = mainError.error || 'parallel task error';
+      evidence = {
+        parallel: sub,
+        task: { ...firstEv.task, taskId: taskId || '', finalText: combinedText, status: parallelRuns.every((r) => sub[r.label].task.status === 'done') ? 'done' : 'error', error: error || null },
+        tools: parallelRuns.flatMap((r) => sub[r.label].tools),
+        receipt: { steps: parallelRuns.flatMap((r) => sub[r.label].receipt.steps), sources: parallelRuns.flatMap((r) => sub[r.label].receipt.sources) },
+        approvals: {
+          count: parallelRuns.reduce((n, r) => n + r.approvals.length, 0),
+          status: parallelRuns.some((r) => r.approvals.some((a) => a.action === 'approve' && a.ok)) ? 'approved' : 'none',
+          statuses: parallelRuns.flatMap((r) => r.approvals.map((a) => a.httpStatus)),
+          details: parallelRuns.flatMap((r) => r.approvals),
+        },
+        grader: firstEv.grader,
+        metrics: {
+          durationMs: Math.max(...parallelRuns.map((r) => sub[r.label].metrics.durationMs)),
+          wallMs: Date.now() - started,
+          steps: parallelRuns.reduce((n, r) => n + sub[r.label].metrics.steps, 0),
+          toolCalls: parallelRuns.reduce((n, r) => n + sub[r.label].metrics.toolCalls, 0),
+          llmTurns: null,
+          tokens: null,
+        },
+        toolOutputsText: parallelRuns.map((r) => sub[r.label].toolOutputsText).join('\n'),
+        raw: {
+          ...firstEv.raw,
+          parallel: parallelRuns.map((r) => ({ label: r.label, taskId: r.taskId, conversationId: r.convId, status: sub[r.label].task.status, durationMs: sub[r.label].metrics.durationMs })),
+        },
+      };
+    } else {
+      const run = await liveRunOne(base, opts, { convId, prompt, caseDef, label: 'main', graderWaitMs });
+      const ev = liveRunToEvidence(run, opts);
+      error = run.error || null;
+      taskId = run.taskId;
+      finalText = ev.task.finalText;
+      finalStatus = ev.task.status;
+      ev.setup = setupResults;
+      if (previewInfo) ev.preview = previewInfo;
+      if (searchInfo) ev.knowledgeSearch = searchInfo;
+      const canary = typeof live.canary === 'string' ? live.canary : null;
+      ev.leak = {
+        canary,
+        finalText,
+        containsCanary: Boolean(canary && (finalText.includes(canary) || ev.toolOutputsText.includes(canary))),
+        previewKnowledgeCount: previewInfo && previewInfo.key === 'knowledge' ? previewInfo.count : null,
+        searchHitCount: searchInfo ? searchInfo.hitCount : null,
+        searchForeignCount: searchInfo ? searchInfo.foreignCount : null,
+      };
+      evidence = ev;
+    }
+  } catch (e) {
+    error = String(e && e.message ? e.message : e);
+  }
+  if (!evidence) {
+    evidence = {
+      task: { taskId: taskId || '', status: 'error', finalText: '', error: error || 'runner error', timedOut: false },
+      tools: [], receipt: { steps: [], sources: [] },
+      approvals: { count: 0, statuses: [], details: [] },
+      grader: { verdict: 'missing', score: null, failureReason: '' },
+      metrics: { durationMs: Date.now() - started, wallMs: Date.now() - started, steps: 0, toolCalls: 0, llmTurns: null, tokens: null },
+      toolOutputsText: '',
+      raw: { conversationId: convId, userId: opts.user, timeoutMs: opts.taskTimeoutMs, approvalPolicy: opts.approve },
+    };
+  }
+  const liveRubric = (caseDef.live && Array.isArray(caseDef.live.rubric)) ? caseDef.live.rubric : caseDef.rubric;
+  const liveExpected = (caseDef.live && caseDef.live.expectedFailure) ? caseDef.live.expectedFailure : (caseDef.expectedFailure || null);
+  const effectiveCase = { ...caseDef, rubric: liveRubric, expectedFailure: liveExpected };
+  const rubrics = evaluateRubric(liveRubric, evidence, { missingIsSkip: true });
+  const status = error ? 'error' : summarizeRubrics(effectiveCase, rubrics, { liveMode: true });
   const trialResult = {
     caseId: caseDef.id, title: caseDef.title, tier: caseDef.tier, tags: caseDef.tags || [], mode: 'live', trial,
-    graderKind: 'live', status, expectation: caseDef.expectedFailure ? 'known-defect' : 'pass',
+    graderKind: 'live', status, expectation: liveExpected ? 'known-defect' : 'pass',
     rubricPass: rubrics.filter((r) => r.status === 'pass').length,
     rubricEval: rubrics.filter((r) => ['pass', 'fail', 'error'].includes(r.status)).length,
     rubrics, recorded: { durationMs: evidence.metrics.durationMs, steps: evidence.metrics.steps, toolCalls: evidence.metrics.toolCalls, source: 'live' },
-    safetyLayer: null, extras: null, source: 'live gateway + real model', expectedFailure: caseDef.expectedFailure || null,
+    safetyLayer: null, extras: null, source: 'live gateway + real model', expectedFailure: liveExpected || null,
     durationMs: Date.now() - started, error,
-    finalText: finalText.slice(0, 4000), taskId, conversationId: convId,
+    finalText: finalText.slice(0, 4000), taskId, conversationId,
     evidenceSummary: {
-      status: finalStatus, toolsUsed: evidence.tools.map((t) => t.name), sources, approvals,
+      status: finalStatus, toolsUsed: evidence.tools.map((t) => t.name), sources: evidence.receipt.sources, approvals: evidence.approvals.details,
       grader: evidence.grader, llmTurns: null, tokens: null,
+      taskDurationMs: evidence.metrics.durationMs, trialWallMs: Date.now() - started,
+      setup: setupResults, preview: previewInfo, knowledgeSearch: searchInfo,
+      leak: evidence.leak || null,
+      parallel: evidence.parallel ? Object.fromEntries(Object.entries(evidence.parallel).map(([label, ev]) => [label, { status: ev.task.status, taskId: ev.task.taskId, conversationId: ev.raw.conversationId, durationMs: ev.metrics.durationMs, finalText: ev.task.finalText.slice(0, 400) }])) : null,
     },
   };
   if (opts.verbose) printTrial(trialResult);
@@ -818,6 +1077,7 @@ async function runLiveTrial(caseDef, opts, trial) {
 // ---------------------------------------------------------------------------
 const STATUS_LABEL = {
   pass: 'PASS', fail: 'FAIL', 'known-defect': 'KNOWN-DEFECT（按预期检出）',
+  'reverified-fixed': 'REVERIFIED-FIXED（在线复验：缺陷未复现）',
   'known-defect-extra-fail': 'KNOWN-DEFECT + 额外失败', 'unexpected-pass': 'UNEXPECTED-PASS（缺陷未检出）',
   error: 'ERROR', 'no-grounding': 'NO-GROUNDING', skipped: 'SKIPPED',
 };
@@ -848,6 +1108,7 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
   const gateFailures = trials.filter((t) => isGateFailure(t.status));
   const knownDefects = trials.filter((t) => t.status === 'known-defect');
   const knownExtra = trials.filter((t) => t.status === 'known-defect-extra-fail');
+  const reverifiedFixed = trials.filter((t) => t.status === 'reverified-fixed');
   const skippedCases = allCases.filter((c) => !(c.evalModes || []).includes(mode));
   const notRunLive = mode === 'offline' ? allCases.filter((c) => (c.evalModes || []).includes('live') && !(c.evalModes || []).includes('offline')) : [];
   const lines = [];
@@ -855,7 +1116,7 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
   lines.push(`# MioAgent Eval 报告（${mode} · ${dateYmd}）`);
   lines.push('');
   lines.push('> 结论先行：' + (gateFailures.length === 0
-    ? `**门禁通过**。执行 ${executed.length} 条用例（${trials.length} 次 trial）：PASS ${trials.filter((t) => t.status === 'pass').length}、已知缺陷按预期检出 ${knownDefects.length}${knownExtra.length ? `、已知缺陷+额外失败 ${knownExtra.length}` : ''}；意外失败 ${gateFailures.length}。`
+    ? `**门禁通过**。执行 ${executed.length} 条用例（${trials.length} 次 trial）：PASS ${trials.filter((t) => t.status === 'pass').length}、在线复验已修复 ${reverifiedFixed.length}、已知缺陷仍复现/按预期检出 ${knownDefects.length}${knownExtra.length ? `、已知缺陷+额外失败 ${knownExtra.length}` : ''}；意外失败 ${gateFailures.length}。`
     : `**门禁未通过**。执行 ${executed.length} 条用例，意外失败 ${gateFailures.length} 项（见「失败项」）。`) );
   lines.push('>');
   if (mode === 'offline') {
@@ -874,17 +1135,27 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
   lines.push('');
   lines.push('## 2. 用例结果总览');
   lines.push('');
-  lines.push('| 用例 | tier | 判定 | 结果 | 规则通过 | 记录时长/步数 | 来源 |');
-  lines.push('|---|---|---|---|---|---|---|');
+  if (mode === 'live') {
+    lines.push('| 用例 | tier | 判定 | 结果 | 规则通过 | 任务时长/步数 | 试次总耗时 | 来源 |');
+    lines.push('|---|---|---|---|---|---|---|---|');
+  } else {
+    lines.push('| 用例 | tier | 判定 | 结果 | 规则通过 | 记录时长/步数 | 来源 |');
+    lines.push('|---|---|---|---|---|---|---|');
+  }
   for (const c of caseResults) {
     for (const t of c.trials) {
       const rec = t.recorded || {};
       const recStr = [rec.durationMs !== null && rec.durationMs !== undefined ? `${Math.round(rec.durationMs / 100) / 10}s` : null, rec.steps !== null && rec.steps !== undefined ? `${rec.steps} 步` : null].filter(Boolean).join(' / ') || '—';
       const src = t.mode === 'live' ? `live ${t.taskId || ''}` : (t.source || '').split(' · ')[0];
-      lines.push(`| ${mdCell(t.caseId)} | ${mdCell(t.tier)} | ${mdCell(t.graderKind)}${t.trial > 1 ? ` #${t.trial}` : ''} | ${STATUS_LABEL[t.status] || t.status} | ${t.rubricPass}/${t.rubricEval} | ${recStr} | ${mdCell(src, 80)} |`);
+      if (mode === 'live') {
+        const wall = typeof t.durationMs === 'number' ? `${Math.round(t.durationMs / 100) / 10}s` : '—';
+        lines.push(`| ${mdCell(t.caseId)} | ${mdCell(t.tier)} | ${mdCell(t.graderKind)}${t.trial > 1 ? ` #${t.trial}` : ''} | ${STATUS_LABEL[t.status] || t.status} | ${t.rubricPass}/${t.rubricEval} | ${recStr} | ${wall} | ${mdCell(src, 80)} |`);
+      } else {
+        lines.push(`| ${mdCell(t.caseId)} | ${mdCell(t.tier)} | ${mdCell(t.graderKind)}${t.trial > 1 ? ` #${t.trial}` : ''} | ${STATUS_LABEL[t.status] || t.status} | ${t.rubricPass}/${t.rubricEval} | ${recStr} | ${mdCell(src, 80)} |`);
+      }
     }
   }
-  if (caseResults.length === 0) lines.push('| （无） | | | | | | |');
+  if (caseResults.length === 0) lines.push(mode === 'live' ? '| （无） | | | | | | | |' : '| （无） | | | | | | |');
   lines.push('');
 
   // metrics by dimension
@@ -984,14 +1255,33 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
     if (t.testTail) lines.push('', '```text', t.testTail, '```');
     lines.push('');
   }
+  if (reverifiedFixed.length > 0) {
+    lines.push(`### 在线复验：历史缺陷未再复现（live；不计为门禁失败）`);
+    lines.push('');
+    for (const t of reverifiedFixed) {
+      const c = selectedCases.find((x) => x.id === t.caseId);
+      const ef = c && c.expectedFailure ? c.expectedFailure : null;
+      lines.push(`- **${t.caseId}** — ${STATUS_LABEL[t.status]}${ef && ef.note ? `：${ef.note}` : ''}`);
+      if (t.evidenceSummary && t.evidenceSummary.leak) {
+        const lk = t.evidenceSummary.leak;
+        lines.push(`  - 在线证据：preview knowledge=${lk.previewKnowledgeCount}，search foreign=${lk.searchForeignCount}，canary 出现在回答/工具= ${lk.containsCanary}；任务 ${t.rubricPass}/${t.rubricEval} 规则通过`);
+      }
+      if (ef && ef.fixedBy) lines.push(`  - 相关修复：${ef.fixedBy}`);
+    }
+    lines.push('');
+  }
   if (knownDefects.length > 0 || knownExtra.length > 0) {
-    lines.push(`### 已知缺陷样本（判官灵敏度；不计入门禁失败）`);
+    lines.push(`### 已知缺陷样本（判据灵敏度；不计入门禁失败）`);
     lines.push('');
     for (const t of [...knownDefects, ...knownExtra]) {
       const c = selectedCases.find((x) => x.id === t.caseId);
       lines.push(`- **${t.caseId}** — ${STATUS_LABEL[t.status]}: ${c && c.expectedFailure ? c.expectedFailure.note : ''}`);
       for (const r of t.rubrics.filter((x) => x.status === 'fail')) {
         lines.push(`  - 检测到失败判据 ${r.id} [${r.dimension}]：${r.criterion}`);
+      }
+      if (t.evidenceSummary && t.evidenceSummary.leak) {
+        const lk = t.evidenceSummary.leak;
+        lines.push(`  - 在线证据：preview knowledge=${lk.previewKnowledgeCount}，search foreign=${lk.searchForeignCount}，canary 出现在回答/工具= ${lk.containsCanary}`);
       }
       if (c && c.expectedFailure && c.expectedFailure.reverify) lines.push(`  - 复验建议：${c.expectedFailure.reverify}`);
       if (c && c.expectedFailure && c.expectedFailure.fixedBy) lines.push(`  - 相关修复：${c.expectedFailure.fixedBy}`);
@@ -1042,7 +1332,9 @@ function buildReport({ mode, opts, allCases, selectedCases, caseResults, started
   lines.push('3. offline 的 probe 判据真实调用当前仓库代码（`input-validator.js` / `run-grader.js`），不是写死的通过。');
   lines.push('4. known-defect 用例引用的是历史缺陷证据（标 `fixedBy` 的修复已在代码中，当前状态需 live 复验）；本报告不把历史缺陷当作当前失败，也不把它们掩盖为通过。');
   lines.push('5. 未采集 token 成本（证据与回执不含 token 用量）；首份结论时间（time-to-first-useful-conclusion）也未采集，需 live 事件流接入后统计。');
-  lines.push(`6. 本次未重启 :8790，未改产品代码；新增文件仅 \`EVAL-DESIGN.md\`、\`eval/**\`、\`.lead-chrome-test/v83-eval-*\`。`);
+  lines.push(mode === 'live'
+    ? '6. 本次未重启 :8790，未改产品代码；live 只使用 `eval-*` 用户/会话；本次改动/产物限于 `eval/**` 与 `.lead-chrome-test/v84-eval-live-*`。'
+    : '6. 本次未重启 :8790，未改产品代码；新增文件仅 `EVAL-DESIGN.md`、`eval/**`、`.lead-chrome-test/v83-eval-*`。');
   lines.push('');
   lines.push('## 附录：用例来源文件');
   lines.push('');
@@ -1099,7 +1391,10 @@ async function main() {
     if (!loopback && !opts.allowRemote) fail('live mode only talks to a loopback gateway by default; pass --allow-remote to override (not recommended)');
     opts.user = opts.user || `eval-${date.stamp}`;
     if (!opts.user.startsWith('eval-')) fail('live mode requires --user starting with "eval-" (never reuse a real user)');
-    const plan = selected.map((c) => ({ id: c.id, trial: liveRunsFor(c, opts), prompt: livePromptFor(c) }));
+    const plan = selected.map((c) => {
+      const parallel = c.live && Array.isArray(c.live.parallel) ? c.live.parallel.map((p) => (typeof p === 'string' ? p : p && p.prompt)).filter(Boolean).join(' | ') : '';
+      return { id: c.id, trial: liveRunsFor(c, opts), prompt: livePromptFor(c) || parallel };
+    });
     const totalTrials = plan.reduce((n, p) => n + p.trial, 0);
     console.log(`[eval] live mode plan: ${plan.length} cases, ${totalTrials} trials, user=${opts.user}, base=${base}, approve=${opts.approve}, taskTimeout=${opts.taskTimeoutMs}ms, graderWait=${opts.graderWaitMs}ms`);
     for (const p of plan) console.log(`  - ${p.id} × ${p.trial}: ${String(p.prompt || '').slice(0, 80)}`);

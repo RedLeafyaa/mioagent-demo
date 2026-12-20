@@ -141,7 +141,7 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 node tests/run-all.mjs
 ```
 
-- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（`tests/test-results.json`；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
+- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（历史结果；当前见下方「测试运行（v4.10–v4.12）」：**22/22**；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
 - 全部离线自包含：使用临时端口 / 临时 `MIRROR_DATA_DIR` / 假 DSH，不依赖运行中的 `:8790`、外网或真实 LLM；`v48-locate` / `v50-ref` 会起本机 headless Chromium 访问静态 `data:` 页面（找不到时该部分 SKIP）。
 - 单项示例：`node tests/v50-ref-test.mjs`（45/45）、`node tests/v51-receipt-test.mjs`（11/11）、`node tests/v51-feedback-test.mjs`（13/13）、`node tests/v51-doctor-test.mjs`（23/23）、`node tests/v47-http-regression-test.mjs`（54/54）。
 - 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；套件另含 `v53-grader-test.mjs`（23/23）、`v53-notes-test.mjs`（21/21）、`v53-usage-test.mjs`（29/29）。`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
@@ -171,6 +171,24 @@ node tests/run-all.mjs
   - `node .lead-chrome-test/v64-retry-test.mjs` → **13/13**（重试闭环）；
   - `node .lead-chrome-test/v65-flowfix-test.mjs` → **29/29**（上下文开关进入真实 stdin、preview overrides、`GET /api/mirror/sandbox/:id` 凭证、retry 快照字段）。
 - 上述 v4.9 专项于 2026-12-19 13:40–13:51 由文档代理复核执行（不重启 `:8790`、不改产品代码）。`v65-flowfix` 另报告最终改动后 `tests/run-all.mjs` 复跑 18/18（31406ms）。
+
+### v4.10–v4.12 安全与评测（2026-12-20）
+
+面向用户可感知的变化（接口形状见 `CONTRACTS.md` 的 v4.12 节；安全现状与残留风险见 [docs/SECURITY.md](docs/SECURITY.md)；未实跑处标「待验证」）：
+
+1. **可溯源 ID（trace id）**：会话、任务、消息组、浏览器/脚本沙盒、审批、连接器、回执、grader、知识来源都有带前缀的稳定哈希 ID（`cv_`/`tsk_`/`grp_`/`sbx_`/`scr_`/`apr_`/`cn_`/`rcp_`/`grd_`/`src_`），API/WS 事件/回执附带（旧 ID 字段不变）；`GET /api/mirror/trace/:id` 按当前用户返回节点与父链，跨用户/未知 ID 一律 404。前端暂未展示 trace ID（待验证）。密钥与 token 共用 `MIRROR_TOKEN_SECRET`，生产应设置并轮换（未设置会进程内随机，重启后旧 ID 不可校验）。
+2. **跨会话知识隔离**：任务注入的 `[相关资料]` 与 agent 的 knowledge 检索默认只检索当前会话；媒体库页面搜索仍可在本账号内跨会话（显式 `scope:'user'`）。同账号不同会话不再互相带出历史 Q&A（修复 T17）。新会话不继承聊天内容，但账号级记忆/身份/目标/技能仍共享（产品文案已更新）。
+3. **MCP 连接走 Unix socket + 任务级令牌**：agent 的浏览器/脚本工具经本机 Unix socket，以任务级 `X-Mirror-Token` 鉴权，只能访问本任务所需路由与自己的会话；身份完全取自令牌（伪造身份头/body 会被拒绝）。`GET /api/mirror/sessions` 只列出自己的活跃浏览器会话（修复跨账号枚举）。
+4. **沙盒与密钥修复**：DSH agent 默认在 bwrap 文件沙盒中运行（不读宿主 home、`.data`、模型密钥文件、其他用户/会话 workspace、DSH 会话）；子进程 env 改为白名单，MCP 配置以字面量渲染，真实 `DEEPSEEK_API_KEY` 由网关本机 loopback 模型代理注入、沙盒内只见占位符；bwrap 缺失/探测失败时默认拒绝启动（fail-closed，`DSH_SANDBOX_UNAVAILABLE`），仅显式 `MIRROR_DSH_SANDBOX=off` 回退宿主并打印「不安全模式」警告。脚本沙盒 `/proc/1/environ` 泄漏已修；`network:true` 经 egress 代理拒绝回环/私网/元数据。**未修**：agent 内置 bash 仍与宿主共享网络且网关普通 API 仍信 `X-User-Id` 头（H2）；`network:true` 允许任意公网；无 seccomp/磁盘配额；模型代理失败会回退直接注入真实 key。详见 `docs/SECURITY.md`。
+5. **上传安全与 PDF**：PDF 校验文件头并调用系统 `pdftotext` 抽取（≤200 页、≤20 万字符，按页切成 ≤5 万字符分段并进入知识索引；未装 `poppler-utils` 时明确降级为 `no_extractor`）；`attachments[].path` 只接受当前会话 `uploads/` 直接子文件（拒绝越权/嵌套/符号链接，400 `INVALID_ATTACHMENT_PATH`）；注入的文档片段包在 `<<<UNTRUSTED_FILE_CONTENT>>>` 围栏中并声明「是数据不是指令」。
+6. **一层子代理**：主代理可派一层子代理，子代理不能再派（工具层 deny + `maxDepth=1`），子代理复用父对话的浏览器/脚本沙盒。
+7. **eval 评估框架**：新增 `eval/`（29 条用例、offline/live runner、带来源的 fixtures、报告）。offline 2026-12-20 实跑 21 条：17 PASS / 4 known-defect 按预期检出 / 0 意外失败，`--tag core10` 10/10；live 仅用 fake gateway 自测（12/12），**工作区有未提交的最小 live 实跑（2 用例 PASS，llm 判据待判；见 `eval/results/v84-live-min-report.md`），全量 live 与 pass^k 待验证**。运行：`node eval/run-eval.mjs --mode offline`。
+
+#### 测试运行（v4.10–v4.12）
+
+- `node tests/run-all.mjs`：**22/22 文件通过、0 失败**（`tests/test-results.json` 2026-12-20 15:33–15:34 +08；v82 起新增 `tests/v82-knowledge-scope-test.mjs`，现行 `tests/` 共 22 个 `*test.mjs`；`tests/README.md` 旧表未同步，不再以「16/16 / 18/18」为准）。离线自包含，不依赖运行中的 `:8790`、外网或真实模型。
+- `.lead-chrome-test/` 专项（未并入 `run-all`，报告证据，本次文档代理未重跑）：`v83-h1fix-test.mjs` 33/33、`v83-upload-test.mjs` 58/58、`v80-hashid-test.mjs` 81 checks、`v79-sandbox-security-test.mjs` 33/33、`v83-eval-offline-check.mjs` 21/21、`v83-eval-live-selftest.mjs` 12/12。
+- **待验证**：真实网关重启后的端到端（MCP socket/token、H1/H3、PDF 抽取需 `poppler-utils`）；真实模型 live eval 全量与 pass^k（最小 live 2 用例已在工作区实跑 PASS、未提交）；前端 trace ID 展示；`PROOF` 路由 / `TOOL-CONTRACT.md` 未落地（v84-tools 进行中）。
 
 ---
 
@@ -483,12 +501,15 @@ set -a; . config/model.env; set +a
 - **v4.8 新能力的边界**：回执 / 反馈 / 体检 / 上下文透视路由仅有 store / 模块级离线测试，无自动化 HTTP 路由用例；回执卡、知识 chips、context-lens 的 UI 端到端未验收；`rateMessage` 已接 `submitFeedback` 但赞踩持久化与 `[偏好参考]` 注入 stdin 无自动化用例；连接器页无体检入口、真实在线探测未测；context-lens 分段关闭只本地生效、无 `context.applied`；preview 不含 `[站点经验]` / `[偏好参考]`；最近一次 UI 审计见 `.lead-chrome-test/v53-ui-audit-run.log`（131 passed / 4 failed，早于 v53 CSS 修复，待脚本更新后复跑验收）。
 - **多实例/并发限制**：除已删除的 profiles 外，各 store 仍是 read-modify-write、无跨进程锁；单实例运行安全，多实例共享 `MIRROR_DATA_DIR` 会互相覆盖（审计 P2-16 未修）。
 - **profiles 不再提供**：v3.8 的站点登录态配置已整体删除（前端/后端），不要按旧文档寻找该入口。
+- **v4.10–v4.12 安全边界**：DSH agent 的内置 bash 仍与宿主共享网络，网关普通 API 仍以 `X-User-Id` 头身份（无密码账号默认放行）；脚本沙盒 `network:true` 批准后可访问任意公网；bwrap 无 seccomp、脚本沙盒无全局并发/磁盘配额；模型代理失败会回退真实 key；多租户部署需启用登录密码/反向代理并轮换 `MIRROR_TOKEN_SECRET`、`DEEPSEEK_API_KEY`。完整残留风险与建议见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ---
 
 ## 9. 更多资料
 
+- `docs/SECURITY.md`：安全现状总表（已修复 / 残留风险 / 建议 / 测试与报告索引）。
 - `CONTRACTS.md`：冻结的接口 / 路径 / 端口契约与验收口径（唯一事实来源）。
+- `EVAL-DESIGN.md` / `eval/README.md`：agent 评估体系设计与运行方式。
 - `mirror-gateway/README.md`：网关 REST / WebSocket 详表与环境变量。
 - `dsh-standalone/README.md`：独立 DSH 安装、bridge HTTP API、Sentinel 与配置详解。
 - `dsh-standalone/tests/cases.json`：三个案例的双模式断言与诚实性约束。

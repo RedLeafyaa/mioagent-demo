@@ -97,6 +97,9 @@ import { NotesStore } from './notes/store.js';
 // v55: independent rubric grader (results stored outside the sandbox).
 import { GraderStore } from './grader/store.js';
 import { gradeTask } from './grader/run-grader.js';
+// v84-proof: verifiable execution receipts — hash chain + Ed25519 signature.
+import { ProofStore } from './proof/store.js';
+import { verifyProof } from './proof/sign.js';
 // v3.7 approval scopes (permission center): site/always grants for sandboxes.
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
@@ -139,6 +142,9 @@ const SERVE_WEB = mirrorConfig.serveWeb;
 const MCP_SOCKET = mirrorConfig.mcpSocket;
 const BRIDGE_TOKEN = mirrorConfig.bridgeToken;
 const JSON_BODY_LIMIT = 64 * 1024;
+// v84-proof: a fully populated proof (prompt/steps/sources/final/grader) can
+// exceed the normal API body limit, so /proof/verify accepts up to 1 MiB.
+const PROOF_BODY_LIMIT = 1024 * 1024;
 const INTERNAL_TOKEN = mirrorConfig.internalToken;
 const INTERNAL_MAX_BODY = 256 * 1024;
 const EVAL_MAX_CHARS = 8000;
@@ -175,6 +181,8 @@ const DATA_FILE_NAMES = new Set([
   'library.json', 'memory.json', 'plans.json', 'receipts.json', 'scheduled.json',
   'shares.json', 'site-notes.json', 'skills.json', 'task-control.json', 'usage.json',
   'trace-index.json',
+  // v84-proof: the Ed25519 signing key must stay owner-only.
+  'proof-key.json',
 ]);
 
 function tightenDataDirPermissions() {
@@ -203,7 +211,7 @@ function tightenDataDirPermissions() {
         if (entry.isSymbolicLink()) continue;
         if (entry.isFile() && DATA_FILE_NAMES.has(entry.name)) {
           fs.chmodSync(target, 0o600);
-        } else if (entry.isDirectory() && entry.name === 'connector-patches') {
+        } else if (entry.isDirectory() && (entry.name === 'connector-patches' || entry.name === 'proofs')) {
           fs.chmodSync(target, 0o700);
           for (const child of fs.readdirSync(target, { withFileTypes: true })) {
             if (child.isSymbolicLink() || !child.isFile()) continue;
@@ -578,8 +586,11 @@ const artifactStore = new ArtifactStore();
 const taskControlStore = new TaskControlStore();
 const planStore = new PlanStore();
 const compactionStore = new CompactionStore();
+// v84-proof: verifiable execution receipts. ProofStore signs each receipt's
+// hash chain with a gateway-local Ed25519 key (.data/proof-key.json, 0600).
+const proofStore = new ProofStore();
 // v52: task receipts + answer feedback, isolated per tenant+user.
-const receiptStore = new ReceiptStore();
+const receiptStore = new ReceiptStore({ proof: proofStore });
 const feedbackStore = new FeedbackStore();
 // v53: site experience notes (gotchas) per tenant+user.
 const notesStore = new NotesStore();
@@ -591,6 +602,13 @@ const AUTO_GRADE_ATTEMPTED_MAX = 500;
 
 // P1-5: fix pre-existing permissions on the data dir before any store writes.
 tightenDataDirPermissions();
+// v84-proof: create/load the signing key at startup. Only the public half is
+// ever exposed; key generation failure must not prevent the gateway booting.
+try {
+  proofStore.getPublicKeyInfo();
+} catch (error) {
+  logger.warn('[proof] signing key unavailable at startup', { error: errorText(error) });
+}
 
 // v80-hashid: the server (unlike standalone store unit tests) persists the
 // bounded trace registry so GET /api/mirror/trace/:id keeps working across
@@ -710,6 +728,18 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId,
         });
         if (!saved || saved.ok === false) {
           logger.warn('[grader] auto-grade save rejected', { taskId, error: saved?.error || 'UNKNOWN' });
+        }
+        // v84-proof: fold the finished grade into the receipt and re-sign its
+        // proof so the chain moves from ungraded to pass/fail.
+        if (saved && saved.ok) {
+          try {
+            const attached = receiptStore.attachGrader(ctx, taskId, saved.grade);
+            if (attached && attached.ok === false && attached.error !== 'NOT_FOUND') {
+              logger.warn('[proof] attach grader failed', { taskId, error: attached.error });
+            }
+          } catch (error) {
+            logger.warn('[proof] attach grader failed', { taskId, error: errorText(error) });
+          }
         }
         // Only expose the sanitised stored record (never raw grader output).
         const stored = saved && saved.ok ? saved.grade : null;
@@ -895,8 +925,41 @@ function defaultFinishOptions(result) {
   };
 }
 
-function saveTaskReceipt(ctx, task, result, finalRecord, receipt) {
-  const input = receipt === true
+// v84-proof: collect task-scoped approval/authorization decisions from the
+// in-memory sandbox store for the receipt chain. Only safe metadata is kept
+// (never session tokens or script code bodies).
+function receiptApprovalsForTask(taskId) {
+  const out = [];
+  if (typeof taskId !== 'string' || !taskId) return out;
+  try {
+    for (const record of sandboxStore.byId.values()) {
+      if (!record || record.taskId !== taskId) continue;
+      const requestId = typeof record.requestId === 'string' ? record.requestId : '';
+      if (!requestId) continue;
+      out.push({
+        requestId,
+        approvalTraceId: record.traceId || '',
+        kind: record.kind || 'browser',
+        status: record.status || '',
+        scope: record.scope || '',
+        decisionScope: record.decisionScope || '',
+        autoApproved: record.autoApproved === true,
+        autoApproveReason: record.autoApproveReason || '',
+        host: record.host || '',
+        codeSha256: record.codeSha256 || '',
+        network: typeof record.network === 'string' ? record.network : '',
+        reason: record.reason || '',
+        createdAt: record.createdAt || '',
+        decidedAt: record.decidedAtMs ? new Date(record.decidedAtMs).toISOString() : '',
+      });
+      if (out.length >= 50) break;
+    }
+  } catch { /* approval evidence is optional */ }
+  return out;
+}
+
+function saveTaskReceipt(ctx, task, result, finalRecord, receipt, usage) {
+  const base = receipt === true
     ? {
         taskId: task.taskId,
         conversationId: ctx.conversationId,
@@ -908,7 +971,25 @@ function saveTaskReceipt(ctx, task, result, finalRecord, receipt) {
         ...(result?.error ? { error: String(result.error) } : {}),
       }
     : receipt;
-  if (!input || typeof input !== 'object') return;
+  if (!base || typeof base !== 'object' || Array.isArray(base)) return;
+  // v84-proof: enrich with the evidence the receipt schema now carries so the
+  // hash chain attests approvals, cost and grader outcome (not just steps).
+  const input = { ...base };
+  if (!Array.isArray(input.approvals)) {
+    const approvals = receiptApprovalsForTask(task.taskId);
+    if (approvals.length) input.approvals = approvals;
+  }
+  if (!input.grader) {
+    try {
+      const grade = graderStore.get(ctx, task.taskId);
+      if (grade) input.grader = grade;
+    } catch { /* grading is additive */ }
+  }
+  if (!input.usage && usage && typeof usage === 'object' && !Array.isArray(usage)) {
+    const hasTokens = usage.tokens && typeof usage.tokens === 'object';
+    const hasCounts = Number.isFinite(Number(usage.toolCalls)) || Number.isFinite(Number(usage.errors));
+    if (hasTokens || hasCounts) input.usage = usage;
+  }
   try {
     const saved = receiptStore.add(ctx, input);
     if (saved && saved.ok === false) {
@@ -997,7 +1078,7 @@ function finalizeTask({
     } catch (error) {
       logger.warn('[task-control] finalize failed', { taskId, error: errorText(error) });
     }
-    if (receipt) saveTaskReceipt(ctx, task, result, record, receipt);
+    if (receipt) saveTaskReceipt(ctx, task, result, record, receipt, usage);
     try {
       notifyTaskFinished(ctx, task, result, record, usage);
     } catch (error) {
@@ -6694,6 +6775,8 @@ async function cleanupAccountData(ctx) {
   for (const [name, fileName, label, mapField] of userStores) {
     run(name, () => removeOwnerKeysFromStore(path.join(dataDir, fileName), mapField, ownerKey, label));
   }
+  // v84-proof: receipts are removed directly above, so drop their proofs too.
+  run('receiptProofs', () => proofStore.removeByOwner(ctx));
   // Conversation-scoped stores (key = tenant\0user\0conversation).
   const conversationStores = [
     ['plans', 'plans.json', 'plan', 'users'],
@@ -8236,6 +8319,108 @@ async function handleReceiptRemove(req, res, id) {
   sendJson(res, 200, { ok: true, removed: id });
 }
 
+// ----- v84-proof: verifiable execution receipts (hash chain + Ed25519) -----
+
+/**
+ * GET /api/mirror/receipts/:id/proof — owner-scoped. Returns the signed proof
+ * for one receipt (lazily (re)issued when absent/stale, so older receipts are
+ * covered too). Foreign/unknown receipt ids get the same 404 as receipts.
+ */
+async function handleReceiptProofGet(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  let receipt = receiptStore.get(ctx, id);
+  if (!receipt) {
+    sendJson(res, 404, { ok: false, error: 'NOT_FOUND', message: '回执不存在' });
+    return;
+  }
+  // Legacy receipts written before v84 may lack the embedded grader summary.
+  if (!receipt.grader && receipt.taskId) {
+    try {
+      const grade = graderStore.get(ctx, receipt.taskId);
+      if (grade) {
+        const attached = receiptStore.attachGrader(ctx, receipt.taskId, grade);
+        if (attached && attached.ok) receipt = attached.item;
+      }
+    } catch { /* grading evidence is additive */ }
+  }
+  let proof = null;
+  try { proof = proofStore.get(ctx, id); } catch { proof = null; }
+  let expectedRoot = '';
+  try { expectedRoot = proofStore.expectedRoot(receipt); } catch { expectedRoot = ''; }
+  if (!proof || !expectedRoot || proof.rootHash !== expectedRoot) {
+    try {
+      proof = proofStore.issue(ctx, receipt);
+    } catch (error) {
+      logger.warn('[proof] issue failed', { receiptId: id, error: errorText(error) });
+      sendJson(res, 500, { ok: false, error: 'PROOF_UNAVAILABLE', message: '无法生成可验证回执' });
+      return;
+    }
+  }
+  sendJson(res, 200, { ok: true, ...proof });
+}
+
+/** GET /api/mirror/proof/public-key — distributable key material only. */
+async function handleProofPublicKey(req, res) {
+  try {
+    const info = proofStore.getPublicKeyInfo();
+    sendJson(res, 200, {
+      ok: true,
+      algorithm: info.algorithm,
+      publicKey: info.publicKey,
+      publicKeyFormat: info.publicKeyFormat,
+      keyId: info.keyId,
+      note: '私钥仅保存在网关本机 .data/proof-key.json（0600）；此接口只返回公钥。',
+    });
+  } catch (error) {
+    logger.warn('[proof] public key unavailable', { error: errorText(error) });
+    sendJson(res, 500, { ok: false, error: 'PROOF_KEY_UNAVAILABLE', message: '签名密钥不可用' });
+  }
+}
+
+/**
+ * POST /api/mirror/proof/verify — body {proof} (a raw proof object is also
+ * accepted). Pins the gateway's own public key, recomputes the hash chain and
+ * verifies the Ed25519 signature. Invalid proofs still return HTTP 200 with
+ * {ok:false, valid:false, reason}.
+ */
+async function handleProofVerify(req, res) {
+  const body = await readJsonBody(req, PROOF_BODY_LIMIT);
+  const bodyIsObject = body && typeof body === 'object' && !Array.isArray(body);
+  const hasProofField = bodyIsObject && Object.prototype.hasOwnProperty.call(body, 'proof');
+  const proof = hasProofField ? body.proof : body;
+  const looksLikeRawProof = Boolean(proof) && typeof proof === 'object' && !Array.isArray(proof) && (
+    Array.isArray(proof.chain)
+    || typeof proof.signature === 'string'
+    || typeof proof.algorithm === 'string'
+    || typeof proof.receiptId === 'string'
+  );
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof) || (!hasProofField && !looksLikeRawProof)) {
+    throw new HttpError(400, { ok: false, error: 'MISSING_PROOF', message: '请求体需要 proof 对象' });
+  }
+  let pinnedKey;
+  try {
+    pinnedKey = proofStore.getPublicKey();
+  } catch (error) {
+    logger.warn('[proof] verify unavailable', { error: errorText(error) });
+    sendJson(res, 500, { ok: false, error: 'PROOF_KEY_UNAVAILABLE', message: '签名密钥不可用' });
+    return;
+  }
+  let result;
+  try {
+    result = verifyProof(proof, { publicKey: pinnedKey });
+  } catch (error) {
+    logger.warn('[proof] verify failed', { error: errorText(error) });
+    result = { valid: false, reason: 'VERIFY_ERROR' };
+  }
+  const valid = result.valid === true;
+  sendJson(res, 200, {
+    ok: valid,
+    valid,
+    reason: valid ? 'ok' : (result.reason || 'VERIFY_FAILED'),
+    ...(valid ? { rootHash: result.rootHash, receiptId: result.receiptId, keyId: result.keyId } : {}),
+  });
+}
+
 async function handleFeedbackSubmit(req, res) {
   const body = await readJsonBody(req, JSON_BODY_LIMIT);
   const ctx = taskContextFrom(req, body);
@@ -8312,6 +8497,13 @@ async function handleGraderRun(req, res) {
   });
   if (!saved || saved.ok === false) {
     throwStoreError(saved, { status: 400, code: 'INVALID_GRADE', message: '无法保存验收结果' });
+  }
+  // v84-proof: manual grading also refreshes the receipt's attested grader
+  // entry (the receipt may not exist yet; attachGrader reports NOT_FOUND then).
+  try {
+    receiptStore.attachGrader(ctx, taskId, saved.grade);
+  } catch (error) {
+    logger.warn('[proof] attach grader failed', { taskId, error: errorText(error) });
   }
   // v80-hashid: expose the derived grade trace id (same as the stored record).
   const gradeTraceId = saved.grade?.gradeTraceId || saved.grade?.traceId || null;
@@ -8416,6 +8608,20 @@ async function handleApi(req, res, pathname, method) {
       throwStoreError(result, { status: 404, code: 'NOTE_NOT_FOUND', message: '站点经验不存在' });
     }
     return sendJson(res, 200, { ok: true });
+  }
+  // v84-proof: verifiable receipts — verify endpoint, public key, per-receipt proof.
+  if (pathname === '/api/mirror/proof/verify') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleProofVerify(req, res);
+  }
+  if (pathname === '/api/mirror/proof/public-key') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleProofPublicKey(req, res);
+  }
+  let receiptProofMatch = /^\/api\/mirror\/receipts\/([^/]+)\/proof$/.exec(pathname);
+  if (receiptProofMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleReceiptProofGet(req, res, decodeParam(receiptProofMatch[1]));
   }
   if (pathname === '/api/mirror/receipts') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);

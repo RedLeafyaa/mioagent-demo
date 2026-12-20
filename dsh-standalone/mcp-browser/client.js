@@ -15,6 +15,7 @@
 import net from 'node:net';
 import http from 'node:http';
 import dns from 'node:dns/promises';
+import { randomUUID } from 'node:crypto';
 
 const GATEWAY_URL = (process.env.MIRROR_GATEWAY_URL || 'http://127.0.0.1:8790').replace(/\/+$/, '');
 // v82-gateway-auth: when launched by agent-core inside the task sandbox the MCP
@@ -46,6 +47,24 @@ const DNS_TIMEOUT_MS = 3000;
 const SESSION_OPEN_WAIT_MS = clampEnvInt(process.env.MCP_SESSION_OPEN_WAIT_MS, 8000, 500, 30_000);
 const READY_POLL_INTERVAL_MS = 150;
 const READY_MIN_SETTLE_MS = 150;
+
+// v84-tools: bounded transport retry policy (see TOOL-CONTRACT.md).
+// Only *idempotent/read-only* gateway calls are retried. Side-effect calls
+// (sandbox/acquire, navigate, script-sandbox/open|run|close, session DELETE)
+// are never retried because the gateway does not implement idempotency keys
+// for them; a retried approval/create/run could duplicate a side effect.
+// Retry phase wall-clock is bounded: backoff sleeps + retry attempts together
+// stay under totalRetryWindowMs (the initial attempt keeps its own timeout).
+export const HTTP_RETRY_POLICY = Object.freeze({
+  maxRetries: 2,
+  backoffMs: Object.freeze([300, 900]),
+  totalRetryWindowMs: 3000,
+});
+const RETRYABLE_HTTP_STATUSES = new Set([408, 502, 503, 504]);
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function clampEnvInt(raw, fallback, min, max) {
   const n = Number(raw);
@@ -233,12 +252,58 @@ function isTokenExpired(response, data) {
   return response.status === 401 && data?.error === 'TOKEN_EXPIRED';
 }
 
-async function request(method, path, { body, sessionId, internal = false, identity = false, timeoutMs, noRenewal = false } = {}) {
+async function request(method, path, {
+  body,
+  sessionId,
+  internal = false,
+  identity = false,
+  timeoutMs,
+  noRenewal = false,
+  idempotent = false,
+  requestId,
+} = {}) {
   const url = GATEWAY_URL + path;
+  const baseTimeoutMs = timeoutMs || REQUEST_TIMEOUT_MS;
+  // v84-tools: one logical request id, reused by every attempt (token-renewal
+  // replay + transient retries). It travels as X-Request-Id so the gateway can
+  // correlate/deduplicate safe replays. Side-effect calls are never retried.
+  const logicalRequestId = requestId || `mcp-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const target = MCP_SOCKET ? `mirror-gateway socket（${MCP_SOCKET}）` : `mirror-gateway（${GATEWAY_URL}）`;
   let renewed = false;
-  // Two attempts at most: the original request and one after token renewal.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const headers = { Accept: 'application/json', ...authHeaders(sessionId || '', { internal, identity }) };
+  let retries = 0;
+  let retryStartedAt = 0;
+  let lastTransientError = null;
+
+  const scheduleTransientRetry = async () => {
+    if (!idempotent || retries >= HTTP_RETRY_POLICY.maxRetries) return false;
+    const delay = HTTP_RETRY_POLICY.backoffMs[retries]
+      ?? HTTP_RETRY_POLICY.backoffMs[HTTP_RETRY_POLICY.backoffMs.length - 1];
+    if (!retryStartedAt) retryStartedAt = Date.now();
+    const spent = Date.now() - retryStartedAt;
+    // Backoff plus retry attempts must fit inside the retry window.
+    if (spent + delay >= HTTP_RETRY_POLICY.totalRetryWindowMs) return false;
+    await sleepMs(delay);
+    retries += 1;
+    return true;
+  };
+
+  for (;;) {
+    let attemptTimeoutMs = baseTimeoutMs;
+    if (retries > 0) {
+      // Bound the retry phase's wall clock: a retry attempt never gets more
+      // timeout than what is left of totalRetryWindowMs.
+      const remaining = HTTP_RETRY_POLICY.totalRetryWindowMs - (Date.now() - retryStartedAt);
+      if (remaining <= 0) {
+        throw lastTransientError
+          || new GatewayError('网关请求重试失败', { code: 'TIMEOUT' });
+      }
+      attemptTimeoutMs = Math.max(200, Math.min(baseTimeoutMs, remaining));
+    }
+    const headers = {
+      Accept: 'application/json',
+      'X-Request-Id': logicalRequestId,
+      ...authHeaders(sessionId || '', { internal, identity }),
+    };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response;
     try {
@@ -248,7 +313,7 @@ async function request(method, path, { body, sessionId, internal = false, identi
           path,
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
-          timeoutMs: timeoutMs || REQUEST_TIMEOUT_MS,
+          timeoutMs: attemptTimeoutMs,
         });
       } else {
         response = await fetch(url, {
@@ -257,17 +322,19 @@ async function request(method, path, { body, sessionId, internal = false, identi
           body: body === undefined ? undefined : JSON.stringify(body),
           // sandbox/acquire waits for a human decision (up to 5 min); allow a
           // per-call timeout override instead of the default 30s tool timeout.
-          signal: AbortSignal.timeout(timeoutMs || REQUEST_TIMEOUT_MS),
+          signal: AbortSignal.timeout(attemptTimeoutMs),
         });
       }
     } catch (error) {
-      const detail = error?.name === 'TimeoutError'
-        ? '请求超时'
-        : error?.message || '网络错误';
-      const target = MCP_SOCKET ? `mirror-gateway socket（${MCP_SOCKET}）` : `mirror-gateway（${GATEWAY_URL}）`;
-      throw new GatewayError(`无法连接 ${target}：${detail}`, {
-        code: 'GATEWAY_UNREACHABLE',
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const detail = timedOut ? '请求超时' : (error?.message || '网络错误');
+      const failure = new GatewayError(`无法连接 ${target}：${detail}`, {
+        code: timedOut ? 'TIMEOUT' : 'GATEWAY_UNREACHABLE',
+        details: { stage: 'transport', timeoutMs: attemptTimeoutMs, retries },
       });
+      lastTransientError = failure;
+      if (await scheduleTransientRetry()) continue;
+      throw failure;
     }
 
     let data;
@@ -284,11 +351,22 @@ async function request(method, path, { body, sessionId, internal = false, identi
       }
       const code = data?.error || `HTTP_${response.status}`;
       const message = data?.message || `网关返回 HTTP ${response.status}`;
-      throw new GatewayError(`网关错误 ${code}：${message}`, { code, status: response.status, details: data });
+      const failure = new GatewayError(`网关错误 ${code}：${message}`, {
+        code,
+        status: response.status,
+        details: data,
+      });
+      // Only transient gateway statuses on read-only/idempotent calls are
+      // retried. 4xx business errors (403 SANDBOX_DENIED, 409, 400 INVALID_*,
+      // 200 body {ok:false,error:STALE_REF}, ...) are never retried.
+      if (RETRYABLE_HTTP_STATUSES.has(response.status)) {
+        lastTransientError = failure;
+        if (await scheduleTransientRetry()) continue;
+      }
+      throw failure;
     }
     return data;
   }
-  throw new GatewayError('网关请求重试失败', { code: 'GATEWAY_ERROR' });
 }
 
 function expectOk(data, fallbackMessage) {
@@ -568,21 +646,34 @@ export async function evaluate(sessionId, expression, { timeoutMs } = {}) {
   const data = await request(
     'POST',
     `/internal/browser/${encodeURIComponent(sessionId)}/evaluate`,
-    { body: { expression }, sessionId, internal: true, ...(timeoutMs ? { timeoutMs } : {}) },
+    {
+      body: { expression },
+      sessionId,
+      internal: true,
+      // Server-built expressions are read-only probes/extractions.
+      idempotent: true,
+      ...(timeoutMs ? { timeoutMs } : {}),
+    },
   );
   if (data && data.ok === false) {
     throw new GatewayError(String(data.message || data.error || 'evaluate failed'), {
-      code: 'EVALUATE_FAILED',
+      code: String(data.error || 'EVALUATE_FAILED'),
+      details: data,
     });
   }
   return data;
 }
 
 export async function action(sessionId, payload) {
+  // Only read-only actions may be retried on transient transport errors.
+  // click/fill/scroll/key mutate page state and are never replayed.
+  const readOnlyAction = payload?.type === 'locate' || payload?.type === 'find'
+    || payload?.type === 'screenshot';
   const data = await request('POST', `/internal/browser/${encodeURIComponent(sessionId)}/action`, {
     body: payload,
     sessionId,
     internal: true,
+    idempotent: readOnlyAction,
   });
   if (data && data.ok === false) {
     let message = String(data.message || data.error || '浏览器动作执行失败');
@@ -623,6 +714,7 @@ export async function knowledgeSearch(query, limit) {
     body,
     internal: true,
     identity: true,
+    idempotent: true,
   });
   return expectOk(data, '资料检索失败');
 }
@@ -638,6 +730,7 @@ export async function knowledgeRead(sourceId, { offset, maxChars } = {}) {
     body,
     internal: true,
     identity: true,
+    idempotent: true,
   });
   return expectOk(data, '资料原文读取失败');
 }
@@ -822,6 +915,7 @@ export async function scriptSandboxStatus() {
   const raw = await request('GET', `/api/mirror/script-sandbox/status${query}`, {
     identity: true,
     internal: true,
+    idempotent: true,
   });
   const data = scriptPayload(raw);
   if (!isPlainObject(data)) {
@@ -983,10 +1077,13 @@ async function resolveHost(hostname, timeoutMs = DNS_TIMEOUT_MS) {
 }
 
 export class UrlValidationError extends Error {
-  constructor(message) {
+  constructor(message, { blocked = false } = {}) {
     super(message);
     this.name = 'UrlValidationError';
-    this.code = 'INVALID_URL';
+    // blocked = SSRF/private-host policy refusal (NAVIGATION_BLOCKED); other
+    // validation failures keep the legacy INVALID_URL detail code.
+    this.code = blocked ? 'NAVIGATION_BLOCKED' : 'INVALID_URL';
+    this.blocked = blocked;
   }
 }
 
@@ -1013,11 +1110,11 @@ export async function validateNavigationUrl(input) {
   hostname = hostname.replace(/\.$/, '').toLowerCase();
 
   if (isBlockedHostname(hostname)) {
-    throw new UrlValidationError('禁止访问本机、内网或云元数据主机');
+    throw new UrlValidationError('禁止访问本机、内网或云元数据主机', { blocked: true });
   }
   if (net.isIP(hostname) !== 0) {
     if (isBlockedIp(hostname)) {
-      throw new UrlValidationError('禁止访问回环、私网、链路本地或云元数据 IP');
+      throw new UrlValidationError('禁止访问回环、私网、链路本地或云元数据 IP', { blocked: true });
     }
     return url.toString();
   }
@@ -1040,7 +1137,7 @@ export async function validateNavigationUrl(input) {
     .map((entry) => (typeof entry === 'string' ? entry : entry?.address))
     .filter((address) => address && !isBlockedIp(address));
   if (safe.length === 0) {
-    throw new UrlValidationError('域名解析结果全部指向回环、私网、链路本地或云元数据地址，已拦截');
+    throw new UrlValidationError('域名解析结果全部指向回环、私网、链路本地或云元数据地址，已拦截', { blocked: true });
   }
   return url.toString();
 }

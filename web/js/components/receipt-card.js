@@ -667,6 +667,8 @@ function normalizeReceipt(raw) {
   const seenCount = seen.length || countOf(rawCounts.seen);
 
   return {
+    id: cleanId(source.id ?? ''),
+    traceId: cleanId(source.traceId ?? source.receiptTraceId ?? ''),
     taskId: cleanId(source.taskId ?? task.taskId ?? ''),
     title,
     status,
@@ -742,6 +744,68 @@ function linkNode({ url, safe, label, item, onOpen, className = 'receipt-card__l
     el('span', { class: 'receipt-card__link-text', text: label || displayUrl(url) }),
     svgIcon('external-link', 12),
   );
+}
+
+// v84-proof: offline-verifiable receipt proof. The button is only rendered
+// when renderReceipt() receives an onProof handler, so pure/predicate tests
+// that call renderReceipt(receipt) keep their existing DOM.
+function proofSection(receiptId, onProof) {
+  const status = el('span', {
+    class: 'receipt-card__proof-status',
+    attrs: { role: 'status', 'aria-live': 'polite', 'data-status': 'idle' },
+    text: '哈希链 + Ed25519 签名，可离线独立校验',
+  });
+  const button = el(
+    'button',
+    {
+      class: 'receipt-card__verify',
+      type: 'button',
+      attrs: { 'aria-label': '验证这份执行回执的哈希链与签名' },
+      on: {
+        click: () => {
+          if (button.disabled) return;
+          button.disabled = true;
+          status.setAttribute('data-status', 'checking');
+          status.textContent = '正在读取证明并校验哈希链与签名…';
+          Promise.resolve()
+            .then(() => onProof(receiptId))
+            .then((result) => {
+              if (result && result.valid === true) {
+                const shortRoot = typeof result.rootHash === 'string' && result.rootHash
+                  ? ` · root ${result.rootHash.slice(0, 16)}…`
+                  : '';
+                status.setAttribute('data-status', 'valid');
+                status.textContent = `验证通过：哈希链完整、Ed25519 签名有效${shortRoot}`;
+              } else {
+                const reason = result && result.reason ? String(result.reason).slice(0, 120) : '校验未通过';
+                status.setAttribute('data-status', 'invalid');
+                status.textContent = `验证失败：${reason}`;
+              }
+            })
+            .catch((error) => {
+              const detail = error && error.message ? String(error.message).slice(0, 120) : '请求出错';
+              status.setAttribute('data-status', 'error');
+              status.textContent = `验证失败：${detail}`;
+            })
+            .finally(() => {
+              button.disabled = false;
+            });
+        },
+      },
+    },
+    svgIcon('shield', 12),
+    el('span', { text: '验证回执' }),
+  );
+  const row = el(
+    'div',
+    {
+      class: 'receipt-card__proof-row',
+      style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    },
+    button,
+    status,
+  );
+  return sectionNode('可验证回执', 'shield', undefined, row, 'receipt-card__section--proof');
 }
 
 function sectionNode(title, iconName, count, content, extraClass = '') {
@@ -1118,13 +1182,14 @@ function failureSections(model, { onOpen, onRetry } = {}) {
 /**
  * Pure renderer: build a receipt card node (collapsed by default).
  * @param {object|null} receipt
- * @param {{onOpen?:Function,onVerify?:Function,onRetryRun?:Function,open?:boolean,onToggle?:Function}} [options]
+ * @param {{onOpen?:Function,onVerify?:Function,onRetryRun?:Function,onProof?:Function,open?:boolean,onToggle?:Function}} [options]
  *   onOpen(url, item) fires when a citation/visited link is clicked (if omitted
  *   the anchor opens natively); onVerify(url, citation) fires from the 核验
  *   button (button is only rendered when the handler exists); onRetryRun(taskId)
  *   renders the v6.4 retry button in a failed receipt's diagnosis section;
- *   open/onToggle are optional extras used by the stateful factory to preserve
- *   expansion.
+ *   onProof(receiptId) → Promise<{valid, reason?, rootHash?}> drives the v84
+ *   「验证回执」 button (hash chain + Ed25519 signature); open/onToggle are
+ *   optional extras used by the stateful factory to preserve expansion.
  * @returns {HTMLElement}
  */
 export function renderReceipt(receipt, options = {}) {
@@ -1132,6 +1197,7 @@ export function renderReceipt(receipt, options = {}) {
   const onOpen = typeof opts.onOpen === 'function' ? opts.onOpen : null;
   const onVerify = typeof opts.onVerify === 'function' ? opts.onVerify : null;
   const onRetryRun = typeof opts.onRetryRun === 'function' ? opts.onRetryRun : null;
+  const onProof = typeof opts.onProof === 'function' ? opts.onProof : null;
   const model = normalizeReceipt(receipt);
   if (!model) {
     return stateCard({
@@ -1186,6 +1252,7 @@ export function renderReceipt(receipt, options = {}) {
   if (model.visited.length) body.append(visitedSection(model, { onOpen }));
   if (model.seen.length) body.append(seenSection(model, { onOpen }));
   if (model.summaryText) body.append(summarySection(model));
+  if (onProof && model.id) body.append(proofSection(model.id, onProof));
   if (model.steps.length || model.citations.length || model.visited.length || model.seen.length) {
     body.append(
       el('div', {
@@ -1316,6 +1383,62 @@ function errorSummary(error) {
 
 /* ---------- stateful component ---------- */
 
+/* ---------- v84-proof: proof fetch / verify fallback ---------- */
+
+const PROOF_USER_KEY = 'muse.mirror.userId.v3';
+const PROOF_TENANT_KEY = 'muse.mirror.tenantId.v3';
+const PROOF_SESSION_KEY = 'muse.mirror.sessionToken.v3';
+
+/** Same identity headers the api-client sends (used only when api.getProof /
+ *  api.verifyProof are not provided by the host). */
+function proofIdentityHeaders() {
+  const headers = { Accept: 'application/json' };
+  try {
+    const userId = window.localStorage.getItem(PROOF_USER_KEY) || '';
+    const tenantId = window.localStorage.getItem(PROOF_TENANT_KEY) || '';
+    if (userId) headers['X-User-Id'] = userId;
+    if (tenantId) headers['X-Tenant-Id'] = tenantId;
+  } catch { /* storage unavailable */ }
+  try {
+    const token = window.sessionStorage.getItem(PROOF_SESSION_KEY) || '';
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch { /* storage unavailable */ }
+  return headers;
+}
+
+async function proofFetchJson(url, { method = 'GET', body } = {}) {
+  const headers = proofIdentityHeaders();
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await globalThis.fetch(url, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'omit',
+    cache: 'no-store',
+  });
+  let payload = null;
+  try {
+    const text = await response.text();
+    payload = text ? JSON.parse(text) : null;
+  } catch { payload = null; }
+  if (!response.ok) {
+    const detail = payload && (payload.message || payload.error)
+      ? String(payload.message || payload.error)
+      : `HTTP ${response.status}`;
+    throw new Error(detail);
+  }
+  return payload;
+}
+
+/** Accept {proof}, a bare proof object, or the GET /proof response. */
+function proofFromResult(result) {
+  const obj = asObject(result);
+  if (!obj) return null;
+  if (asObject(obj.proof)) return obj.proof;
+  if (Array.isArray(obj.chain) && typeof obj.signature === 'string') return obj;
+  return null;
+}
+
 /**
  * Create a stateful receipt card for the chat stream.
  * `update(state)` accepts one of:
@@ -1400,6 +1523,38 @@ export function createReceiptCard(ctx) {
     return cleanId(raw.taskId ?? task.taskId ?? '') || '';
   }
 
+  // v84-proof: fetch the signed proof for one receipt, then ask the gateway
+  // (pinned key) to verify its hash chain + Ed25519 signature. Hosts may wire
+  // api.getProof / api.verifyProof; otherwise use the same-origin endpoints.
+  async function runReceiptProof(receiptId) {
+    const id = cleanId(receiptId);
+    if (!id) throw new Error('缺少回执 ID');
+    const api = asObject(apiCtx.api);
+    let raw = null;
+    if (api && typeof api.getProof === 'function') {
+      raw = await api.getProof(id);
+    } else {
+      raw = await proofFetchJson(`/api/mirror/receipts/${encodeURIComponent(id)}/proof`);
+    }
+    const proof = proofFromResult(raw);
+    if (!proof) throw new Error('回执证明格式无效');
+    let verified = null;
+    if (api && typeof api.verifyProof === 'function') {
+      verified = await api.verifyProof(proof);
+    } else {
+      verified = await proofFetchJson('/api/mirror/proof/verify', {
+        method: 'POST',
+        body: { proof },
+      });
+    }
+    const result = asObject(verified);
+    return {
+      valid: Boolean(result && (result.valid === true || (result.valid === undefined && result.ok === true))),
+      reason: result && result.reason ? String(result.reason) : '',
+      rootHash: result && result.rootHash ? String(result.rootHash) : (proof.rootHash || ''),
+    };
+  }
+
   function handleRetryRun(taskId) {
     const handler = retryRunAction();
     const id = cleanId(taskId) || currentTaskId || receiptTaskId();
@@ -1436,6 +1591,7 @@ export function createReceiptCard(ctx) {
       if (onOpenHandler) options.onOpen = onOpenHandler;
       if (onVerifyHandler) options.onVerify = onVerifyHandler;
       if (retryRunAction()) options.onRetryRun = handleRetryRun;
+      options.onProof = runReceiptProof;
       host.append(renderReceipt(receipt, options));
       return;
     }

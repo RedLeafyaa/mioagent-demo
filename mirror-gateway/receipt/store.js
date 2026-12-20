@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
 // v80-hashid: receipts carry a derived, verifiable receiptTraceId.
 import { getDefaultTrace } from '../trace-id.js';
+// v84-proof: optional proof generation hook (injected by the gateway; unit
+// tests that use the bare store keep writing receipts.json only).
+import { logger, errorText as errorToText } from '../logger.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +35,20 @@ const RECEIPT_LIMITS = Object.freeze({
   error: 1000,
   diagnosisHints: 12,
   diagnosisHint: 400,
+  // v84-proof: approvals / usage / grader summary are attested by the chain.
+  approvals: 50,
+  approvalId: 80,
+  approvalTraceId: 80,
+  approvalKind: 32,
+  approvalStatus: 32,
+  approvalScope: 32,
+  approvalHost: 200,
+  approvalReason: 300,
+  approvalHash: 64,
+  graderCriteria: 20,
+  graderCriterionId: 64,
+  graderReason: 500,
+  graderEvidence: 300,
 });
 
 // v57-failreceipt: failure diagnosis kinds (INNOVATION-v47 §2.5). Kept as a
@@ -116,6 +133,153 @@ function normalizeSources(raw) {
     if (title) source.title = title;
     out.push(source);
   }
+  return out;
+}
+
+// v84-proof: optional cost/token usage. Unknown keys are dropped; numbers are
+// clamped to non-negative integers so the proof payload stays canonical.
+function normalizeTokens(raw) {
+  if (!isObject(raw)) return null;
+  const out = {};
+  let any = false;
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'uncachedInputTokens', 'totalTokens']) {
+    const value = raw[key];
+    if (value === undefined || value === null || value === '') continue;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) continue;
+    out[key] = Math.min(Math.trunc(n), 2_000_000_000);
+    any = true;
+  }
+  return any ? out : null;
+}
+
+function normalizeUsage(raw, tokens) {
+  const source = isObject(raw) ? raw : {};
+  const tokenSource = isObject(source.tokens) ? source.tokens : tokens;
+  const normalizedTokens = normalizeTokens(tokenSource);
+  const out = {};
+  for (const key of ['toolCalls', 'errors']) {
+    if (source[key] === undefined || source[key] === null) continue;
+    const n = Number(source[key]);
+    if (!Number.isFinite(n) || n < 0) continue;
+    out[key] = Math.min(Math.trunc(n), 1_000_000);
+  }
+  if (normalizedTokens) out.tokens = normalizedTokens;
+  return Object.keys(out).length ? out : null;
+}
+
+// v84-proof: task-scoped approval/authorization decisions (never tokens or
+// code bodies): enough to attest who approved what, for which scope.
+function normalizeApprovals(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (out.length >= RECEIPT_LIMITS.approvals) break;
+    if (!isObject(entry)) continue;
+    const requestId = clipTrim(entry.requestId, RECEIPT_LIMITS.approvalId);
+    if (!requestId) continue;
+    const approval = { requestId };
+    const traceId = clipTrim(
+      entry.approvalTraceId !== undefined ? entry.approvalTraceId : entry.traceId,
+      RECEIPT_LIMITS.approvalTraceId,
+    );
+    if (traceId) approval.approvalTraceId = traceId;
+    const fields = [
+      ['kind', RECEIPT_LIMITS.approvalKind],
+      ['status', RECEIPT_LIMITS.approvalStatus],
+      ['scope', RECEIPT_LIMITS.approvalScope],
+      ['decisionScope', RECEIPT_LIMITS.approvalScope],
+      ['autoApproveReason', 120],
+      ['host', RECEIPT_LIMITS.approvalHost],
+      ['codeSha256', RECEIPT_LIMITS.approvalHash],
+      ['network', 32],
+      ['reason', RECEIPT_LIMITS.approvalReason],
+      ['createdAt', 40],
+      ['decidedAt', 40],
+    ];
+    for (const [key, max] of fields) {
+      if (entry[key] === undefined || entry[key] === null) continue;
+      const text = clipTrim(entry[key], max);
+      if (text) approval[key] = text;
+    }
+    if (entry.autoApproved === true) approval.autoApproved = true;
+    out.push(approval);
+  }
+  return out;
+}
+
+const GRADER_VERDICTS = new Set(['pass', 'fail', 'ungraded']);
+
+function normalizeGraderCriteria(raw) {
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (out.length >= RECEIPT_LIMITS.graderCriteria) break;
+    if (!isObject(item)) continue;
+    const id = clipTrim(item.id, RECEIPT_LIMITS.graderCriterionId);
+    if (!id) continue;
+    let pass = null;
+    if (typeof item.pass === 'boolean') pass = item.pass;
+    else if (item.pass === 'pass' || item.pass === 'passed' || item.pass === 'true') pass = true;
+    else if (item.pass === 'fail' || item.pass === 'failed' || item.pass === 'false') pass = false;
+    if (pass === null) continue;
+    const criterion = { id, pass };
+    const reason = textField(item.reason, RECEIPT_LIMITS.graderReason);
+    if (reason) criterion.reason = reason;
+    const evidence = textField(item.evidence, RECEIPT_LIMITS.graderEvidence);
+    if (evidence) criterion.evidence = evidence;
+    out.push(criterion);
+  }
+  return out;
+}
+
+/**
+ * v84-proof: compact grader summary persisted inside the receipt so the proof
+ * can be recomputed from receipts.json alone. An absent/unfinished grade is
+ * normalised to { graded:false, verdict:'ungraded', success:null }.
+ */
+function normalizeGrader(raw) {
+  if (!isObject(raw)) return null;
+  const nestedVerdict = isObject(raw.verdict) ? raw.verdict : null;
+  const verdictRaw = nestedVerdict ? nestedVerdict.verdict : raw.verdict;
+  let verdict = clipTrim(verdictRaw, 16).toLowerCase();
+  let success = typeof raw.success === 'boolean'
+    ? raw.success
+    : (nestedVerdict && typeof nestedVerdict.success === 'boolean' ? nestedVerdict.success : null);
+  if (!GRADER_VERDICTS.has(verdict)) {
+    if (verdict === 'passed' || verdict === 'accepted' || verdict === 'success' || verdict === 'ok') verdict = 'pass';
+    else if (verdict === 'failed' || verdict === 'rejected' || verdict === 'error') verdict = 'fail';
+    else verdict = success === true ? 'pass' : (success === false ? 'fail' : 'ungraded');
+  }
+  if (success === null) success = verdict === 'pass' ? true : (verdict === 'fail' ? false : null);
+  let score = null;
+  const scoreRaw = raw.score !== undefined ? raw.score : (nestedVerdict ? nestedVerdict.score : undefined);
+  if (scoreRaw !== undefined && scoreRaw !== null && scoreRaw !== '') {
+    const n = Number(scoreRaw);
+    if (Number.isFinite(n)) score = Math.min(100, Math.max(0, Math.round(n * 10) / 10));
+  }
+  const criteriaRaw = Array.isArray(raw.criteria)
+    ? raw.criteria
+    : (nestedVerdict && Array.isArray(nestedVerdict.criteria) ? nestedVerdict.criteria : []);
+  const out = {
+    graded: verdict !== 'ungraded' && success !== null,
+    verdict,
+    success,
+    score,
+    criteria: normalizeGraderCriteria(criteriaRaw),
+  };
+  const gradeTraceId = clipTrim(
+    raw.gradeTraceId !== undefined ? raw.gradeTraceId : raw.traceId,
+    RECEIPT_LIMITS.approvalTraceId,
+  );
+  if (gradeTraceId) out.gradeTraceId = gradeTraceId;
+  if (typeof raw.injectionDetected === 'boolean') out.injectionDetected = raw.injectionDetected;
+  const failureReason = textField(
+    raw.failureReason !== undefined ? raw.failureReason : (nestedVerdict ? nestedVerdict.failureReason : ''),
+    500,
+  );
+  if (failureReason) out.failureReason = failureReason;
+  const updatedAt = clipTrim(raw.updatedAt || raw.createdAt, 40);
+  if (updatedAt) out.updatedAt = updatedAt;
   return out;
 }
 
@@ -260,13 +424,35 @@ function cloneItem(item) {
       hints: Array.isArray(item.diagnosis.hints) ? [...item.diagnosis.hints] : [],
     };
   }
+  if (isObject(item.usage)) {
+    copy.usage = {
+      ...item.usage,
+      ...(isObject(item.usage.tokens) ? { tokens: { ...item.usage.tokens } } : {}),
+    };
+  }
+  if (Array.isArray(item.approvals)) {
+    copy.approvals = item.approvals.map((approval) => ({ ...approval }));
+  }
+  if (isObject(item.grader)) {
+    copy.grader = {
+      ...item.grader,
+      criteria: Array.isArray(item.grader.criteria)
+        ? item.grader.criteria.map((criterion) => ({ ...criterion }))
+        : [],
+    };
+  }
   return copy;
 }
 
 export class ReceiptStore {
-  constructor({ trace = null } = {}) {
+  constructor({ trace = null, proof = null } = {}) {
     // v80-hashid: shared trace registry (injectable for tests).
     this.trace = trace || getDefaultTrace();
+    // v84-proof: when the gateway injects a ProofStore, every receipt add
+    // issues a signed proof and remove()/trimming deletes the matching proof.
+    this.proof = proof && typeof proof.issue === 'function' && typeof proof.remove === 'function'
+      ? proof
+      : null;
   }
 
   /** v80-hashid: backfill trace fields for receipts written before v80. */
@@ -310,6 +496,10 @@ export class ReceiptStore {
     error,
     timedOut,
     partial,
+    tokens,
+    usage,
+    approvals,
+    grader,
   } = {}) {
     const task = clipTrim(taskId, RECEIPT_LIMITS.taskId);
     if (!task) {
@@ -317,7 +507,7 @@ export class ReceiptStore {
     }
     return withFileLockSync(STORE_FILE, () => this._addLocked(ctx, {
       taskId, conversationId, prompt, status, steps, sources, finalText,
-      diagnosis, error, timedOut, partial,
+      diagnosis, error, timedOut, partial, tokens, usage, approvals, grader,
     }), { label: 'receipt' });
   }
 
@@ -333,6 +523,10 @@ export class ReceiptStore {
     error,
     timedOut,
     partial,
+    tokens,
+    usage,
+    approvals,
+    grader,
   } = {}) {
     const task = clipTrim(taskId, RECEIPT_LIMITS.taskId);
     if (!task) {
@@ -389,6 +583,12 @@ export class ReceiptStore {
     } else if (isObject(diagnosis)) {
       diagnosisOut = normalizeDiagnosis(diagnosis, effectivePartial, failedCount);
     }
+    // v84-proof: optional attested evidence. Anything absent is simply not
+    // part of the chain; grader is normalised separately by proof/chain.js
+    // (receipts without a finished grade are attested as ungraded).
+    const usageOut = normalizeUsage(usage, tokens);
+    const approvalsOut = normalizeApprovals(approvals);
+    const graderOut = normalizeGrader(grader);
     const item = {
       id,
       // v80-hashid: traceable, verifiable hash id (generic + kind-specific).
@@ -402,6 +602,9 @@ export class ReceiptStore {
       sources: normalizedSources,
       diagnosis: diagnosisOut,
       partial: effectivePartial,
+      ...(usageOut ? { usage: usageOut } : {}),
+      ...(approvalsOut.length ? { approvals: approvalsOut } : {}),
+      ...(graderOut ? { grader: graderOut } : {}),
       finalText: textField(finalText, RECEIPT_LIMITS.finalText),
       ...(errorText ? { error: errorText } : {}),
       createdAt: nowIso(),
@@ -409,7 +612,63 @@ export class ReceiptStore {
     // Keep insertion order (oldest first); list() reverses for display.
     store.users[key] = [...list, item].slice(-RECEIPT_LIMITS.items);
     writeStore(store);
+    if (this.proof) {
+      // v84-proof: retention matches receipts — proofs of trimmed receipts go
+      // too, then the new receipt gets a freshly signed proof. Proof failure
+      // must never lose the receipt itself; the GET /proof route can retry.
+      const overflow = list.length + 1 - RECEIPT_LIMITS.items;
+      if (overflow > 0) {
+        for (const dropped of list.slice(0, overflow)) {
+          if (!dropped || typeof dropped.id !== 'string') continue;
+          try { this.proof.remove(ctx, dropped.id); } catch { /* best effort */ }
+        }
+      }
+      try {
+        this.proof.issue(ctx, item);
+      } catch (proofError) {
+        logger.warn('[receipt] proof generation failed', {
+          receiptId: id,
+          error: errorToText(proofError),
+        });
+      }
+    }
     return { ok: true, item: cloneItem(item) };
+  }
+
+  /**
+   * v84-proof: write a finished grader summary into the owner's newest receipt
+   * for taskId and re-issue its proof (the chain's grader entry changes from
+   * ungraded to pass/fail). Used by both auto-grade and manual /grader/run.
+   */
+  attachGrader(ctx, taskId, grade) {
+    const task = clipTrim(taskId, RECEIPT_LIMITS.taskId);
+    if (!task) return { ok: false, error: 'INVALID_TASK', message: '需要 taskId' };
+    const graderOut = normalizeGrader(grade);
+    if (!graderOut) return { ok: false, error: 'INVALID_GRADE', message: '需要验收结果' };
+    return withFileLockSync(STORE_FILE, () => {
+      const store = readStore();
+      const key = ownerKey(ctx);
+      const list = Array.isArray(store.users[key]) ? store.users[key] : [];
+      let target = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const item = list[i];
+        if (item && item.taskId === task) { target = item; break; }
+      }
+      if (!target) return { ok: false, error: 'NOT_FOUND', message: '找不到对应回执' };
+      target.grader = graderOut;
+      writeStore(store);
+      if (this.proof) {
+        try {
+          this.proof.issue(ctx, target);
+        } catch (proofError) {
+          logger.warn('[receipt] proof refresh after grader failed', {
+            receiptId: target.id,
+            error: errorToText(proofError),
+          });
+        }
+      }
+      return { ok: true, item: cloneItem(target) };
+    }, { label: 'receipt' });
   }
 
   /**
@@ -456,6 +715,14 @@ export class ReceiptStore {
       if (!target || next.length === list.length) return { ok: false, error: 'NOT_FOUND' };
       store.users[key] = next;
       writeStore(store);
+      if (this.proof) {
+        try { this.proof.remove(ctx, target); } catch (proofError) {
+          logger.warn('[receipt] proof removal failed', {
+            receiptId: target,
+            error: errorToText(proofError),
+          });
+        }
+      }
       return { ok: true };
     }, { label: 'receipt' });
   }
