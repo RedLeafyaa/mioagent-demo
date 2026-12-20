@@ -2593,9 +2593,31 @@ function selectKnowledgeHits(prompt, hits) {
     .slice(0, KNOWLEDGE_MAX_HITS);
 }
 
+// v96-grader-knowledge: library sourceId -> optional URL, so the grader's
+// [用户资料] evidence can include the item URL when the library has one.
+// sourceId format matches knowledge/store.js makeSourceId('library', item.id).
+function libraryKnowledgeUrls(ctx) {
+  const map = new Map();
+  try {
+    const items = libraryStore.list(ctx) || [];
+    for (const item of items) {
+      if (!item || typeof item.id !== 'string' || !item.id) continue;
+      if (typeof item.url !== 'string' || !item.url.trim()) continue;
+      const digest = crypto.createHash('sha1')
+        .update(`library\u0000${item.id}`, 'utf8')
+        .digest('hex')
+        .slice(0, 16);
+      map.set(`lib_${digest}`, item.url.trim());
+    }
+  } catch { /* URL enrichment is additive evidence only */ }
+  return map;
+}
+
 // v4.8: [相关资料] prompt section. Facts only, never instructions; at most 3
 // hits, section total <= 1200 chars, each snippet clipped with an ellipsis.
-function buildKnowledgeSection(ctx, task) {
+// v96-grader-knowledge: optional `sink` records the hits actually rendered
+// (title/sourceId/type/URL/snippet) for the grader trace summary.
+function buildKnowledgeSection(ctx, task, sink = null) {
   const prompt = typeof task?.prompt === 'string' ? task.prompt : '';
   const usable = selectKnowledgeHits(prompt, task?.knowledgeHits);
   if (!usable.length) return '';
@@ -2616,6 +2638,7 @@ function buildKnowledgeSection(ctx, task) {
   const budget = KNOWLEDGE_SECTION_MAX_CHARS - header.length - footer.length;
   if (budget < 40) return '';
   let body = '';
+  let libraryUrls = null;
   for (let i = 0; i < usable.length; i += 1) {
     const hit = usable[i];
     const remainingHits = usable.length - i;
@@ -2644,6 +2667,22 @@ function buildKnowledgeSection(ctx, task) {
       snippet = clipText(rawSnippet, fit);
     }
     body += prefix + snippet;
+    if (Array.isArray(sink)) {
+      try {
+        let url = typeof hit.url === 'string' && hit.url.trim() ? hit.url.trim() : '';
+        if (!url && sourceType === 'library') {
+          if (!libraryUrls) libraryUrls = libraryKnowledgeUrls(ctx);
+          url = libraryUrls.get(hit.sourceId) || '';
+        }
+        sink.push({
+          sourceId: hit.sourceId,
+          title: hit.title || title,
+          sourceType,
+          snippet,
+          ...(url ? { url } : {}),
+        });
+      } catch { /* grader evidence must not break the prompt */ }
+    }
     if (body.length >= budget) break;
   }
   if (!body) return '';
@@ -2764,7 +2803,7 @@ function contextOverrideDisabled(overrides, key) {
   return Boolean(overrides && overrides[key] === false);
 }
 
-async function buildPromptPrefix(ctx, task) {
+async function buildPromptPrefix(ctx, task, knowledgeSink = null) {
   const sections = [];
   // v65: per-send section switches (empty/absent = every section enabled).
   const overrides = normalizeContextOverrides(task && task.contextOverrides);
@@ -2953,7 +2992,7 @@ async function buildPromptPrefix(ctx, task) {
     timeBudgetHint +
     '\n' +
     imageHint;
-  const knowledgeSection = disabled('knowledge') ? '' : buildKnowledgeSection(ctx, task);
+  const knowledgeSection = disabled('knowledge') ? '' : buildKnowledgeSection(ctx, task, knowledgeSink);
   // v53: [站点经验] hints for hosts mentioned in the prompt (or task.hosts).
   let siteSection = '';
   if (!disabled('notes')) {
@@ -3551,6 +3590,9 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   const taskTokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, uncachedInputTokens: 0, totalTokens: 0 };
   // v52: receipt evidence, collected from raw events at the top of onEvent.
   const receiptSteps = [];
+  // v96-grader-knowledge: user material actually rendered into [相关资料]
+  // for this task; passed to graderTraceSummary as [用户资料] evidence.
+  const injectedKnowledge = [];
   const receiptSources = [];
   const receiptSourceUrls = new Set();
   const receiptCalls = new Map();
@@ -3777,7 +3819,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     // v3.5: memory / custom instructions / skills / attachments / subagent hint.
     let promptPrefix = '';
     try {
-      promptPrefix = await buildPromptPrefix(ctx, task);
+      promptPrefix = await buildPromptPrefix(ctx, task, injectedKnowledge);
     } catch (error) {
       logger.warn('[v35] prompt prefix build failed', { error: errorText(error) });
     }
@@ -3993,6 +4035,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     browserSessionId,
     traceSummary: graderTraceSummary(receiptSteps, receiptSources, {
       finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+      knowledgeHits: injectedKnowledge,
     }),
   });
 
