@@ -844,11 +844,14 @@ function liveRunToEvidence(run, opts) {
   const steps = (run.receipt && Array.isArray(run.receipt.steps)) ? run.receipt.steps : [];
   const sources = (run.receipt && Array.isArray(run.receipt.sources)) ? run.receipt.sources.map((s) => (typeof s === 'string' ? s : s.url)).filter(Boolean) : [];
   const toolOutputsText = steps.map((s) => s.detail || '').join('\n');
+  // In auto sandbox mode the browser session is created by browser_session_open,
+  // so the task record's browserSessionId is null; the tool result carries it.
+  const sessionMatch = toolOutputsText.match(/"sessionId"\s*:\s*"([^"]+)"/);
   return {
     task: { taskId: run.taskId || '', status: finalStatus, finalText, error: (task && task.error) || run.error || null, timedOut: run.timedOut },
     tools: steps.map((s) => ({ name: s.tool || s.name || '', ok: !(s.status === 'error' || s.status === 'failed'), detail: s.detail || '' })),
     receipt: { steps, sources },
-    sandbox: { sessionId: task.browserSessionId || null },
+    sandbox: { sessionId: task.browserSessionId || (sessionMatch ? sessionMatch[1] : null) },
     approvals: {
       count: run.approvals.length,
       status: run.approvals.some((a) => a.action === 'approve' && a.ok) ? 'approved'

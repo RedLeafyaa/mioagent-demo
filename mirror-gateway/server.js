@@ -100,6 +100,8 @@ import { gradeTask } from './grader/run-grader.js';
 // v84-proof: verifiable execution receipts — hash chain + Ed25519 signature.
 import { ProofStore } from './proof/store.js';
 import { verifyProof } from './proof/sign.js';
+// v85-obs: task-level spans, metrics and failure attribution (OBSERVABILITY.md).
+import { ObservabilityStore } from './observability/store.js';
 // v3.7 approval scopes (permission center): site/always grants for sandboxes.
 import { ApprovalScopeStore } from './approval-scopes.js';
 // v3.5d: optional account passwords (scrypt) and in-memory login sessions.
@@ -211,7 +213,7 @@ function tightenDataDirPermissions() {
         if (entry.isSymbolicLink()) continue;
         if (entry.isFile() && DATA_FILE_NAMES.has(entry.name)) {
           fs.chmodSync(target, 0o600);
-        } else if (entry.isDirectory() && (entry.name === 'connector-patches' || entry.name === 'proofs')) {
+        } else if (entry.isDirectory() && (entry.name === 'connector-patches' || entry.name === 'proofs' || entry.name === 'traces')) {
           fs.chmodSync(target, 0o700);
           for (const child of fs.readdirSync(target, { withFileTypes: true })) {
             if (child.isSymbolicLink() || !child.isFile()) continue;
@@ -589,6 +591,8 @@ const compactionStore = new CompactionStore();
 // v84-proof: verifiable execution receipts. ProofStore signs each receipt's
 // hash chain with a gateway-local Ed25519 key (.data/proof-key.json, 0600).
 const proofStore = new ProofStore();
+// v85-obs: task-level spans, persisted per task under .data/traces/<taskId>.json.
+const observability = new ObservabilityStore({ dataDir: mirrorConfig.dataDir });
 // v52: task receipts + answer feedback, isolated per tenant+user.
 const receiptStore = new ReceiptStore({ proof: proofStore });
 const feedbackStore = new FeedbackStore();
@@ -702,6 +706,7 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId,
     if (!prompt.trim()) return;
     const finalText = typeof result?.finalText === 'string' ? result.finalText : '';
     void (async () => {
+      const graderStartedAtMs = Date.now();
       try {
         const grade = await gradeTask({
           taskId,
@@ -729,6 +734,8 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId,
         if (!saved || saved.ok === false) {
           logger.warn('[grader] auto-grade save rejected', { taskId, error: saved?.error || 'UNKNOWN' });
         }
+        // v85-obs: attach a grader span to the finished task trace.
+        recordGraderObservation(ctx, taskId, graderStartedAtMs, grade, saved, { auto: true });
         // v84-proof: fold the finished grade into the receipt and re-sign its
         // proof so the chain moves from ungraded to pass/fail.
         if (saved && saved.ok) {
@@ -777,6 +784,15 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId,
           logger.warn('[grader] auto-grade broadcast failed', { taskId, error: errorText(error) });
         }
       } catch (error) {
+        try {
+          observability.recordGrader(taskId, {
+            startedAtMs: graderStartedAtMs,
+            endedAtMs: Date.now(),
+            ok: false,
+            error: (error && error.code) || 'GRADER_EXCEPTION',
+            auto: true,
+          }, ctx);
+        } catch { /* observability is best effort */ }
         logger.warn('[grader] auto-grade failed', { taskId, error: errorText(error) });
       }
     })();
@@ -1085,6 +1101,24 @@ function finalizeTask({
       logger.warn('[inbox] finalize notification failed', { taskId, error: errorText(error) });
     }
     releaseTaskResources(taskId, { terminate, sandboxReason });
+    // v85-obs: persist spans + metrics + failure attribution on every terminal
+    // path (done / failed / cancelled / denied / timed out).
+    try {
+      observability.finishTask(taskId, {
+        status: record?.status || (result?.ok ? 'done' : 'error'),
+        ok: Boolean(result?.ok),
+        error: result?.error || record?.error || null,
+        message: message || null,
+        errorCode: code || null,
+        budgetHit: budgetHit || null,
+        partial: partial === true,
+        tokens: usage && usage.tokens ? usage.tokens : null,
+        toolCalls: usage && Number.isFinite(Number(usage.toolCalls)) ? Number(usage.toolCalls) : null,
+        toolErrors: usage && Number.isFinite(Number(usage.errors)) ? Number(usage.errors) : null,
+      });
+    } catch (error) {
+      logger.warn('[observability] finish failed', { taskId, error: errorText(error) });
+    }
     if (broadcastFinal) {
       broadcastFinalTaskPhase({
         ctx, task, result, finalRecord: record, browserSessionId, budgetHit, partial, code, message,
@@ -2825,6 +2859,81 @@ function taskTracePayload(task, ctx = null) {
   };
 }
 
+// ----- v85-obs: task observability helpers --------------------------------
+// Spans are additive diagnostics: every helper is best-effort and must never
+// change a task's outcome. No prompt/tool payload/model text is recorded.
+
+/** Create the task's span trace once trace ids are known (idempotent). */
+function beginTaskObservability(task, ctx, { promptLength = 0, model = null } = {}) {
+  if (!task || typeof task.taskId !== 'string' || !task.taskId) return null;
+  try {
+    return observability.startTask({
+      taskId: task.taskId,
+      tenantId: (task.tenantId || (ctx && ctx.tenantId) || 'default'),
+      userId: (task.userId || (ctx && ctx.userId) || 'default'),
+      conversationId: (typeof task.conversationId === 'string' && task.conversationId)
+        || (ctx && ctx.conversationId) || '',
+      taskTraceId: task.taskTraceId || '',
+      conversationTraceId: task.conversationTraceId || '',
+      groupTraceId: task.groupTraceId || '',
+      userMessageId: task.userMessageId || '',
+      promptLength: Number.isFinite(Number(promptLength)) ? Number(promptLength) : 0,
+      model: typeof model === 'string' && model ? model : null,
+    });
+  } catch (error) {
+    logger.warn('[observability] start failed', { taskId: task.taskId, error: errorText(error) });
+    return null;
+  }
+}
+
+/** Resolve the task an approval / sandbox / script event belongs to. */
+function observabilityTaskIdFor(record) {
+  if (!record || typeof record !== 'object') return null;
+  const explicit = typeof record.taskId === 'string' ? record.taskId.trim() : '';
+  if (explicit) return explicit;
+  try {
+    return latestRunningTaskIdForConversation({
+      tenantId: record.tenantId || 'default',
+      userId: record.userId || 'default',
+      conversationId: record.conversationId || '',
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Record a grader outcome onto the task trace (never prompt/final text). */
+function recordGraderObservation(ctx, taskId, startedAtMs, grade, saved, { auto = false } = {}) {
+  try {
+    const stored = saved && saved.ok ? saved.grade : null;
+    const verdict = stored
+      ? (stored.verdict && typeof stored.verdict === 'object' ? stored.verdict.verdict : stored.verdict)
+      : null;
+    const ok = !(grade && grade.ok === false) && !(saved && saved.ok === false);
+    const ungradedReason = grade && grade.ok === false
+      ? (grade.error || grade.ungradedReason || 'UNGRADED')
+      : null;
+    observability.recordGrader(taskId, {
+      startedAtMs,
+      endedAtMs: Date.now(),
+      ok,
+      success: stored ? stored.success : null,
+      verdict,
+      score: stored ? stored.score : null,
+      failureReason: stored ? stored.failureReason : null,
+      gradeTraceId: stored ? (stored.gradeTraceId || stored.traceId || null) : null,
+      error: !ok ? (grade?.error || saved?.error || ungradedReason || 'GRADER_FAILED') : null,
+      ungradedReason,
+      criteriaCount: Array.isArray(stored?.criteria) ? stored.criteria.length : null,
+      gotchasCount: Array.isArray(stored?.gotchas) ? stored.gotchas.length : null,
+      injectionDetected: stored?.injectionDetected === true,
+      auto,
+    }, ctx);
+  } catch (error) {
+    logger.warn('[observability] grader record failed', { taskId, error: errorText(error) });
+  }
+}
+
 // v3.5: reusable task launcher. Shared by the HTTP task endpoint and the
 // scheduler ticker so scheduled runs go through the exact same pipeline.
 function startAgentTask(ctx, {
@@ -2849,6 +2958,8 @@ function startAgentTask(ctx, {
   });
   // v80-hashid: conversation -> task -> user-message group trace ids.
   ensureTaskTrace(task, ctx);
+  // v85-obs: create the task trace before any approval/sandbox event can fire.
+  beginTaskObservability(task, ctx, { promptLength: String(prompt || '').length, model });
   // Extra per-run inputs consumed by runTaskInBackground. The registry record
   // is the same object reference, so attaching here stays private to the run.
   task.model = model || null;
@@ -3108,6 +3219,11 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   if (!taskControlHandles.has(task.taskId)) taskControlHandles.set(task.taskId, task.control);
   // v80-hashid: make sure this run carries conversation/task/group trace ids.
   ensureTaskTrace(task, ctx);
+  // v85-obs: defensive idempotent start (ask-mode tasks were created earlier).
+  beginTaskObservability(task, ctx, {
+    promptLength: String(task.prompt || '').length,
+    model: task.model || null,
+  });
   try {
     const tc = taskControlStore.get(ctx, task.taskId);
     if (tc && tc.status === 'paused') task.control.paused = true;
@@ -3147,6 +3263,15 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     conversationId: ctx.conversationId,
     ts: started,
   });
+  // v85-obs: initial running phase (later phases come from normalized events).
+  try {
+    observability.recordAgentEvent(task.taskId, {
+      type: 'agent.phase',
+      phase: 'running',
+      label: 'running',
+      ts: started,
+    });
+  } catch { /* observability is best effort */ }
 
   let sawTerminal = false;
   let messageIndex = 0;
@@ -3197,6 +3322,11 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     try {
       collectReceiptEvent(raw);
     } catch { /* receipts are best effort */ }
+    try {
+      observability.recordRawEvent(task.taskId, raw);
+    } catch (error) {
+      logger.warn('[observability] raw event failed', { taskId: task.taskId, error: errorText(error) });
+    }
     try {
       if (raw && raw.type === 'status' && raw.phase === 'step_end' && raw.usage && typeof raw.usage === 'object') {
         const u = raw.usage;
@@ -3272,6 +3402,12 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
         });
         if (groupTraceId) event = { ...event, groupTraceId };
       } catch { /* trace ids are additive */ }
+    }
+    // v85-obs: structured span per normalized event (no message/tool content).
+    try {
+      observability.recordAgentEvent(task.taskId, event);
+    } catch (error) {
+      logger.warn('[observability] agent event failed', { taskId: task.taskId, error: errorText(error) });
     }
     // v3.7: count tool invocations / failures for usage metering. CORE maps
     // tool_call -> task.step{status:'active'} and failed results -> 'failed'.
@@ -3902,6 +4038,27 @@ function getLocalStateForSession(sessionId) {
     : null;
 }
 
+// v85-obs: record approval / sandbox spans before the WS bridge listener so a
+// denial that finalizes the task synchronously still gets its error spans.
+sandboxStore.onChange((request, eventType) => {
+  try {
+    const taskId = observabilityTaskIdFor(request);
+    if (!taskId) return;
+    if (eventType === 'sandbox.request') {
+      observability.recordApprovalRequired(taskId, request);
+    } else if (
+      eventType === 'sandbox.ready'
+      || eventType === 'sandbox.denied'
+      || eventType === 'sandbox.expired'
+      || eventType === 'sandbox.cancelled'
+    ) {
+      observability.recordApprovalDecided(taskId, request, eventType);
+    }
+  } catch (error) {
+    logger.warn('[observability] approval event failed', { error: errorText(error) });
+  }
+});
+
 // Store -> WS bridge. All sandbox events are emitted here so every API path
 // (create/decide/expire/deny) produces the same wire event.
 sandboxStore.onChange((request, eventType) => {
@@ -4079,6 +4236,19 @@ async function startApprovedSandboxTask(requestId) {
   sandboxStore.rememberSession(ctx, session.sessionId);
   sandboxStore.attachSession(requestId, granted);
   pendingSandboxTasks.delete(requestId);
+  // v85-obs: the ask-mode approval wait is over and a real session exists.
+  try {
+    observability.recordSandboxReady(task.taskId, {
+      requestId,
+      sessionId: session.sessionId,
+      sandboxTraceId: granted.sandboxTraceId || null,
+      reused: false,
+      host: control.host || '*',
+      autoApproved: control.autoApproved === true,
+    });
+  } catch (error) {
+    logger.warn('[observability] ask-mode sandbox ready failed', { error: errorText(error) });
+  }
 
   const dshSessionId = task.dshSessionId;
   const payload = {
@@ -4494,6 +4664,8 @@ async function handleTaskCreate(req, res) {
     });
     // v80-hashid: conversation -> task -> user-message group trace ids.
     ensureTaskTrace(task, ctx);
+    // v85-obs: create the task trace before the approval card is created.
+    beginTaskObservability(task, ctx, { promptLength: String(prompt || '').length, model });
     task.model = model;
     task.attachments = attachments;
     task.contextOverrides = contextOverrides;
@@ -5261,7 +5433,45 @@ async function handleScriptSandboxOpen(req, res) {
   const reason = typeof body.reason === 'string' && body.reason.trim()
     ? body.reason.trim().slice(0, 500)
     : 'agent 需要运行脚本';
-  const ensured = await withScriptConversationLock(ctx, () => ensureScriptSandbox(ctx, { taskId, reason }));
+  const obsStartedAtMs = Date.now();
+  let ensured;
+  try {
+    ensured = await withScriptConversationLock(ctx, () => ensureScriptSandbox(ctx, { taskId, reason }));
+  } catch (error) {
+    try {
+      const obsTaskId = taskId || latestRunningTaskIdForConversation(ctx);
+      if (obsTaskId) {
+        observability.recordScriptOpen(obsTaskId, {
+          startedAtMs: obsStartedAtMs,
+          endedAtMs: Date.now(),
+          ok: false,
+          errorCode: (error && error.body && error.body.error) || (error && error.code) || 'SCRIPT_SANDBOX_OPEN_FAILED',
+          requestId: (error && error.body && error.body.requestId) || null,
+        });
+      }
+    } catch { /* observability is best effort */ }
+    throw error;
+  }
+  // v85-obs: script sandbox open (includes the approval wait when a card ran).
+  try {
+    const obsTaskId = taskId || latestRunningTaskIdForConversation(ctx);
+    if (obsTaskId) {
+      observability.recordScriptOpen(obsTaskId, {
+        startedAtMs: obsStartedAtMs,
+        endedAtMs: Date.now(),
+        ok: true,
+        sandboxId: ensured?.sandbox?.id || null,
+        scriptSandboxTraceId: ensured?.sandbox?.traceId || null,
+        reused: ensured?.reused === true,
+        temporary: ensured?.temporary === true,
+        decisionScope: ensured?.decisionScope || null,
+        autoApproved: ensured?.autoApproved === true,
+        requestId: ensured?.requestId || null,
+      });
+    }
+  } catch (error) {
+    logger.warn('[observability] script open failed', { error: errorText(error) });
+  }
   sendJson(res, 200, scriptSandboxOpenPayload(ctx, ensured));
 }
 
@@ -5273,7 +5483,10 @@ async function handleScriptSandboxRun(req, res) {
   const subagentId = typeof body.subagentId === 'string' && body.subagentId.trim()
     ? body.subagentId.trim().slice(0, 120)
     : null;
-  const payload = await withScriptConversationLock(ctx, async () => {
+  const obsStartedAtMs = Date.now();
+  let payload;
+  try {
+  payload = await withScriptConversationLock(ctx, async () => {
     const ensured = await ensureScriptSandbox(ctx, { taskId, reason: 'agent 需要运行脚本' });
     const sandbox = ensured.sandbox;
     if (!sandbox || sandbox.destroyed) {
@@ -5325,6 +5538,48 @@ async function handleScriptSandboxRun(req, res) {
       temporary: ensured.temporary === true,
     };
   });
+  } catch (error) {
+    try {
+      const obsTaskId = taskId || latestRunningTaskIdForConversation(ctx);
+      if (obsTaskId) {
+        observability.recordScriptRun(obsTaskId, {
+          startedAtMs: obsStartedAtMs,
+          endedAtMs: Date.now(),
+          ok: false,
+          errorCode: (error && error.body && error.body.error) || (error && error.code) || 'SCRIPT_RUN_FAILED',
+          runId: (error && error.body && error.body.runId) || null,
+          language,
+          network: network === true ? 'full' : (network === 'allowlist' ? 'allowlist' : 'none'),
+        });
+      }
+    } catch { /* observability is best effort */ }
+    throw error;
+  }
+  // v85-obs: script run outcome (no code/stdout/stderr stored).
+  try {
+    const obsTaskId = taskId || latestRunningTaskIdForConversation(ctx);
+    if (obsTaskId) {
+      observability.recordScriptRun(obsTaskId, {
+        startedAtMs: obsStartedAtMs,
+        endedAtMs: Date.now(),
+        ok: payload?.ok === true,
+        errorCode: payload?.ok === true ? null : (payload?.error || 'SCRIPT_RUN_FAILED'),
+        runId: payload?.runId || null,
+        language: payload?.language || language,
+        network: network === true ? 'full' : (network === 'allowlist' ? 'allowlist' : 'none'),
+        exitCode: payload?.exitCode,
+        signal: payload?.signal || null,
+        timedOut: payload?.timedOut === true,
+        failureKind: payload?.failureKind || null,
+        sandboxId: payload?.sandboxId || null,
+        scriptSandboxTraceId: payload?.scriptSandboxTraceId || payload?.sandboxTraceId || null,
+        durationMs: payload?.durationMs,
+        temporary: payload?.temporary === true,
+      });
+    }
+  } catch (error) {
+    logger.warn('[observability] script run failed', { error: errorText(error) });
+  }
   sendJson(res, 200, payload);
 }
 
@@ -6531,6 +6786,12 @@ async function cleanupConversationData(ctx) {
   } catch (error) {
     logger.warn('[trace-id] conversation trace cleanup failed', { error: errorText(error) });
   }
+  // v85-obs: drop persisted task span traces owned by this conversation.
+  try {
+    removed.taskTraces = observability.removeConversation(ctx);
+  } catch (error) {
+    logger.warn('[observability] conversation trace cleanup failed', { error: errorText(error) });
+  }
   // v79: drop the conversation's script sandbox + script grants (the workspace
   // itself is removed by removeConversationWorkspace below).
   try {
@@ -6814,6 +7075,8 @@ async function cleanupAccountData(ctx) {
   });
   // v80-hashid: drop every trace registry entry owned by this account.
   run('traces', () => forgetTraceOwner(ctx));
+  // v85-obs: drop persisted task span traces owned by this account.
+  run('taskTraces', () => observability.removeOwner(ctx));
   // Workspace (uploads/artifacts included) + DSH session project dirs.
   try {
     const ws = await removeUserWorkspaceAndSessions(ctx);
@@ -6881,6 +7144,21 @@ async function handleSandboxAcquire(req, res) {
     markSandboxSession(existing.sessionId, true);
     const granted = sandboxGrantPayload(existing, { reused: true, ctx });
     sandboxStore.rememberSession(ctx, existing.sessionId);
+    // v85-obs: reuse path has no approval card; record acquire + ready spans.
+    try {
+      const obsTaskId = latestRunningTaskIdForConversation(ctx);
+      if (obsTaskId) {
+        observability.recordSandboxReady(obsTaskId, {
+          requestId: null,
+          sessionId: existing.sessionId,
+          sandboxTraceId: granted.sandboxTraceId || null,
+          reused: true,
+          host: sandboxRequestHost(body),
+        });
+      }
+    } catch (error) {
+      logger.warn('[observability] sandbox reuse event failed', { error: errorText(error) });
+    }
     sendJson(res, 200, granted);
     return;
   }
@@ -7015,6 +7293,23 @@ async function handleSandboxAcquire(req, res) {
       // emit one ready event now that the browser actually exists.
       sandboxStore.attachSession(request.requestId, granted);
     }
+  }
+  // v85-obs: record sandbox.ready + close sandbox.acquire now that a real
+  // browser session exists.
+  try {
+    const obsTaskId = taskId || latestRunningTaskIdForConversation(ctx);
+    if (obsTaskId) {
+      observability.recordSandboxReady(obsTaskId, {
+        requestId: request.requestId,
+        sessionId: session.sessionId,
+        sandboxTraceId: granted.sandboxTraceId || null,
+        reused: false,
+        host: request.host || host,
+        autoApproved,
+      });
+    }
+  } catch (error) {
+    logger.warn('[observability] sandbox ready event failed', { error: errorText(error) });
   }
   sandboxBroadcastEvent({ type: 'sandbox.ready', status: 'approved' }, request.requestId);
   sendJson(res, 200, {
@@ -8284,6 +8579,44 @@ async function handleTraceGet(req, res, id) {
   });
 }
 
+// ----- v85-obs: task span traces (spans + metrics + failure attribution) -----
+// Owner-scoped: cross-tenant / cross-user / unknown task ids all return 404 so
+// the endpoint cannot be used to probe another user's tasks. Responses never
+// contain prompts, tool payloads, model reasoning or secrets.
+
+async function handleTaskTraceGet(req, res, taskId) {
+  const ctx = userContextFrom(req, {});
+  const trace = observability.get(ctx, taskId);
+  if (!trace) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'TRACE_NOT_FOUND',
+      message: '任务 trace 不存在或不属于当前用户',
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, ...trace });
+}
+
+async function handleTracesList(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const limitRaw = url.searchParams.get('limit');
+  const hasLimit = limitRaw !== null && limitRaw !== '' && Number.isFinite(Number(limitRaw));
+  const limit = hasLimit ? Math.max(0, Math.min(100, Math.trunc(Number(limitRaw)))) : 20;
+  const conversationRaw = url.searchParams.get('conversationId');
+  const conversationId = typeof conversationRaw === 'string' ? conversationRaw.trim() : '';
+  const items = observability.list(ctx, {
+    limit,
+    ...(conversationId ? { conversationId } : {}),
+  });
+  sendJson(res, 200, { ok: true, items });
+}
+
+async function handleTracesStats(req, res) {
+  const ctx = userContextFrom(req, {});
+  sendJson(res, 200, { ok: true, ...observability.stats(ctx) });
+}
+
 async function handleReceiptsList(req, res, url) {
   const ctx = userContextFrom(req, {});
   const conversationRaw = url.searchParams.get('conversationId');
@@ -8477,17 +8810,32 @@ async function handleGraderRun(req, res) {
   const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
     ? Math.min(Math.max(Math.floor(requestedTimeout), 1000), 300000)
     : undefined;
-  const grade = await gradeTask({
-    taskId,
-    conversationId: ctx.conversationId || '',
-    prompt,
-    finalText,
-    criteria: body.criteria,
-    model: body.model,
-    callModel: graderCallModel(ctx),
-    ...(typeof body.traceSummary === 'string' ? { traceSummary: body.traceSummary } : {}),
-    ...(timeoutMs ? { timeoutMs } : {}),
-  });
+  const graderStartedAtMs = Date.now();
+  let grade;
+  try {
+    grade = await gradeTask({
+      taskId,
+      conversationId: ctx.conversationId || '',
+      prompt,
+      finalText,
+      criteria: body.criteria,
+      model: body.model,
+      callModel: graderCallModel(ctx),
+      ...(typeof body.traceSummary === 'string' ? { traceSummary: body.traceSummary } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    });
+  } catch (error) {
+    try {
+      observability.recordGrader(taskId, {
+        startedAtMs: graderStartedAtMs,
+        endedAtMs: Date.now(),
+        ok: false,
+        error: (error && error.code) || 'GRADER_EXCEPTION',
+        auto: false,
+      }, ctx);
+    } catch { /* observability is best effort */ }
+    throw error;
+  }
   const saved = graderStore.add(ctx, {
     taskId,
     conversationId: ctx.conversationId || '',
@@ -8496,6 +8844,15 @@ async function handleGraderRun(req, res) {
     verdict: grade,
   });
   if (!saved || saved.ok === false) {
+    try {
+      observability.recordGrader(taskId, {
+        startedAtMs: graderStartedAtMs,
+        endedAtMs: Date.now(),
+        ok: false,
+        error: (saved && saved.error) || 'GRADER_SAVE_FAILED',
+        auto: false,
+      }, ctx);
+    } catch { /* observability is best effort */ }
     throwStoreError(saved, { status: 400, code: 'INVALID_GRADE', message: '无法保存验收结果' });
   }
   // v84-proof: manual grading also refreshes the receipt's attested grader
@@ -8505,6 +8862,7 @@ async function handleGraderRun(req, res) {
   } catch (error) {
     logger.warn('[proof] attach grader failed', { taskId, error: errorText(error) });
   }
+  recordGraderObservation(ctx, taskId, graderStartedAtMs, grade, saved, { auto: false });
   // v80-hashid: expose the derived grade trace id (same as the stored record).
   const gradeTraceId = saved.grade?.gradeTraceId || saved.grade?.traceId || null;
   sendJson(res, 200, {
@@ -8549,6 +8907,26 @@ async function handleApi(req, res, pathname, method) {
   if (traceMatch) {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     return handleTraceGet(req, res, decodeParam(traceMatch[1]));
+  }
+  // v85-obs: per-task span traces + list/stats (owner-scoped). Register the
+  // exact/stats paths before the :taskId regex.
+  if (pathname === '/api/mirror/traces') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTracesList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/traces/stats') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTracesStats(req, res);
+  }
+  const taskTraceMatch = /^\/api\/mirror\/tasks\/([^/]+)\/trace$/.exec(pathname);
+  if (taskTraceMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTaskTraceGet(req, res, decodeParam(taskTraceMatch[1]));
+  }
+  const traceAliasMatch = /^\/api\/mirror\/traces\/([^/]+)$/.exec(pathname);
+  if (traceAliasMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTaskTraceGet(req, res, decodeParam(traceAliasMatch[1]));
   }
   // v66 (DATA P1-2): cascade-delete a conversation's server-side data.
   const conversationMatch = /^\/api\/mirror\/conversations\/([^/]+)$/.exec(pathname);

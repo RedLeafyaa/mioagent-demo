@@ -32,17 +32,9 @@ export function createDrawer(ctx) {
     nameBtn,
   );
 
-  const searchInput = el('input', {
-    type: 'search',
-    placeholder: t('drawer.search'),
-    attrs: { 'aria-label': t('drawer.search'), autocomplete: 'off' },
-  });
-  searchInput.addEventListener('input', () => update(ctx.store.getState()));
-  const search = el(
-    'div',
-    { class: 'drawer-search' },
-    el('div', { class: 'drawer-search__field' }, svgIcon('search', 16), searchInput),
-  );
+  // v85 — the drawer's search box was removed: global search now lives in the
+  // ⌘K command palette, which searches chats, knowledge, pages and commands.
+  // The drawer keeps navigation for mobile only (see v85-search.css).
 
   // Page navigation — the mobile layout hides the desktop rail, so expose
   // every real page entry here. Uses the same NAV_ITEMS source as the rail.
@@ -58,8 +50,17 @@ export function createDrawer(ctx) {
         attrs: { 'aria-label': labelText, title: labelText },
         on: {
           click: () => {
-            if (item.id === 'search') ctx.actions.openDrawerSearch?.();
-            else ctx.actions.setView?.(item.id);
+            if (item.id === 'search') {
+              // v85 — close the drawer first, then open the global search
+              // palette. Previously openDrawerSearch focused a hidden input
+              // and the trailing closeDrawer made "search" close the drawer.
+              ctx.actions.closeDrawer?.();
+              const openSearch =
+                ctx.actions.openSearchPalette || ctx.actions.openDrawerSearch;
+              if (typeof openSearch === 'function') openSearch();
+              return;
+            }
+            ctx.actions.setView?.(item.id);
             ctx.actions.closeDrawer?.();
           },
         },
@@ -72,7 +73,7 @@ export function createDrawer(ctx) {
   }
   const pagesSection = el(
     'section',
-    { class: 'drawer-section' },
+    { class: 'drawer-section drawer-section--pages' },
     el('div', { class: 'drawer-section__title', text: t('drawer.pages') }),
     pagesHost,
   );
@@ -136,24 +137,6 @@ export function createDrawer(ctx) {
     },
     svgIcon('settings', 18),
   );
-  const searchBtn = el(
-    'button',
-    {
-      class: 'drawer-foot__btn',
-      type: 'button',
-      attrs: { 'aria-label': t('drawer.searchTitle'), title: t('drawer.searchTitle') },
-      on: {
-        click: () => {
-          try {
-            searchInput.focus();
-          } catch {
-            /* ignore */
-          }
-        },
-      },
-    },
-    svgIcon('search', 18),
-  );
   const newBtn = el(
     'button',
     {
@@ -169,7 +152,6 @@ export function createDrawer(ctx) {
     'div',
     { class: 'drawer-foot' },
     gearBtn,
-    searchBtn,
     newBtn,
   );
 
@@ -177,7 +159,6 @@ export function createDrawer(ctx) {
     'aside',
     { class: 'drawer-panel', attrs: { 'aria-label': t('drawer.sidebar') } },
     head,
-    search,
     scroll,
     foot,
   );
@@ -208,7 +189,9 @@ export function createDrawer(ctx) {
       previousFocus = document.activeElement;
       requestAnimationFrame(() => {
         try {
-          searchInput.focus({ preventScroll: true });
+          // v85 — no search input in the drawer anymore; focus its header
+          // control so keyboard users start inside the open drawer.
+          nameBtn.focus({ preventScroll: true });
         } catch {
           /* ignore */
         }
@@ -319,12 +302,8 @@ export function createDrawer(ctx) {
       lastName = name;
     }
 
-    const query = String(searchInput.value || '').trim().toLowerCase();
-    const conversations = (state.conversations || []).filter(
-      (item) => !query || String(item.title || '').toLowerCase().includes(query),
-    );
+    const conversations = state.conversations || [];
     const conversationKey = [
-      query,
       state.activeConversationId || '',
       conversations.map((item) => `${item.id}:${item.kind}:${item.title}:${item.updatedAt}`).join('|'),
     ].join('|');
@@ -335,7 +314,7 @@ export function createDrawer(ctx) {
         conversationHost.append(
           el('div', {
             class: 'drawer-empty',
-            text: query ? t('drawer.noMatches') : t('drawer.noChats'),
+            text: t('drawer.noChats'),
           }),
         );
       }
@@ -381,11 +360,5 @@ export function createDrawer(ctx) {
     }
   }
 
-  return { el: root, update, isOpen: () => open, focusSearch: () => {
-    try {
-      searchInput.focus({ preventScroll: true });
-    } catch {
-      /* ignore */
-    }
-  } };
+  return { el: root, update, isOpen: () => open };
 }

@@ -32,6 +32,7 @@ import {
 } from './components/sandbox-card.js';
 import { createActivityPage } from './components/activity-page.js';
 import { createDrawer } from './components/drawer.js';
+import { createSearchPalette } from './components/search-palette.js';
 import { createSkillsPage } from './components/skills-page.js';
 import { createScheduledPage } from './components/scheduled-page.js';
 import { createLibraryPage } from './components/library-page.js';
@@ -1148,6 +1149,9 @@ let browserCard = null;
 let activityPage = null;
 let desktopActivityPage = null;
 let drawer = null;
+// v85 — one global search / command palette (⌘K) shared by the rail, drawer
+// and keyboard shortcut. Mounted on <body>, so it survives locale remounts.
+let searchPalette = null;
 let skillsPage = null;
 let scheduledPage = null;
 let libraryPage = null;
@@ -4137,6 +4141,26 @@ function closeDrawer() {
   updateUi({ drawerOpen: false });
 }
 
+// v85 — global search / command palette. Created once and appended to <body>;
+// openSearchPalette closes the drawer first so search never shows the duplicate
+// navigation chrome. openDrawerSearch is kept as an alias for the rail button.
+function ensureSearchPalette() {
+  if (searchPalette) return searchPalette;
+  searchPalette = createSearchPalette(ctx);
+  document.body.append(searchPalette.el);
+  return searchPalette;
+}
+
+function openSearchPalette(query) {
+  const state = store.getState();
+  if (state.ui && state.ui.drawerOpen) updateUi({ drawerOpen: false });
+  ensureSearchPalette().open(query);
+}
+
+function closeSearchPalette() {
+  if (searchPalette) searchPalette.close();
+}
+
 function openBrowser() {
   const state = store.getState();
   if (!state.activeSessionId) {
@@ -5710,10 +5734,11 @@ ctx.actions = {
   toggleRail,
   openDrawer,
   closeDrawer,
-  openDrawerSearch: () => {
-    updateUi({ drawerOpen: true });
-    setTimeout(() => drawer.focusSearch?.(), 0);
-  },
+  openSearchPalette,
+  closeSearchPalette,
+  // v85 — legacy action name kept for the desktop rail button; it now opens
+  // the global search palette instead of the drawer.
+  openDrawerSearch: () => openSearchPalette(),
   openSwitchUser,
   switchUser,
   switchConversation: (conversationId) => {
@@ -6035,6 +6060,10 @@ ctx.actions = {
   refreshAll,
 };
 
+// v85 — install the palette's global Ctrl/Cmd+K listener as soon as actions
+// exist, so the shortcut works before the palette is opened for the first time.
+ensureSearchPalette();
+
 // ---------------------------------------------------------------------------
 // v44 — unread notification badge on the desktop rail and mobile drawer.
 // The rail/drawer components are not owned by this change, so decorate their
@@ -6144,6 +6173,8 @@ onLocaleChange(() => {
   destroyShell();
   createShell();
   render(store.getState());
+  // v85 — the palette lives outside the shell; redraw its labels in place.
+  searchPalette?.refresh?.();
   if (reopenSettings) openSettings();
 });
 

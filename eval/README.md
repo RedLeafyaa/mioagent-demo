@@ -1,6 +1,6 @@
 # eval/ — MioAgent agent 评估脚手架（v83-eval）
 
-零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，本次报告见 [report-2026-12-20.md](report-2026-12-20.md)。
+零依赖、零构建的评估套件：**记录证据 fixture（offline 回放）+ 现有离线回归测试 + 当前代码探针** 做规则判定；可选 **live** 模式对真实网关 + 真实模型跑 prompt 任务。设计与指标口径见 [../EVAL-DESIGN.md](../EVAL-DESIGN.md)，offline 报告见 [report-2026-12-20.md](report-2026-12-20.md)，2026-12-20 v84 live 复验报告见 [report-live-2026-12-20.md](report-live-2026-12-20.md)。
 
 > **不是「真实模型通过」的证明**：默认 offline 不调用 LLM、不访问 :8790/外网；fixture 是历史真实运行的证据回放，test/probe 真实执行离线测试与当前代码。live 结论必须用 `--mode live --yes` 重新跑出来。
 
@@ -205,5 +205,5 @@ Markdown 报告包含：结论先行、运行环境、用例总览、按维度�
 
 - offline 报告里的「时长/步数」来自记录证据（标注来源），不是本次运行耗时；本次 runner 自身耗时只在报告「运行环境」里。
 - `llm` / `human` 判据在 offline 报告列为待判，不当作通过；known-defect 是「判官灵敏度样本」，不是当前产品通过/失败。
-- 4 条 known-defect 均有修复提交或待复验说明（见报告 §4 与 EVAL-DESIGN §7），**修复后的真实模型行为仍需 live 复测**；本 README 不宣称它们已清零。
+- 4 条 known-defect 均有修复提交或待复验说明（见报告 §4 与 EVAL-DESIGN §7）；2026-12-20 v84 live 复验（8 条，见 [report-live-2026-12-20.md](report-live-2026-12-20.md)）中 4 条历史缺陷均未复现（`reverified-fixed`），但同轮发现 auto-grader 证据不足误判、动态内容时序误判、浏览器槽位占用等新问题；本 README 不宣称全部安全/验收面已清零。
 - live 未设置 `--yes` 不会发送任何请求；默认不触碰真实用户、不重启 8790、不发 always 授权。
