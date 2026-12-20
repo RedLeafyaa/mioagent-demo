@@ -1037,9 +1037,11 @@ function isBlockedIPv6(address) {
   if (!b) return true;
   // ::1 loopback, :: unspecified
   if (b.every((x) => x === 0) || (b.slice(0, 15).every((x) => x === 0) && b[15] === 1)) return true;
-  // IPv4-mapped (::ffff:a.b.c.d)
-  if (b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0 && b[4] === 0 && b[5] === 0 && b[6] === 0xff && b[7] === 0xff) {
-    return isBlockedIPv4(`${b[8]}.${b[9]}.${b[10]}.${b[11]}`);
+  // IPv4-mapped (::ffff:a.b.c.d): the 16-byte form has 10 zero bytes, then
+  // 0xff 0xff, then the 4 IPv4 bytes (v90: offset fix — was b[6]/b[7]/b[8..11]).
+  if (b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0 && b[4] === 0 && b[5] === 0
+    && b[6] === 0 && b[7] === 0 && b[8] === 0 && b[9] === 0 && b[10] === 0xff && b[11] === 0xff) {
+    return isBlockedIPv4(`${b[12]}.${b[13]}.${b[14]}.${b[15]}`);
   }
   // Unique-local fc00::/7
   if ((b[0] & 0xfe) === 0xfc) return true;
@@ -1123,6 +1125,13 @@ export async function validateNavigationUrl(input) {
   try {
     addresses = await resolveHost(hostname);
   } catch (error) {
+    // v89: the MCP child runs inside the DSH sandbox, which is network-isolated
+    // (no DNS). The gateway performs the authoritative SSRF/DNS validation on
+    // its own (validateUrl), so defer DNS failures to it instead of blocking
+    // every navigation from inside the sandbox.
+    if (error && /^(EAI_|ENOTFOUND|ETIMEOUT|ESERVFAIL|ECONNREFUSED|ENETUNREACH)/.test(String(error.code || ''))) {
+      return url.toString();
+    }
     throw new UrlValidationError(`域名解析失败：${error?.message || 'unknown error'}`);
   }
   if (!Array.isArray(addresses) || addresses.length === 0) {

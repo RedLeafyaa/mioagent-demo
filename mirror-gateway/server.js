@@ -2845,6 +2845,7 @@ async function buildPromptPrefix(ctx, task) {
   }
   const browserHint =
     '[浏览器策略]\n' +
+    '注意：运行沙盒的网络已隔离，bash 里的 curl/wget/web_fetch 都无法联网或解析域名（EAI_AGAIN 是正常现象）。需要联网/读网页一律用 browser_* 工具（经宿主机浏览器访问），或 script_run 的 network 参数（白名单域名免审批、其他需审批；默认断网）；不要因为 curl/web_fetch 失败就放弃，也不要用 bash 直接联网。\n' +
     'browser_get_links 返回「当前页面没有匹配的可访问链接」，或站点是 SPA（只返回 HTML 壳，如英皇戏院、银河澳门等 icirena 站点）属正常：不要用 bash/curl 下载或分析 main.js、不要猜 JS 路由，改在浏览器里操作。省步数（每轮工具多一次模型往返约 5–7 秒）：\n' +
     '1) 直接 browser_navigate 官网/真实 URL；browser_search 优先 engine:"bing"（沙盒内 google 解析被拦截），合并关键词，不反复换引擎/说法。\n' +
     '2) 读页面优先 browser_extract_page（文本/导航/场次/票价都在结果里）；已读文字不再 find/locate/get_links 复查，仅确需可点击元素或文本没有目标时才用。\n' +
