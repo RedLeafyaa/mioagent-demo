@@ -7,6 +7,7 @@
    ========================================================================== */
 
 import { el, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 function notify(ctx, message, kind = 'info') {
   try {
@@ -47,7 +48,7 @@ function stringifyAnswer(answer) {
 export function renderAskUserCard(question, { onAnswer } = {}) {
   const source = question && typeof question === 'object' ? question : {};
   const questionId = String(source.id == null ? '' : source.id);
-  const text = String(source.question || 'MioAgent 想向你确认一件事');
+  const text = String(source.question || t('ask.defaultQuestion'));
   const options = Array.isArray(source.options) ? source.options : [];
   const answered = source.answer != null && String(source.answer) !== '';
   const answeredText = answered ? String(source.answer) : '';
@@ -56,7 +57,7 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
   const card = el('section', {
     class: 'ask-card',
     attrs: {
-      'aria-label': '澄清提问',
+      'aria-label': t('ask.aria'),
       ...(questionId ? { 'data-question-id': questionId } : {}),
     },
   });
@@ -65,7 +66,7 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
     'div',
     { class: 'ask-card__head' },
     el('span', { class: 'ask-card__icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('message', 15)),
-    el('span', { class: 'ask-card__kicker', text: '需要你确认' }),
+    el('span', { class: 'ask-card__kicker', text: t('ask.kicker') }),
   );
   const prompt = el('p', { class: 'ask-card__question', text });
   card.append(head, prompt);
@@ -86,14 +87,14 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
       'div',
       { class: 'ask-card__resolved' },
       svgIcon('check-circle', 15),
-      el('span', { class: 'ask-card__resolved-label', text: '你的回答：' }),
+      el('span', { class: 'ask-card__resolved-label', text: t('ask.yourAnswer') }),
       el('span', { class: 'ask-card__resolved-value', text: answeredText }),
     );
     card.append(resolved);
     card.classList.add('is-answered');
   } else {
     if (options.length) {
-      const optionWrap = el('div', { class: 'ask-card__options', attrs: { role: 'group', 'aria-label': '可选回答' } });
+      const optionWrap = el('div', { class: 'ask-card__options', attrs: { role: 'group', 'aria-label': t('ask.optionsAria') } });
       for (const option of options) {
         const label = optionLabel(option);
         if (!label) continue;
@@ -126,11 +127,15 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
       const input = el('input', {
         class: 'ask-card__input',
         type: 'text',
-        attrs: { placeholder: options.length ? '或输入你自己的回答…' : '输入你的回答…', 'aria-label': '自定义回答', maxlength: '8000' },
+        attrs: {
+          placeholder: options.length ? t('ask.placeholderWithOptions') : t('ask.placeholder'),
+          'aria-label': t('ask.inputAria'),
+          maxlength: '8000',
+        },
       });
       const sendBtn = el(
         'button',
-        { class: 'ask-card__send', type: 'button', attrs: { 'aria-label': '发送回答' } },
+        { class: 'ask-card__send', type: 'button', attrs: { 'aria-label': t('ask.sendAria') } },
         svgIcon('send', 15),
       );
       const send = () => {
@@ -163,8 +168,8 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
             'div',
             { class: 'ask-card__resolved' },
             svgIcon('check-circle', 15),
-            el('span', { class: 'ask-card__resolved-label', text: '你的回答：' }),
-            el('span', { class: 'ask-card__resolved-value', text: stringifyAnswer(value) || '已提交' }),
+            el('span', { class: 'ask-card__resolved-label', text: t('ask.yourAnswer') }),
+            el('span', { class: 'ask-card__resolved-value', text: stringifyAnswer(value) || t('ask.submitted') }),
           ),
         );
         card.classList.add('is-answered');
@@ -174,7 +179,7 @@ export function renderAskUserCard(question, { onAnswer } = {}) {
         settled = false;
         const existing = card.querySelector('.ask-card__error');
         if (existing) existing.remove();
-        card.append(el('p', { class: 'ask-card__error', text: String(message || '提交失败，请重试。') }));
+        card.append(el('p', { class: 'ask-card__error', text: String(message || t('ask.submitFailedRetry')) }));
         for (const b of card.querySelectorAll('.ask-card__option, .ask-card__send')) b.disabled = false;
         const field = card.querySelector('.ask-card__input');
         if (field) field.disabled = false;
@@ -206,19 +211,21 @@ export function createAskUserCard(ctx) {
   async function answer(taskId, questionId, value) {
     const api = ctx && ctx.api;
     if (!api || typeof api.answerQuestion !== 'function') {
-      notify(ctx, '回答接口尚未就绪', 'error');
+      notify(ctx, t('ask.apiNotReady'), 'error');
       const ui = liveUi();
-      if (ui) ui.setError('回答接口尚未就绪');
+      if (ui) ui.setError(t('ask.apiNotReady'));
       return;
     }
     try {
       const result = await api.answerQuestion(taskId, questionId, value);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '提交失败');
-      notify(ctx, '回答已提交。', 'success');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('ask.submitFailed'));
+      notify(ctx, t('ask.answeredToast'), 'success');
       const ui = liveUi();
       if (ui) ui.markAnswered(value);
     } catch (error) {
-      const message = `回答提交失败：${(error && error.message) || '未知错误'}`;
+      const message = t('ask.answerFailed', {
+        detail: (error && error.message) || t('common.unknownError'),
+      });
       notify(ctx, message, 'error');
       const ui = liveUi();
       if (ui) ui.setError(message);

@@ -38,6 +38,25 @@ function positiveInt(value, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+// v86-browser-slots: duration in milliseconds from env. New millisecond names
+// win; legacy second-based names (IDLE_TTL_SEC, DETACHED_TTL_SEC, ...) are
+// still accepted as fallbacks. 0 is a valid duration (immediate expiry).
+function durationMsFromEnv(env, msNames, secNames, fallback) {
+  for (const name of msNames) {
+    const raw = env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  for (const name of secNames) {
+    const raw = env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n * 1000);
+  }
+  return fallback;
+}
+
 function boolFromEnv(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
   const raw = String(value).trim().toLowerCase();
@@ -151,6 +170,41 @@ export function loadConfig(env = process.env) {
   const softDeadlineRatio = Number.isFinite(softDeadlineRatioRaw) && softDeadlineRatioRaw > 0.5 && softDeadlineRatioRaw < 1
     ? softDeadlineRatioRaw
     : 0.85;
+  // v86-browser-slots: local-chrome session slots / TTLs. Defaults: 5
+  // concurrent sessions (was 3), 600s idle, 120s detached, released TTL =
+  // detached TTL, 1h max session lifetime, 5s reaper sweep.
+  const browserMaxSessions = positiveInt(
+    firstString(env, ['MIRROR_MAX_BROWSER_SESSIONS', 'MIRROR_MAX_SESSIONS', 'MAX_SESSIONS']),
+    5,
+  );
+  const browserIdleTtlMs = durationMsFromEnv(
+    env,
+    ['MIRROR_BROWSER_IDLE_TTL_MS'],
+    ['IDLE_TTL_SEC'],
+    600_000,
+  );
+  const browserDetachedTtlMs = durationMsFromEnv(
+    env,
+    ['MIRROR_BROWSER_DETACHED_TTL_MS'],
+    ['DETACHED_TTL_SEC'],
+    120_000,
+  );
+  const browserReleasedTtlMs = durationMsFromEnv(
+    env,
+    ['MIRROR_BROWSER_RELEASED_TTL_MS'],
+    [],
+    browserDetachedTtlMs,
+  );
+  const browserMaxSessionTtlMs = durationMsFromEnv(
+    env,
+    ['MIRROR_BROWSER_MAX_SESSION_TTL_MS'],
+    ['MAX_SESSION_TTL_SEC'],
+    3_600_000,
+  );
+  const browserReaperIntervalMs = positiveInt(
+    firstString(env, ['MIRROR_BROWSER_REAPER_INTERVAL_MS', 'MIRROR_REAPER_INTERVAL_MS']),
+    5_000,
+  );
 
   return Object.freeze({
     // repo / filesystem
@@ -183,6 +237,13 @@ export function loadConfig(env = process.env) {
     autoGrade,
     taskTimeoutMs,
     softDeadlineRatio,
+    // browser session slots / TTLs (local-chrome manager, v86-browser-slots)
+    browserMaxSessions,
+    browserIdleTtlMs,
+    browserDetachedTtlMs,
+    browserReleasedTtlMs,
+    browserMaxSessionTtlMs,
+    browserReaperIntervalMs,
     // backward-compatible aliases used by older call sites/tests
     PROJECT_ROOT: root,
     WORKSPACES_ROOT: workspacesRoot,

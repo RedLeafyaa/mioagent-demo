@@ -37,6 +37,22 @@ function envInt(name, fallback) {
   return Math.floor(value);
 }
 
+// v86-browser-slots: accept milliseconds or legacy seconds in constructor
+// options (tests pass either), falling back to the env-derived config value.
+function optionDurationMs(options, msKey, secKey, fallback) {
+  const ms = options[msKey];
+  if (ms !== undefined && ms !== null && ms !== '') {
+    const n = Number(ms);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  const sec = options[secKey];
+  if (sec !== undefined && sec !== null && sec !== '') {
+    const n = Number(sec);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n * 1000);
+  }
+  return fallback;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -886,17 +902,39 @@ export class LocalChromeManager extends EventEmitter {
   constructor(options = {}) {
     super();
     this.profileRoot = options.profileRoot || process.env.MIRROR_PROFILE_ROOT || DEFAULT_PROFILE_ROOT;
-    this.maxSessions = options.maxSessions || envInt('MIRROR_MAX_SESSIONS', envInt('MAX_SESSIONS', 3));
-    this.detachedTtlSec = options.detachedTtlSec || envInt('DETACHED_TTL_SEC', 120);
-    this.idleTtlSec = options.idleTtlSec || envInt('IDLE_TTL_SEC', 600);
-    this.maxSessionTtlSec = options.maxSessionTtlSec || envInt('MAX_SESSION_TTL_SEC', 3600);
+    // v86-browser-slots: slots and TTLs come from config.js (env-derived) so
+    // they can be tuned without touching code. Env names:
+    //   MIRROR_MAX_BROWSER_SESSIONS (default 5; legacy MIRROR_MAX_SESSIONS/MAX_SESSIONS)
+    //   MIRROR_BROWSER_IDLE_TTL_MS (default 600000; legacy IDLE_TTL_SEC)
+    //   MIRROR_BROWSER_DETACHED_TTL_MS (default 120000; legacy DETACHED_TTL_SEC)
+    //   MIRROR_BROWSER_RELEASED_TTL_MS (default = detached TTL)
+    //   MIRROR_BROWSER_MAX_SESSION_TTL_MS (default 3600000; legacy MAX_SESSION_TTL_SEC)
+    //   MIRROR_BROWSER_REAPER_INTERVAL_MS (default 5000; legacy MIRROR_REAPER_INTERVAL_MS)
+    const cfg = getConfig(process.env);
+    const maxSessionsOpt = Number(options.maxSessions);
+    this.maxSessions = Number.isFinite(maxSessionsOpt) && maxSessionsOpt > 0
+      ? Math.floor(maxSessionsOpt)
+      : cfg.browserMaxSessions;
+    this.detachedTtlMs = optionDurationMs(options, 'detachedTtlMs', 'detachedTtlSec', cfg.browserDetachedTtlMs);
+    this.idleTtlMs = optionDurationMs(options, 'idleTtlMs', 'idleTtlSec', cfg.browserIdleTtlMs);
+    this.maxSessionTtlMs = optionDurationMs(options, 'maxSessionTtlMs', 'maxSessionTtlSec', cfg.browserMaxSessionTtlMs);
+    this.releasedTtlMs = optionDurationMs(options, 'releasedTtlMs', 'releasedTtlSec', cfg.browserReleasedTtlMs);
+    // Keep the second-based aliases (server.js / bridge registerSession read
+    // manager.idleTtlSec; older callers may read the others).
+    this.detachedTtlSec = Math.ceil(this.detachedTtlMs / 1000);
+    this.idleTtlSec = Math.ceil(this.idleTtlMs / 1000);
+    this.maxSessionTtlSec = Math.ceil(this.maxSessionTtlMs / 1000);
+    this.releasedTtlSec = Math.ceil(this.releasedTtlMs / 1000);
     this.cdpPortMin = options.cdpPortMin || envInt('MIRROR_CDP_PORT_MIN', 19222);
     this.cdpPortMax = options.cdpPortMax || envInt('MIRROR_CDP_PORT_MAX', 19299);
     this.displayMin = options.displayMin || envInt('MIRROR_XVFB_DISPLAY_MIN', DEFAULT_DISPLAY_MIN);
     this.displayMax = options.displayMax || envInt('MIRROR_XVFB_DISPLAY_MAX', DEFAULT_DISPLAY_MAX);
     this.cdpReadyTimeoutMs = options.cdpReadyTimeoutMs || envInt('MIRROR_CDP_READY_TIMEOUT_MS', 30000);
     this.xvfbReadyTimeoutMs = options.xvfbReadyTimeoutMs || envInt('MIRROR_XVFB_READY_TIMEOUT_MS', 5000);
-    this.reaperIntervalMs = options.reaperIntervalMs || envInt('MIRROR_REAPER_INTERVAL_MS', 5000);
+    const reaperOpt = Number(options.reaperIntervalMs);
+    this.reaperIntervalMs = Number.isFinite(reaperOpt) && reaperOpt > 0
+      ? Math.floor(reaperOpt)
+      : cfg.browserReaperIntervalMs;
     this.forceHeadless = process.env.MIRROR_LOCAL_HEADLESS === '1';
     this.chromePathOverride = options.chromePath || null;
     this.xvfbPathOverride = options.xvfbPath || null;
@@ -990,9 +1028,36 @@ export class LocalChromeManager extends EventEmitter {
         // v3.2 sandbox lifecycle observability (used by smoke/E2E TTL checks).
         sandboxKeep: session.sandboxKeep === true,
         idleTtlSec: this.idleTtlSec,
+        // v86-browser-slots: expose the other TTLs and release/detach state so
+        // callers can see why a session is about to be reclaimed.
+        detachedTtlSec: this.detachedTtlSec,
+        releasedTtlSec: this.releasedTtlSec,
+        maxSessionTtlSec: this.maxSessionTtlSec,
         lastActivityAt: new Date(session.lastActivityAt || session.createdAtMs).toISOString(),
+        ...(session.releasedAtMs ? { releasedAt: new Date(session.releasedAtMs).toISOString() } : {}),
+        ...(session.detachedSince ? { detachedSince: new Date(session.detachedSince).toISOString() } : {}),
         clients: session.clients || 0,
       }));
+  }
+
+  /**
+   * v86-browser-slots: compact manager summary for health/observability.
+   * GET /api/mirror/health currently builds its own payload in server.js and
+   * does not call this; wiring it in is a one-line server change.
+   */
+  getSummary() {
+    const sessions = this.listSessions();
+    return {
+      activeSessions: sessions.length,
+      maxSessions: this.maxSessions,
+      creating: this.creating,
+      idleTtlMs: this.idleTtlMs,
+      detachedTtlMs: this.detachedTtlMs,
+      releasedTtlMs: this.releasedTtlMs,
+      maxSessionTtlMs: this.maxSessionTtlMs,
+      reaperIntervalMs: this.reaperIntervalMs,
+      sessions,
+    };
   }
 
   async isPortFree(port) {
@@ -1305,9 +1370,10 @@ export class LocalChromeManager extends EventEmitter {
     if (!info.available) {
       throw new LocalChromeUnavailableError(info.reason || 'local Chromium unavailable');
     }
-    if (this.sessions.size + this.creating >= this.maxSessions) {
-      throw new SessionLimitError(`并发会话已达上限 ${this.maxSessions}`);
-    }
+    // v86-browser-slots: when slots are full, reclaim idle/completed sessions
+    // first; if every slot is still held by a kept/active session, fail fast
+    // with MAX_SESSIONS instead of waiting for the idle TTL.
+    await this.ensureCapacity();
 
     this.creating += 1;
     const sessionId = crypto.randomBytes(12).toString('hex');
@@ -1391,8 +1457,8 @@ export class LocalChromeManager extends EventEmitter {
         hostPort: port,
         createdAt: new Date(now).toISOString(),
         createdAtMs: now,
-        expiresAt: new Date(now + this.maxSessionTtlSec * 1000).toISOString(),
-        expiresAtMs: now + this.maxSessionTtlSec * 1000,
+        expiresAt: new Date(now + this.maxSessionTtlMs).toISOString(),
+        expiresAtMs: now + this.maxSessionTtlMs,
         viewport: viewportResult.viewport,
         quality: qualityResult.quality,
         customQuality: qualityResult.customQuality,
@@ -1643,46 +1709,172 @@ export class LocalChromeManager extends EventEmitter {
     return results;
   }
 
-  reap() {
-    if (this.stopping) return;
-    const now = Date.now();
-    for (const session of [...this.sessions.values()]) {
+  /**
+   * v86-browser-slots: decide which sessions are reclaimable at `now`.
+   *
+   * - max_ttl: absolute lifetime expired.
+   * - released_ttl: a sandbox session whose sandboxKeep was cleared by the
+   *   task end (server.js markSandboxSession(id, false)) is reclaimed after
+   *   the short released TTL instead of holding a slot for the 600s idle TTL.
+   * - detached_ttl: non-sandbox session with no WS viewer.
+   * - idle_ttl: sandboxKeep (or viewed agent) session with no activity.
+   * - pressure_detached (only with pressure=true): non-kept session with no
+   *   WS viewer, reclaimed immediately when all slots are full.
+   *
+   * sandboxKeep sessions are never reclaimed by detached/pressure rules; they
+   * only expire via max_ttl or idle_ttl.
+   */
+  collectReapable(now = Date.now(), { pressure = false } = {}) {
+    const candidates = [];
+    for (const session of this.sessions.values()) {
       if (session.closing) continue;
+      // sandboxKeep is a plain property toggled by server.js
+      // (markSandboxSession). Observe transitions here so a released sandbox
+      // gets the short released TTL from the moment we see it cleared.
+      if (session.sandboxKeep === true) {
+        session.keepObserved = true;
+        session.releasedAtMs = null;
+        delete session.releasedTtlMsOverride;
+      } else if (session.keepObserved === true && session.releasedAtMs == null) {
+        session.releasedAtMs = now;
+      }
+      const releasedTtlMs = Number.isFinite(session.releasedTtlMsOverride)
+        ? session.releasedTtlMsOverride
+        : this.releasedTtlMs;
+      const clients = session.clients || 0;
       let reason = null;
       if (now >= session.expiresAtMs) {
         reason = 'max_ttl';
+      } else if (session.releasedAtMs != null && now - session.releasedAtMs >= releasedTtlMs) {
+        reason = 'released_ttl';
       } else if (
-        // v3.2 sandbox sessions outlive the task by 10 min (idle TTL). They
-        // must not be reaped by the 120s detached_ttl when no WS viewer is
-        // attached; only lastActivityAt + idle_ttl or an explicit DELETE ends
-        // them.
         !session.sandboxKeep &&
-        session.clients === 0 &&
+        clients === 0 &&
         session.detachedSince !== null &&
-        now - session.detachedSince >= this.detachedTtlSec * 1000
+        session.detachedSince !== undefined &&
+        now - session.detachedSince >= this.detachedTtlMs
       ) {
         reason = 'detached_ttl';
       } else if (
-        now - session.lastActivityAt >= this.idleTtlSec * 1000 &&
+        now - (session.lastActivityAt || session.createdAtMs || 0) >= this.idleTtlMs &&
         // Normal sessions only idle-reap while agent-owned and viewed. Sandbox
         // sessions (sandboxKeep) are reaped on idle even with no WS viewer,
-        // because the user asked for a 10-minute retention after the last op.
+        // because the user asked for a retention window after the last op.
         (session.sandboxKeep
           ? true
-          : session.owner !== 'human' && session.clients > 0)
+          : session.owner !== 'human' && clients > 0)
       ) {
         reason = 'idle_ttl';
+      } else if (pressure && !session.sandboxKeep && clients === 0) {
+        reason = 'pressure_detached';
       }
-      if (reason) {
-        logger.info('[local-chrome] reaping session', { sessionId: session.sessionId, reason });
-        this.destroySession(session.sessionId, { reason }).catch((error) => {
-          logger.error('[local-chrome] reap failed', {
-            sessionId: session.sessionId,
-            error: error?.message || String(error),
-          });
+      if (reason) candidates.push({ session, reason });
+    }
+    if (pressure) {
+      candidates.sort(
+        (a, b) => (a.session.lastActivityAt || 0) - (b.session.lastActivityAt || 0),
+      );
+    }
+    return candidates;
+  }
+
+  /**
+   * Make room for a new session. Reclaims idle/completed sessions first and
+   * throws MAX_SESSIONS if no slot can be freed (never waits for TTL).
+   */
+  async ensureCapacity() {
+    if (this.sessions.size + this.creating < this.maxSessions) {
+      return { ok: true, reaped: [] };
+    }
+    const reaped = await this.reapIdle({ pressure: true });
+    if (this.sessions.size + this.creating < this.maxSessions) {
+      return { ok: true, reaped };
+    }
+    throw new SessionLimitError(
+      `并发浏览器会话已达上限 ${this.maxSessions}（已尝试回收空闲/已完成会话；请稍后重试或调整 MIRROR_MAX_BROWSER_SESSIONS / TTL）`,
+    );
+  }
+
+  /**
+   * v86-browser-slots: explicitly release a session (e.g. task ended and the
+   * caller wants the short released TTL instead of waiting for idle_ttl).
+   * `ttlMs: 0` destroys it immediately. server.js may keep calling
+   * markSandboxSession(id, false); the reaper observes that transition too.
+   */
+  async releaseSession(sessionId, { ttlMs = null } = {}) {
+    const session = this.getSession(sessionId);
+    if (!session || session.closing) return { found: false, released: false };
+    const now = Date.now();
+    session.sandboxKeep = false;
+    session.keepObserved = true;
+    session.releasedAtMs = now;
+    if (ttlMs !== null && ttlMs !== undefined) {
+      const n = Number(ttlMs);
+      if (Number.isFinite(n) && n >= 0) session.releasedTtlMsOverride = Math.floor(n);
+    } else {
+      delete session.releasedTtlMsOverride;
+    }
+    const effectiveTtlMs = Number.isFinite(session.releasedTtlMsOverride)
+      ? session.releasedTtlMsOverride
+      : this.releasedTtlMs;
+    if (effectiveTtlMs <= 0) {
+      const result = await this.destroySession(sessionId, { reason: 'released' });
+      return { found: true, released: true, destroyed: true, ...result };
+    }
+    return {
+      found: true,
+      released: true,
+      destroyed: false,
+      releasedAt: new Date(now).toISOString(),
+      releasedTtlMs: effectiveTtlMs,
+    };
+  }
+
+  /** Periodic sweep (called by the reaper timer); fire-and-forget cleanup. */
+  reap(now = Date.now()) {
+    if (this.stopping) return [];
+    const candidates = this.collectReapable(now);
+    const reaped = [];
+    for (const { session, reason } of candidates) {
+      logger.info('[local-chrome] reaping session', { sessionId: session.sessionId, reason });
+      reaped.push({ sessionId: session.sessionId, reason });
+      this.destroySession(session.sessionId, { reason }).catch((error) => {
+        logger.error('[local-chrome] reap failed', {
+          sessionId: session.sessionId,
+          error: error?.message || String(error),
+        });
+      });
+    }
+    return reaped;
+  }
+
+  /**
+   * v86-browser-slots: deterministic sweep that waits for cleanup. Used by
+   * tests/tools and by ensureCapacity(); returns one result per session.
+   */
+  async reapIdle({ now = Date.now(), pressure = false } = {}) {
+    if (this.stopping) return [];
+    const candidates = this.collectReapable(now, { pressure });
+    const results = [];
+    for (const { session, reason } of candidates) {
+      if (!this.sessions.has(session.sessionId)) continue;
+      logger.info('[local-chrome] reaping session', { sessionId: session.sessionId, reason });
+      try {
+        const result = await this.destroySession(session.sessionId, { reason });
+        results.push({ sessionId: session.sessionId, reason, ...result });
+      } catch (error) {
+        logger.error('[local-chrome] reap failed', {
+          sessionId: session.sessionId,
+          error: error?.message || String(error),
+        });
+        results.push({
+          sessionId: session.sessionId,
+          reason,
+          error: error?.message || String(error),
         });
       }
     }
+    return results;
   }
 
   async shutdown() {

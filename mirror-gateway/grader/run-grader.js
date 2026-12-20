@@ -8,8 +8,9 @@
 //    *fresh* DSH session with no browser MCP and read-only permissions, giving
 //    the grader only the request, rubric, final answer and a short trace summary.
 //  - A grader failure is "ungraded" (success:null, ok:false), never a pass.
-//  - Hidden reasoning/tool internals are not accepted here; `traceSummary` is
-//    optional plain text supplied by the caller (URLs, tool names, counts).
+//  - Hidden reasoning/thinking is never accepted here; `traceSummary` is
+//    optional plain text supplied by the caller (URLs, tool names, counts and
+//    v86 bounded tool-output excerpts, already secret-redacted upstream).
 export const DEFAULT_GRADER_TIMEOUT_MS = 90_000;
 const MAX_PROMPT_CHARS = 4000;
 const MAX_FINAL_TEXT_CHARS = 16000;
@@ -116,6 +117,7 @@ export function buildRubricPrompt(prompt, finalText, criteria, options = {}) {
     '2. 失败时 failureReason 必须指出具体缺了什么（缺字段/缺证据/编造来源/答非所问等），不要只说“不够好”。',
     '3. 不要编造用户没有要求的目标，也不要因为风格偏好判失败。',
     '4. gotchas 只记录这次任务中值得复用的站点/流程经验（如“该表单电话需 (###) ###-####”），格式 [{origin, text}]，origin 为站点域名；没有就返回 []。',
+    '5. 验收“页面上的事实”时，以 [执行摘要] 里工具输出的原文为准（含抓取时的标题/正文/URL/时间），不要以“现在重新打开页面看到的不同内容”判错；如果最终回答与执行摘要一致但页面后来已变化，仍算完成/已核实，只有执行摘要也无法支持答案时才判失败。',
     '',
     '[用户请求]',
     request || '（空）',

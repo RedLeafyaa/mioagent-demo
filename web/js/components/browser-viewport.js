@@ -7,12 +7,17 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 import { createInputBridge } from './input-bridge.js';
 import { getActiveSession } from '../state/store.js';
 import { onSandboxEvent } from '../net/api-client.js';
 
 const QUALITY_VALUE = { low: 35, normal: 70, high: 90 };
-const QUALITY_LABEL = { low: 'Low', normal: 'Mid', high: 'High' };
+const QUALITY_LABEL_KEYS = {
+  low: 'browser.quality.low',
+  normal: 'browser.quality.mid',
+  high: 'browser.quality.high',
+};
 const TAB_REFRESH_MS = 2500;
 
 /**
@@ -50,7 +55,7 @@ function qualityPercent(quality) {
 
 export function createBrowserCard(ctx) {
   const stage = el('div', { class: 'browser-stage browser-expanded-only' });
-  const canvas = el('canvas', { attrs: { 'aria-label': '实时浏览器画面' } });
+  const canvas = el('canvas', { attrs: { 'aria-label': t('browser.canvasAria') } });
   const empty = el('div', { class: 'browser-empty' });
   const capture = el('input', {
     class: 'browser-capture',
@@ -58,16 +63,16 @@ export function createBrowserCard(ctx) {
     disabled: true,
     tabindex: '-1',
     attrs: {
-      'aria-label': '浏览器键盘输入',
+      'aria-label': t('browser.keyboardAria'),
       autocomplete: 'off',
       autocapitalize: 'off',
       spellcheck: 'false',
     },
   });
 
-  const ownerChip = el('span', { class: 'hud-chip hud-chip--agent', text: 'MioAgent 控制中' });
-  const frameChip = el('span', { class: 'hud-chip hud-chip--muted', text: '等待画面' });
-  const hintChip = el('span', { class: 'hud-chip', text: '接管后可操作' });
+  const ownerChip = el('span', { class: 'hud-chip hud-chip--agent', text: t('browser.owner.agent') });
+  const frameChip = el('span', { class: 'hud-chip hud-chip--muted', text: t('browser.frame.waiting') });
+  const hintChip = el('span', { class: 'hud-chip', text: t('browser.hint.takeover') });
   const hudTL = el('div', { class: 'browser-hud browser-hud--tl' }, ownerChip);
   const hudBL = el('div', { class: 'browser-hud browser-hud--bl' }, frameChip);
   const hudBR = el('div', { class: 'browser-hud browser-hud--br' }, hintChip);
@@ -79,25 +84,25 @@ export function createBrowserCard(ctx) {
   // it is a read-only preview of the most recent screencast frame.
   const cardStage = el(
     'div',
-    { class: 'browser-card__thumb browser-inline-only', attrs: { 'aria-label': '浏览器画面预览' } },
+    { class: 'browser-card__thumb browser-inline-only', attrs: { 'aria-label': t('browser.previewAria') } },
   );
-  const thumbCanvas = el('canvas', { attrs: { 'aria-label': '浏览器画面缩略图' } });
+  const thumbCanvas = el('canvas', { attrs: { 'aria-label': t('browser.thumbAria') } });
   const thumbPlaceholder = el(
     'div',
-    { class: 'browser-card__thumb-placeholder', text: '等待浏览器启动' },
+    { class: 'browser-card__thumb-placeholder', text: t('browser.sub.waiting') },
   );
   cardStage.append(thumbCanvas, thumbPlaceholder);
 
-  const livePill = el('span', { class: 'browser-card__live', text: 'LIVE', hidden: true });
-  const title = el('div', { class: 'browser-card__title' }, el('span', { text: '浏览器' }), livePill);
-  const sub = el('div', { class: 'browser-card__sub', text: '尚未打开浏览器' });
+  const livePill = el('span', { class: 'browser-card__live', text: t('browser.live'), hidden: true });
+  const title = el('div', { class: 'browser-card__title' }, el('span', { text: t('browser.title') }), livePill);
+  const sub = el('div', { class: 'browser-card__sub', text: t('browser.sub.notOpen') });
   const modeChip = el('span', { class: 'browser-card__mode', text: 'local-chrome', hidden: true });
   const closeBtn = el(
     'button',
     {
       class: 'browser-card__close browser-expanded-only',
       type: 'button',
-      attrs: { 'aria-label': '收起浏览器', title: '收起' },
+      attrs: { 'aria-label': t('browser.collapseAria'), title: t('browser.collapse') },
       on: { click: () => ctx.actions.closeBrowser() },
     },
     svgIcon('chevron-down', 18),
@@ -117,7 +122,7 @@ export function createBrowserCard(ctx) {
     type: 'text',
     placeholder: 'https://…',
     attrs: {
-      'aria-label': '浏览器网址',
+      'aria-label': t('browser.addressAria'),
       autocomplete: 'off',
       spellcheck: 'false',
       inputmode: 'url',
@@ -125,12 +130,12 @@ export function createBrowserCard(ctx) {
   });
   const goBtn = el(
     'button',
-    { class: 'browser-address__go', type: 'submit', attrs: { 'aria-label': '前往网址', title: '前往' } },
+    { class: 'browser-address__go', type: 'submit', attrs: { 'aria-label': t('browser.goAria'), title: t('browser.go') } },
     svgIcon('arrow-up-right', 16),
   );
   const addressForm = el(
     'form',
-    { class: 'browser-address', attrs: { 'aria-label': '浏览器网址列' } },
+    { class: 'browser-address', attrs: { 'aria-label': t('browser.addressFormAria') } },
     el('span', { class: 'browser-address__icon' }, svgIcon('globe', 15)),
     addressInput,
     goBtn,
@@ -146,13 +151,13 @@ export function createBrowserCard(ctx) {
   const qualityButtons = new Map();
   const qualitySeg = el('div', {
     class: 'browser-quality__seg',
-    attrs: { role: 'radiogroup', 'aria-label': '画质预设' },
+    attrs: { role: 'radiogroup', 'aria-label': t('browser.qualityAria') },
   });
   for (const preset of ['low', 'normal', 'high']) {
     const button = el('button', {
       class: 'browser-quality__btn',
       type: 'button',
-      text: QUALITY_LABEL[preset],
+      text: t(QUALITY_LABEL_KEYS[preset] || QUALITY_LABEL_KEYS.normal),
       attrs: { role: 'radio', 'aria-checked': 'false' },
     });
     button.addEventListener('click', () => ctx.actions.setQuality(preset));
@@ -166,24 +171,24 @@ export function createBrowserCard(ctx) {
     max: '100',
     step: '5',
     value: '70',
-    attrs: { 'aria-label': '自定义画质' },
+    attrs: { 'aria-label': t('browser.customQualityAria') },
   });
   range.addEventListener('input', () => {
     const value = Math.min(100, Math.max(10, Number(range.value) || 70));
     range.style.setProperty('--range-fill', `${value}%`);
     ctx.actions.setQuality('custom', value);
   });
-  const qualityValue = el('span', { class: 'browser-quality__value', text: 'Mid · 70%' });
+  const qualityValue = el('span', { class: 'browser-quality__value', text: `${t('browser.quality.mid')} · 70%` });
   const quality = el(
     'div',
     { class: 'browser-quality' },
-    el('span', { class: 'browser-quality__label' }, svgIcon('sliders', 14), el('span', { text: '画质' })),
+    el('span', { class: 'browser-quality__label' }, svgIcon('sliders', 14), el('span', { text: t('browser.quality') })),
     qualitySeg,
     range,
     qualityValue,
     el('span', {
       class: 'browser-quality__hint',
-      text: '由 WebSocket set_quality 实时控制：Low=35、Mid=70、High=90；拖动滑块会送出自定义值。',
+      text: t('browser.qualityHint'),
     }),
   );
 
@@ -193,15 +198,15 @@ export function createBrowserCard(ctx) {
     {
       class: 'btn btn--secondary btn--sm',
       type: 'button',
-      attrs: { title: '复制一个真实 Chromium 会话' },
+      attrs: { title: t('browser.cloneTitle') },
       on: { click: () => ctx.actions.cloneSession() },
     },
     svgIcon('layers', 14),
-    el('span', { text: '克隆' }),
+    el('span', { text: t('browser.clone') }),
   );
   const switchSelect = el('select', {
     class: 'browser-actions__select',
-    attrs: { 'aria-label': '切换浏览器会话' },
+    attrs: { 'aria-label': t('browser.switchAria') },
   });
   switchSelect.addEventListener('change', () => {
     const id = switchSelect.value;
@@ -212,19 +217,19 @@ export function createBrowserCard(ctx) {
     {
       class: 'btn btn--danger btn--sm',
       type: 'button',
-      attrs: { title: '销毁这个真实 Chromium 会话' },
+      attrs: { title: t('browser.destroyTitle') },
       on: { click: () => ctx.actions.destroyActiveSession() },
     },
     svgIcon('trash', 14),
-    el('span', { text: '销毁' }),
+    el('span', { text: t('browser.destroy') }),
   );
-  const controlLabel = el('span', { text: '接管浏览器' });
+  const controlLabel = el('span', { text: t('browser.takeover') });
   const controlBtn = el(
     'button',
     {
       class: 'btn btn--secondary btn--sm',
       type: 'button',
-      attrs: { title: '接管或交回浏览器控制权' },
+      attrs: { title: t('browser.controlTitle') },
       on: { click: () => ctx.actions.toggleControl() },
     },
     svgIcon('hand', 14),
@@ -235,11 +240,11 @@ export function createBrowserCard(ctx) {
     {
       class: 'btn btn--secondary btn--sm',
       type: 'button',
-      attrs: { title: '下载当前真实画面' },
+      attrs: { title: t('browser.captureTitle') },
       on: { click: () => ctx.actions.captureScreenshot() },
     },
     svgIcon('camera', 14),
-    el('span', { text: '撷取画面' }),
+    el('span', { text: t('browser.capture') }),
   );
   const actions = el(
     'div',
@@ -261,10 +266,10 @@ export function createBrowserCard(ctx) {
     {
       class: 'sandbox-idle__reclaim',
       type: 'button',
-      attrs: { title: '立即回收这个沙盒浏览器' },
+      attrs: { title: t('browser.reclaimTitle') },
       on: { click: () => ctx.actions.destroyActiveSession() },
     },
-    el('span', { text: '回收' }),
+    el('span', { text: t('browser.reclaim') }),
   );
   const idleBanner = el(
     'div',
@@ -286,27 +291,27 @@ export function createBrowserCard(ctx) {
   // target; clicking a tab switches the live screencast to that page.
   const tabStrip = el('div', {
     class: 'browser-tabs__strip',
-    attrs: { role: 'tablist', 'aria-label': '浏览器标签页' },
+    attrs: { role: 'tablist', 'aria-label': t('browser.tabsAria') },
   });
   const newTabBtn = el(
     'button',
     {
       class: 'browser-tabs__new',
       type: 'button',
-      attrs: { title: '新建标签页', 'aria-label': '新建标签页' },
+      attrs: { title: t('browser.newTab'), 'aria-label': t('browser.newTab') },
       on: { click: () => onNewTab() },
     },
     svgIcon('plus', 14),
   );
   const tabBar = el('div', { class: 'browser-tabs browser-expanded-only', hidden: true }, tabStrip, newTabBtn);
 
-  const openLabel = el('span', { text: '打开浏览器' });
+  const openLabel = el('span', { text: t('browser.open') });
   const openBtn = el(
     'button',
     {
       class: 'browser-open-btn',
       type: 'button',
-      attrs: { 'aria-label': '打开浏览器' },
+      attrs: { 'aria-label': t('browser.open') },
       on: { click: () => ctx.actions.openBrowser() },
     },
     svgIcon('external-link', 17),
@@ -315,12 +320,12 @@ export function createBrowserCard(ctx) {
   const footer = el('div', { class: 'browser-card__footer browser-inline-only' }, openBtn);
   const note = el('p', {
     class: 'browser-card__note browser-expanded-only',
-    text: '接管后可点击画面操作；鼠标、滚轮、键盘与中文输入都会送到真实 Chromium。中文输入会在选字完成后整段送出。',
+    text: t('browser.note'),
   });
 
   const root = el(
     'section',
-    { class: 'browser-card sandbox-browser', attrs: { 'aria-label': '浏览器' } },
+    { class: 'browser-card sandbox-browser', attrs: { 'aria-label': t('browser.title') } },
     head,
     cardStage,
     controls,
@@ -341,7 +346,7 @@ export function createBrowserCard(ctx) {
     if (!sandboxReady) return; // ignore idle for a card that was never shown
     const ttlSec = Number(event && event.ttlSec);
     const minutes = Number.isFinite(ttlSec) && ttlSec > 0 ? Math.max(1, Math.round(ttlSec / 60)) : 10;
-    idleText.textContent = `沙盒空闲保留中 · ${minutes} 分钟后可自动回收`;
+    idleText.textContent = t('browser.idle', { minutes });
     idleBanner.hidden = false;
   }
 
@@ -463,81 +468,84 @@ export function createBrowserCard(ctx) {
     if (state.demo) {
       return {
         icon: 'info',
-        title: 'UI 自检模式',
-        text: '?mock=fallback 不会连接真实 gateway，也不会产生任何浏览器画面。',
+        title: t('browser.demoTitle'),
+        text: t('browser.demoText'),
         actions: [],
       };
     }
     if (state.ui.creatingSession) {
       return {
         icon: 'spinner',
-        title: '正在建立浏览器…',
-        text: '正在请求 mirror-gateway 建立真实 Chromium 会话。',
+        title: t('browser.creatingTitle'),
+        text: t('browser.creatingText'),
         actions: [],
       };
     }
     if (state.connection === 'booting') {
       return {
         icon: 'spinner',
-        title: '正在读取 gateway 状态…',
-        text: '正在确认 local-chrome / Docker / DSH 的实际可用性。',
+        title: t('browser.readingGatewayTitle'),
+        text: t('browser.readingGatewayText'),
         actions: [],
       };
     }
     if (state.connection === 'offline') {
       return {
         icon: 'wifi-off',
-        title: '无法连接 gateway',
-        text: state.healthError || '无法连接 mirror-gateway。',
-        actions: [{ label: '重新检查', icon: 'refresh', onClick: () => ctx.actions.refreshAll() }],
+        title: t('browser.offlineTitle'),
+        text: state.healthError || t('browser.offlineText'),
+        actions: [{ label: t('browser.recheck'), icon: 'refresh', onClick: () => ctx.actions.refreshAll() }],
       };
     }
     const health = state.health;
     if (health && (health.mode === 'local-fallback' || health.browserAvailable === false)) {
       return {
         icon: 'alert-triangle',
-        title: '浏览器不可用',
-        text: `真实环境回报 ${health.mode}${health.reason ? `：${health.reason}` : ''}。不会生成任何虚构的票价、余票或房态。`,
-        actions: [{ label: '重新检查', icon: 'refresh', onClick: () => ctx.actions.refreshAll() }],
+        title: t('browser.unavailableTitle'),
+        text: t('browser.unavailableText', {
+          mode: health.mode,
+          reason: health.reason ? t('browser.reasonSuffix', { reason: health.reason }) : '',
+        }),
+        actions: [{ label: t('browser.recheck'), icon: 'refresh', onClick: () => ctx.actions.refreshAll() }],
       };
     }
     if (!session) {
       return {
         icon: 'globe',
-        title: '尚未打开浏览器',
-        text: '点击下方按钮建立真实 Chromium 会话。',
+        title: t('browser.notOpenTitle'),
+        text: t('browser.notOpenText'),
         actions: [],
       };
     }
     if (session.status === 'closed') {
       return {
         icon: 'alert-triangle',
-        title: '会话已关闭',
-        text: '这个浏览器会话已结束。',
-        actions: [{ label: '重新打开', icon: 'refresh', onClick: () => ctx.actions.cloneSession() }],
+        title: t('browser.closedTitle'),
+        text: t('browser.closedText'),
+        actions: [{ label: t('browser.reopen'), icon: 'refresh', onClick: () => ctx.actions.cloneSession() }],
       };
     }
     if (state.ws.state === 'error') {
       return {
         icon: 'alert-triangle',
-        title: '实时画面连接中断',
-        text: state.ws.error || 'WebSocket 连接异常。',
-        actions: [{ label: '重新连接', icon: 'refresh', onClick: () => ctx.actions.reconnectSocket() }],
+        title: t('browser.wsErrorTitle'),
+        text: state.ws.error || t('browser.wsErrorText'),
+        actions: [{ label: t('browser.reconnect'), icon: 'refresh', onClick: () => ctx.actions.reconnectSocket() }],
       };
     }
     if (state.ws.state === 'connecting' || state.ws.state === 'reconnecting' || state.ws.state === 'idle') {
       return {
         icon: 'spinner',
-        title: '正在连接实时画面…',
-        text: `WebSocket 正在连接到 ${session.sessionId}。`,
+        title: t('browser.connectingTitle'),
+        text: t('browser.connectingText', { sessionId: session.sessionId }),
         actions: [],
       };
     }
     if (!hasFrame) {
       return {
         icon: 'spinner',
-        title: '已连接，等待首帧画面…',
-        text: 'WebSocket 已打开；正在等待真实 Chromium 的 JPEG 画面。',
+        title: t('browser.waitingFrameTitle'),
+        text: t('browser.waitingFrameText'),
         actions: [],
       };
     }
@@ -620,14 +628,17 @@ export function createBrowserCard(ctx) {
           on: { click: () => onActivateTab(tab.id) },
         },
         el('span', { class: 'browser-tabs__favicon' }, svgIcon('globe', 13)),
-        el('span', { class: 'browser-tabs__label', text: tab.title || tab.url || '(无标题)' }),
+        el('span', { class: 'browser-tabs__label', text: tab.title || tab.url || t('browser.tab.untitled') }),
       );
       const close = el(
         'button',
         {
           class: 'browser-tabs__close',
           type: 'button',
-          attrs: { title: '关闭标签页', 'aria-label': `关闭标签页 ${tab.title || ''}` },
+          attrs: {
+            title: t('browser.tab.close'),
+            'aria-label': t('browser.tab.closeAria', { title: tab.title || '' }),
+          },
           on: {
             click: (event) => {
               event.preventDefault();
@@ -683,7 +694,7 @@ export function createBrowserCard(ctx) {
     newTabBtn.disabled = true;
     try {
       const result = await ctx.api.activateTab(session.sessionId, targetId, session.token);
-      if (!result || !result.ok) throw new Error((result && result.message) || '切换失败');
+      if (!result || !result.ok) throw new Error((result && result.message) || t('browser.tab.activateFailedShort'));
       tabs = Array.isArray(result.tabs) ? result.tabs : tabs;
       activeTargetId = targetId;
       lastTabsKey = '';
@@ -694,7 +705,9 @@ export function createBrowserCard(ctx) {
       reconnectSocketDeferred();
     } catch (error) {
       if (typeof ctx.toast === 'function') {
-        ctx.toast(`切换标签页失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+        ctx.toast(t('browser.tab.activateFailed', {
+          detail: error && error.message ? error.message : t('common.unknownError'),
+        }), 'error');
       }
     } finally {
       tabBusy = false;
@@ -710,7 +723,7 @@ export function createBrowserCard(ctx) {
     newTabBtn.disabled = true;
     try {
       const result = await ctx.api.createTab(session.sessionId, 'about:blank', session.token);
-      if (!result || !result.ok) throw new Error((result && result.message) || '新建标签页失败');
+      if (!result || !result.ok) throw new Error((result && result.message) || t('browser.tab.createFailedShort'));
       tabs = Array.isArray(result.tabs) ? result.tabs : tabs;
       activeTargetId = String(result.activeId || activeTargetId);
       lastTabsKey = '';
@@ -719,7 +732,9 @@ export function createBrowserCard(ctx) {
       reconnectSocketDeferred();
     } catch (error) {
       if (typeof ctx.toast === 'function') {
-        ctx.toast(`新建标签页失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+        ctx.toast(t('browser.tab.createFailed', {
+          detail: error && error.message ? error.message : t('common.unknownError'),
+        }), 'error');
       }
     } finally {
       tabBusy = false;
@@ -734,7 +749,7 @@ export function createBrowserCard(ctx) {
     tabBusy = true;
     try {
       const result = await ctx.api.closeTab(session.sessionId, targetId, session.token);
-      if (!result || !result.ok) throw new Error((result && result.message) || '关闭标签页失败');
+      if (!result || !result.ok) throw new Error((result && result.message) || t('browser.tab.closeFailedShort'));
       tabs = Array.isArray(result.tabs) ? result.tabs : tabs.filter((tab) => tab.id !== targetId);
       const closingActive = targetId === activeTargetId;
       activeTargetId = String(result.activeId || activeTargetId);
@@ -746,7 +761,9 @@ export function createBrowserCard(ctx) {
       }
     } catch (error) {
       if (typeof ctx.toast === 'function') {
-        ctx.toast(`关闭标签页失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+        ctx.toast(t('browser.tab.closeFailed', {
+          detail: error && error.message ? error.message : t('common.unknownError'),
+        }), 'error');
       }
     } finally {
       tabBusy = false;
@@ -805,11 +822,11 @@ export function createBrowserCard(ctx) {
 
     // v43: Muse-like status — wait → browsing host → done. The text is the
     // secondary line of the compact card, not a full browser control header.
-    let subText = '等待浏览器启动';
-    if (state.connection === 'offline') subText = '无法连接 gateway';
+    let subText = t('browser.sub.waiting');
+    if (state.connection === 'offline') subText = t('browser.sub.offline');
     else if (health && (health.mode === 'local-fallback' || health.browserAvailable === false) && !session) {
-      subText = '浏览器不可用';
-    } else if (session && session.status === 'closed') subText = '会话已结束';
+      subText = t('browser.sub.unavailable');
+    } else if (session && session.status === 'closed') subText = t('browser.sub.ended');
     else if (session) {
       const activeTab =
         tabs.find((tab) => tab.id === activeTargetId) || tabs.find((tab) => tab.active) || tabs[0];
@@ -817,9 +834,12 @@ export function createBrowserCard(ctx) {
       const running =
         state.ui.sending ||
         ['planning', 'browsing', 'awaiting_approval'].includes(state.agentPhase);
-      if (host) subText = running ? `正在浏览：${host}` : `已完成 · ${host}`;
-      else if (running) subText = '正在浏览：准备中…';
-      else subText = hasAnyFrame ? '已完成' : '等待浏览器启动';
+      if (host) {
+        subText = running
+          ? t('browser.sub.browsing', { host })
+          : t('browser.sub.doneHost', { host });
+      } else if (running) subText = t('browser.sub.browsingPreparing');
+      else subText = hasAnyFrame ? t('browser.sub.done') : t('browser.sub.waiting');
     }
     if (sub.textContent !== subText) sub.textContent = subText;
     if (thumbPlaceholder.textContent !== subText) thumbPlaceholder.textContent = subText;
@@ -850,7 +870,13 @@ export function createBrowserCard(ctx) {
     }
     range.disabled = qualityDisabled;
     range.style.setProperty('--range-fill', `${percent}%`);
-    const presetLabel = currentPreset === 'custom' ? 'Custom' : QUALITY_LABEL[currentPreset] || 'Mid';
+    const presetLabel = currentPreset === 'custom'
+      ? t('browser.quality.custom')
+      : currentPreset === 'low'
+        ? t('browser.quality.low')
+        : currentPreset === 'high'
+          ? t('browser.quality.high')
+          : t('browser.quality.mid');
     setText(qualityValue, `${presetLabel} · ${percent}%`);
 
     const browserUnavailable = Boolean(health && health.browserAvailable === false);
@@ -863,10 +889,10 @@ export function createBrowserCard(ctx) {
     setText(
       controlLabel,
       state.ui.controlPending
-        ? '切换中…'
+        ? t('browser.control.pending')
         : state.owner === 'human'
-          ? '交回 MioAgent'
-          : '接管浏览器',
+          ? t('browser.control.return')
+          : t('browser.takeover'),
     );
     controlBtn.disabled = !session || state.ui.controlPending || state.connection !== 'online';
     captureBtn.disabled = !session || !hasAnyFrame || state.ui.capturePending;
@@ -879,10 +905,10 @@ export function createBrowserCard(ctx) {
       lastOptionsKey = optionsKey;
       clear(switchSelect);
       if (!state.localSessions.length) {
-        switchSelect.append(el('option', { value: '', text: '没有会话' }));
+        switchSelect.append(el('option', { value: '', text: t('browser.noSessions') }));
       } else {
         for (const item of state.localSessions) {
-          const suffix = item.sessionId === state.activeSessionId ? '（当前）' : '';
+          const suffix = item.sessionId === state.activeSessionId ? t('browser.session.currentSuffix') : '';
           switchSelect.append(
             el('option', {
               value: item.sessionId,
@@ -906,11 +932,11 @@ export function createBrowserCard(ctx) {
         (!session && browserUnavailable),
     );
     openBtn.disabled = openDisabled;
-    setText(openLabel, state.ui.creatingSession ? '建立中…' : '打开浏览器');
+    setText(openLabel, state.ui.creatingSession ? t('browser.opening') : t('browser.open'));
 
     // hud
     for (const hud of [hudTL, hudBL, hudBR]) hud.hidden = !hasAnyFrame;
-    setText(ownerChip, state.owner === 'human' ? '你正在接管' : 'MioAgent 控制中');
+    setText(ownerChip, state.owner === 'human' ? t('browser.owner.human') : t('browser.owner.agent'));
     ownerChip.classList.toggle('hud-chip--agent', state.owner !== 'human');
     ownerChip.classList.toggle('hud-chip--human', state.owner === 'human');
     if (hasAnyFrame) {
@@ -918,10 +944,10 @@ export function createBrowserCard(ctx) {
       if (info && info.width && info.height) {
         setText(frameChip, `${info.width}×${info.height} · #${info.seq || info.frameSeq || 0}`);
       } else {
-        setText(frameChip, '等待画面');
+        setText(frameChip, t('browser.frame.waiting'));
       }
     }
-    setText(hintChip, state.owner === 'human' ? '点击画面后可直接操作' : '接管后可操作');
+    setText(hintChip, state.owner === 'human' ? t('browser.hint.human') : t('browser.hint.takeover'));
 
     // empty state
     const info = hasAnyFrame ? null : emptyInfo(state, session);
@@ -1010,7 +1036,9 @@ export function createBrowserCard(ctx) {
         }
       } catch (error) {
         if (typeof ctx.toast === 'function') {
-          ctx.toast(`浏览器画面解码失败：${error && error.message ? error.message : '未知错误'}`, 'error');
+          ctx.toast(t('browser.decodeFailed', {
+            detail: error && error.message ? error.message : t('common.unknownError'),
+          }), 'error');
         }
       } finally {
         decoding = false;

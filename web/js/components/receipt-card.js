@@ -9,6 +9,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 import { isSafeHttpUrl, sanitizeInline, sanitizeText } from '../utils/sanitize.js';
 
 const MAX_TITLE = 160;
@@ -21,84 +22,90 @@ const MAX_CITATIONS = 40;
 const MAX_VISITS = 200;
 
 const RECEIPT_STATUS = {
-  success: { key: 'success', label: '成功', icon: 'check-circle' },
-  failed: { key: 'failed', label: '失败', icon: 'alert-triangle' },
-  cancelled: { key: 'cancelled', label: '已取消', icon: 'minus' },
-  running: { key: 'running', label: '进行中', icon: 'clock' },
-  unknown: { key: 'unknown', label: '未知', icon: 'circle' },
+  success: { key: 'success', get label() { return t('receipt.status.success'); }, icon: 'check-circle' },
+  failed: { key: 'failed', get label() { return t('receipt.status.failed'); }, icon: 'alert-triangle' },
+  cancelled: { key: 'cancelled', get label() { return t('receipt.status.cancelled'); }, icon: 'minus' },
+  running: { key: 'running', get label() { return t('receipt.status.running'); }, icon: 'clock' },
+  unknown: { key: 'unknown', get label() { return t('receipt.status.unknown'); }, icon: 'circle' },
 };
 
 const STEP_STATUS = {
-  success: { key: 'success', label: '成功' },
-  failed: { key: 'failed', label: '失败' },
-  running: { key: 'running', label: '进行中' },
-  pending: { key: 'pending', label: '待执行' },
-  skipped: { key: 'skipped', label: '已跳过' },
-  unknown: { key: 'unknown', label: '已记录' },
+  success: { key: 'success', get label() { return t('receipt.step.success'); } },
+  failed: { key: 'failed', get label() { return t('receipt.step.failed'); } },
+  running: { key: 'running', get label() { return t('receipt.step.running'); } },
+  pending: { key: 'pending', get label() { return t('receipt.step.pending'); } },
+  skipped: { key: 'skipped', get label() { return t('receipt.step.skipped'); } },
+  unknown: { key: 'unknown', get label() { return t('receipt.step.unknown'); } },
 };
 
 const CITATION_STATUS = {
-  visited: { key: 'visited', label: '已打开' },
-  seen: { key: 'seen', label: '仅搜索结果' },
-  unverified: { key: 'unverified', label: '未核验' },
+  visited: { key: 'visited', get label() { return t('receipt.cite.visited'); } },
+  seen: { key: 'seen', get label() { return t('receipt.cite.seen'); } },
+  unverified: { key: 'unverified', get label() { return t('receipt.cite.unverified'); } },
 };
 
 // v57-failreceipt: failure diagnosis vocabulary (INNOVATION-v47 §2.5).
 const DIAGNOSIS_KINDS = {
-  timeout: { key: 'timeout', label: '任务超时' },
-  no_sources: { key: 'no_sources', label: '未取得来源' },
-  tool_errors: { key: 'tool_errors', label: '工具调用失败' },
-  stale_ref: { key: 'stale_ref', label: '引用已失效' },
-  blocked: { key: 'blocked', label: '操作被阻断' },
+  timeout: { key: 'timeout', get label() { return t('receipt.diag.timeout'); } },
+  no_sources: { key: 'no_sources', get label() { return t('receipt.diag.no_sources'); } },
+  tool_errors: { key: 'tool_errors', get label() { return t('receipt.diag.tool_errors'); } },
+  stale_ref: { key: 'stale_ref', get label() { return t('receipt.diag.stale_ref'); } },
+  blocked: { key: 'blocked', get label() { return t('receipt.diag.blocked'); } },
 };
 
-const RETRY_SUGGESTIONS = {
-  timeout: '可缩小目标范围或换用更直接的来源后重试。',
-  no_sources: '可调整搜索关键词或补充一个来源链接后重试。',
-  tool_errors: '可按以上建议调整操作方式后重试，避免重复同一失败路径。',
-  stale_ref: '可重新打开页面或重新搜索最新来源后重试。',
-  blocked: '可到审批/权限中心处理，或由你接管后重试。',
+const RETRY_SUGGESTION_KEYS = {
+  timeout: 'receipt.retry.timeout',
+  no_sources: 'receipt.retry.no_sources',
+  tool_errors: 'receipt.retry.tool_errors',
+  stale_ref: 'receipt.retry.stale_ref',
+  blocked: 'receipt.retry.blocked',
 };
 
-const DEFAULT_RETRY_SUGGESTION = '可修改任务描述或补充信息后重试。';
-const DEFAULT_FAILURE_HINTS = [
-  '任务失败，但现有步骤中没有归纳出明确的失败类别。',
-  '请查看步骤与错误信息，调整任务描述后重试。',
-];
+const DEFAULT_RETRY_SUGGESTION_KEY = 'receipt.retry.default';
+const DEFAULT_FAILURE_HINT_KEYS = ['receipt.hint.default1', 'receipt.hint.default2'];
+
+function defaultFailureHints() {
+  return DEFAULT_FAILURE_HINT_KEYS.map((key) => t(key));
+}
 
 const MAX_DIAGNOSIS_HINTS = 8;
 const MAX_HINT = 200;
 const MAX_ERROR = 240;
 
-const TOOL_LABELS = {
-  browser_navigate: '打开网页',
-  browser_search: '搜索网页',
-  browser_screenshot: '页面截图',
-  browser_locate: '扫描页面元素',
-  browser_click: '点击页面',
-  browser_fill: '填写页面',
-  browser_type: '输入文本',
-  browser_scroll: '滚动页面',
-  browser_wait: '等待页面',
-  browser_tabs: '管理标签页',
-  browser_back: '返回上一页',
-  web_search: '网页搜索',
-  web_fetch: '读取网页',
-  read_file: '读取文件',
-  write_file: '写入文件',
-  edit_file: '编辑文件',
-  list_dir: '查看目录',
-  bash: '执行命令',
-  terminal: '执行命令',
-  todo_write: '更新计划',
-  artifact: '生成交付物',
+const TOOL_LABEL_KEYS = {
+  browser_navigate: 'receipt.tool.browser_navigate',
+  browser_search: 'receipt.tool.browser_search',
+  browser_screenshot: 'receipt.tool.browser_screenshot',
+  browser_locate: 'receipt.tool.browser_locate',
+  browser_click: 'receipt.tool.browser_click',
+  browser_fill: 'receipt.tool.browser_fill',
+  browser_type: 'receipt.tool.browser_type',
+  browser_scroll: 'receipt.tool.browser_scroll',
+  browser_wait: 'receipt.tool.browser_wait',
+  browser_tabs: 'receipt.tool.browser_tabs',
+  browser_back: 'receipt.tool.browser_back',
+  web_search: 'receipt.tool.web_search',
+  web_fetch: 'receipt.tool.web_fetch',
+  read_file: 'receipt.tool.read_file',
+  write_file: 'receipt.tool.write_file',
+  edit_file: 'receipt.tool.edit_file',
+  list_dir: 'receipt.tool.list_dir',
+  bash: 'receipt.tool.bash',
+  terminal: 'receipt.tool.terminal',
+  todo_write: 'receipt.tool.todo_write',
+  artifact: 'receipt.tool.artifact',
 };
 
-const VIA_LABELS = {
-  browser_search: '浏览器搜索',
-  browser_navigate: '浏览器打开',
-  search: '搜索结果',
-  web_search: '网页搜索',
+function toolLabel(name) {
+  const key = TOOL_LABEL_KEYS[name];
+  return key ? t(key) : '';
+}
+
+const VIA_LABEL_KEYS = {
+  browser_search: 'receipt.via.browser_search',
+  browser_navigate: 'receipt.via.browser_navigate',
+  search: 'receipt.via.search',
+  web_search: 'receipt.via.web_search',
 };
 
 const URL_PATTERN = /https?:\/\/[^\s)」』<>"']+/g;
@@ -240,18 +247,20 @@ function durationMsOf(source) {
 
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)} 毫秒`;
+  if (ms < 1000) return t('duration.ms', { n: Math.round(ms) });
   if (ms < 60000) {
     const seconds = (ms / 1000).toFixed(ms < 10000 ? 1 : 0).replace(/\.0$/, '');
-    return `${seconds} 秒`;
+    return t('duration.sec', { n: seconds });
   }
   const totalSeconds = Math.round(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  if (minutes < 60) return `${minutes} 分 ${seconds} 秒`;
+  if (minutes < 60) return t('duration.minSec', { n: minutes, s: seconds });
   const hours = Math.floor(minutes / 60);
   const restMinutes = minutes % 60;
-  return `${hours} 小时 ${restMinutes} 分`;
+  return restMinutes
+    ? t('duration.hourMin', { n: hours, m: restMinutes })
+    : t('duration.hour', { n: hours });
 }
 
 function hostOf(url) {
@@ -285,7 +294,8 @@ function urlKey(raw) {
 function viaLabel(via) {
   const text = clampInline(via, 40);
   if (!text) return '';
-  return VIA_LABELS[text.toLowerCase()] || text;
+  const key = VIA_LABEL_KEYS[text.toLowerCase()];
+  return key ? t(key) : text;
 }
 
 /** Normalize the diagnosis payload the store writes for failed receipts. */
@@ -310,7 +320,7 @@ function resolveDiagnosis(raw) {
 }
 
 function retrySuggestion(kind) {
-  return (kind && RETRY_SUGGESTIONS[kind]) || DEFAULT_RETRY_SUGGESTION;
+  return t((kind && RETRY_SUGGESTION_KEYS[kind]) || DEFAULT_RETRY_SUGGESTION_KEY);
 }
 
 /* ---------- status resolution ---------- */
@@ -442,9 +452,10 @@ function normalizeSteps(source) {
     if (!step) {
       const name = typeof entry === 'string' ? clampInline(entry, 60) : '';
       if (!name) return;
+      const label = toolLabel(name);
       out.push({
-        label: TOOL_LABELS[name] || name,
-        tool: TOOL_LABELS[name] ? name : '',
+        label: label || name,
+        tool: label ? name : '',
         status: STEP_STATUS.unknown,
         detail: '',
         durationText: '',
@@ -455,8 +466,10 @@ function normalizeSteps(source) {
       firstString(step.tool, step.name, step.toolName, step.tool_name, step.id, step.type),
       60,
     );
-    const label = rawName ? TOOL_LABELS[rawName] || rawName : `步骤 ${index + 1}`;
-    const tool = rawName && TOOL_LABELS[rawName] ? rawName : '';
+    const label = rawName
+      ? toolLabel(rawName) || rawName
+      : t('receipt.step.defaultLabel', { index: index + 1 });
+    const tool = rawName && TOOL_LABEL_KEYS[rawName] ? rawName : '';
     const statusValue = step.status ?? step.state ?? step.phase ?? '';
     const status = resolveStepStatus(step, statusValue);
     const detail = cleanText(
@@ -640,18 +653,18 @@ function normalizeReceipt(raw) {
     sanitizeInline(
       firstString(source.title, source.taskTitle, source.prompt, source.question, task.title),
       MAX_TITLE,
-    ) || '任务回执';
+    ) || t('receipt.title.default');
   const durationText = formatDuration(durationMsOf(source));
 
   const diagnosis = rawDiagnosis
     ? {
         kind: rawDiagnosis.kind,
         kindLabel: rawDiagnosis.kindLabel,
-        hints: rawDiagnosis.hints.length ? rawDiagnosis.hints : DEFAULT_FAILURE_HINTS,
+        hints: rawDiagnosis.hints.length ? rawDiagnosis.hints : defaultFailureHints(),
         partial: rawDiagnosis.partial,
       }
     : status.key === 'failed'
-      ? { kind: null, kindLabel: '', hints: DEFAULT_FAILURE_HINTS, partial: null }
+      ? { kind: null, kindLabel: '', hints: defaultFailureHints(), partial: null }
       : null;
 
   const rawCounts = asObject(source.counts) || {};
@@ -687,7 +700,11 @@ function normalizeReceipt(raw) {
       seen: seenCount,
       steps: steps.length,
     },
-    countsText: `已浏览 ${visitedCount} 个页面 · 引用 ${citationCount} 条 · ${unverifiedCount} 条本次未打开`,
+    countsText: t('receipt.counts', {
+      visited: visitedCount,
+      citations: citationCount,
+      unverified: unverifiedCount,
+    }),
   };
 }
 
@@ -696,14 +713,14 @@ function normalizeReceipt(raw) {
 function stateCard({ kind = 'empty', icon = 'info', title, hint, onRetry } = {}) {
   const card = el('section', {
     class: `receipt-card receipt-card--state receipt-card--${kind}`,
-    attrs: { role: 'note', 'aria-label': title || '任务回执' },
+    attrs: { role: 'note', 'aria-label': title || t('receipt.title.default') },
   });
   card.append(
     el('span', { class: 'receipt-card__state-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon(icon, 16)),
     el(
       'div',
       { class: 'receipt-card__state-copy' },
-      el('div', { class: 'receipt-card__state-title', text: title || '暂无任务回执' }),
+      el('div', { class: 'receipt-card__state-title', text: title || t('receipt.empty.title') }),
       hint ? el('div', { class: 'receipt-card__state-hint', text: hint }) : null,
     ),
   );
@@ -713,7 +730,7 @@ function stateCard({ kind = 'empty', icon = 'info', title, hint, onRetry } = {})
         'button',
         { class: 'receipt-card__retry', type: 'button', on: { click: () => onRetry() } },
         svgIcon('refresh', 12),
-        el('span', { text: '重试' }),
+        el('span', { text: t('common.retry') }),
       ),
     );
   }
@@ -753,39 +770,43 @@ function proofSection(receiptId, onProof) {
   const status = el('span', {
     class: 'receipt-card__proof-status',
     attrs: { role: 'status', 'aria-live': 'polite', 'data-status': 'idle' },
-    text: '哈希链 + Ed25519 签名，可离线独立校验',
+    text: t('receipt.proof.initial'),
   });
   const button = el(
     'button',
     {
       class: 'receipt-card__verify',
       type: 'button',
-      attrs: { 'aria-label': '验证这份执行回执的哈希链与签名' },
+      attrs: { 'aria-label': t('receipt.proof.verifyAria') },
       on: {
         click: () => {
           if (button.disabled) return;
           button.disabled = true;
           status.setAttribute('data-status', 'checking');
-          status.textContent = '正在读取证明并校验哈希链与签名…';
+          status.textContent = t('receipt.proof.checking');
           Promise.resolve()
             .then(() => onProof(receiptId))
             .then((result) => {
               if (result && result.valid === true) {
                 const shortRoot = typeof result.rootHash === 'string' && result.rootHash
-                  ? ` · root ${result.rootHash.slice(0, 16)}…`
+                  ? t('receipt.proof.rootSuffix', { hash: result.rootHash.slice(0, 16) })
                   : '';
                 status.setAttribute('data-status', 'valid');
-                status.textContent = `验证通过：哈希链完整、Ed25519 签名有效${shortRoot}`;
+                status.textContent = t('receipt.proof.valid', { root: shortRoot });
               } else {
-                const reason = result && result.reason ? String(result.reason).slice(0, 120) : '校验未通过';
+                const reason = result && result.reason
+                  ? String(result.reason).slice(0, 120)
+                  : t('receipt.proof.invalidReason');
                 status.setAttribute('data-status', 'invalid');
-                status.textContent = `验证失败：${reason}`;
+                status.textContent = t('receipt.proof.failed', { detail: reason });
               }
             })
             .catch((error) => {
-              const detail = error && error.message ? String(error.message).slice(0, 120) : '请求出错';
+              const detail = error && error.message
+                ? String(error.message).slice(0, 120)
+                : t('receipt.proof.requestError');
               status.setAttribute('data-status', 'error');
-              status.textContent = `验证失败：${detail}`;
+              status.textContent = t('receipt.proof.failed', { detail });
             })
             .finally(() => {
               button.disabled = false;
@@ -794,7 +815,7 @@ function proofSection(receiptId, onProof) {
       },
     },
     svgIcon('shield', 12),
-    el('span', { text: '验证回执' }),
+    el('span', { text: t('receipt.proof.verify') }),
   );
   const row = el(
     'div',
@@ -805,7 +826,7 @@ function proofSection(receiptId, onProof) {
     button,
     status,
   );
-  return sectionNode('可验证回执', 'shield', undefined, row, 'receipt-card__section--proof');
+  return sectionNode(t('receipt.proof.title'), 'shield', undefined, row, 'receipt-card__section--proof');
 }
 
 function sectionNode(title, iconName, count, content, extraClass = '') {
@@ -839,7 +860,10 @@ function stepsSection(model) {
     const main = el('div', { class: 'receipt-card__step-main' }, top);
     if (step.detail) main.append(el('div', { class: 'receipt-card__step-detail', text: step.detail }));
     if (step.durationText) {
-      main.append(el('div', { class: 'receipt-card__step-meta', text: `耗时 ${step.durationText}` }));
+      main.append(el('div', {
+        class: 'receipt-card__step-meta',
+        text: t('receipt.step.duration', { duration: step.durationText }),
+      }));
     }
     list.append(
       el(
@@ -855,7 +879,7 @@ function stepsSection(model) {
       ),
     );
   }
-  return sectionNode('步骤', 'list', model.steps.length, list);
+  return sectionNode(t('receipt.section.steps'), 'list', model.steps.length, list);
 }
 
 function citationsSection(model, { onOpen, onVerify }) {
@@ -878,11 +902,14 @@ function citationsSection(model, { onOpen, onVerify }) {
           {
             class: 'receipt-card__verify',
             type: 'button',
-            attrs: { 'aria-label': `核验引用：${cite.label}`, title: '核验该引用' },
+            attrs: {
+              'aria-label': t('receipt.cite.verifyAria', { label: cite.label }),
+              title: t('receipt.cite.verifyTitle'),
+            },
             on: { click: () => onVerify(cite.url, cite) },
           },
           svgIcon('shield', 12),
-          el('span', { text: '核验' }),
+          el('span', { text: t('receipt.cite.verify') }),
         ),
       );
     }
@@ -901,18 +928,24 @@ function citationsSection(model, { onOpen, onVerify }) {
     );
     const footParts = [];
     if (cite.status.key === 'visited' && cite.visitedAt) {
-      footParts.push(el('span', { class: 'receipt-card__cite-meta', text: `打开时间 ${cite.visitedAt}` }));
+      footParts.push(el('span', {
+        class: 'receipt-card__cite-meta',
+        text: t('receipt.cite.openedAt', { time: cite.visitedAt }),
+      }));
     }
     if (cite.status.key === 'seen') {
       footParts.push(
         el('span', {
           class: 'receipt-card__cite-meta',
-          text: `来源：${cite.viaText || '搜索结果'} · 本次浏览器未打开`,
+          text: t('receipt.cite.seenMeta', { via: cite.viaText || t('receipt.via.search') }),
         }),
       );
     }
     if (cite.status.key === 'unverified') {
-      footParts.push(el('span', { class: 'receipt-card__cite-hint', text: '本次浏览器未打开此链接' }));
+      footParts.push(el('span', {
+        class: 'receipt-card__cite-hint',
+        text: t('receipt.cite.unverifiedHint'),
+      }));
     }
     list.append(
       el(
@@ -927,7 +960,7 @@ function citationsSection(model, { onOpen, onVerify }) {
       ),
     );
   }
-  return sectionNode('引用来源', 'globe', model.citations.length, list);
+  return sectionNode(t('receipt.section.citations'), 'globe', model.citations.length, list);
 }
 
 function visitedSection(model, { onOpen }) {
@@ -951,11 +984,11 @@ function visitedSection(model, { onOpen }) {
         'li',
         { class: 'receipt-card__visit' },
         main,
-        el('span', { class: 'receipt-card__visit-time', text: visit.time || '时间未记录' }),
+        el('span', { class: 'receipt-card__visit-time', text: visit.time || t('receipt.visit.noTime') }),
       ),
     );
   }
-  return sectionNode('浏览轨迹', 'eye', model.visited.length, list);
+  return sectionNode(t('receipt.section.visited'), 'eye', model.visited.length, list);
 }
 
 function seenSection(model, { onOpen }) {
@@ -976,18 +1009,18 @@ function seenSection(model, { onOpen }) {
         el('div', { class: 'receipt-card__seen-meta' },
           el('span', {
             class: 'receipt-card__seen-hint',
-            text: `来源：${entry.viaText || '搜索结果'} · 本次浏览器未打开`,
+            text: t('receipt.cite.seenMeta', { via: entry.viaText || t('receipt.via.search') }),
           }),
         ),
       ),
     );
   }
-  return sectionNode('搜索结果中见到', 'search', model.seen.length, list);
+  return sectionNode(t('receipt.section.seen'), 'search', model.seen.length, list);
 }
 
 function summarySection(model) {
   return sectionNode(
-    '最终答复摘要',
+    t('receipt.section.summary'),
     'newspaper',
     undefined,
     el('p', { class: 'receipt-card__summary-text', text: model.summaryText }),
@@ -1043,7 +1076,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
         { class: 'receipt-card__partial-group' },
         el('div', {
           class: 'receipt-card__partial-group-title',
-          text: `成功的步骤（${successfulSteps.length}）`,
+          text: t('receipt.partial.successfulSteps', { count: successfulSteps.length }),
         }),
         stepList,
       ),
@@ -1073,7 +1106,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
         { class: 'receipt-card__partial-group' },
         el('div', {
           class: 'receipt-card__partial-group-title',
-          text: `已拿到的来源（${sources.length}）`,
+          text: t('receipt.partial.sources', { count: sources.length }),
         }),
         sourceList,
       ),
@@ -1083,7 +1116,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
     partialBody.append(
       el('p', {
         class: 'receipt-card__partial-empty',
-        text: '暂无已拿到的部分成果（没有成功的步骤或来源）。',
+        text: t('receipt.partial.empty'),
       }),
     );
   }
@@ -1091,16 +1124,16 @@ function failureSections(model, { onOpen, onRetry } = {}) {
   const diagnosis = model.diagnosis || {
     kind: null,
     kindLabel: '',
-    hints: DEFAULT_FAILURE_HINTS,
+    hints: defaultFailureHints(),
     partial: null,
   };
-  const hints = diagnosis.hints.length ? diagnosis.hints : DEFAULT_FAILURE_HINTS;
+  const hints = diagnosis.hints.length ? diagnosis.hints : defaultFailureHints();
   const diagnosisBody = el('div', { class: 'receipt-card__diagnosis-body' });
   if (diagnosis.kindLabel) {
     diagnosisBody.append(
       el('div', {
         class: 'receipt-card__diagnosis-kind',
-        text: `可能的原因：${diagnosis.kindLabel}`,
+        text: t('receipt.diag.possible', { kind: diagnosis.kindLabel }),
       }),
     );
   }
@@ -1108,7 +1141,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
     diagnosisBody.append(
       el('div', {
         class: 'receipt-card__diagnosis-error',
-        text: `错误信息：${model.errorText}`,
+        text: t('receipt.diag.error', { detail: model.errorText }),
         attrs: { title: model.errorText },
       }),
     );
@@ -1121,12 +1154,12 @@ function failureSections(model, { onOpen, onRetry } = {}) {
     el(
       'div',
       { class: 'receipt-card__diagnosis-hints-wrap' },
-      el('div', { class: 'receipt-card__diagnosis-subtitle', text: '建议' }),
+      el('div', { class: 'receipt-card__diagnosis-subtitle', text: t('receipt.diag.advice') }),
       hintList,
     ),
     el('div', {
       class: 'receipt-card__diagnosis-retry',
-      text: `重试建议：${retrySuggestion(diagnosis.kind)}`,
+      text: t('receipt.diag.retrySuggestion', { suggestion: retrySuggestion(diagnosis.kind) }),
     }),
   );
   // v6.4 (P0-3): turn the diagnosis advice into an actionable retry. The
@@ -1142,7 +1175,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
           {
             class: 'receipt-card__run-retry',
             type: 'button',
-            attrs: { title: '重试本次任务', 'aria-label': '重试本次任务' },
+            attrs: { title: t('receipt.retryRun.title'), 'aria-label': t('receipt.retryRun.title') },
             on: {
               click: () => {
                 try {
@@ -1155,7 +1188,7 @@ function failureSections(model, { onOpen, onRetry } = {}) {
             },
           },
           svgIcon('refresh', 12),
-          el('span', { text: '重试' }),
+          el('span', { text: t('common.retry') }),
         ),
       ),
     );
@@ -1163,14 +1196,14 @@ function failureSections(model, { onOpen, onRetry } = {}) {
 
   return [
     sectionNode(
-      '部分成果',
+      t('receipt.section.partial'),
       'layers',
       partialCount || undefined,
       partialBody,
       'receipt-card__section--partial',
     ),
     sectionNode(
-      '失败诊断',
+      t('receipt.section.diagnosis'),
       'alert-triangle',
       undefined,
       diagnosisBody,
@@ -1203,8 +1236,8 @@ export function renderReceipt(receipt, options = {}) {
     return stateCard({
       kind: 'empty',
       icon: 'info',
-      title: '暂无任务回执',
-      hint: '任务完成后，这里会显示浏览轨迹与引用核验。',
+      title: t('receipt.empty.title'),
+      hint: t('receipt.empty.hint'),
     });
   }
 
@@ -1234,7 +1267,7 @@ export function renderReceipt(receipt, options = {}) {
               'span',
               { class: 'receipt-card__meta-item' },
               svgIcon('clock', 12),
-              el('span', { text: `耗时 ${model.durationText}` }),
+              el('span', { text: t('receipt.step.duration', { duration: model.durationText }) }),
             )
           : null,
         el('span', { class: 'receipt-card__meta-item receipt-card__counts', text: model.countsText }),
@@ -1257,7 +1290,7 @@ export function renderReceipt(receipt, options = {}) {
     body.append(
       el('div', {
         class: 'receipt-card__footnote',
-        text: '仅统计本次任务中 agent 的浏览器工具轨迹，不包含你手动打开的页面。',
+        text: t('receipt.footnote'),
       }),
     );
   }
@@ -1277,7 +1310,7 @@ export function renderReceipt(receipt, options = {}) {
     'section',
     {
       class: `receipt-card receipt-card--${model.status.key}`,
-      attrs: { 'aria-label': `任务回执：${model.title}`, 'data-status': model.status.key },
+      attrs: { 'aria-label': t('receipt.aria', { title: model.title }), 'data-status': model.status.key },
     },
     details,
   );
@@ -1334,7 +1367,9 @@ function wantsOptionsObject(fn) {
 
 function callListReceipts(api, conversationId) {
   const fn = api && api.listReceipts;
-  if (typeof fn !== 'function') return Promise.reject(new Error('listReceipts 不可用'));
+  if (typeof fn !== 'function') {
+    return Promise.reject(new Error(t('common.apiNotReady', { name: 'listReceipts' })));
+  }
   if (wantsOptionsObject(fn)) {
     return Promise.resolve(fn(conversationId ? { conversationId } : undefined));
   }
@@ -1378,7 +1413,9 @@ function errorSummary(error) {
         ? error
         : '';
   const text = clampInline(raw, 120);
-  return text ? `回执加载失败：${text}` : '回执暂时无法加载，请稍后重试。';
+  return text
+    ? t('receipt.loadFailedDetail', { detail: text })
+    : t('receipt.loadFailed');
 }
 
 /* ---------- stateful component ---------- */
@@ -1459,7 +1496,7 @@ export function createReceiptCard(ctx) {
 
   let receipt = null;
   let phase = 'empty'; // empty | loading | ready | error
-  let emptyHint = '任务完成后，这里会显示浏览轨迹与引用核验。';
+  let emptyHint = t('receipt.empty.hint');
   let errorHint = '';
   let expanded = false;
   let reqSeq = 0;
@@ -1491,13 +1528,15 @@ export function createReceiptCard(ctx) {
         const result = handler(url, item);
         if (result && typeof result.catch === 'function') {
           result.catch((error) => {
-            const detail = error && error.message ? String(error.message) : '操作失败';
-            notify(`${name === 'onVerify' ? '核验' : '打开链接'}失败：${detail}`, 'error');
+            const detail = error && error.message ? String(error.message) : t('receipt.actionFailed');
+            const action = name === 'onVerify' ? t('receipt.cite.verify') : t('receipt.openLink');
+            notify(t('receipt.actionFailedDetail', { action, detail }), 'error');
           });
         }
       } catch (error) {
-        const detail = error && error.message ? String(error.message) : '操作失败';
-        notify(`${name === 'onVerify' ? '核验' : '打开链接'}失败：${detail}`, 'error');
+        const detail = error && error.message ? String(error.message) : t('receipt.actionFailed');
+        const action = name === 'onVerify' ? t('receipt.cite.verify') : t('receipt.openLink');
+        notify(t('receipt.actionFailedDetail', { action, detail }), 'error');
       }
     };
   }
@@ -1528,7 +1567,7 @@ export function createReceiptCard(ctx) {
   // api.getProof / api.verifyProof; otherwise use the same-origin endpoints.
   async function runReceiptProof(receiptId) {
     const id = cleanId(receiptId);
-    if (!id) throw new Error('缺少回执 ID');
+    if (!id) throw new Error(t('receipt.proof.missingId'));
     const api = asObject(apiCtx.api);
     let raw = null;
     if (api && typeof api.getProof === 'function') {
@@ -1537,7 +1576,7 @@ export function createReceiptCard(ctx) {
       raw = await proofFetchJson(`/api/mirror/receipts/${encodeURIComponent(id)}/proof`);
     }
     const proof = proofFromResult(raw);
-    if (!proof) throw new Error('回执证明格式无效');
+    if (!proof) throw new Error(t('receipt.proof.invalidFormat'));
     let verified = null;
     if (api && typeof api.verifyProof === 'function') {
       verified = await api.verifyProof(proof);
@@ -1559,21 +1598,21 @@ export function createReceiptCard(ctx) {
     const handler = retryRunAction();
     const id = cleanId(taskId) || currentTaskId || receiptTaskId();
     if (!handler || !id) {
-      notify('暂时无法重试该任务。', 'warn');
+      notify(t('receipt.retryUnavailable'), 'warn');
       return false;
     }
     try {
       const result = handler(id);
       if (result && typeof result.catch === 'function') {
         result.catch((error) => {
-          const detail = error && error.message ? String(error.message) : '操作失败';
-          notify(`重试失败：${detail}`, 'error');
+          const detail = error && error.message ? String(error.message) : t('receipt.actionFailed');
+          notify(t('receipt.retryFailed', { detail }), 'error');
         });
       }
       return true;
     } catch (error) {
-      const detail = error && error.message ? String(error.message) : '操作失败';
-      notify(`重试失败：${detail}`, 'error');
+      const detail = error && error.message ? String(error.message) : t('receipt.actionFailed');
+      notify(t('receipt.retryFailed', { detail }), 'error');
       return false;
     }
   }
@@ -1600,8 +1639,8 @@ export function createReceiptCard(ctx) {
         stateCard({
           kind: 'loading',
           icon: 'clock',
-          title: '正在加载任务回执…',
-          hint: '正在读取本次任务的浏览轨迹与引用核验。',
+          title: t('receipt.loading.title'),
+          hint: t('receipt.loading.hint'),
         }),
       );
       return;
@@ -1611,8 +1650,8 @@ export function createReceiptCard(ctx) {
         stateCard({
           kind: 'error',
           icon: 'alert-triangle',
-          title: '回执加载失败',
-          hint: errorHint || '回执暂时无法加载，请稍后重试。',
+          title: t('receipt.error.title'),
+          hint: errorHint || t('receipt.loadFailed'),
           onRetry: retry,
         }),
       );
@@ -1622,7 +1661,7 @@ export function createReceiptCard(ctx) {
       stateCard({
         kind: 'empty',
         icon: 'info',
-        title: '暂无任务回执',
+        title: t('receipt.empty.title'),
         hint: emptyHint,
       }),
     );
@@ -1633,7 +1672,7 @@ export function createReceiptCard(ctx) {
     if (!model) {
       receipt = null;
       phase = 'empty';
-      emptyHint = '该任务暂无回执记录。';
+      emptyHint = t('receipt.empty.task');
       attemptedKey = '';
       render();
       return;
@@ -1651,7 +1690,7 @@ export function createReceiptCard(ctx) {
     if (!api) {
       phase = 'empty';
       receipt = null;
-      emptyHint = '当前版本暂未提供任务回执。';
+      emptyHint = t('receipt.empty.noApi');
       render();
       return;
     }
@@ -1700,7 +1739,7 @@ export function createReceiptCard(ctx) {
     }
     receipt = null;
     phase = 'empty';
-    emptyHint = '该任务暂无回执记录。';
+    emptyHint = t('receipt.empty.task');
     render();
   }
 
@@ -1769,7 +1808,7 @@ export function createReceiptCard(ctx) {
       attemptedKey = '';
       receipt = null;
       phase = 'empty';
-      emptyHint = '当前版本暂未提供任务回执接口。';
+      emptyHint = t('receipt.empty.noApiEndpoint');
       render();
       return;
     }
@@ -1779,7 +1818,7 @@ export function createReceiptCard(ctx) {
       attemptedKey = '';
       receipt = null;
       phase = 'empty';
-      emptyHint = '任务完成后，这里会显示浏览轨迹与引用核验。';
+      emptyHint = t('receipt.empty.hint');
       render();
       return;
     }

@@ -9,6 +9,7 @@
 
 import { el, clear, svgIcon } from '../utils/dom.js';
 import { sanitizeText, sanitizeInline } from '../utils/sanitize.js';
+import { t } from '../i18n.js';
 
 const MAX_CRITERIA = 20;
 const MAX_GOTCHAS = 10;
@@ -19,15 +20,15 @@ const MAX_ORIGIN = 160;
 const MAX_TASK_ID = 200;
 
 const VERDICT = {
-  pass: { key: 'pass', label: '成功', icon: 'check-circle' },
-  fail: { key: 'fail', label: '失败', icon: 'alert-triangle' },
-  ungraded: { key: 'ungraded', label: '未验收', icon: 'minus' },
+  pass: { key: 'pass', get label() { return t('grader.verdict.pass'); }, icon: 'check-circle' },
+  fail: { key: 'fail', get label() { return t('grader.verdict.fail'); }, icon: 'alert-triangle' },
+  ungraded: { key: 'ungraded', get label() { return t('grader.verdict.ungraded'); }, icon: 'minus' },
 };
 
 const CRITERION_STATE = {
-  pass: { label: '通过', mark: '✓' },
-  fail: { label: '未通过', mark: '✕' },
-  unknown: { label: '未判定', mark: '·' },
+  pass: { get label() { return t('grader.criterion.pass'); }, mark: '✓' },
+  fail: { get label() { return t('grader.criterion.fail'); }, mark: '✕' },
+  unknown: { get label() { return t('grader.criterion.unknown'); }, mark: '·' },
 };
 
 /* ---------- pure helpers ---------- */
@@ -131,12 +132,13 @@ function normalizeCriteria(raw) {
     if (!item) {
       if (typeof entry === 'string') {
         const text = cleanText(entry, MAX_REASON);
-        if (text) out.push({ id: `第 ${i + 1} 条`, pass: null, reason: text, evidence: '' });
+        if (text) out.push({ id: t('grader.criterion.id', { index: i + 1 }), pass: null, reason: text, evidence: '' });
       }
       continue;
     }
     const pass = resolveCriterionPass(firstDefined(item.pass, item.passed, item.ok));
-    const id = clampInline(firstDefined(item.id, item.criterionId, `第 ${i + 1} 条`), MAX_ID) || `第 ${i + 1} 条`;
+    const fallbackId = t('grader.criterion.id', { index: i + 1 });
+    const id = clampInline(firstDefined(item.id, item.criterionId, fallbackId), MAX_ID) || fallbackId;
     const reason = cleanText(firstDefined(item.reason, item.explanation, item.detail, ''), MAX_REASON);
     const evidence = cleanText(firstDefined(item.evidence, item.evidenceText, ''), MAX_TEXT);
     out.push({ id, pass, reason, evidence });
@@ -223,11 +225,11 @@ export function normalizeGrade(raw) {
     taskId,
     verdict,
     score,
-    scoreText: score === null ? '' : `得分 ${score}`,
+    scoreText: score === null ? '' : t('grader.score', { score }),
     criteria,
     passed,
     total,
-    countText: total > 0 ? `${passed}/${total} 通过` : '',
+    countText: total > 0 ? t('grader.count', { passed, total }) : '',
     failureReason,
     gotchas,
     injectionDetected,
@@ -252,7 +254,7 @@ export function renderGraderCard(grade, options = {}) {
   const titleRow = el(
     'div',
     { class: 'grader-card__title-row' },
-    el('span', { class: 'grader-card__title', text: '独立验收' }),
+    el('span', { class: 'grader-card__title', text: t('grader.title') }),
     el(
       'span',
       { class: 'grader-card__verdict', attrs: { 'data-verdict': model.verdict.key } },
@@ -282,7 +284,7 @@ export function renderGraderCard(grade, options = {}) {
       'div',
       { class: 'grader-card__main' },
       titleRow,
-      el('div', { class: 'grader-card__disclaimer', text: '独立验收，不改变原回答' }),
+      el('div', { class: 'grader-card__disclaimer', text: t('grader.disclaimer') }),
     ),
     typeof opts.onClose === 'function'
       ? el(
@@ -290,7 +292,7 @@ export function renderGraderCard(grade, options = {}) {
           {
             class: 'grader-card__close',
             type: 'button',
-            attrs: { 'aria-label': '关闭独立验收结果', title: '关闭' },
+            attrs: { 'aria-label': t('grader.closeAria'), title: t('common.close') },
             on: { click: () => opts.onClose() },
           },
           svgIcon('x', 14),
@@ -305,7 +307,7 @@ export function renderGraderCard(grade, options = {}) {
       el('div', {
         class: 'grader-card__injection',
         attrs: { role: 'note' },
-        text: '检测到针对验收的提示注入内容；验收结论仍按独立标准判定。',
+        text: t('grader.injection'),
       }),
     );
   }
@@ -315,7 +317,7 @@ export function renderGraderCard(grade, options = {}) {
       el(
         'div',
         { class: 'grader-card__failure' },
-        el('div', { class: 'grader-card__failure-label', text: '失败原因' }),
+        el('div', { class: 'grader-card__failure-label', text: t('grader.failureReason') }),
         el('p', { class: 'grader-card__failure-text', text: model.failureReason }),
       ),
     );
@@ -324,7 +326,7 @@ export function renderGraderCard(grade, options = {}) {
   if (model.criteria.length) {
     const list = el('ul', {
       class: 'grader-card__criteria',
-      attrs: { 'aria-label': '逐条验收标准' },
+      attrs: { 'aria-label': t('grader.criteriaAria') },
     });
     model.criteria.forEach((criterion, index) => {
       const state = criterion.pass === true ? 'pass' : criterion.pass === false ? 'fail' : 'unknown';
@@ -343,7 +345,7 @@ export function renderGraderCard(grade, options = {}) {
         }),
         el('span', {
           class: 'grader-card__crit-id',
-          text: criterion.id || `第 ${index + 1} 条`,
+          text: criterion.id || t('grader.criterion.id', { index: index + 1 }),
           attrs: { title: criterion.id || '' },
         }),
         el(
@@ -358,7 +360,10 @@ export function renderGraderCard(grade, options = {}) {
       }
       if (criterion.evidence) {
         item.append(
-          el('div', { class: 'grader-card__crit-evidence', text: `依据：${criterion.evidence}` }),
+          el('div', {
+            class: 'grader-card__crit-evidence',
+            text: t('grader.evidence', { text: criterion.evidence }),
+          }),
         );
       }
       list.append(item);
@@ -367,7 +372,7 @@ export function renderGraderCard(grade, options = {}) {
       el(
         'section',
         { class: 'grader-card__section' },
-        el('div', { class: 'grader-card__section-title', text: '验收标准' }),
+        el('div', { class: 'grader-card__section-title', text: t('grader.criteriaTitle') }),
         list,
       ),
     );
@@ -377,8 +382,8 @@ export function renderGraderCard(grade, options = {}) {
         class: 'grader-card__empty',
         text:
           model.verdict.key === 'ungraded'
-            ? '尚未生成验收结果。'
-            : '本次验收未提供逐条标准。',
+            ? t('grader.emptyUngraded')
+            : t('grader.emptyNoCriteria'),
       }),
     );
   }
@@ -386,7 +391,7 @@ export function renderGraderCard(grade, options = {}) {
   if (model.gotchas.length) {
     const list = el('ul', {
       class: 'grader-card__gotchas',
-      attrs: { 'aria-label': '注意事项' },
+      attrs: { 'aria-label': t('grader.gotchasTitle') },
     });
     for (const gotcha of model.gotchas) {
       list.append(
@@ -408,7 +413,7 @@ export function renderGraderCard(grade, options = {}) {
       el(
         'section',
         { class: 'grader-card__section grader-card__section--gotchas' },
-        el('div', { class: 'grader-card__section-title', text: '注意事项' }),
+        el('div', { class: 'grader-card__section-title', text: t('grader.gotchasTitle') }),
         list,
       ),
     );
@@ -420,7 +425,7 @@ export function renderGraderCard(grade, options = {}) {
       class: `grader-card grader-card--${model.verdict.key}`,
       attrs: {
         role: 'note',
-        'aria-label': `独立验收结果：${model.verdict.label}`,
+        'aria-label': t('grader.aria', { verdict: model.verdict.label }),
         'data-verdict': model.verdict.key,
         'data-task-id': model.taskId,
       },

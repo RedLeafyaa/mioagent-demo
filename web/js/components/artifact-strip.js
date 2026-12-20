@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const KIND_ICONS = {
   image: 'image',
@@ -15,13 +16,17 @@ const KIND_ICONS = {
   other: 'paperclip',
 };
 
-const KIND_LABELS = {
-  image: '图片',
-  document: '文档',
-  data: '数据',
-  code: '代码',
-  other: '文件',
+const KIND_LABEL_KEYS = {
+  image: 'artifacts.kind.image',
+  document: 'artifacts.kind.document',
+  data: 'artifacts.kind.data',
+  code: 'artifacts.kind.code',
+  other: 'artifacts.kind.other',
 };
+
+function kindLabel(kind) {
+  return t(KIND_LABEL_KEYS[kind] || KIND_LABEL_KEYS.other);
+}
 
 /** Human-friendly byte size. */
 function formatSize(bytes) {
@@ -40,7 +45,7 @@ function kindOf(item) {
 
 function nameOf(item) {
   const name = item && (item.name || item.relPath);
-  return String(name || '未命名交付物');
+  return String(name || t('artifacts.untitled'));
 }
 
 function relPathOf(item) {
@@ -57,19 +62,22 @@ export function renderArtifacts(items, { onOpen, onDelete } = {}) {
   const list = Array.isArray(items) ? items : [];
   const strip = el('div', {
     class: 'artifact-strip',
-    attrs: { role: 'group', 'aria-label': '交付物' },
+    attrs: { role: 'group', 'aria-label': t('artifacts.title') },
   });
 
   const head = el(
     'div',
     { class: 'artifact-strip__head' },
     el('span', { class: 'artifact-strip__icon' }, svgIcon('paperclip', 14)),
-    el('span', { class: 'artifact-strip__title', text: '交付物' }),
+    el('span', { class: 'artifact-strip__title', text: t('artifacts.title') }),
     el('span', { class: 'artifact-strip__count', text: String(list.length) }),
   );
   strip.append(head);
 
   const track = el('div', { class: 'artifact-strip__track' });
+  if (!list.length) {
+    track.append(el('div', { class: 'artifact-strip__empty', text: t('artifacts.empty') }));
+  }
   strip.append(track);
 
   for (const item of list) {
@@ -77,7 +85,7 @@ export function renderArtifacts(items, { onOpen, onDelete } = {}) {
     const name = nameOf(source);
     const relPath = relPathOf(source);
     const kind = kindOf(source);
-    const meta = [KIND_LABELS[kind]];
+    const meta = [kindLabel(kind)];
     const size = formatSize(source.size);
     if (size) meta.push(size);
 
@@ -86,7 +94,7 @@ export function renderArtifacts(items, { onOpen, onDelete } = {}) {
       {
         class: 'artifact-card__action artifact-card__action--open',
         type: 'button',
-        attrs: { 'aria-label': `下载：${name}`, title: '下载' },
+        attrs: { 'aria-label': t('artifacts.downloadAria', { name }), title: t('artifacts.download') },
         on: {
           click: (event) => {
             event.stopPropagation();
@@ -102,7 +110,7 @@ export function renderArtifacts(items, { onOpen, onDelete } = {}) {
       {
         class: 'artifact-card__action artifact-card__action--delete',
         type: 'button',
-        attrs: { 'aria-label': `删除：${name}`, title: '删除' },
+        attrs: { 'aria-label': t('artifacts.deleteAria', { name }), title: t('common.delete') },
         on: {
           click: (event) => {
             event.stopPropagation();
@@ -117,7 +125,7 @@ export function renderArtifacts(items, { onOpen, onDelete } = {}) {
       'article',
       {
         class: `artifact-card artifact-card--${kind}`,
-        attrs: { role: 'listitem', 'aria-label': `${KIND_LABELS[kind]}：${name}` },
+        attrs: { role: 'listitem', 'aria-label': t('artifacts.cardAria', { kind: kindLabel(kind), name }) },
       },
       el(
         'div',
@@ -167,14 +175,14 @@ export function createArtifactStrip(ctx) {
     try {
       window.open(url, '_blank', 'noopener,noreferrer');
     } catch {
-      notify('无法打开下载链接', 'error');
+      notify(t('artifacts.openFailed'), 'error');
     }
   }
 
   async function open(relPath) {
     const api = ctx && ctx.api;
     if (!api || typeof api.downloadArtifact !== 'function') {
-      notify('下载接口尚未就绪', 'error');
+      notify(t('artifacts.downloadNotReady'), 'error');
       return;
     }
     try {
@@ -183,24 +191,30 @@ export function createArtifactStrip(ctx) {
       const url = await api.downloadArtifact(relPath);
       openWindow(url && typeof url === 'object' ? url.url : url);
     } catch (error) {
-      notify(`下载失败：${(error && error.message) || error}`, 'error');
+      notify(t('artifacts.downloadFailed', {
+        detail: (error && error.message) || t('common.unknownError'),
+      }), 'error');
     }
   }
 
   async function remove(relPath, item) {
     const api = ctx && ctx.api;
     if (!api || typeof api.removeArtifact !== 'function') {
-      notify('删除接口尚未就绪', 'error');
+      notify(t('artifacts.deleteNotReady'), 'error');
       return;
     }
     try {
       const result = await api.removeArtifact(relPath);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '删除失败');
-      notify(`已删除「${nameOf(item)}」。`, 'success');
+      if (result && result.ok === false) {
+        throw new Error(result.message || result.error || t('artifacts.deleteFailedShort'));
+      }
+      notify(t('artifacts.deleted', { name: nameOf(item) }), 'success');
       currentItems = currentItems.filter((entry) => relPathOf(entry) !== relPath);
       render();
     } catch (error) {
-      notify(`删除失败：${(error && error.message) || error}`, 'error');
+      notify(t('artifacts.deleteFailed', {
+        detail: (error && error.message) || t('common.unknownError'),
+      }), 'error');
     }
   }
 

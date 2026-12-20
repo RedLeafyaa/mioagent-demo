@@ -179,6 +179,28 @@ export function createMuseHeader(ctx) {
     svgIcon('message', 15),
     titleLabel,
   );
+  // v86 — header search entry. Lives in the desktop action cluster so the
+  // existing responsive rules hide it on narrow / mobile viewports (the rail
+  // and drawer keep their own search entry there).
+  const searchPill = el(
+    'button',
+    {
+      class: 'chat-pill chat-pill--search',
+      type: 'button',
+      attrs: { 'aria-label': t('search.open'), title: t('search.open') },
+      on: {
+        click: () => {
+          if (ctx.actions && typeof ctx.actions.openSearchPalette === 'function') {
+            ctx.actions.openSearchPalette();
+          } else if (ctx.actions && typeof ctx.actions.openDrawerSearch === 'function') {
+            ctx.actions.openDrawerSearch();
+          }
+        },
+      },
+    },
+    svgIcon('search', 15),
+    el('span', { text: t('search.open') }),
+  );
   const activityPill = el(
     'button',
     {
@@ -212,7 +234,7 @@ export function createMuseHeader(ctx) {
     el('div', { class: 'desktop-chat-actions desktop-chat-actions--left' }, titlePill),
     statusBtn,
     desktopStatus,
-    el('div', { class: 'desktop-chat-actions' }, activityPill, newPill),
+    el('div', { class: 'desktop-chat-actions' }, searchPill, activityPill, newPill),
     menuBtn,
     moreBtn,
   );

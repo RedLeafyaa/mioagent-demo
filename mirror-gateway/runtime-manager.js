@@ -24,8 +24,15 @@ export class RuntimeManager extends EventEmitter {
     super();
     this.docker = docker || new ContainerManager();
     this.local = local || new LocalChromeManager();
-    this.maxSessions = this.docker.maxSessions;
-    this.idleTtlSec = this.docker.idleTtlSec;
+    // v86-browser-slots: expose the active runtime's slot/TTL settings. The
+    // local Chrome runtime is the primary mode here; fall back to Docker's
+    // values only when the local manager has none.
+    this.maxSessions = Number.isFinite(this.local.maxSessions)
+      ? this.local.maxSessions
+      : this.docker.maxSessions;
+    this.idleTtlSec = Number.isFinite(this.local.idleTtlSec)
+      ? this.local.idleTtlSec
+      : this.docker.idleTtlSec;
     this.docker.on('sessionClosed', (info) => {
       this.emit('sessionClosed', { ...info, runtime: 'docker' });
     });

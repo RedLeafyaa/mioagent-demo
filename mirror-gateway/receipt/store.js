@@ -71,6 +71,211 @@ function clipTrim(value, max) {
   return clip(value, max).trim();
 }
 
+// v86-grader-trace: bounded, secret-redacted evidence helpers shared by the
+// gateway receipt collector and the independent grader trace summary.
+export const GRADER_TRACE_LIMITS = Object.freeze({
+  maxChars: 4000,
+  maxItems: 20,
+  excerptChars: 300,
+  inputChars: 160,
+  maxSources: 30,
+  maxUrlChars: 2048,
+  maxTitleChars: 200,
+});
+
+const SECRET_KEY_PATTERN = 'access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|token|password|passwd|secret|api[_-]?key|apikey|authorization|cookie|set-cookie|private[_-]?key|client[_-]?secret';
+
+function redactSecrets(value) {
+  let text = typeof value === 'string' ? value : '';
+  if (!text) return '';
+  text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
+  text = text.replace(
+    new RegExp(`(["']?(?:${SECRET_KEY_PATTERN})["']?\\s*[:=]\\s*)(["']?)([^"'\\s,;}&]+)\\2`, 'gi'),
+    (_match, prefix, quote) => `${prefix}${quote}[REDACTED]${quote}`,
+  );
+  text = text.replace(
+    /([?&](?:access[_-]?token|refresh[_-]?token|token|password|passwd|secret|api[_-]?key|apikey|key|signature|sig|auth|authorization|session)=)[^&#\s"'<>]+/gi,
+    '$1[REDACTED]',
+  );
+  text = text.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]');
+  return text;
+}
+
+function traceClean(value, max) {
+  if (value === undefined || value === null) return '';
+  let text;
+  if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value); } catch { text = String(value); }
+  }
+  if (typeof text !== 'string') text = String(value);
+  text = redactSecrets(text)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (max <= 0) return '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * Bounded plain-text evidence summary for the independent grader.
+ * Includes the opened URL list, tool names and a short excerpt of each tool
+ * result (plus optional input excerpt for bash/script commands). Never reads
+ * model thinking and redacts credential-shaped text before clipping.
+ */
+export function graderTraceSummary(steps, sources) {
+  const limits = GRADER_TRACE_LIMITS;
+  const lines = [];
+  const urls = [];
+  const seenUrls = new Set();
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const raw = source && typeof source === 'object' ? source.url : source;
+    if (typeof raw !== 'string') continue;
+    const url = redactSecrets(raw).trim().slice(0, limits.maxUrlChars);
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    urls.push(url);
+    if (urls.length >= limits.maxSources) break;
+  }
+  if (urls.length) {
+    let urlLine = `已打开网页: ${urls.join(', ')}`;
+    if (urlLine.length > 1600) urlLine = `${urlLine.slice(0, 1599)}…`;
+    lines.push(urlLine);
+  }
+  const toolNames = [];
+  const outputLines = [];
+  for (const step of Array.isArray(steps) ? steps : []) {
+    if (!step || typeof step !== 'object') continue;
+    const tool = traceClean(step.tool || 'tool', 80) || 'tool';
+    const failed = step.status === 'error' || step.status === 'failed';
+    if (toolNames.length < limits.maxItems) {
+      toolNames.push(`${tool}${failed ? '(失败)' : ''}`);
+    }
+    if (outputLines.length >= limits.maxItems) continue;
+    const input = traceClean(step.inputExcerpt ?? step.input ?? '', limits.inputChars);
+    const output = traceClean(step.detail ?? step.resultExcerpt ?? step.excerpt ?? '', limits.excerptChars);
+    if (!input && !output) continue;
+    const parts = [];
+    if (input) parts.push(`入参: ${input}`);
+    if (output) parts.push(`输出: ${output}`);
+    outputLines.push(`- ${tool}${failed ? '(失败)' : ''}: ${parts.join(' | ')}`);
+  }
+  if (toolNames.length) lines.push(`工具调用: ${toolNames.join(', ')}`);
+  if (outputLines.length) lines.push('工具输出摘要:', ...outputLines);
+  let summary = lines.join('\n');
+  if (summary.length > limits.maxChars) {
+    summary = `${summary.slice(0, limits.maxChars - 1)}…`;
+  }
+  return summary;
+}
+
+function parseJsonObject(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text || (text[0] !== '{' && text[0] !== '[')) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanSourceUrl(value, max) {
+  if (typeof value !== 'string') return '';
+  let url = value.trim().replace(/^[<("'[]+/, '').replace(/[>)"'\].,;，。；：）】》」』]+$/, '');
+  if (!/^https?:\/\//i.test(url)) return '';
+  url = redactSecrets(url).trim();
+  return url.length > max ? url.slice(0, max) : url;
+}
+
+const SOURCE_TOOL_RE = /(navigate|session_open|browser_search)/i;
+
+/**
+ * Pure source collector for receipt.sources. Browser navigation (including
+ * browser_session_open's initialUrl) records both the requested URL and the
+ * final page URL; browser_search records the search page URL. Failed tool
+ * calls contribute nothing. URLs are deduped, redacted and length-bounded.
+ */
+export function receiptSourceCandidates({ tool, input, result, error, failed } = {}) {
+  const toolName = typeof tool === 'string' ? tool : '';
+  if (failed || error) return [];
+  if (!SOURCE_TOOL_RE.test(toolName)) return [];
+  const limits = GRADER_TRACE_LIMITS;
+  const found = [];
+  const seen = new Set();
+  const add = (raw, title) => {
+    const url = cleanSourceUrl(raw, limits.maxUrlChars);
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    const cleanTitle = typeof title === 'string' ? traceClean(title, limits.maxTitleChars) : '';
+    found.push({ url, ...(cleanTitle ? { title: cleanTitle } : {}) });
+  };
+  const addObject = (obj, fallbackTitle) => {
+    if (!obj || typeof obj !== 'object') return;
+    const commonTitle = (typeof fallbackTitle === 'string' && fallbackTitle)
+      || (typeof obj.title === 'string' && obj.title)
+      || (obj.page && typeof obj.page.title === 'string' && obj.page.title)
+      || (obj.navigation && typeof obj.navigation.title === 'string' && obj.navigation.title)
+      || '';
+    add(obj.url, commonTitle);
+    add(obj.finalUrl, commonTitle);
+    add(obj.initialUrl, commonTitle);
+    add(obj.target, commonTitle);
+    add(obj.requestedUrl, commonTitle);
+    if (obj.page && typeof obj.page === 'object') {
+      add(obj.page.url, commonTitle);
+      add(obj.page.finalUrl, commonTitle);
+    }
+    if (obj.navigation && typeof obj.navigation === 'object') {
+      add(obj.navigation.url, commonTitle);
+      add(obj.navigation.finalUrl, commonTitle);
+      add(obj.navigation.requestedUrl, commonTitle);
+    }
+  };
+  let resultText = typeof result === 'string' ? result : '';
+  if (result && typeof result === 'object') {
+    const content = Array.isArray(result) ? result : (Array.isArray(result.content) ? result.content : null);
+    if (content) {
+      const parts = [];
+      for (const part of content) {
+        if (typeof part === 'string') parts.push(part);
+        else if (part && typeof part === 'object' && typeof part.text === 'string') parts.push(part.text);
+      }
+      if (parts.length) resultText = parts.join('\n');
+    }
+  }
+  if (result && typeof result === 'object' && !Array.isArray(result)) addObject(result);
+  const parsedResult = resultText
+    ? parseJsonObject(resultText)
+    : (result && typeof result === 'object' ? result : null);
+  if (parsedResult && typeof parsedResult === 'object') addObject(parsedResult);
+  if (resultText) {
+    const patterns = [
+      /(?:URL|url|最终URL|finalUrl|requestedUrl)\s*[：:]\s*(https?:\/\/[^\s"'<>]+)/g,
+      /"(?:url|finalUrl|requestedUrl|initialUrl)"\s*:\s*"(https?:\/\/[^"]+)"/g,
+    ];
+    for (const pattern of patterns) {
+      for (const match of resultText.matchAll(pattern)) add(match[1]);
+    }
+    const titleMatch = /(?:^|\n)\s*(?:Title|标题)\s*[：:]\s*(.+)$/im.exec(resultText);
+    if (titleMatch) {
+      const title = traceClean(titleMatch[1], limits.maxTitleChars);
+      if (title) {
+        for (const entry of found) {
+          if (!entry.title) entry.title = title;
+        }
+      }
+    }
+  }
+  if (input && typeof input === 'object') {
+    add(input.url);
+    add(input.initialUrl);
+    add(input.target);
+  }
+  return found;
+}
+
 function textField(value, max) {
   if (value === undefined || value === null) return '';
   const text = typeof value === 'string' ? value : String(value);

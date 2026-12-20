@@ -25,6 +25,7 @@
    ========================================================================== */
 
 import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 const LOCAL_PREFIX = 'mioagent.contextLens.overrides.v1';
 const DISPLAY_TEXT_LIMIT = 2000;
@@ -33,20 +34,20 @@ const DEFAULT_MAX_CHARS = 6000;
 let uidCounter = 0;
 
 const KNOWN = {
-  compaction: { label: '上下文压缩摘要', icon: 'layers', togglable: true },
-  plan: { label: '执行计划指令', icon: 'list', togglable: false },
-  planDraft: { label: '计划草稿', icon: 'list', togglable: false },
-  identity: { label: '身份/人设', icon: 'user', togglable: true },
-  memory: { label: '使用者记忆', icon: 'fingerprint', togglable: true },
-  instructions: { label: '自定义指令', icon: 'sliders', togglable: true },
-  skills: { label: '技能', icon: 'sparkles', togglable: true },
-  knowledge: { label: '相关资料', icon: 'search', togglable: true },
-  notes: { label: '站点经验', icon: 'globe', togglable: true },
-  preferences: { label: '偏好参考', icon: 'sliders', togglable: true },
-  attachments: { label: '附件', icon: 'paperclip', togglable: false },
-  goals: { label: '目标', icon: 'target', togglable: true },
-  budget: { label: '时间预算', icon: 'clock', togglable: false, kind: 'info' },
-  hint: { label: '浏览器策略', icon: 'globe', togglable: false },
+  compaction: { get label() { return t('context.section.compaction'); }, icon: 'layers', togglable: true },
+  plan: { get label() { return t('context.section.plan'); }, icon: 'list', togglable: false },
+  planDraft: { get label() { return t('context.section.planDraft'); }, icon: 'list', togglable: false },
+  identity: { get label() { return t('context.section.identity'); }, icon: 'user', togglable: true },
+  memory: { get label() { return t('context.section.memory'); }, icon: 'fingerprint', togglable: true },
+  instructions: { get label() { return t('context.section.instructions'); }, icon: 'sliders', togglable: true },
+  skills: { get label() { return t('context.section.skills'); }, icon: 'sparkles', togglable: true },
+  knowledge: { get label() { return t('context.section.knowledge'); }, icon: 'search', togglable: true },
+  notes: { get label() { return t('context.section.notes'); }, icon: 'globe', togglable: true },
+  preferences: { get label() { return t('context.section.preferences'); }, icon: 'sliders', togglable: true },
+  attachments: { get label() { return t('context.section.attachments'); }, icon: 'paperclip', togglable: false },
+  goals: { get label() { return t('context.section.goals'); }, icon: 'target', togglable: true },
+  budget: { get label() { return t('context.section.budget'); }, icon: 'clock', togglable: false, kind: 'info' },
+  hint: { get label() { return t('context.section.hint'); }, icon: 'globe', togglable: false },
 };
 
 /* Compact (lowercase, separators stripped) aliases → canonical section id. */
@@ -140,11 +141,11 @@ const RANK = {
 };
 
 const COUNT_UNITS = {
-  memory: '条',
-  skills: '个',
-  knowledge: '条',
-  attachments: '个',
-  goals: '个',
+  memory: 'context.unit.memory',
+  skills: 'context.unit.skills',
+  knowledge: 'context.unit.knowledge',
+  attachments: 'context.unit.attachments',
+  goals: 'context.unit.goals',
 };
 
 const PARSABLE_IDS = new Set(['memory', 'skills', 'knowledge', 'attachments', 'goals']);
@@ -192,7 +193,7 @@ function rankOf(id) {
 }
 
 function errorText(error) {
-  if (!error) return '未知错误';
+  if (!error) return t('common.unknownError');
   if (typeof error === 'string') return error.slice(0, 240);
   const payload = error.payload && typeof error.payload === 'object' ? error.payload : null;
   const message = error.message || (payload && (payload.message || payload.error)) || error.error || error.code;
@@ -211,15 +212,21 @@ function formatBytes(bytes) {
 function formatDuration(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n) || n <= 0) return '';
-  if (n < 1000) return `${Math.round(n)} 毫秒`;
+  if (n < 1000) return t('duration.ms', { n: Math.round(n) });
   const totalSec = Math.round(n / 1000);
-  if (totalSec < 60) return `${totalSec} 秒`;
+  if (totalSec < 60) return t('duration.sec', { n: totalSec });
   const minutes = Math.floor(totalSec / 60);
   const restSec = totalSec % 60;
-  if (minutes < 60) return restSec ? `${minutes} 分 ${restSec} 秒` : `${minutes} 分钟`;
+  if (minutes < 60) {
+    return restSec
+      ? t('duration.minSec', { n: minutes, s: restSec })
+      : t('duration.min', { n: minutes });
+  }
   const hours = Math.floor(minutes / 60);
   const restMin = minutes % 60;
-  return restMin ? `${hours} 小时 ${restMin} 分钟` : `${hours} 小时`;
+  return restMin
+    ? t('duration.hourMin', { n: hours, m: restMin })
+    : t('duration.hour', { n: hours });
 }
 
 /** Accept ms / seconds / a label / an object; return a short readable string. */
@@ -303,9 +310,13 @@ function normalizeItem(raw, sectionId) {
     text = firstText(raw.snippet, raw.text, raw.excerpt, raw.content, raw.summary, raw.description);
     const sourceType = firstText(raw.sourceType, raw.type, raw.kind);
     if (sourceType) metaParts.push(sourceType);
-    if (raw.sourceId != null && raw.sourceId !== '') metaParts.push(`来源 ${String(raw.sourceId)}`);
+    if (raw.sourceId != null && raw.sourceId !== '') {
+      metaParts.push(t('context.meta.source', { id: String(raw.sourceId) }));
+    }
     if (raw.url) metaParts.push(String(raw.url));
-    if (raw.score != null && Number.isFinite(Number(raw.score))) metaParts.push(`相关度 ${Number(raw.score).toFixed(2)}`);
+    if (raw.score != null && Number.isFinite(Number(raw.score))) {
+      metaParts.push(t('context.meta.relevance', { score: Number(raw.score).toFixed(2) }));
+    }
   } else if (sectionId === 'memory') {
     title = firstText(raw.title, raw.name, raw.label);
     text = firstText(raw.text, raw.content, raw.value, raw.memory);
@@ -313,7 +324,10 @@ function normalizeItem(raw, sectionId) {
     title = firstText(raw.name, raw.title, raw.label, raw.skill);
     const description = firstText(raw.description, raw.summary);
     const instructions = firstText(raw.instructions, raw.instruction, raw.content, raw.text, raw.prompt);
-    text = [description, instructions ? `指令：${instructions}` : ''].filter(Boolean).join('\n');
+    text = [
+      description,
+      instructions ? t('context.meta.instructions', { text: instructions }) : '',
+    ].filter(Boolean).join('\n');
     if (!text) text = firstText(raw.value);
   } else if (sectionId === 'attachments') {
     title = firstText(raw.name, raw.filename, raw.title, raw.path, raw.relPath);
@@ -332,10 +346,10 @@ function normalizeItem(raw, sectionId) {
   if (!title && !text) {
     const described = describeValue(raw);
     const [first, ...rest] = described.split('\n');
-    title = first || '条目';
+    title = first || t('context.item.untitled');
     text = rest.join('\n');
   }
-  if (!title) title = sectionId === 'memory' ? '' : '条目';
+  if (!title) title = sectionId === 'memory' ? '' : t('context.item.untitled');
   return { title: String(title || ''), text: String(text || ''), meta: metaParts.join(' · ') };
 }
 
@@ -350,8 +364,15 @@ function parseTextItems(sectionId, text) {
     for (const line of source.split(/\r?\n/)) {
       const match = hitPattern.exec(line.trim());
       if (!match) continue;
-      const meta = [match[3] || '', `来源 ${match[1]}`].filter(Boolean).join(' · ');
-      hits.push({ title: match[2] || '未命名资料', text: match[4] || '', meta });
+      const meta = [
+        match[3] || '',
+        t('context.meta.source', { id: match[1] }),
+      ].filter(Boolean).join(' · ');
+      hits.push({
+        title: match[2] || t('context.item.untitledMaterial'),
+        text: match[4] || '',
+        meta,
+      });
     }
     return hits;
   }
@@ -364,7 +385,7 @@ function parseTextItems(sectionId, text) {
         const index = body.search(/[：:]/);
         const title = index > 0 ? body.slice(0, index).trim() : body.trim();
         const itemText = index > 0 ? body.slice(index + 1).trim() : '';
-        items.push({ title: title || '技能', text: itemText, meta: '' });
+        items.push({ title: title || t('context.section.skills'), text: itemText, meta: '' });
       } else if (items.length && /^\s+指令[：:]/.test(line)) {
         const previous = items[items.length - 1];
         previous.text = [previous.text, line.trim()].filter(Boolean).join('\n');
@@ -396,7 +417,7 @@ function placeholderFor(id) {
   if (id === 'budget') {
     return {
       id,
-      title: meta.label || '时间预算',
+      title: meta.label || t('context.section.budget'),
       text: '',
       togglable: false,
       kind: 'info',
@@ -407,7 +428,7 @@ function placeholderFor(id) {
   }
   return {
     id,
-    title: meta.label || '上下文',
+    title: meta.label || t('context.title.fallback'),
     text: '',
     togglable: meta.togglable === true,
     count: Object.prototype.hasOwnProperty.call(COUNT_UNITS, id) ? 0 : undefined,
@@ -421,7 +442,7 @@ function normalizeSection(raw, index, opts = {}) {
   const rawId = firstText(src.id, src.key, src.type, src.name) || `section-${index}`;
   const id = normalizeId(rawId) || `section-${index}`;
   const meta = KNOWN[id] || {};
-  const title = firstText(src.title, src.label, meta.label) || rawId || '上下文';
+  const title = firstText(src.title, src.label, meta.label) || rawId || t('context.title.fallback');
 
   let items = [];
   let hadExplicitList = false;
@@ -579,7 +600,7 @@ function normalizeSections(rawList, opts = {}) {
       ...entry,
       id: entry.id || entry.key || `notWired-${index}`,
       title: entry.title || entry.label || '',
-      text: firstText(entry.message, entry.text, entry.reason, '已保存，但当前未注入'),
+      text: firstText(entry.message, entry.text, entry.reason, t('context.notInjectedSaved')),
       togglable: false,
       injected: false,
       notWired: true,
@@ -754,18 +775,20 @@ function omittedLabel(entry, sections) {
 }
 
 function statusOf(section) {
-  if (section.notWired) return { key: 'notwired', label: '未接线' };
-  if (section.reason === 'error') return { key: 'error', label: '读取失败' };
-  if (section.omitted) return { key: 'omitted', label: '已省略' };
+  if (section.notWired) return { key: 'notwired', label: t('context.status.notWired') };
+  if (section.reason === 'error') return { key: 'error', label: t('context.status.error') };
+  if (section.omitted) return { key: 'omitted', label: t('context.status.omitted') };
   if (section.kind === 'info') {
     return section.configured
-      ? { key: 'info', label: '已配置' }
-      : { key: 'empty', label: '未设置' };
+      ? { key: 'info', label: t('context.status.configured') }
+      : { key: 'empty', label: t('context.status.unset') };
   }
-  if (!section.enabled || section.reason === 'disabled') return { key: 'off', label: '已关闭' };
-  if (section.truncated) return { key: 'truncated', label: '已截断' };
-  if (section.injected) return { key: 'injected', label: '已注入' };
-  return { key: 'empty', label: '无内容' };
+  if (!section.enabled || section.reason === 'disabled') {
+    return { key: 'off', label: t('context.status.off') };
+  }
+  if (section.truncated) return { key: 'truncated', label: t('context.status.truncated') };
+  if (section.injected) return { key: 'injected', label: t('context.status.injected') };
+  return { key: 'empty', label: t('context.status.empty') };
 }
 
 function iconFor(section) {
@@ -776,18 +799,20 @@ function iconFor(section) {
 function metaFor(section) {
   const parts = [];
   const unit = COUNT_UNITS[section.id];
-  if (unit && section.count != null) parts.push(`${section.count} ${unit}`);
+  if (unit && section.count != null) {
+    parts.push(t('context.meta.count', { count: section.count, unit: t(unit) }));
+  }
   if (section.kind === 'info') {
     if (section.configured && section.text) {
       const firstLine = section.text.replace(/^\[[^\]]+\]\s*/, '').split(/\r?\n/).find((line) => line.trim());
       if (firstLine) parts.push(clampText(firstLine, 48));
     }
   } else if (section.limit != null) {
-    parts.push(`${section.chars}/${section.limit} 字`);
+    parts.push(t('context.meta.charsLimit', { chars: section.chars, limit: section.limit }));
   } else if (section.chars > 0) {
-    parts.push(`${section.chars} 字`);
+    parts.push(t('context.meta.chars', { chars: section.chars }));
   }
-  if (section.notWired) parts.push('已保存但未注入');
+  if (section.notWired) parts.push(t('context.meta.savedNotInjected'));
   return parts.join(' · ');
 }
 
@@ -836,11 +861,11 @@ export function renderContextLens(input, options = {}) {
 
   const readOnly = opts.readOnly === true || typeof opts.onToggle !== 'function';
   const mode = opts.mode === 'applied' ? 'applied' : (opts.mode === 'preview' ? 'preview' : (readOnly ? 'applied' : 'preview'));
-  const title = firstText(opts.title) || '本次上下文';
+  const title = firstText(opts.title) || t('context.title.default');
   const note = typeof opts.note === 'string' && opts.note
     ? opts.note
-    : '这里只列出 gateway 注入给 Agent 的用户上下文；DSH 系统提示与工具说明由 DSH 管理。';
-  const emptyText = firstText(opts.emptyText) || '暂无上下文分段。';
+    : t('context.note.default');
+  const emptyText = firstText(opts.emptyText) || t('context.empty.default');
   const loading = opts.loading === true;
   const error = typeof opts.error === 'string' ? opts.error : '';
   const errorMessage = error ? clampText(error, 240) : '';
@@ -867,7 +892,7 @@ export function renderContextLens(input, options = {}) {
     el('h2', { class: 'ctx-lens__title', text: title }),
     el('span', {
       class: `ctx-badge ctx-badge--${mode === 'applied' ? 'injected' : 'preview'}`,
-      text: opts.modeLabel || (mode === 'applied' ? '已注入' : '将注入'),
+      text: opts.modeLabel || (mode === 'applied' ? t('context.mode.applied') : t('context.mode.preview')),
     }),
   );
   head.append(titleRow);
@@ -875,9 +900,13 @@ export function renderContextLens(input, options = {}) {
 
   const injectedCount = sections.filter((section) => section.kind !== 'info' && section.injected).length;
   const offCount = sections.filter((section) => section.togglable && section.enabled === false && !section.notWired).length;
-  const summaryParts = [`${mode === 'applied' ? '已注入' : '将注入'} ${injectedCount} 段`];
-  if (offCount) summaryParts.push(`已关闭 ${offCount} 段`);
-  summaryParts.push(`共记录 ${sections.length} 段`);
+  const summaryParts = [
+    t(mode === 'applied' ? 'context.summary.applied' : 'context.summary.preview', {
+      count: injectedCount,
+    }),
+  ];
+  if (offCount) summaryParts.push(t('context.summary.off', { count: offCount }));
+  summaryParts.push(t('context.summary.total', { count: sections.length }));
   head.append(el('div', { class: 'ctx-lens__summary', text: summaryParts.join(' · ') }));
 
   const { maxChars, usedChars, overBudget, omitted } = computedTotals;
@@ -886,11 +915,11 @@ export function renderContextLens(input, options = {}) {
     class: 'ctx-preview-bar',
     attrs: {
       role: 'progressbar',
-      'aria-label': '上下文预算',
+      'aria-label': t('context.budget.aria'),
       'aria-valuemin': '0',
       'aria-valuemax': String(maxChars),
       'aria-valuenow': String(Math.min(usedChars, maxChars)),
-      'aria-valuetext': `${usedChars} / ${maxChars} 字`,
+      'aria-valuetext': t('context.budget.text', { used: usedChars, max: maxChars }),
     },
   });
   progress.append(el('div', {
@@ -901,20 +930,28 @@ export function renderContextLens(input, options = {}) {
     'div',
     { class: 'ctx-lens__budget' },
     progress,
-    el('span', { class: 'ctx-lens__budget-text', text: `${usedChars} / ${maxChars} 字` }),
+    el('span', {
+      class: 'ctx-lens__budget-text',
+      text: t('context.budget.text', { used: usedChars, max: maxChars }),
+    }),
   ));
 
   if (overBudget || omitted.length) {
     const over = Math.max(0, usedChars - maxChars);
     const omittedLabels = omitted.map((entry) => omittedLabel(entry, sections));
+    const labels = omittedLabels.join(t('context.listSeparator'));
     let warnText = '';
-    if (overBudget) warnText = over > 0 ? `超出上下文预算 ${over} 字` : '上下文已超出预算';
+    if (overBudget) {
+      warnText = over > 0
+        ? t('context.warn.overBy', { over })
+        : t('context.warn.over');
+    }
     if (omittedLabels.length) {
       warnText = warnText
-        ? `${warnText}；以下内容会被省略：${omittedLabels.join('、')}`
-        : `以下内容因预算被省略：${omittedLabels.join('、')}`;
+        ? t('context.warn.omittedList', { warn: warnText, labels })
+        : t('context.warn.omittedOnly', { labels });
     } else if (overBudget) {
-      warnText = `${warnText}，超限部分会被截断。`;
+      warnText = t('context.warn.truncated', { warn: warnText });
     }
     head.append(el(
       'div',
@@ -929,7 +966,7 @@ export function renderContextLens(input, options = {}) {
       'div',
       { class: 'ctx-lens__status', attrs: { role: 'status', 'aria-live': 'polite' } },
       svgIcon('refresh', 14),
-      el('span', { text: '正在刷新上下文预览…' }),
+      el('span', { text: t('context.loading') }),
     ));
   }
 
@@ -938,14 +975,14 @@ export function renderContextLens(input, options = {}) {
       'div',
       { class: 'ctx-warn ctx-warn--danger', attrs: { role: 'alert' } },
       svgIcon('alert-triangle', 15),
-      el('span', { class: 'ctx-warn__text', text: `上下文预览失败：${errorMessage}` }),
+      el('span', { class: 'ctx-warn__text', text: t('context.previewFailed', { detail: errorMessage }) }),
     );
     if (typeof opts.onRetry === 'function') {
       errorBox.append(el(
         'button',
         { class: 'ctx-retry', type: 'button', on: { click: () => { try { const r = opts.onRetry(); if (r && typeof r.catch === 'function') r.catch(() => {}); } catch { /* ignore */ } } } },
         svgIcon('refresh', 14),
-        el('span', { text: '重试' }),
+        el('span', { text: t('common.retry') }),
       ));
     }
     head.append(errorBox);
@@ -958,13 +995,13 @@ export function renderContextLens(input, options = {}) {
   function appendDetailContent(detail, section) {
     const notes = [];
     if (section.notWired) {
-      notes.push('该段已保存，但当前 gateway 未将其注入（未接线）。');
+      notes.push(t('context.note.notWired'));
     } else if (!section.enabled) {
-      notes.push(section.togglable ? '本次发送不注入此段；已保存的内容不会被删除。' : '此段当前未注入。');
+      notes.push(section.togglable ? t('context.note.toggledOff') : t('context.note.notInjected'));
     }
-    if (section.omitted) notes.push('因上下文预算不足，此段被省略。');
-    if (section.truncated && !section.omitted) notes.push('此段因单段长度上限被截断。');
-    if (section.reason === 'error') notes.push('读取该段失败；任务会继续，不会被阻塞。');
+    if (section.omitted) notes.push(t('context.note.omitted'));
+    if (section.truncated && !section.omitted) notes.push(t('context.note.truncated'));
+    if (section.reason === 'error') notes.push(t('context.note.readError'));
     for (const noteText of notes) {
       detail.append(el('p', { class: 'ctx-row__note', text: noteText }));
     }
@@ -977,7 +1014,12 @@ export function renderContextLens(input, options = {}) {
         if (item.title) row.append(el('span', { class: 'ctx-row__item-title', text: item.title }));
         if (item.meta) row.append(el('span', { class: 'ctx-row__item-meta', text: item.meta }));
         if (item.text) row.append(el('span', { class: 'ctx-row__item-text', text: item.text }));
-        if (!item.title && !item.text) row.append(el('span', { class: 'ctx-row__item-text', text: item.meta || '条目' }));
+        if (!item.title && !item.text) {
+          row.append(el('span', {
+            class: 'ctx-row__item-text',
+            text: item.meta || t('context.item.untitled'),
+          }));
+        }
         items.append(row);
       }
       detail.append(items);
@@ -991,17 +1033,22 @@ export function renderContextLens(input, options = {}) {
       if (long) {
         detail.append(el('p', {
           class: 'ctx-row__note',
-          text: `仅显示前 ${DISPLAY_TEXT_LIMIT} 字，完整内容共 ${section.text.length} 字。`,
+          text: t('context.truncatedDisplay', {
+            limit: DISPLAY_TEXT_LIMIT,
+            total: section.text.length,
+          }),
         }));
       }
     }
 
     if (!showItems && !showText) {
       const emptyLine = section.reason === 'error'
-        ? '未能读取到该段内容。'
+        ? t('context.emptyLine.readError')
         : (section.kind === 'info'
-          ? '未设置时间预算。'
-          : (section.notWired ? '' : (section.enabled ? '当前没有可注入的内容。' : '')));
+          ? t('context.emptyLine.budgetUnset')
+          : (section.notWired
+            ? ''
+            : (section.enabled ? t('context.emptyLine.noContent') : '')));
       if (emptyLine) detail.append(el('p', { class: 'ctx-row__empty', text: emptyLine }));
     }
   }
@@ -1080,8 +1127,10 @@ export function renderContextLens(input, options = {}) {
           role: 'switch',
           'aria-checked': String(section.enabled),
           'aria-disabled': locked ? 'true' : undefined,
-          'aria-label': `${section.enabled ? '关闭' : '开启'}「${section.title}」的注入`,
-          title: locked ? '该段当前未启用（由全局设置或任务决定），无法仅在此开启' : undefined,
+          'aria-label': t(section.enabled ? 'context.toggle.offAria' : 'context.toggle.onAria', {
+            title: section.title,
+          }),
+          title: locked ? t('context.toggle.lockedTitle') : undefined,
         },
       });
       toggle.addEventListener('click', () => {
@@ -1097,7 +1146,7 @@ export function renderContextLens(input, options = {}) {
     } else if (!readOnly && !section.togglable && !section.notWired) {
       main.append(el(
         'span',
-        { class: 'ctx-row__fixed', attrs: { title: '固定注入，不可关闭', 'aria-hidden': 'true' } },
+        { class: 'ctx-row__fixed', attrs: { title: t('context.toggle.fixedTitle'), 'aria-hidden': 'true' } },
         svgIcon('lock', 14),
       ));
     }
@@ -1118,12 +1167,12 @@ export function renderContextLens(input, options = {}) {
   if (readOnly) {
     foot.append(el('p', {
       class: 'ctx-lens__foot-note',
-      text: '以上是任务开始时记录的注入摘要；正文仅用于核对，不会再次发送。',
+      text: t('context.footer.readOnly'),
     }));
   } else {
     foot.append(el('p', {
       class: 'ctx-lens__foot-note',
-      text: '开关只影响本次发送，不会删除已保存的记忆、技能或资料。',
+      text: t('context.footer.editable'),
     }));
   }
   root.append(foot);
@@ -1191,11 +1240,11 @@ function buildFallbackSections(state, remote, ctx) {
   agentName = agentName || firstText(src.agentName, src.name, src.identityName);
   soul = soul || firstText(src.soul, src.persona);
   const identityItems = [];
-  if (agentName) identityItems.push({ title: '名称', text: agentName, meta: '' });
-  if (soul) identityItems.push({ title: '人设 / soul', text: soul, meta: '' });
+  if (agentName) identityItems.push({ title: t('context.item.name'), text: agentName, meta: '' });
+  if (soul) identityItems.push({ title: t('context.item.soul'), text: soul, meta: '' });
   out.push({
     id: 'identity',
-    title: '身份/人设',
+    title: t('context.section.identity'),
     items: identityItems,
     togglable: true,
     notWired: src.identityNotWired === true,
@@ -1227,7 +1276,7 @@ function buildFallbackSections(state, remote, ctx) {
   const memoryError = firstText(rem.memoryError, src.memoryError);
   out.push({
     id: 'memory',
-    title: '使用者记忆',
+    title: t('context.section.memory'),
     items: rawMemories.map((entry) => normalizeItem(entry, 'memory')).filter(Boolean),
     count: rawMemories.length,
     togglable: true,
@@ -1238,7 +1287,7 @@ function buildFallbackSections(state, remote, ctx) {
   });
   out.push({
     id: 'instructions',
-    title: '自定义指令',
+    title: t('context.section.instructions'),
     text: customInstructions,
     togglable: true,
     enabled: memoryEnabled,
@@ -1252,7 +1301,7 @@ function buildFallbackSections(state, remote, ctx) {
   const skillsError = firstText(rem.skillsError, src.skillsError);
   out.push({
     id: 'skills',
-    title: '技能',
+    title: t('context.section.skills'),
     items: (Array.isArray(skillsRaw) ? skillsRaw : []).map((entry) => normalizeItem(entry, 'skills')).filter(Boolean),
     count: Array.isArray(skillsRaw) ? skillsRaw.length : 0,
     togglable: true,
@@ -1282,7 +1331,7 @@ function buildFallbackSections(state, remote, ctx) {
   }
   out.push({
     id: 'knowledge',
-    title: '相关资料',
+    title: t('context.section.knowledge'),
     items: knowledgeHits.map((entry) => normalizeItem(entry, 'knowledge')).filter(Boolean),
     count: knowledgeHits.length,
     togglable: true,
@@ -1303,7 +1352,7 @@ function buildFallbackSections(state, remote, ctx) {
     : extractArray(attachmentSource, 'attachments');
   out.push({
     id: 'attachments',
-    title: '附件',
+    title: t('context.section.attachments'),
     items: attachments.map((entry) => normalizeItem(entry, 'attachments')).filter(Boolean),
     count: attachments.length,
     togglable: false,
@@ -1328,7 +1377,7 @@ function buildFallbackSections(state, remote, ctx) {
   const budgetText = formatBudget(budgetRaw);
   out.push({
     id: 'budget',
-    title: '时间预算',
+    title: t('context.section.budget'),
     text: budgetText,
     togglable: false,
     kind: 'info',
@@ -1346,7 +1395,7 @@ function buildFallbackSections(state, remote, ctx) {
     if (compactionText) {
       out.push({
         id: 'compaction',
-        title: '上下文压缩摘要',
+        title: t('context.section.compaction'),
         text: compactionText,
         togglable: true,
       });
@@ -1364,7 +1413,7 @@ function buildFallbackSections(state, remote, ctx) {
     if (goalsRaw) {
       out.push({
         id: 'goals',
-        title: '目标',
+        title: t('context.section.goals'),
         items: goalItems.map((entry) => normalizeItem(entry, 'goals')).filter(Boolean),
         count: goalItems.length,
         togglable: true,
@@ -1384,7 +1433,7 @@ function buildFallbackSections(state, remote, ctx) {
   const browserText = describeValue(browserRaw);
   out.push({
     id: 'hint',
-    title: '浏览器策略',
+    title: t('context.section.hint'),
     text: browserText,
     togglable: false,
   });
@@ -1405,24 +1454,33 @@ export function summarizeContext(input) {
   const parsed = wrapPayload(input) || { sections: [], totals: null, notWired: [] };
   const sections = normalizeSections(parsed.sections, { readOnly: true, overrides: {}, notWired: parsed.notWired, totals: parsed.totals });
   const parts = [];
+  const countKeys = {
+    memory: 'context.summary.memory',
+    skills: 'context.summary.skills',
+    knowledge: 'context.summary.knowledge',
+    attachments: 'context.summary.attachments',
+    goals: 'context.summary.goals',
+  };
   for (const id of ['memory', 'skills', 'compaction', 'knowledge', 'attachments']) {
     const section = sections.find((entry) => entry.id === id);
     if (!section) continue;
-    const base = id === 'knowledge' ? '资料' : KNOWN[id].label.replace('使用者', '');
+    const base = KNOWN[id] ? KNOWN[id].label : id;
     if (!section.enabled || section.reason === 'disabled' || section.notWired) {
-      parts.push(`${base}已关闭`);
+      parts.push(t('context.summary.offLabel', { label: base }));
       continue;
     }
     if (!section.injected && !section.hasContent) continue;
     if (id === 'compaction') {
-      parts.push('压缩摘要');
+      parts.push(t('context.summary.compaction'));
       continue;
     }
-    const unit = COUNT_UNITS[id] || '';
-    if (section.count != null) parts.push(`${base} ${section.count} ${unit}`.trim());
-    else parts.push(base);
+    if (section.count != null && countKeys[id]) {
+      parts.push(t(countKeys[id], { count: section.count }));
+    } else {
+      parts.push(base);
+    }
   }
-  if (!parts.length) return '无用户上下文';
+  if (!parts.length) return t('context.summary.none');
   return parts.join(' · ');
 }
 
@@ -1631,10 +1689,10 @@ export function createContextLens(ctx) {
       }
       if (seq !== requestSeq || convAt !== conversationId) return;
       if (result && typeof result === 'object' && result.ok === false) {
-        throw new Error(result.message || result.error || '上下文预览失败');
+        throw new Error(result.message || result.error || t('context.previewFailedShort'));
       }
       const parsed = wrapPayload(result);
-      if (!parsed) throw new Error('上下文预览缺少分段数据');
+      if (!parsed) throw new Error(t('context.previewMissingSections'));
       fetchedPreview = parsed;
     } catch (err) {
       if (seq !== requestSeq || convAt !== conversationId) return;
@@ -1847,10 +1905,12 @@ export function createContextLens(ctx) {
           taskId: taskId || undefined,
         });
         if (result && typeof result.then === 'function') {
-          result.catch((err) => notify(`保存本次上下文开关失败：${errorText(err)}`, 'error'));
+          result.catch((err) => notify(t('context.saveOverridesFailed', {
+            detail: errorText(err),
+          }), 'error'));
         }
       } catch (err) {
-        notify(`保存本次上下文开关失败：${errorText(err)}`, 'error');
+        notify(t('context.saveOverridesFailed', { detail: errorText(err) }), 'error');
       }
     }
 

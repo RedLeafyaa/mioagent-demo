@@ -6,6 +6,7 @@
    ========================================================================== */
 
 import { el, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
 
 function notify(ctx, message, kind) {
   try {
@@ -43,13 +44,13 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
     class: 'plan-review__editor',
     rows: 6,
     spellcheck: false,
-    attrs: { 'aria-label': '计划内容（可编辑）' },
+    attrs: { 'aria-label': t('plan.editorAria') },
     value: typeof source.planText === 'string' ? source.planText : '',
   });
 
   const list = el('ol', { class: 'plan-review__steps' });
   if (steps.length === 0) {
-    list.append(el('li', { class: 'plan-review__step plan-review__step--empty', text: '（没有可展示的子步骤）' }));
+    list.append(el('li', { class: 'plan-review__step plan-review__step--empty', text: t('plan.noSteps') }));
   } else {
     steps.forEach((item, index) => {
       list.append(
@@ -71,20 +72,24 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
       el(
         'div',
         { class: 'plan-review__heading' },
-        el('div', { class: 'plan-review__kicker', text: 'PLAN MODE · 先计划后执行' }),
-        el('div', { class: 'plan-review__title', text: '计划待批准' }),
+        el('div', { class: 'plan-review__kicker', text: t('plan.kicker') }),
+        el('div', { class: 'plan-review__title', text: t('plan.title') }),
       ),
       el('span', {
         class: `plan-review__badge plan-review__badge--${resolved ? status : 'draft'}`,
-        text: status === 'approved' ? '已批准' : status === 'rejected' ? '已拒绝' : '待批准',
+        text: status === 'approved'
+          ? t('plan.status.approved')
+          : status === 'rejected'
+            ? t('plan.status.rejected')
+            : t('plan.status.pending'),
       }),
     ),
     el(
       'div',
       { class: 'plan-review__body' },
-      el('label', { class: 'plan-review__label', text: '计划内容（可直接修改）' }),
+      el('label', { class: 'plan-review__label', text: t('plan.contentLabel') }),
       textarea,
-      el('div', { class: 'plan-review__steps-label', text: `步骤（${steps.length}）` }),
+      el('div', { class: 'plan-review__steps-label', text: t('plan.stepsLabel', { count: steps.length }) }),
       list,
     ),
   ];
@@ -97,8 +102,8 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
         svgIcon(status === 'approved' ? 'check-circle' : 'x', 15),
         el('span', {
           text: status === 'approved'
-            ? '计划已批准，执行任务已按此计划启动。'
-            : '计划已拒绝，未执行任何操作。',
+            ? t('plan.approvedNote')
+            : t('plan.rejectedNote'),
         }),
       ),
     );
@@ -110,14 +115,14 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
         'div',
         { class: 'plan-review__resolved plan-review__resolved--stale' },
         svgIcon('info', 15),
-        el('span', { text: `计划状态为「${status}」，不可再审批。` }),
+        el('span', { text: t('plan.stale', { status }) }),
       ),
     );
   } else {
     children.push(
       el(
         'div',
-        { class: 'plan-review__actions', attrs: { role: 'group', 'aria-label': '计划审批操作' } },
+        { class: 'plan-review__actions', attrs: { role: 'group', 'aria-label': t('plan.actionsAria') } },
         el(
           'button',
           {
@@ -125,7 +130,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
             type: 'button',
             disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:approve` },
-            attrs: { title: '按当前计划开始执行（可先修改计划内容）' },
+            attrs: { title: t('plan.approveTitle') },
             on: {
               click: () => {
                 if (typeof onApprove === 'function') onApprove(textarea.value);
@@ -133,7 +138,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
             },
           },
           svgIcon('play', 13),
-          el('span', { text: disabled ? '提交中…' : '批准并执行' }),
+          el('span', { text: disabled ? t('plan.submitting') : t('plan.approve') }),
         ),
         el(
           'button',
@@ -142,7 +147,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
             type: 'button',
             disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:edit` },
-            attrs: { title: '修改计划内容后再批准' },
+            attrs: { title: t('plan.editTitle') },
             on: {
               click: () => {
                 textarea.focus();
@@ -152,7 +157,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
             },
           },
           svgIcon('pencil', 13),
-          el('span', { text: '修改计划' }),
+          el('span', { text: t('plan.edit') }),
         ),
         el(
           'button',
@@ -161,11 +166,11 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
             type: 'button',
             disabled: disabled || !decidable,
             dataset: { focusKey: `plan:${id}:reject` },
-            attrs: { title: '拒绝该计划，不执行任何操作' },
+            attrs: { title: t('plan.rejectTitle') },
             on: { click: () => { if (typeof onReject === 'function') onReject(); } },
           },
           svgIcon('x', 13),
-          el('span', { text: '拒绝' }),
+          el('span', { text: t('plan.reject') }),
         ),
       ),
     );
@@ -176,7 +181,7 @@ export function renderPlanReview(plan, { onApprove, onReject, onEdit, disabled =
     {
       class: `plan-review${resolved ? ` is-${status}` : ''}`,
       dataset: { planId: id },
-      attrs: { 'aria-label': '计划待批准' },
+      attrs: { 'aria-label': t('plan.title') },
     },
     children,
   );
@@ -231,7 +236,7 @@ export function createPlanReview(ctx) {
         disabled: submitting,
         onApprove: (editedPlanText) => approve(id, editedPlanText),
         onReject: () => reject(id),
-        onEdit: () => notify(ctx, '修改后点「批准并执行」即可按新计划运行。', 'info'),
+        onEdit: () => notify(ctx, t('plan.editHint'), 'info'),
       }),
     );
   }
@@ -245,20 +250,20 @@ export function createPlanReview(ctx) {
   async function approve(id, editedPlanText) {
     const api = ctx && ctx.api;
     if (!api || typeof api.approvePlan !== 'function') {
-      notify(ctx, '批准接口尚未就绪', 'error');
+      notify(ctx, t('plan.approveNotReady'), 'error');
       return;
     }
     if (submitting) return;
     // v44: never fire a second decision for an already-resolved plan. The
     // gateway also rejects invalid state transitions (409 INVALID_STATE).
     if (currentStatus() !== 'draft') {
-      notify(ctx, '该计划已处理，不能重复批准。', 'warn');
+      notify(ctx, t('plan.alreadyHandledApprove'), 'warn');
       return;
     }
     setSubmitting(true);
     try {
       const result = await api.approvePlan(id, editedPlanText);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '批准失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('plan.approveFailedShort'));
       const previous = currentPlanObject();
       const returned = result && result.plan && typeof result.plan === 'object' ? result.plan : {};
       currentPlan = {
@@ -270,9 +275,11 @@ export function createPlanReview(ctx) {
           : {}),
         status: 'approved',
       };
-      notify(ctx, '计划已批准，正在按计划执行。', 'success');
+      notify(ctx, t('plan.approvedToast'), 'success');
     } catch (error) {
-      const message = `批准失败：${(error && error.message) || '未知错误'}`;
+      const message = t('plan.approveFailed', {
+        detail: (error && error.message) || t('common.unknownError'),
+      });
       notify(ctx, message, 'error');
     } finally {
       setSubmitting(false);
@@ -282,18 +289,18 @@ export function createPlanReview(ctx) {
   async function reject(id) {
     const api = ctx && ctx.api;
     if (!api || typeof api.rejectPlan !== 'function') {
-      notify(ctx, '拒绝接口尚未就绪', 'error');
+      notify(ctx, t('plan.rejectNotReady'), 'error');
       return;
     }
     if (submitting) return;
     if (currentStatus() !== 'draft') {
-      notify(ctx, '该计划已处理，不能重复拒绝。', 'warn');
+      notify(ctx, t('plan.alreadyHandledReject'), 'warn');
       return;
     }
     setSubmitting(true);
     try {
       const result = await api.rejectPlan(id);
-      if (result && result.ok === false) throw new Error(result.message || result.error || '拒绝失败');
+      if (result && result.ok === false) throw new Error(result.message || result.error || t('plan.rejectFailedShort'));
       const previous = currentPlanObject();
       const returned = result && result.plan && typeof result.plan === 'object' ? result.plan : {};
       currentPlan = {
@@ -302,9 +309,11 @@ export function createPlanReview(ctx) {
         id,
         status: 'rejected',
       };
-      notify(ctx, '计划已拒绝，未执行任何操作。', 'info');
+      notify(ctx, t('plan.rejectedNote'), 'info');
     } catch (error) {
-      const message = `拒绝失败：${(error && error.message) || '未知错误'}`;
+      const message = t('plan.rejectFailed', {
+        detail: (error && error.message) || t('common.unknownError'),
+      });
       notify(ctx, message, 'error');
     } finally {
       setSubmitting(false);

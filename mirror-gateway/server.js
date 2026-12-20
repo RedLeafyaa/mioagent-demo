@@ -91,7 +91,7 @@ import { PlanStore } from './plan/store.js';
 // dispatch its interactive /compact command from stdin).
 import { CompactionStore } from './compaction/store.js';
 // v52: task receipts (run evidence) and answer-feedback stores.
-import { ReceiptStore } from './receipt/store.js';
+import { ReceiptStore, graderTraceSummary, receiptSourceCandidates } from './receipt/store.js';
 import { FeedbackStore } from './feedback/store.js';
 import { NotesStore } from './notes/store.js';
 // v55: independent rubric grader (results stored outside the sandbox).
@@ -679,17 +679,9 @@ function graderCallModel(ctx) {
 // v55: after a task finishes NORMALLY, grade it once in the background. The
 // grader is independent of the task run: never await it, never let it change
 // the final answer, and never grade failed / timed-out / cancelled tasks.
-function graderTraceSummary(steps, sources) {
-  const lines = [];
-  const urls = Array.isArray(sources) ? sources.map((item) => item && item.url).filter(Boolean) : [];
-  if (urls.length) lines.push(`已打开网页: ${urls.join(', ')}`);
-  const toolList = Array.isArray(steps)
-    ? steps.map((item) => `${item && item.tool ? item.tool : 'tool'}${item && item.status === 'error' ? '(失败)' : ''}`)
-    : [];
-  if (toolList.length) lines.push(`工具调用: ${toolList.join(', ')}`);
-  return lines.join('\n').slice(0, 2000);
-}
-
+// v86-grader-trace: graderTraceSummary now lives in receipt/store.js so the
+// bounded, secret-redacted trace evidence can be unit-tested without starting
+// the gateway.
 function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId, traceSummary = '' }) {
   try {
     if (!autoGradeEnabled()) return;
@@ -1101,6 +1093,16 @@ function finalizeTask({
       logger.warn('[inbox] finalize notification failed', { taskId, error: errorText(error) });
     }
     releaseTaskResources(taskId, { terminate, sandboxReason });
+    // v86-browser-slots: the task is over — drop sandboxKeep so the browser
+    // session is reclaimed on the short released TTL instead of holding a slot.
+    try {
+      const taskSessionId = browserSessionId
+        ? String(browserSessionId)
+        : String((sandboxStore.findByTask(taskId) || {}).sessionId || '');
+      if (taskSessionId) markSandboxSession(taskSessionId, false);
+    } catch (error) {
+      logger.warn('[sandbox] release keep failed', { taskId, error: errorText(error) });
+    }
     // v85-obs: persist spans + metrics + failure attribution on every terminal
     // path (done / failed / cancelled / denied / timed out).
     try {
@@ -3119,6 +3121,7 @@ async function runSchedulerTick() {
 // events drop the callId/input pairing and the navigate URL, so receipts read
 // the raw DSH events directly (best effort; never throws into the task).
 const RECEIPT_STEP_DETAIL_MAX = 400;
+const RECEIPT_STEP_INPUT_MAX = 200;
 const RECEIPT_PENDING_CALLS_MAX = 100;
 const RECEIPT_MAX_STEPS = 100;
 const RECEIPT_MAX_SOURCES = 30;
@@ -3134,29 +3137,25 @@ function receiptClip(value, max) {
   return text.replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-function receiptNavigateTitle(raw) {
-  const candidates = [];
-  if (raw && raw.result && typeof raw.result === 'object') {
-    if (typeof raw.result.title === 'string') candidates.push(raw.result.title);
-    if (raw.result.page && typeof raw.result.page.title === 'string') candidates.push(raw.result.page.title);
-  }
-  if (raw && typeof raw.result === 'string') {
-    const text = raw.result;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === 'object') {
-        if (typeof parsed.title === 'string') candidates.push(parsed.title);
-        if (parsed.page && typeof parsed.page.title === 'string') candidates.push(parsed.page.title);
+// v86-grader-trace: MCP tool results often wrap the human-readable output in a
+// `content: [{ type:'text', text }]` envelope. Flatten that before clipping so
+// the grader sees the page/script text instead of JSON framing.
+function receiptResultText(body) {
+  if (body && typeof body === 'object') {
+    const content = Array.isArray(body) ? body : (Array.isArray(body.content) ? body.content : null);
+    if (content) {
+      const parts = [];
+      for (const part of content) {
+        if (typeof part === 'string') parts.push(part);
+        else if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') parts.push(part.text);
+          else if (typeof part.content === 'string') parts.push(part.content);
+        }
       }
-    } catch { /* not JSON */ }
-    const titleMatch = /^\s*Title:\s*(.+)$/im.exec(text);
-    if (titleMatch) candidates.push(titleMatch[1]);
+      if (parts.length) return parts.join('\n');
+    }
   }
-  for (const candidate of candidates) {
-    const title = receiptClip(candidate, 200);
-    if (title) return title;
-  }
-  return '';
+  return body;
 }
 
 // v58-delivery: budget passed to the runner so the soft deadline (delivery-only
@@ -3305,18 +3304,31 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     const failed = Boolean(raw.error) || raw.status === 'failed' || raw.status === 'error';
     const tool = pending?.tool || 'tool';
     const body = raw.error !== undefined && raw.error !== null ? raw.error : raw.result;
-    const detail = receiptClip(body, RECEIPT_STEP_DETAIL_MAX);
+    const detail = receiptClip(receiptResultText(body), RECEIPT_STEP_DETAIL_MAX);
+    const inputExcerpt = receiptClip(pending?.input, RECEIPT_STEP_INPUT_MAX);
     if (receiptSteps.length < RECEIPT_MAX_STEPS) {
-      receiptSteps.push({ tool, status: failed ? 'error' : 'ok', ...(detail ? { detail } : {}) });
+      receiptSteps.push({
+        tool,
+        status: failed ? 'error' : 'ok',
+        ...(inputExcerpt ? { inputExcerpt } : {}),
+        ...(detail ? { detail } : {}),
+      });
     }
-    if (failed || !/navigate/i.test(tool)) return;
-    const input = pending && pending.input && typeof pending.input === 'object' ? pending.input : null;
-    const rawUrl = input ? (input.url ?? input.initialUrl ?? input.target ?? '') : '';
-    const url = receiptClip(rawUrl, 2048);
-    if (!url || receiptSourceUrls.has(url) || receiptSources.length >= RECEIPT_MAX_SOURCES) return;
-    receiptSourceUrls.add(url);
-    const title = receiptNavigateTitle(raw);
-    receiptSources.push({ url, ...(title ? { title } : {}) });
+    if (failed) return;
+    const candidates = receiptSourceCandidates({
+      tool,
+      input: pending?.input,
+      result: raw.result,
+      error: raw.error,
+      failed,
+    });
+    for (const candidate of candidates) {
+      if (!candidate || !candidate.url) continue;
+      if (receiptSourceUrls.has(candidate.url)) continue;
+      if (receiptSources.length >= RECEIPT_MAX_SOURCES) break;
+      receiptSourceUrls.add(candidate.url);
+      receiptSources.push(candidate);
+    }
   };
   const onEvent = (raw) => {
     try {
