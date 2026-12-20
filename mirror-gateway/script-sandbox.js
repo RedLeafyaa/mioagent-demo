@@ -60,6 +60,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+// v80-hashid: script sandboxes/runs/audit entries carry a derived, verifiable
+// scriptSandboxTraceId (prefix scr_). Existing id / runId formats are kept.
+import { getDefaultTrace } from './trace-id.js';
 
 export const SCRIPT_SANDBOX_VERSION = 'v76';
 
@@ -1343,6 +1346,18 @@ export function createScriptSandbox(options = {}) {
     audit: [],
   };
 
+  // v80-hashid: trace id for this script sandbox (parent = conversation).
+  try {
+    const traceService = options.trace || getDefaultTrace();
+    sandbox.traceId = traceService.scriptSandboxTraceId(
+      { tenantId: sandbox.tenantId, userId: sandbox.userId, conversationId: sandbox.conversationId },
+      sandbox.id,
+      { meta: { sandboxId: sandbox.id, ...(sandbox.subagentId ? { subagentId: sandbox.subagentId } : {}) } },
+    );
+  } catch {
+    sandbox.traceId = null;
+  }
+
   sandbox.touch = () => {
     sandbox.lastUsedAtMs = Date.now();
     return sandbox.lastUsedAtMs;
@@ -1357,6 +1372,10 @@ export function createScriptSandbox(options = {}) {
   };
   sandbox.describe = () => ({
     id: sandbox.id,
+    // v80-hashid: traceable script sandbox id (generic + kind-specific).
+    traceId: sandbox.traceId || null,
+    sandboxTraceId: sandbox.traceId || null,
+    scriptSandboxTraceId: sandbox.traceId || null,
     tenantId: sandbox.tenantId,
     userId: sandbox.userId,
     conversationId: sandbox.conversationId,
@@ -1663,6 +1682,8 @@ function failureResult(sandbox, error, message, extra = {}) {
     error,
     message,
     sandboxId: sandbox?.id || null,
+    sandboxTraceId: sandbox?.traceId || null,
+    scriptSandboxTraceId: sandbox?.traceId || null,
     exitCode: null,
     signal: null,
     timedOut: false,
@@ -1783,6 +1804,9 @@ export async function runScript(sandbox, request = {}) {
     at: new Date(startedAtMs).toISOString(),
     event: 'script.run',
     sandboxId: sandbox.id,
+    // v80-hashid: trace ids in every audit entry (sandbox + failed-run path).
+    sandboxTraceId: sandbox.traceId || null,
+    scriptSandboxTraceId: sandbox.traceId || null,
     tenantId: sandbox.tenantId,
     userId: sandbox.userId,
     conversationId: sandbox.conversationId,
@@ -2072,6 +2096,8 @@ export async function runScript(sandbox, request = {}) {
         message,
         runId,
         sandboxId: sandbox.id,
+        sandboxTraceId: sandbox.traceId || null,
+        scriptSandboxTraceId: sandbox.traceId || null,
         language: languageKey,
         exitCode,
         signal,

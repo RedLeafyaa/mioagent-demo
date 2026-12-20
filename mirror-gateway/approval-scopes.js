@@ -13,6 +13,9 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonFile, writeJsonFile } from './store-io.js';
+// v80-hashid: authorization records (site / auto / conversation grants) get
+// derived, verifiable trace ids (prefix apr_, kind approvalGrant).
+import { getDefaultTrace } from './trace-id.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -139,8 +142,10 @@ function scopeMatches(scope, host) {
  * style as the other gateway stores so a restart is transparent).
  */
 export class ApprovalScopeStore {
-  constructor({ file = STORE_FILE } = {}) {
+  constructor({ file = STORE_FILE, trace = null } = {}) {
     this.file = file;
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = trace || getDefaultTrace();
     // v74: "一直允许" for the browser sandbox is conversation-scoped and lives
     // only as long as the sandbox that was approved for it. Keeping these in
     // memory (not in the file) makes a gateway restart drop them too, exactly
@@ -160,19 +165,38 @@ export class ApprovalScopeStore {
     return `${ownerKey(ctx)}\u0000${String((ctx && ctx.conversationId) || '')}\u0000${kind}`;
   }
 
+  /** v80-hashid: trace id for one authorization record (never throws). */
+  _grantTraceId(ctx, options = {}) {
+    try {
+      return this.trace.approvalGrantTraceId(ctx, { grantKind: 'browser', ...options });
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * v74: remember "一直允许" for one conversation + resource kind. The caller
    * revokes it when the sandbox is reclaimed (idle timeout or manual reclaim).
    */
   grantConversation(ctx, kind = 'sandbox') {
+    const conversationId = String(ctx?.conversationId || '');
+    const traceId = this._grantTraceId(ctx, {
+      scope: 'conversation',
+      conversationId,
+      host: '*',
+      mode: 'always',
+      grantKind: kind,
+      meta: { conversationId, grantKind: kind },
+    });
     this.conversationGrants.set(this._conversationKey(ctx, kind), {
       tenantId: ctx?.tenantId || 'default',
       userId: ctx?.userId || 'default',
-      conversationId: String(ctx?.conversationId || ''),
+      conversationId,
       kind,
+      ...(traceId ? { traceId } : {}),
       grantedAtMs: Date.now(),
     });
-    return { ok: true, conversationId: String(ctx?.conversationId || ''), kind };
+    return { ok: true, conversationId, kind, ...(traceId ? { traceId } : {}) };
   }
 
   hasConversationGrant(ctx, kind = 'sandbox') {
@@ -207,7 +231,12 @@ export class ApprovalScopeStore {
   list(ctx) {
     const scope = this.get(ctx);
     const sites = Object.entries(scope.sites)
-      .map(([host, mode]) => ({ host, mode }))
+      .map(([host, mode]) => ({
+        host,
+        mode,
+        // v80-hashid: each remembered site authorization is traceable.
+        traceId: this._grantTraceId(ctx, { scope: 'site', host, mode }),
+      }))
       .sort((a, b) => a.host.localeCompare(b.host));
     return { autoApproveAll: scope.autoApproveAll, sites, actions: scope.actions };
   }
@@ -229,7 +258,10 @@ export class ApprovalScopeStore {
     next.sites[normalized] = mode;
     store.users[key] = next;
     this._write(store);
-    return { ok: true, host: normalized, mode, scopes: this.list(ctx) };
+    const traceId = this._grantTraceId(ctx, {
+      scope: 'site', host: normalized, mode, meta: { host: normalized, mode },
+    });
+    return { ok: true, host: normalized, mode, ...(traceId ? { traceId } : {}), scopes: this.list(ctx) };
   }
 
   /** Master switch: auto-approve every new sandbox request for this account. */
@@ -240,7 +272,15 @@ export class ApprovalScopeStore {
     next.autoApproveAll = on === true;
     store.users[key] = next;
     this._write(store);
-    return { ok: true, autoApproveAll: next.autoApproveAll, scopes: this.list(ctx) };
+    const traceId = this._grantTraceId(ctx, {
+      scope: 'account', host: '*', mode: next.autoApproveAll ? 'on' : 'off',
+      meta: { autoApproveAll: next.autoApproveAll },
+    });
+    return {
+      ok: true, autoApproveAll: next.autoApproveAll,
+      ...(traceId ? { traceId } : {}),
+      scopes: this.list(ctx),
+    };
   }
 
   /** Forget one site (idempotent; removed=false when it was not stored). */

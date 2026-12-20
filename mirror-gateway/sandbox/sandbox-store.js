@@ -8,6 +8,8 @@
 // users/tenants can never observe or decide each other's requests.
 
 import crypto from 'node:crypto';
+// v80-hashid: every sandbox/approval record carries a derived, verifiable id.
+import { getDefaultTrace } from '../trace-id.js';
 
 const TERMINAL = new Set(['approved', 'denied', 'expired', 'cancelled']);
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -49,9 +51,11 @@ function ownerKey(record) {
  * late status poll can still see how a request ended.
  */
 export class SandboxStore {
-  constructor({ ttlMs = DEFAULT_TTL_MS, maxRequests = 200 } = {}) {
+  constructor({ ttlMs = DEFAULT_TTL_MS, maxRequests = 200, trace = null } = {}) {
     this.ttlMs = ttlMs;
     this.maxRequests = maxRequests;
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = trace || getDefaultTrace();
     this.byId = new Map();
     this.byOwner = new Map(); // ownerKey -> ordered array of requestIds
     // sessionId -> {ownerKey, tenantId, userId, conversationId, sessionId, attachedAtMs}
@@ -94,6 +98,27 @@ export class SandboxStore {
 
   _owner(ctx) {
     return `${ctx.tenantId || 'default'}\u0000${ctx.userId || 'default'}\u0000${ctx.conversationId || ''}`;
+  }
+
+  _traceCtx(ctx) {
+    return {
+      tenantId: (ctx && ctx.tenantId) || 'default',
+      userId: (ctx && ctx.userId) || 'default',
+      conversationId: (ctx && ctx.conversationId) || '',
+    };
+  }
+
+  /** v80-hashid: browser session trace id, attached when a session is granted. */
+  _attachSandboxTrace(record, sessionId) {
+    if (!record || typeof sessionId !== 'string' || !sessionId) return null;
+    try {
+      record.sandboxTraceId = this.trace.sandboxTraceId(this._traceCtx(record), sessionId, {
+        meta: { sessionId, requestId: record.requestId },
+      });
+      return record.sandboxTraceId;
+    } catch {
+      return null;
+    }
   }
 
   _expireIfNeeded(request) {
@@ -185,6 +210,25 @@ export class SandboxStore {
       taskPayload: null,
     };
     record.ownerKey = ownerKey(record);
+    // v80-hashid: approval request trace id (parent = task when known, else
+    // the conversation). Deterministic for (owner, task/request, requestId).
+    try {
+      record.traceId = this.trace.approvalTraceId(this._traceCtx(record), {
+        requestId,
+        taskId: taskId || null,
+        requestKind,
+        meta: {
+          requestId,
+          requestKind,
+          host: record.host,
+          ...(taskId ? { taskId: String(taskId) } : {}),
+          autoApproved: record.autoApproved === true,
+        },
+      });
+    } catch {
+      record.traceId = null;
+    }
+    record.sandboxTraceId = null;
     this.byId.set(requestId, record);
     let list = this.byOwner.get(record.ownerKey);
     if (!list) {
@@ -311,7 +355,9 @@ export class SandboxStore {
         record.runtime = granted.runtime || null;
         record.viewport = granted.viewport || null;
         record.quality = granted.quality || null;
+        if (record.sessionId) this._attachSandboxTrace(record, record.sessionId);
       }
+      if (granted && granted.sandboxTraceId) record.sandboxTraceId = granted.sandboxTraceId;
     } else {
       record.status = 'denied';
       record.decisionScope = null;
@@ -329,6 +375,8 @@ export class SandboxStore {
         runtime: record.runtime,
         viewport: record.viewport,
         quality: record.quality,
+        ...(record.traceId ? { traceId: record.traceId } : {}),
+        ...(record.sandboxTraceId ? { sandboxTraceId: record.sandboxTraceId } : {}),
       });
     }
     return this.publicView(record);
@@ -344,6 +392,8 @@ export class SandboxStore {
     record.runtime = granted.runtime || record.runtime;
     record.viewport = granted.viewport || record.viewport;
     record.quality = granted.quality || record.quality;
+    if (record.sessionId) this._attachSandboxTrace(record, record.sessionId);
+    if (granted.sandboxTraceId) record.sandboxTraceId = granted.sandboxTraceId;
     record.updatedAt = new Date().toISOString();
     return this.publicView(record);
   }
@@ -367,12 +417,21 @@ export class SandboxStore {
    */
   rememberSession(ctx, sessionId) {
     if (typeof sessionId !== 'string' || !sessionId) return;
+    let sandboxTraceId = null;
+    try {
+      sandboxTraceId = this.trace.sandboxTraceId(this._traceCtx(ctx), sessionId, {
+        meta: { sessionId },
+      });
+    } catch {
+      sandboxTraceId = null;
+    }
     const rec = {
       tenantId: ctx.tenantId || 'default',
       userId: ctx.userId || 'default',
       conversationId: ctx.conversationId || '',
       ownerKey: this._owner(ctx),
       sessionId,
+      sandboxTraceId,
       attachedAtMs: nowMs(),
     };
     this.sessionOwners.set(sessionId, rec);
@@ -429,6 +488,10 @@ export class SandboxStore {
     return {
       requestId: record.requestId,
       taskId: record.taskId,
+      // v80-hashid: approval request trace id + granted browser session trace.
+      traceId: record.traceId || null,
+      approvalTraceId: record.traceId || null,
+      sandboxTraceId: record.sandboxTraceId || null,
       // v79: browser records keep kind:'browser'; script cards are script /
       // script.network. Script metadata is null for browser requests.
       kind,

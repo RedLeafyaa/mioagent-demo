@@ -19,6 +19,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
+// v80-hashid: grader records carry a derived, verifiable gradeTraceId.
+import { getDefaultTrace } from '../trace-id.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -286,6 +288,31 @@ function cloneEntry(entry) {
 }
 
 export class GraderStore {
+  constructor({ trace = null } = {}) {
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = trace || getDefaultTrace();
+  }
+
+  /** v80-hashid: backfill trace fields for grades written before v80. */
+  _withTrace(ctx, entry) {
+    if (!entry || typeof entry !== 'object' || !entry.taskId) return entry;
+    if (entry.gradeTraceId && entry.traceId) return entry;
+    try {
+      const traceId = entry.gradeTraceId || this.trace.gradeTraceId(ctx, entry.taskId, {
+        meta: {
+          taskId: entry.taskId,
+          conversationId: entry.conversationId || '',
+          legacy: !entry.gradeTraceId,
+        },
+      });
+      if (traceId) {
+        entry.gradeTraceId = traceId;
+        entry.traceId = traceId;
+      }
+    } catch { /* tracing is additive */ }
+    return entry;
+  }
+
   /**
    * Insert or replace the grade for one task (key: taskId).
    * @param {object} ctx {tenantId,userId}
@@ -305,15 +332,37 @@ export class GraderStore {
       const now = nowIso();
       const fields = buildFields(input);
 
+      // v80-hashid: one stable trace id per (owner, task); the record's own
+      // id is now the derived grader id for new entries.
+      let gradeTraceId = null;
+      try {
+        gradeTraceId = this.trace.gradeTraceId(ctx, taskId, {
+          meta: { taskId, conversationId: fields.conversationId },
+        });
+      } catch {
+        gradeTraceId = null;
+      }
       const existing = list.find((entry) => entry.taskId === taskId);
       let entry;
       let created;
       if (existing) {
-        entry = { ...existing, ...fields, updatedAt: now };
+        entry = {
+          ...existing,
+          ...fields,
+          ...(gradeTraceId ? { traceId: gradeTraceId, gradeTraceId } : {}),
+          updatedAt: now,
+        };
         Object.assign(existing, entry);
         created = false;
       } else {
-        entry = { id: newId(), taskId, ...fields, createdAt: now, updatedAt: now };
+        entry = {
+          id: gradeTraceId || newId(),
+          ...(gradeTraceId ? { traceId: gradeTraceId, gradeTraceId } : {}),
+          taskId,
+          ...fields,
+          createdAt: now,
+          updatedAt: now,
+        };
         list.push(entry);
         created = true;
       }
@@ -337,7 +386,7 @@ export class GraderStore {
     const limit = Number.isFinite(rawLimit) && rawLimit > 0
       ? Math.min(Math.floor(rawLimit), MAX_ITEMS)
       : 50;
-    return list.slice().reverse().slice(0, limit).map(cloneEntry);
+    return list.slice().reverse().slice(0, limit).map((entry) => this._withTrace(ctx, cloneEntry(entry)));
   }
 
   /** Return the grade for one task, or null. */
@@ -347,7 +396,7 @@ export class GraderStore {
     const store = readStore();
     const list = sanitizeList(store.users[ownerKey(ctx)]);
     const entry = list.find((item) => item.taskId === id);
-    return entry ? cloneEntry(entry) : null;
+    return entry ? this._withTrace(ctx, cloneEntry(entry)) : null;
   }
 
   /** Remove the grade for one task. */

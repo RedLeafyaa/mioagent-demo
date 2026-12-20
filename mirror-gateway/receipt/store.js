@@ -7,6 +7,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readJsonFile, writeJsonFile, withFileLockSync } from '../store-io.js';
+// v80-hashid: receipts carry a derived, verifiable receiptTraceId.
+import { getDefaultTrace } from '../trace-id.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -262,6 +264,35 @@ function cloneItem(item) {
 }
 
 export class ReceiptStore {
+  constructor({ trace = null } = {}) {
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = trace || getDefaultTrace();
+  }
+
+  /** v80-hashid: backfill trace fields for receipts written before v80. */
+  _withTrace(ctx, item) {
+    if (!item || typeof item !== 'object') return item;
+    if (item.receiptTraceId && item.traceId) return item;
+    try {
+      const traceId = item.receiptTraceId || this.trace.receiptTraceId(ctx, {
+        taskId: item.taskId || '',
+        receiptId: item.id || '',
+        meta: {
+          receiptId: item.id || '',
+          taskId: item.taskId || '',
+          conversationId: item.conversationId || '',
+          status: item.status || '',
+          legacy: !item.receiptTraceId,
+        },
+      });
+      if (traceId) {
+        item.receiptTraceId = traceId;
+        item.traceId = traceId;
+      }
+    } catch { /* tracing is additive */ }
+    return item;
+  }
+
   /**
    * Append one task receipt for the ctx owner. Oldest entries are dropped once
    * the owner has more than RECEIPT_LIMITS.items receipts.
@@ -317,6 +348,23 @@ export class ReceiptStore {
     const normalizedSteps = normalizeSteps(steps);
     const normalizedSources = normalizeSources(sources);
     const statusValue = clipTrim(status, RECEIPT_LIMITS.status) || 'done';
+    // v80-hashid: derived receipt trace id (parent = task when known, else
+    // the conversation). `id` stays the existing opaque receipt key.
+    let receiptTraceId = null;
+    try {
+      receiptTraceId = this.trace.receiptTraceId(ctx, {
+        taskId: task,
+        receiptId: id,
+        meta: {
+          receiptId: id,
+          taskId: task,
+          conversationId: clipTrim(conversationId, RECEIPT_LIMITS.conversationId),
+          status: statusValue,
+        },
+      });
+    } catch {
+      receiptTraceId = null;
+    }
     const failedStatus = FAILURE_STATUSES.has(statusValue.toLowerCase());
     const errorText = textField(error, RECEIPT_LIMITS.error);
     const successCount = normalizedSteps.filter(isSuccessfulStep).length;
@@ -343,6 +391,9 @@ export class ReceiptStore {
     }
     const item = {
       id,
+      // v80-hashid: traceable, verifiable hash id (generic + kind-specific).
+      traceId: receiptTraceId,
+      receiptTraceId,
       taskId: task,
       conversationId: clipTrim(conversationId, RECEIPT_LIMITS.conversationId),
       prompt: textField(prompt, RECEIPT_LIMITS.prompt),
@@ -379,7 +430,7 @@ export class ReceiptStore {
     for (let i = items.length - 1; i >= 0 && result.length < max; i -= 1) {
       const item = items[i];
       if (!item) continue;
-      result.push(cloneItem(item));
+      result.push(this._withTrace(ctx, cloneItem(item)));
     }
     return result;
   }
@@ -392,7 +443,7 @@ export class ReceiptStore {
     const raw = store.users[ownerKey(ctx)];
     const list = Array.isArray(raw) ? raw : [];
     const found = list.find((item) => item && item.id === target);
-    return found ? cloneItem(found) : null;
+    return found ? this._withTrace(ctx, cloneItem(found)) : null;
   }
 
   remove(ctx, id) {

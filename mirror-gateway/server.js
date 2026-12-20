@@ -100,6 +100,16 @@ import { AccountStore, AccountError } from './accounts/store.js';
 // JSON store I/O as the stores themselves.
 import { readJsonFile, writeJsonFile, withFileLockSync } from './store-io.js';
 import { logger, errorText } from './logger.js';
+// v80-hashid: deterministic, verifiable trace ids for conversations, tasks,
+// message groups, sandboxes, approvals/grants, connectors, receipts, graders
+// and knowledge sources.
+import {
+  getDefaultTrace,
+  enableTracePersistence,
+  forgetTraceConversation,
+  forgetTraceOwner,
+  flushTraceIndex,
+} from './trace-id.js';
 // v72-dshupgrade: health reports the runtime currently resolved from the
 // MIRROR_DSH_BIN / .dsh-runtime.json pointer / legacy fallback chain.
 import { resolveDshBin, getDshVersion } from './dsh-runtime.js';
@@ -156,6 +166,7 @@ const DATA_FILE_NAMES = new Set([
   'feedback.json', 'goals.json', 'grader.json', 'identity.json', 'inbox.json',
   'library.json', 'memory.json', 'plans.json', 'receipts.json', 'scheduled.json',
   'shares.json', 'site-notes.json', 'skills.json', 'task-control.json', 'usage.json',
+  'trace-index.json',
 ]);
 
 function tightenDataDirPermissions() {
@@ -391,6 +402,19 @@ const AUTO_GRADE_ATTEMPTED_MAX = 500;
 // P1-5: fix pre-existing permissions on the data dir before any store writes.
 tightenDataDirPermissions();
 
+// v80-hashid: the server (unlike standalone store unit tests) persists the
+// bounded trace registry so GET /api/mirror/trace/:id keeps working across
+// restarts as long as MIRROR_TOKEN_SECRET is stable. Startup loads + prunes
+// old/overflow entries. Set MIRROR_TRACE_INDEX=0 to keep it memory-only.
+const traceService = getDefaultTrace();
+if (String(process.env.MIRROR_TRACE_INDEX || '1') !== '0') {
+  try {
+    enableTracePersistence(path.join(mirrorConfig.dataDir, 'trace-index.json'));
+  } catch (error) {
+    logger.warn('[trace-id] trace-index persistence unavailable', { error: errorText(error) });
+  }
+}
+
 // v56: automatic grading is on by default, but tests that drive the gateway
 // with a fake DSH set MIRROR_AUTO_GRADE=0. Otherwise every completed task
 // launches an extra grader DSH run, which races with the test's capture and
@@ -506,6 +530,8 @@ function autoGradeTaskIfDone({ task, ctx, result, finalRecord, browserSessionId,
           type: 'agent.grade',
           taskId,
           conversationId: ctx?.conversationId || '',
+          ...(stored?.gradeTraceId ? { gradeTraceId: stored.gradeTraceId, traceId: stored.gradeTraceId } : {}),
+          ...(task?.taskTraceId ? { taskTraceId: task.taskTraceId } : {}),
           ...(stored
             ? {
                 success: stored.success,
@@ -722,6 +748,8 @@ function broadcastFinalTaskPhase({
     taskId: task.taskId,
     conversationId: ctx.conversationId,
     sessionId: browserSessionId || null,
+    // v80-hashid: final phase stays traceable to conversation/task/group.
+    ...taskTracePayload(task, ctx),
     ...(budgetHit === 'time' ? { budgetHit, partial: partial === true } : {}),
     ts: new Date().toISOString(),
   };
@@ -2327,6 +2355,110 @@ async function buildPromptPrefix(ctx, task) {
   return head ? `${head}\n${tail}` : tail;
 }
 
+// ----- v80-hashid: trace helpers -------------------------------------------
+// All ids are derived from (MIRROR_TOKEN_SECRET, owner, resource identity), so
+// the same logical resource yields the same id across handlers and restarts.
+// These helpers never throw: tracing is additive and must not break a task.
+
+function traceOwnerCtx(ctx) {
+  return {
+    tenantId: (ctx && ctx.tenantId) || 'default',
+    userId: (ctx && ctx.userId) || 'default',
+    conversationId: (ctx && ctx.conversationId) || '',
+  };
+}
+
+function conversationTraceFor(ctx, { meta = {} } = {}) {
+  try {
+    const owner = traceOwnerCtx(ctx);
+    return traceService.conversationTraceId(owner, {
+      meta: { conversationId: owner.conversationId, ...meta },
+    });
+  } catch {
+    return null;
+  }
+}
+
+function taskTraceIdFor(ctx, taskId) {
+  if (typeof taskId !== 'string' || !taskId) return null;
+  try {
+    return traceService.taskTraceId(traceOwnerCtx(ctx), taskId);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Attach conversation/task/user-message-group trace ids to an in-memory task
+ * record (idempotent). Returns the four ids (any may be null when tracing
+ * failed) so handlers can echo them without touching the registry again.
+ */
+function ensureTaskTrace(task, ctx) {
+  if (!task || typeof task.taskId !== 'string' || !task.taskId) return null;
+  // Prefer the task's own identity: GET /tasks can list tasks from several
+  // conversations while the request ctx only carries the filtered one.
+  const owner = {
+    tenantId: (task.tenantId || (ctx && ctx.tenantId) || 'default'),
+    userId: (task.userId || (ctx && ctx.userId) || 'default'),
+    conversationId: (typeof task.conversationId === 'string' && task.conversationId)
+      || (ctx && ctx.conversationId) || '',
+  };
+  let conversationTraceId = task.conversationTraceId || null;
+  let taskTraceId = task.taskTraceId || null;
+  let userMessageId = task.userMessageId || '';
+  let groupTraceId = task.groupTraceId || null;
+  try {
+    if (!conversationTraceId) {
+      conversationTraceId = traceService.conversationTraceId(owner, {
+        meta: { conversationId: owner.conversationId },
+      });
+    }
+    if (!taskTraceId) {
+      taskTraceId = traceService.taskTraceId(owner, task.taskId, {
+        meta: { taskId: task.taskId },
+      });
+    }
+    if (!userMessageId) userMessageId = `um_${String(taskTraceId || '').slice(3)}`;
+    if (!groupTraceId) {
+      groupTraceId = traceService.groupTraceId(owner, task.taskId, {
+        userMessageId,
+        meta: { taskId: task.taskId, userMessageId },
+      });
+    }
+  } catch (error) {
+    logger.warn('[trace-id] task trace registration failed', {
+      taskId: task.taskId,
+      error: errorText(error),
+    });
+  }
+  if (conversationTraceId) task.conversationTraceId = conversationTraceId;
+  if (taskTraceId) {
+    task.taskTraceId = taskTraceId;
+    task.traceId = taskTraceId;
+  }
+  if (userMessageId) task.userMessageId = userMessageId;
+  if (groupTraceId) task.groupTraceId = groupTraceId;
+  return { conversationTraceId, taskTraceId, groupTraceId, userMessageId };
+}
+
+/** Additive trace fields for task API payloads / agent events. */
+function taskTracePayload(task, ctx = null) {
+  if (!task || typeof task.taskId !== 'string' || !task.taskId) return {};
+  if (!task.taskTraceId) {
+    ensureTaskTrace(task, ctx || {
+      tenantId: task.tenantId,
+      userId: task.userId,
+      conversationId: task.conversationId,
+    });
+  }
+  return {
+    ...(task.conversationTraceId ? { conversationTraceId: task.conversationTraceId } : {}),
+    ...(task.taskTraceId ? { taskTraceId: task.taskTraceId } : {}),
+    ...(task.groupTraceId ? { groupTraceId: task.groupTraceId } : {}),
+    ...(task.userMessageId ? { userMessageId: task.userMessageId } : {}),
+  };
+}
+
 // v3.5: reusable task launcher. Shared by the HTTP task endpoint and the
 // scheduler ticker so scheduled runs go through the exact same pipeline.
 function startAgentTask(ctx, {
@@ -2349,6 +2481,8 @@ function startAgentTask(ctx, {
     controller,
     mode,
   });
+  // v80-hashid: conversation -> task -> user-message group trace ids.
+  ensureTaskTrace(task, ctx);
   // Extra per-run inputs consumed by runTaskInBackground. The registry record
   // is the same object reference, so attaching here stays private to the run.
   task.model = model || null;
@@ -2606,6 +2740,8 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   // path too), and a pause requested before this point is honored on spawn.
   if (!task.control) task.control = createTaskControl(task.taskId);
   if (!taskControlHandles.has(task.taskId)) taskControlHandles.set(task.taskId, task.control);
+  // v80-hashid: make sure this run carries conversation/task/group trace ids.
+  ensureTaskTrace(task, ctx);
   try {
     const tc = taskControlStore.get(ctx, task.taskId);
     if (tc && tc.status === 'paused') task.control.paused = true;
@@ -2614,11 +2750,19 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   }
   const broadcastTaskEvent = (event) => {
     if (!event) return;
-    if (browserSessionId) wsGateway.broadcast(browserSessionId, event);
+    // v80-hashid: every activity/agent event is traceable back to its task.
+    const wire = task.taskTraceId
+      ? {
+          ...event,
+          taskTraceId: task.taskTraceId,
+          ...(task.conversationTraceId ? { conversationTraceId: task.conversationTraceId } : {}),
+        }
+      : event;
+    if (browserSessionId) wsGateway.broadcast(browserSessionId, wire);
     // Always mirror agent events onto the conversation control channel so a
     // browser-less auto task can still render chat/thinking/tool steps. When a
     // MirrorSocket also exists the UI de-dupes by messageId/sequence.
-    wsGateway.broadcastControl(ctx.conversationId, event, {
+    wsGateway.broadcastControl(ctx.conversationId, wire, {
       tenantId: ctx.tenantId,
       userId: ctx.userId,
     });
@@ -2747,7 +2891,22 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       logger.warn('[tenant] normalizeQuestionEvent failed', error?.message || String(error));
     }
     if (!event || typeof event !== 'object') return;
-    if (event.type === 'chat.message') messageIndex += 1;
+    if (event.type === 'chat.message') {
+      messageIndex += 1;
+      // v80-hashid: per-agent-message group trace id (parent = task, linked
+      // to the turn's userMessageId). Frontend groupId logic is unchanged.
+      try {
+        const groupTraceId = traceService.groupTraceId(traceOwnerCtx(ctx), task.taskId, {
+          userMessageId: task.userMessageId || '',
+          messageId: typeof event.messageId === 'string' ? event.messageId : `m${messageIndex}`,
+          meta: {
+            taskId: task.taskId,
+            ...(typeof event.messageId === 'string' ? { messageId: event.messageId } : {}),
+          },
+        });
+        if (groupTraceId) event = { ...event, groupTraceId };
+      } catch { /* trace ids are additive */ }
+    }
     // v3.7: count tool invocations / failures for usage metering. CORE maps
     // tool_call -> task.step{status:'active'} and failed results -> 'failed'.
     if (event.type === 'task.step') {
@@ -3527,8 +3686,18 @@ async function startApprovedSandboxTask(requestId) {
   }
 
   const token = issueToken(session.sessionId);
+  // v80-hashid: browser sandbox session trace id.
+  let sandboxTraceId = null;
+  try {
+    sandboxTraceId = traceService.sandboxTraceId(traceOwnerCtx(ctx), session.sessionId, {
+      meta: { sessionId: session.sessionId, requestId },
+    });
+  } catch {
+    sandboxTraceId = null;
+  }
   const granted = {
     sessionId: session.sessionId,
+    ...(sandboxTraceId ? { sandboxTraceId } : {}),
     wsPath: `/ws/mirror/${session.sessionId}`,
     token: token.token,
     runtime: session.runtime,
@@ -3557,6 +3726,8 @@ async function startApprovedSandboxTask(requestId) {
     userId: ctx.userId,
     tenantId: ctx.tenantId,
     conversationId: ctx.conversationId,
+    ...(granted.sandboxTraceId ? { sandboxTraceId: granted.sandboxTraceId } : {}),
+    ...taskTracePayload(task, ctx),
     ...(dshSessionId ? { dshSessionId } : {}),
     sandboxRequestId: requestId,
   };
@@ -3935,6 +4106,8 @@ async function handleTaskCreate(req, res) {
       controller,
       mode: null,
     });
+    // v80-hashid: conversation -> task -> user-message group trace ids.
+    ensureTaskTrace(task, ctx);
     task.model = model;
     task.attachments = attachments;
     task.contextOverrides = contextOverrides;
@@ -3977,6 +4150,8 @@ async function handleTaskCreate(req, res) {
       sandboxRequestId: request.requestId,
       sandboxMode: 'ask',
       reason: request.reason,
+      ...taskTracePayload(task, ctx),
+      ...(request.traceId ? { approvalTraceId: request.traceId } : {}),
       ...(autoApproved ? { autoApproved: true, autoApproveReason: 'scope' } : {}),
       userId: ctx.userId,
       tenantId: ctx.tenantId,
@@ -3994,7 +4169,7 @@ async function handleTaskCreate(req, res) {
   // browser. Direct HTTP callers that pass sandboxMode:'ask' still use the
   // legacy task-level gate above (kept for compatibility).
   // v3.5: shared task launcher (also used by the scheduler ticker).
-  const { taskId, dshSessionId } = startAgentTask(ctx, {
+  const { task, taskId, dshSessionId } = startAgentTask(ctx, {
     prompt,
     model,
     attachments,
@@ -4014,6 +4189,7 @@ async function handleTaskCreate(req, res) {
     status: 'queued',
     taskStatus: 'queued',
     sandboxMode: 'auto',
+    ...taskTracePayload(task, ctx),
     userId: ctx.userId,
     tenantId: ctx.tenantId,
     conversationId: ctx.conversationId,
@@ -4056,11 +4232,23 @@ function sandboxLiveSessionFor(ctx) {
   return session;
 }
 
-function sandboxGrantPayload(session, { reused = false, requestId = null } = {}) {
+function sandboxGrantPayload(session, { reused = false, requestId = null, ctx = null } = {}) {
   const token = issueToken(session.sessionId);
+  // v80-hashid: browser sandbox session trace id (parent = conversation).
+  let sandboxTraceId = null;
+  if (ctx) {
+    try {
+      sandboxTraceId = traceService.sandboxTraceId(traceOwnerCtx(ctx), session.sessionId, {
+        meta: { sessionId: session.sessionId, ...(requestId ? { requestId } : {}) },
+      });
+    } catch {
+      sandboxTraceId = null;
+    }
+  }
   return {
     ok: true,
     sessionId: session.sessionId,
+    ...(sandboxTraceId ? { sandboxTraceId } : {}),
     wsPath: `/ws/mirror/${session.sessionId}`,
     token: token.token,
     tokenExpiresAt: token.tokenExpiresAt,
@@ -4461,6 +4649,10 @@ function scriptSandboxOpenPayload(ctx, ensured) {
   return {
     ok: true,
     sandboxId: sandbox.id,
+    // v80-hashid: traceable script sandbox id (prefix scr_).
+    ...(sandbox.traceId
+      ? { scriptSandboxTraceId: sandbox.traceId, sandboxTraceId: sandbox.traceId }
+      : {}),
     workspace: sandbox.workspace,
     languages: [...SCRIPT_LANGUAGES],
     limits: described.limits,
@@ -4780,10 +4972,13 @@ async function handleScriptSandboxStatus(req, res, url) {
   const queryConversationId = url?.searchParams?.get('conversationId') || null;
   const ctx = scriptContextFromRequest(req, { queryConversationId, requireConversation: true });
   const sandbox = getScriptSandboxRegistry().get(ctx);
+  const conversationTraceId = conversationTraceFor(ctx);
   sendJson(res, 200, {
     ok: true,
     conversationId: ctx.conversationId,
+    ...(conversationTraceId ? { conversationTraceId } : {}),
     exists: Boolean(sandbox),
+    ...(sandbox?.traceId ? { scriptSandboxTraceId: sandbox.traceId } : {}),
     sandbox: sandbox ? sandbox.describe() : null,
     grants: {
       // Conversation grants outlive the sandbox object (TTL / explicit close);
@@ -4870,11 +5065,19 @@ async function handleScriptSandboxUpload(req, res) {
     || (requestedKind !== 'file' && (isZipMagic || filename.toLowerCase().endsWith('.zip')));
   const overwrite = body.overwrite === true;
   const startedAtMs = Date.now();
+  // v80-hashid: upload audit entries carry the conversation trace id and,
+  // when a script sandbox already exists, its sandbox trace id.
+  let uploadSandboxTraceId = null;
+  let uploadConversationTraceId = null;
+  try { uploadSandboxTraceId = getScriptSandboxRegistry().get(ctx)?.traceId || null; } catch { /* additive */ }
+  uploadConversationTraceId = conversationTraceFor(ctx);
   const baseAudit = {
     at: new Date(startedAtMs).toISOString(),
     tenantId: ctx.tenantId,
     userId: ctx.userId,
     conversationId: ctx.conversationId,
+    ...(uploadConversationTraceId ? { conversationTraceId: uploadConversationTraceId } : {}),
+    ...(uploadSandboxTraceId ? { scriptSandboxTraceId: uploadSandboxTraceId, sandboxTraceId: uploadSandboxTraceId } : {}),
     workspace,
     archiveBytes: buffer.length,
     sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
@@ -5053,6 +5256,8 @@ async function handleConnectorApproval(req, res) {
     conversationId: result.conversationId,
     connectorIds: result.connectorIds,
     decision: result.decision,
+    // v80-hashid: trace id for this connector authorization record.
+    ...(result.traceId ? { traceId: result.traceId } : {}),
     approvals: result.approvals,
   });
 }
@@ -5893,6 +6098,7 @@ async function cleanupConversationData(ctx) {
     feedback: 0,
     inbox: 0,
     library: 0,
+    traces: 0,
     workspace: false,
   };
   const conversationId = ctx.conversationId;
@@ -5933,6 +6139,12 @@ async function cleanupConversationData(ctx) {
   removeByConversation('inbox', inboxStore.list(ctx), (id) => inboxStore.remove(ctx, id));
   removeByConversation('library', libraryStore.list(ctx), (id) => libraryStore.remove(ctx, id));
   try { knowledgeStore.invalidate(ctx); } catch { /* cache only */ }
+  // v80-hashid: drop trace registry entries owned by this conversation.
+  try {
+    removed.traces = forgetTraceConversation(ctx);
+  } catch (error) {
+    logger.warn('[trace-id] conversation trace cleanup failed', { error: errorText(error) });
+  }
   // v79: drop the conversation's script sandbox + script grants (the workspace
   // itself is removed by removeConversationWorkspace below).
   try {
@@ -6212,6 +6424,8 @@ async function cleanupAccountData(ctx) {
     knowledgeStore.invalidate(ctx);
     return true;
   });
+  // v80-hashid: drop every trace registry entry owned by this account.
+  run('traces', () => forgetTraceOwner(ctx));
   // Workspace (uploads/artifacts included) + DSH session project dirs.
   try {
     const ws = await removeUserWorkspaceAndSessions(ctx);
@@ -6277,7 +6491,7 @@ async function handleSandboxAcquire(req, res) {
   if (existing) {
     manager.touch(existing.sessionId);
     markSandboxSession(existing.sessionId, true);
-    const granted = sandboxGrantPayload(existing, { reused: true });
+    const granted = sandboxGrantPayload(existing, { reused: true, ctx });
     sandboxStore.rememberSession(ctx, existing.sessionId);
     sendJson(res, 200, granted);
     return;
@@ -6400,7 +6614,7 @@ async function handleSandboxAcquire(req, res) {
   markSandboxSession(session.sessionId, true);
   manager.touch(session.sessionId);
   sandboxStore.rememberSession(ctx, session.sessionId);
-  const granted = sandboxGrantPayload(session, { requestId: request.requestId });
+  const granted = sandboxGrantPayload(session, { requestId: request.requestId, ctx });
   const record = sandboxStore.getUnsafe(request.requestId);
   if (record) {
     if (record.status === 'pending') {
@@ -6445,6 +6659,8 @@ async function handleSandboxControl(req, res) {
   for (const [token, entry] of controlTokens) {
     if (entry.expiresAtMs <= Date.now()) controlTokens.delete(token);
   }
+  // v80-hashid: control channel is bound to a traceable conversation id.
+  const conversationTraceId = conversationTraceFor(effectiveCtx);
   sendJson(res, 200, {
     ok: true,
     token: issued.token,
@@ -6452,6 +6668,7 @@ async function handleSandboxControl(req, res) {
     expiresAt: issued.tokenExpiresAt,
     wsPath: `/ws/mirror/control/${encodeURIComponent(conversationId)}`,
     conversationId,
+    ...(conversationTraceId ? { conversationTraceId } : {}),
     userId: effectiveCtx.userId,
     tenantId: effectiveCtx.tenantId,
   });
@@ -6564,24 +6781,48 @@ async function handleSandboxDecide(req, res, requestId, decision) {
       // v79: "一直允许" for script execution is conversation-scoped and is
       // never the browser `sandbox` grant / autoApproveAll switch.
       const result = approvalScopes.grantConversation(grantCtx, 'script.sandbox');
-      if (result.ok) grant = { conversation: true, conversationId: result.conversationId, scope: 'script.sandbox' };
+      if (result.ok) {
+        grant = {
+          conversation: true, conversationId: result.conversationId, scope: 'script.sandbox',
+          ...(result.traceId ? { traceId: result.traceId } : {}),
+        };
+      }
     } else if (existing.network === 'allowlist' && existing.host && existing.host !== '*') {
       // v79: an allowlist host approval remembers only that host (never full
       // egress). The egress proxy still enforces the allowlist per run.
       rememberScriptHostGrant(grantCtx, existing.host);
-      grant = { conversation: true, conversationId: grantCtx.conversationId, scope: 'script.network', host: existing.host };
+      // v80-hashid: trace id for this per-host authorization.
+      let hostTraceId = null;
+      try {
+        hostTraceId = traceService.approvalGrantTraceId(traceOwnerCtx(grantCtx), {
+          scope: 'conversation', grantKind: 'script.network', conversationId: grantCtx.conversationId,
+          host: existing.host, mode: 'always', meta: { host: existing.host },
+        });
+      } catch { hostTraceId = null; }
+      grant = {
+        conversation: true, conversationId: grantCtx.conversationId, scope: 'script.network', host: existing.host,
+        ...(hostTraceId ? { traceId: hostTraceId } : {}),
+      };
     } else {
       const result = approvalScopes.grantConversation(grantCtx, 'script.network');
-      if (result.ok) grant = { conversation: true, conversationId: result.conversationId, scope: 'script.network' };
+      if (result.ok) {
+        grant = {
+          conversation: true, conversationId: result.conversationId, scope: 'script.network',
+          ...(result.traceId ? { traceId: result.traceId } : {}),
+        };
+      }
     }
   } else if (decision === 'approve' && scope === 'site') {
     const result = approvalScopes.setSite(ctx, existing.host || '*', 'always');
-    if (result.ok) grant = { site: result.host, mode: 'always' };
+    if (result.ok) grant = { site: result.host, mode: 'always', ...(result.traceId ? { traceId: result.traceId } : {}) };
   } else if (decision === 'approve' && scope === 'always') {
     const grantCtx = { ...ctx, conversationId: existing.conversationId || ctx.conversationId };
     const result = approvalScopes.grantConversation(grantCtx, 'sandbox');
     if (result.ok) {
-      grant = { conversation: true, conversationId: result.conversationId, scope: 'always' };
+      grant = {
+        conversation: true, conversationId: result.conversationId, scope: 'always',
+        ...(result.traceId ? { traceId: result.traceId } : {}),
+      };
     }
   }
   sendJson(res, 200, { ok: true, ...decided, ...(grant ? { grant } : {}) });
@@ -6614,7 +6855,11 @@ async function handleApprovalScopeSetSite(req, res) {
     const message = result.error === 'TOO_MANY_SITES' ? '已记住的站点过多' : '站点或模式无效';
     throw new HttpError(400, { ok: false, error: result.error || 'INVALID_HOST', message });
   }
-  sendJson(res, 200, { ok: true, host: result.host, mode: result.mode, scopes: result.scopes });
+  sendJson(res, 200, {
+    ok: true, host: result.host, mode: result.mode,
+    ...(result.traceId ? { traceId: result.traceId } : {}),
+    scopes: result.scopes,
+  });
 }
 
 async function handleApprovalScopeAuto(req, res) {
@@ -6624,7 +6869,11 @@ async function handleApprovalScopeAuto(req, res) {
     throw new HttpError(400, { ok: false, error: 'INVALID_ON', message: 'on 必须是布尔值' });
   }
   const result = approvalScopes.setAutoApproveAll(ctx, body.on);
-  sendJson(res, 200, { ok: true, autoApproveAll: result.autoApproveAll, scopes: result.scopes });
+  sendJson(res, 200, {
+    ok: true, autoApproveAll: result.autoApproveAll,
+    ...(result.traceId ? { traceId: result.traceId } : {}),
+    scopes: result.scopes,
+  });
 }
 
 async function handleApprovalScopeRemoveSite(req, res, host) {
@@ -6648,9 +6897,16 @@ async function handleTaskList(req, res, url) {
     try {
       const record = tenantRegistry.getOwned(ctx, task.taskId);
       const result = record && record.result && typeof record.result === 'object' ? record.result : null;
-      if (!result) return { ...task, budgetHit: null, partial: false, success: task.status === 'done', result: null };
+      const traceFields = taskTracePayload(task, ctx);
+      if (!result) {
+        return {
+          ...task, ...traceFields,
+          budgetHit: null, partial: false, success: task.status === 'done', result: null,
+        };
+      }
       return {
         ...task,
+        ...traceFields,
         success: result.ok === true,
         budgetHit: result.budgetHit === 'time' ? 'time' : null,
         partial: result.partial === true,
@@ -6661,14 +6917,25 @@ async function handleTaskList(req, res, url) {
         result,
       };
     } catch {
-      return { ...task, budgetHit: null, partial: false, success: task.status === 'done', result: null };
+      return {
+        ...task, ...taskTracePayload(task, ctx),
+        budgetHit: null, partial: false, success: task.status === 'done', result: null,
+      };
     }
   });
+  // v80-hashid: conversation trace id for the filtered conversation (if any).
+  let conversationTraceId = null;
+  if (conversationId) {
+    conversationTraceId = conversationTraceFor({ ...ctx, conversationId }, {
+      meta: { conversationId },
+    });
+  }
   sendJson(res, 200, {
     ok: true,
     userId: ctx.userId,
     tenantId: ctx.tenantId,
     conversationId,
+    ...(conversationTraceId ? { conversationTraceId } : {}),
     tasks,
   });
 }
@@ -7584,6 +7851,44 @@ function toWsEvent(type, data) {
 
 // ----- v52 task receipts + answer feedback -----
 
+/**
+ * v80-hashid: GET /api/mirror/trace/:id — owner-scoped lookup for any trace
+ * id minted by the gateway. Cross-tenant / cross-user / unknown ids all get
+ * the same 404 so this endpoint cannot be used to probe other users' ids.
+ * `chain` follows parentId up to the root (target first).
+ */
+async function handleTraceGet(req, res, id) {
+  const ctx = userContextFrom(req, {});
+  const owner = traceOwnerCtx(ctx);
+  const node = traceService.lookup(id, owner);
+  if (!node) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'TRACE_NOT_FOUND',
+      message: 'trace 不存在或不属于当前用户',
+    });
+    return;
+  }
+  const verified = traceService.verify(id);
+  const chain = traceService.chain(id, owner, { maxDepth: 16 });
+  sendJson(res, 200, {
+    ok: true,
+    id: node.id,
+    traceId: node.id,
+    kind: node.kind,
+    prefix: node.prefix,
+    tenantId: node.tenantId,
+    userId: node.userId,
+    conversationId: node.conversationId || '',
+    parentId: node.parentId || '',
+    createdAt: node.createdAt,
+    meta: { ...(node.meta || {}) },
+    verified: verified.ok === true,
+    ...(verified.ok ? { verifiedVia: verified.verified || 'hmac' } : {}),
+    chain,
+  });
+}
+
 async function handleReceiptsList(req, res, url) {
   const ctx = userContextFrom(req, {});
   const conversationRaw = url.searchParams.get('conversationId');
@@ -7696,7 +8001,12 @@ async function handleGraderRun(req, res) {
   if (!saved || saved.ok === false) {
     throwStoreError(saved, { status: 400, code: 'INVALID_GRADE', message: '无法保存验收结果' });
   }
-  sendJson(res, 200, { ok: true, grade });
+  // v80-hashid: expose the derived grade trace id (same as the stored record).
+  const gradeTraceId = saved.grade?.gradeTraceId || saved.grade?.traceId || null;
+  sendJson(res, 200, {
+    ok: true, grade,
+    ...(gradeTraceId ? { gradeTraceId, traceId: gradeTraceId } : {}),
+  });
 }
 
 async function handleApi(req, res, pathname, method) {
@@ -7723,6 +8033,12 @@ async function handleApi(req, res, pathname, method) {
     if (method === 'GET') return sendJson(res, 200, { sessions: manager.listSessions() });
     if (method === 'POST') return handleSessionsCreate(req, res);
     return methodNotAllowed(res, ['GET', 'POST']);
+  }
+  // v80-hashid: owner-scoped trace lookup (parent chain included).
+  const traceMatch = /^\/api\/mirror\/trace\/([^/]+)$/.exec(pathname);
+  if (traceMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleTraceGet(req, res, decodeParam(traceMatch[1]));
   }
   // v66 (DATA P1-2): cascade-delete a conversation's server-side data.
   const conversationMatch = /^\/api\/mirror\/conversations\/([^/]+)$/.exec(pathname);
@@ -8409,6 +8725,8 @@ async function shutdown(signal) {
   } catch (error) {
     logger.error('[gateway] manager shutdown failed', error);
   }
+  // v80-hashid: flush the bounded trace registry before exit.
+  try { flushTraceIndex(); } catch { /* best effort */ }
   stopDockerProbe();
   process.exit(0);
 }
@@ -8460,4 +8778,4 @@ server.listen(PORT, HOST, () => {
   });
 });
 
-export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes, buildPromptPrefix };
+export { server, manager, bridge, approvals, tenantRegistry, accountStore, approvalScopes, buildPromptPrefix, traceService };

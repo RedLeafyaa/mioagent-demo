@@ -33,6 +33,10 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { LibraryStore } from '../library/store.js';
 import { getWorkspacesRoot } from '../agent-core/agent-runner.js';
+// v80-hashid: knowledge sources keep their existing `sourceId`
+// (`lib_|upl_|art_<sha1-16>`) and gain a keyed, verifiable `sourceTraceId`
+// (`src_...`) registered with its conversation parent.
+import { getDefaultTrace } from '../trace-id.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -402,6 +406,8 @@ export class KnowledgeStore {
       ? opts.legacyMarker : '.legacy-workspace';
     this.maxCacheEntries = Number.isFinite(opts.maxCacheEntries) && opts.maxCacheEntries > 0
       ? Math.trunc(opts.maxCacheEntries) : DEFAULTS.maxCacheEntries;
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = opts.trace || getDefaultTrace();
 
     /** @type {Map<string, object>} cacheKey -> index entry */
     this.cache = new Map();
@@ -847,10 +853,23 @@ export class KnowledgeStore {
       const sourceId = makeSourceId(sourceType, sourceRef);
       if (sources.has(sourceId)) continue;
 
+      // v80-hashid: source trace id (parent = the source's conversation).
+      let sourceTraceId = null;
+      try {
+        const sourceConversation = conversationId || currentConv;
+        sourceTraceId = this.trace.sourceTraceId(
+          { tenantId: tenantOf(ctx), userId: userOf(ctx), conversationId: currentConv },
+          { sourceId, sourceType, conversationId: sourceConversation, title },
+        );
+      } catch {
+        sourceTraceId = null;
+      }
+
       const pieces = chunkText(text, { size: this.chunkSize, overlap: this.chunkOverlap });
       const titleTokens = new Set(tokenize(title));
       const sourceEntry = {
         sourceId,
+        sourceTraceId,
         sourceType,
         sourceRef,
         title,
@@ -940,6 +959,8 @@ export class KnowledgeStore {
       .slice(0, limit)
       .map((entryItem) => ({
         sourceId: entryItem.source.sourceId,
+        // v80-hashid: verifiable trace alias; sourceId keeps its legacy shape.
+        sourceTraceId: entryItem.source.sourceTraceId || null,
         sourceType: entryItem.source.sourceType,
         title: entryItem.source.title,
         conversationId: entryItem.source.conversationId,
@@ -1097,6 +1118,7 @@ export class KnowledgeStore {
       ok: true,
       source: {
         sourceId: sid,
+        sourceTraceId: source.sourceTraceId || null,
         sourceType: source.sourceType,
         title: source.title,
         conversationId: source.conversationId,

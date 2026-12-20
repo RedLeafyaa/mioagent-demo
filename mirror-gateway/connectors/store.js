@@ -19,6 +19,8 @@ import {
   withFileLockSync,
   withStoreLock,
 } from '../store-io.js';
+// v80-hashid: connectors carry a derived, verifiable connectorTraceId.
+import { getDefaultTrace } from '../trace-id.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -144,10 +146,26 @@ async function fetchClientCredentialsToken({ tokenUrl, clientId, clientSecret })
   return { accessToken: data.access_token, expiresAtMs: Date.now() + ttl * 1000 };
 }
 
+function connectorTrace(trace, ctx, id, meta = {}) {
+  if (!trace || !id) return null;
+  try {
+    return trace.connectorTraceId(
+      { tenantId: (ctx && ctx.tenantId) || 'default', userId: (ctx && ctx.userId) || 'default' },
+      id,
+      { meta: { connectorId: id, ...meta } },
+    );
+  } catch {
+    return null;
+  }
+}
+
 /** Public view: never leaks secrets. */
-function publicConnector(record) {
+function publicConnector(record, trace = null, ctx = null) {
+  const connectorTraceId = record.connectorTraceId || connectorTrace(trace, ctx, record.id, { kind: record.kind || 'https' });
   return {
     id: record.id,
+    // v80-hashid: keyed trace id for MCP connectors (id itself is unchanged).
+    connectorTraceId,
     name: record.name,
     url: record.url,
     kind: record.kind || 'https',
@@ -164,9 +182,11 @@ function publicConnector(record) {
 }
 
 /** Public view of a system connector, merged with this account's preference. */
-function publicBuiltin(builtin, prefs) {
+function publicBuiltin(builtin, prefs, trace = null, ctx = null) {
   return {
     id: builtin.id,
+    // v80-hashid: system connectors get a trace id too (stable per account).
+    connectorTraceId: connectorTrace(trace, ctx, builtin.id, { kind: builtin.kind || 'local', system: true }),
     name: builtin.name,
     description: builtin.description || '',
     kind: builtin.kind || 'local',
@@ -287,6 +307,11 @@ async function renderBuiltinPatch(builtin) {
 }
 
 export class ConnectorStore {
+  constructor({ trace = null } = {}) {
+    // v80-hashid: shared trace registry (injectable for tests).
+    this.trace = trace || getDefaultTrace();
+  }
+
   /**
    * v78 (P1-2): read the store and prune this owner's expired/over-limit
    * conversation approvals, persisting the cleanup when anything changed.
@@ -306,14 +331,14 @@ export class ConnectorStore {
   list(ctx) {
     const store = readStore();
     const list = store.users[ownerKey(ctx)] || [];
-    return list.map(publicConnector);
+    return list.map((record) => publicConnector(record, this.trace, ctx));
   }
 
   /** v74: every system connector with this account's enable/disable state. */
   listBuiltins(ctx) {
     const store = readStore();
     const prefs = publicBuiltinPrefs(store, ownerKey(ctx));
-    return BUILTIN_CONNECTORS.map((builtin) => publicBuiltin(builtin, prefs));
+    return BUILTIN_CONNECTORS.map((builtin) => publicBuiltin(builtin, prefs, this.trace, ctx));
   }
 
   isBuiltinEnabled(ctx, id) {
@@ -338,7 +363,7 @@ export class ConnectorStore {
       prefs[id] = enabled;
       store.builtinPrefs[key] = prefs;
       writeStore(store);
-      return { ok: true, connector: publicBuiltin(builtin, prefs) };
+      return { ok: true, connector: publicBuiltin(builtin, prefs, this.trace, ctx) };
     }, { label: 'connectors' });
   }
 
@@ -404,7 +429,27 @@ export class ConnectorStore {
       };
       store.approvals[key] = owner;
       writeStore(store);
-      return { ok: true, conversationId, connectorIds: valid, decision, approvals: { ...current } };
+      // v80-hashid: record a trace id for this connector authorization too.
+      let traceId = null;
+      try {
+        traceId = this.trace.approvalGrantTraceId(
+          { tenantId: ctx.tenantId || 'default', userId: ctx.userId || 'default', conversationId: String(conversationId) },
+          {
+            scope: 'conversation',
+            grantKind: 'connector',
+            conversationId: String(conversationId),
+            host: valid.join(','),
+            mode: decision,
+            meta: { connectorIds: valid, decision },
+          },
+        );
+      } catch {
+        traceId = null;
+      }
+      return {
+        ok: true, conversationId, connectorIds: valid, decision, approvals: { ...current },
+        ...(traceId ? { traceId } : {}),
+      };
     }, { label: 'connectors' });
   }
 
@@ -469,7 +514,7 @@ export class ConnectorStore {
     const once = new Set(Array.isArray(oneTimeConnectorIds) ? oneTimeConnectorIds : []);
     return list
       .filter((item) => item && item.enabled !== false)
-      .map(publicConnector)
+      .map((record) => publicConnector(record, this.trace, ctx))
       .filter((item) => item.approval === 'confirm')
       .filter((item) => approvals[item.id] !== 'allow' && approvals[item.id] !== 'deny' && !once.has(item.id));
   }
@@ -532,6 +577,9 @@ export class ConnectorStore {
       const id = crypto.randomBytes(6).toString('hex');
       const record = {
         id,
+        // v80-hashid: stored for direct readers; publicConnector recomputes
+        // for records written before this field existed.
+        connectorTraceId: connectorTrace(this.trace, ctx, id, { kind: 'https' }),
         name: title,
         url: parsed.url,
         kind: 'https',
@@ -545,7 +593,7 @@ export class ConnectorStore {
       };
       store.users[key] = [...list, record];
       writeStore(store);
-      return { ok: true, connector: publicConnector(record) };
+      return { ok: true, connector: publicConnector(record, this.trace, ctx) };
     }, { label: 'connectors' });
   }
 
