@@ -15,8 +15,12 @@
 //   - network:'allowlist' (allowlisted hosts need no approval; other public
 //     hosts ask authorizeNetwork; IP/private/localhost are denied) enforced by
 //     a host egress proxy reached through a Unix socket + in-sandbox relay
-//     inside the sandbox's own netns. network:false is still the default;
-//     network:true remains full egress behind a separate approval.
+//     inside the sandbox's own netns. network:false is still the default.
+//   - v81 (F-2): network:true (full egress) also goes through the same netns
+//     + Unix-socket egress proxy instead of --share-net. All public domains
+//     and public IP literals are allowed after the one-time approval, but
+//     loopback/private/link-local/cloud-metadata targets and private DNS
+//     answers are rejected with the same policy as the allowlist proxy.
 //   - saveUploadFile() / extractUploadArchive(): single-file upload and
 //     zip extraction with zip-slip/symlink/size/count/zip-bomb protections.
 //     Content is deliberately NOT reviewed (product requirement).
@@ -448,6 +452,95 @@ export function isNetworkAllowed(host, options = {}) {
   return classifyNetworkRequest(host, options).classification === 'allowlisted';
 }
 
+/**
+ * Classify a host for full-egress mode (`network:true`).
+ *
+ * v81 (F-2): full egress no longer uses --share-net. It runs in the same
+ * fresh network namespace + Unix-socket egress proxy + in-sandbox relay as
+ * allowlist mode, so a script cannot route to the host or the internet
+ * except through the proxy. Unlike allowlist mode, ANY public domain or
+ * public IP literal is allowed (no per-host approval), but loopback/private/
+ * link-local/metadata/reserved targets, `.local`/`.internal`/`.home.arpa`,
+ * localhost, malformed names and private-address DNS answers are denied by
+ * the same policy used by the allowlist proxy. The return value matches
+ * classifyNetworkRequest(); `public-egress` is allowed by the proxy without
+ * consulting authorizeNetwork, and the per-run `network:true` approval is
+ * still required before any run starts.
+ */
+export function classifyFullNetworkRequest(host) {
+  const original = typeof host === 'string' ? host : String(host ?? '');
+  const denied = (reason) => ({
+    host: original,
+    classification: 'denied',
+    requiresApproval: false,
+    allowedWithoutApproval: false,
+    matchedRule: null,
+    reason,
+    risk: null,
+  });
+  let candidate = typeof host === 'string' ? host.trim() : '';
+  if (!candidate) return denied('无效主机');
+  if (candidate.includes('://')) {
+    try {
+      candidate = new URL(candidate).hostname;
+    } catch {
+      return denied('无效 URL 主机');
+    }
+  } else {
+    if (/[\/@?#\\\s]/.test(candidate)) return denied('无效主机');
+    if (candidate.startsWith('[')) {
+      try {
+        candidate = new URL(`http://${candidate}`).hostname;
+      } catch {
+        return denied('无效 IPv6 字面量');
+      }
+    } else if (!net.isIP(candidate) && candidate.includes(':')) {
+      const colon = candidate.lastIndexOf(':');
+      const portPart = candidate.slice(colon + 1);
+      if (!/^\d{1,5}$/.test(portPart)) return denied('无效主机/端口');
+      candidate = candidate.slice(0, colon);
+    }
+  }
+  if (candidate.startsWith('[') && candidate.endsWith(']')) candidate = candidate.slice(1, -1);
+  if (net.isIP(candidate)) {
+    if (isIpv4MappedLiteral(candidate)) return denied('禁止 IPv4-mapped 形式的地址');
+    if (isPrivateAddress(candidate)) return denied('禁止访问回环、私网、链路本地或云元数据 IP');
+    return {
+      host: candidate.toLowerCase(),
+      classification: 'public-egress',
+      requiresApproval: false,
+      allowedWithoutApproval: true,
+      matchedRule: null,
+      reason: '完整出网允许公网 IP',
+      risk: null,
+    };
+  }
+  const normalized = normalizeHost(candidate);
+  if (!normalized) return denied('无效主机、localhost 或内网域名');
+  return {
+    host: normalized,
+    classification: 'public-egress',
+    requiresApproval: false,
+    allowedWithoutApproval: true,
+    matchedRule: null,
+    reason: '完整出网允许公网域名',
+    risk: null,
+  };
+}
+
+// True for IPv4-mapped (::ffff:a.b.c.d) and IPv4-translated (::ffff:0:a.b.c.d)
+// IPv6 literals. Full-egress mode rejects these forms outright even when the
+// embedded IPv4 is public: it avoids any ambiguity with private-address
+// filtering and matches the security requirement to refuse IPv4-mapped forms.
+function isIpv4MappedLiteral(address) {
+  if (typeof address !== 'string' || !net.isIPv6(address)) return false;
+  const bytes = ipv6ToBytes(address);
+  if (!bytes) return false;
+  if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff) return true;
+  if (bytes.slice(0, 8).every((byte) => byte === 0) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) return true;
+  return false;
+}
+
 function ipv4PartsPrivate(parts) {
   const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
@@ -534,6 +627,18 @@ async function resolvePublicAddresses(host) {
   }
   // Prefer IPv4 so hosts with an unreachable IPv6 record still work.
   return [...records].sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1));
+}
+
+// Full-egress resolver: same public-address guard as the allowlist proxy, plus
+// rejection of IPv4-mapped/translated DNS answers (v81, F-2).
+async function resolveFullPublicAddresses(host, ctx) {
+  const records = await resolvePublicAddresses(host, ctx);
+  for (const record of records) {
+    if (isIpv4MappedLiteral(record.address)) {
+      throw codeError('EGRESS_PRIVATE_ADDRESS', `拒绝 IPv4-mapped 地址: ${host}`);
+    }
+  }
+  return records;
 }
 
 function parseHostPort(value) {
@@ -669,9 +774,14 @@ export async function createEgressProxy(options = {}) {
       classification = 'denied';
     }
     const base = { host: normalizedHost, port, scheme, classification };
-    if (classification === 'allowlisted') {
+    if (classification === 'allowlisted' || classification === 'public-egress') {
       stats.allowed += 1;
-      const result = { ...base, allowed: true, decidedBy: 'allowlist' };
+      const result = {
+        ...base,
+        classification,
+        allowed: true,
+        decidedBy: classification === 'public-egress' ? 'full-egress' : 'allowlist',
+      };
       emit(result);
       return result;
     }
@@ -954,8 +1064,15 @@ async function cleanupEgress(egress, proxy) {
   }
 }
 
-function egressEnv(egress) {
+function egressEnv(egress, networkMode = 'allowlist') {
   const proxyUrl = `http://127.0.0.1:${egress.port}`;
+  // Allowlist mode keeps its original NO_PROXY (loopback direct connections
+  // simply fail inside the fresh netns). Full-egress mode deliberately leaves
+  // NO_PROXY empty so a default HTTP client (e.g. Python urllib) sends
+  // 127.0.0.1/localhost to the proxy, which rejects it and records the
+  // denial instead of bypassing the proxy. The netns still has no host route,
+  // so clearing HTTP_PROXY or connecting directly cannot bypass either way.
+  const noProxy = networkMode === 'full' ? '' : '127.0.0.1,localhost';
   return [
     ['HTTP_PROXY', proxyUrl],
     ['HTTPS_PROXY', proxyUrl],
@@ -963,8 +1080,8 @@ function egressEnv(egress) {
     ['http_proxy', proxyUrl],
     ['https_proxy', proxyUrl],
     ['all_proxy', proxyUrl],
-    ['NO_PROXY', '127.0.0.1,localhost'],
-    ['no_proxy', '127.0.0.1,localhost'],
+    ['NO_PROXY', noProxy],
+    ['no_proxy', noProxy],
   ];
 }
 
@@ -1441,7 +1558,9 @@ function normalizeNetworkMode(value) {
 function buildBwrapArgs({ capabilities, workspace, networkMode, egress, inner }) {
   const args = ['--unshare-all'];
   if (capabilities.bwrap?.disableUserns) args.push('--unshare-user', '--disable-userns');
-  if (networkMode === 'full') args.push('--share-net');
+  // v81 (F-2): never --share-net. Both allowlist and full egress stay in the
+  // sandbox network namespace and reach the internet only via the egress
+  // proxy (Unix socket mounted read-only + in-sandbox relay).
   // Do not leak the host hostname through UTS or /proc/sys/kernel/hostname.
   args.push('--hostname', 'script-sandbox');
   args.push(
@@ -1468,15 +1587,16 @@ function buildBwrapArgs({ capabilities, workspace, networkMode, egress, inner })
       // a missing /etc entry only removes a convenience, never isolation
     }
   }
-  // Allowlist mode: the sandbox stays in its own network namespace (only
-  // loopback). A Unix socket to the host egress proxy is mounted read-only;
-  // the in-sandbox relay forwards 127.0.0.1:EGRESS_RELAY_PORT to that socket.
+  // Proxied egress (allowlist and full): the sandbox stays in its own network
+  // namespace (only loopback). A Unix socket to the host egress proxy is
+  // mounted read-only; the in-sandbox relay forwards 127.0.0.1:EGRESS_RELAY_PORT
+  // to that socket.
   if (egress) args.push('--ro-bind', egress.dir, egress.mountPoint);
   args.push('--proc', '/proc', '--dev', '/dev');
   args.push('--bind', workspace, workspace, '--chdir', workspace);
   for (const [key, value] of SCRIPT_ENV) args.push('--setenv', key, value);
   if (egress) {
-    for (const [key, value] of egressEnv(egress)) args.push('--setenv', key, value);
+    for (const [key, value] of egressEnv(egress, networkMode)) args.push('--setenv', key, value);
   }
   args.push('--', ...inner);
   return args;
@@ -1523,11 +1643,18 @@ function buildCommand({ sandbox, languageKey, networkMode, egress, timeoutMs, me
   if (networkMode === 'allowlist' && !bwrapAvailable) {
     throw codeError('ALLOWLIST_REQUIRES_BWRAP', '网络白名单模式依赖 bwrap 的文件系统/网络隔离，拒绝降级到可绕过代理的宿主机网络');
   }
+  if (networkMode === 'full' && !bwrapAvailable) {
+    // v81 (F-2): full egress now goes through the egress proxy inside a fresh
+    // network namespace. Without bwrap the proxy is only advisory (HTTP_PROXY
+    // env), so fail closed instead of exposing host networking.
+    throw codeError('EGRESS_REQUIRES_BWRAP', '完整出网模式依赖 bwrap 的文件系统/网络隔离，拒绝降级到可绕过代理的宿主机网络');
+  }
   if (networkMode === 'none' && !bwrapAvailable && !unshareNetAvailable) {
     throw codeError('NO_NETWORK_ISOLATION', '无法创建网络命名空间，拒绝执行默认禁网的脚本');
   }
-  if (networkMode === 'allowlist' && !egress) {
-    throw codeError('EGRESS_NOT_CONFIGURED', '白名单模式缺少 egress 代理配置');
+  const proxiedEgress = networkMode === 'allowlist' || networkMode === 'full';
+  if (proxiedEgress && !egress) {
+    throw codeError('EGRESS_NOT_CONFIGURED', '代理出网模式缺少 egress 代理配置');
   }
   const runtime = capabilities.runtimes?.[languageKey];
   const runtimeBinary = runtime?.binary || binaries[languageKey];
@@ -1546,15 +1673,19 @@ function buildCommand({ sandbox, languageKey, networkMode, egress, timeoutMs, me
     // No cgroup: V8's RLIMIT_AS is unusable, so bound the old-space heap.
     inner.splice(1, 0, `--max-old-space-size=${Math.max(16, memoryMb - 64)}`);
   }
-  if (networkMode === 'allowlist') {
+  if (proxiedEgress) {
     // Start a tiny TCP->Unix relay inside the sandbox netns, then exec the
     // real runtime with the same stdin. The relay is a background child of
-    // the PID namespace and disappears with it.
+    // the PID namespace and disappears with it. Used by both allowlist and
+    // full egress (v81).
     const relayScript = `${egress.mountPoint}/${egress.relayName}`;
     const relaySocket = `${egress.mountPoint}/${egress.socketName}`;
     const nodeBinary = binaries.node || capabilities.runtimes?.node?.binary;
     if (!nodeBinary || !fs.existsSync(nodeBinary) || !binaries.bash) {
-      throw codeError('ALLOWLIST_RELAY_UNAVAILABLE', '白名单模式需要 node 与 bash 来启动沙盒内 relay');
+      throw codeError(
+        networkMode === 'full' ? 'EGRESS_RELAY_UNAVAILABLE' : 'ALLOWLIST_RELAY_UNAVAILABLE',
+        '代理出网模式需要 node 与 bash 来启动沙盒内 relay',
+      );
     }
     inner = [
       binaries.bash,
@@ -1627,7 +1758,7 @@ function buildCommand({ sandbox, languageKey, networkMode, egress, timeoutMs, me
       : (networkMode === 'allowlist'
         ? 'egress-allowlist'
         : (networkIsolated ? 'namespace-isolated' : 'host')),
-    egressProxy: networkMode === 'allowlist',
+    egressProxy: proxiedEgress,
     systemdScope: useSystemd,
     memory: useSystemd ? 'cgroup-v2' : (languageKey === 'node' ? 'v8-heap' : 'rlimit-as'),
     cpu: useSystemd ? 'cgroup-v2+rlimit' : 'rlimit',
@@ -1851,7 +1982,8 @@ export async function runScript(sandbox, request = {}) {
   //   none      -> no egress, no approval
   //   allowlist -> allowlisted hosts need no approval; the proxy asks
   //                authorizeNetwork per non-allowlisted public host
-  //   full      -> whole-network egress, one upfront approval (v74 behavior)
+  //   full      -> public-internet egress through the same egress proxy
+  //                (loopback/private/metadata denied), one upfront approval
   if (networkMode !== 'none' && !sandbox.allowNetwork) {
     networkInfo.scope = 'deny';
     return auditAndFail('NETWORK_DISABLED', '该沙盒被策略禁止联网');
@@ -1903,7 +2035,8 @@ export async function runScript(sandbox, request = {}) {
   let built;
   const runState = { settled: false };
   try {
-    if (networkMode === 'allowlist') egress = prepareEgressDir();
+    const proxiedEgress = networkMode === 'allowlist' || networkMode === 'full';
+    if (proxiedEgress) egress = prepareEgressDir();
     built = buildCommand({
       sandbox,
       languageKey,
@@ -1916,44 +2049,59 @@ export async function runScript(sandbox, request = {}) {
       maxFileSizeMb,
       unit,
     });
-    if (networkMode === 'allowlist') {
+    if (networkMode === 'allowlist' || networkMode === 'full') {
       proxy = await createEgressProxy({
         listen: { path: egress.hostSocketPath },
-        authorize: async (ask) => {
-          if (runState.settled) return 'deny';
-          if (sandbox.networkHostGrants?.has(ask.host)) return 'always';
-          if (!sandbox.authorizeNetwork) return 'deny';
-          let decision = 'deny';
-          try {
-            decision = normalizeNetworkDecision(await sandbox.authorizeNetwork({
-              runId,
-              sandboxId: sandbox.id,
-              tenantId: sandbox.tenantId,
-              userId: sandbox.userId,
-              conversationId: sandbox.conversationId,
-              subagentId,
-              language: languageKey,
-              codeSha256,
-              codePreview,
-              codeBytes,
-              timeoutMs,
-              memoryMb,
-              workspace: sandbox.workspace,
-              networkMode: 'allowlist',
-              scope: 'host',
-              host: ask.host,
-              port: ask.port,
-              scheme: ask.scheme,
-            }));
-          } catch {
-            decision = 'deny';
-          }
-          // A late approval after the run has already settled must not mutate
-          // the sandbox's host grants.
-          if (runState.settled) return 'deny';
-          if (decision === 'always') sandbox.networkHostGrants?.add(ask.host);
-          return decision;
-        },
+        // v81 (F-2): full egress runs through the same egress proxy, allowing
+        // any public target while rejecting loopback/private/link-local/
+        // metadata (including private DNS answers). No authorize hook is
+        // passed in full mode, so a host can never obtain per-host approval
+        // or inherit allowlist host grants.
+        ...(networkMode === 'full'
+          ? {
+              classifyHost: (host) => classifyFullNetworkRequest(host),
+              resolveHost: resolveFullPublicAddresses,
+            }
+          : {}),
+        ...(networkMode === 'allowlist'
+          ? {
+              authorize: async (ask) => {
+                if (runState.settled) return 'deny';
+                if (sandbox.networkHostGrants?.has(ask.host)) return 'always';
+                if (!sandbox.authorizeNetwork) return 'deny';
+                let decision = 'deny';
+                try {
+                  decision = normalizeNetworkDecision(await sandbox.authorizeNetwork({
+                    runId,
+                    sandboxId: sandbox.id,
+                    tenantId: sandbox.tenantId,
+                    userId: sandbox.userId,
+                    conversationId: sandbox.conversationId,
+                    subagentId,
+                    language: languageKey,
+                    codeSha256,
+                    codePreview,
+                    codeBytes,
+                    timeoutMs,
+                    memoryMb,
+                    workspace: sandbox.workspace,
+                    networkMode: 'allowlist',
+                    scope: 'host',
+                    host: ask.host,
+                    port: ask.port,
+                    scheme: ask.scheme,
+                  }));
+                } catch {
+                  decision = 'deny';
+                }
+                // A late approval after the run has already settled must not
+                // mutate the sandbox's host grants.
+                if (runState.settled) return 'deny';
+                if (decision === 'always') sandbox.networkHostGrants?.add(ask.host);
+                return decision;
+              },
+            }
+          : {}),
         onDecision: (event) => {
           if (runState.settled) return;
           if (networkInfo.requests.length >= 200) return;
@@ -2742,6 +2890,7 @@ export default {
   ScriptSandboxRegistry,
   isNetworkAllowed,
   classifyNetworkRequest,
+  classifyFullNetworkRequest,
   isPrivateAddress,
   createEgressProxy,
   extractUploadArchive,

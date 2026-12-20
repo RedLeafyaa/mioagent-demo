@@ -15,8 +15,8 @@
  *   - timeout / AbortSignal: kills the child and resolves ok:false.
  */
 
-import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, chmodSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -66,6 +66,40 @@ const DSH_TMP_DIR = path.join(DSH_HOME, 'tmp');
 // child) as MUSE_DELIVERY_STATE_FILE. The MCP server refuses browser_* calls
 // once the file reports finalizing / its soft deadline has passed.
 const DELIVERY_STATE_DIR = path.join(DSH_TMP_DIR, 'delivery');
+
+// v81-dsh-sandbox: launch the WHOLE DSH process tree (headless CLI, its file
+// tools, the managed bash tool and the MCP browser child) inside a bubblewrap
+// mount namespace. The agent can only see the read-only system/runtime plus
+// this conversation's workspace; DSH_HOME is rebuilt with just the profile,
+// this cwd-slug's session directory and tmp files for this run. Everything
+// else under the project root (gateway .data, model.env, other workspaces,
+// other session slugs) and the host home directory is hidden. MIRROR_DSH_SANDBOX=off
+// disables it; when bwrap is missing/unusable the runner degrades to the old
+// host launch and warns once.
+const DSH_SANDBOX_ENV = 'MIRROR_DSH_SANDBOX';
+const DSH_SANDBOX_HOME = '/tmp/dsh-home';
+const DSH_SANDBOX_SYSTEM_ROOTS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/opt'];
+// Relative to the project root. `.lead-*` entries and workspacesRoot are
+// appended dynamically below.
+const DSH_SANDBOX_PROJECT_HIDDEN_DIRS = [
+  '.git',
+  '.agent-workspaces',
+  'mirror-gateway/.data',
+  'dsh-standalone/config',
+  'dsh-standalone/logs',
+  '.lead-chrome-test',
+  '.lead-dsh-home',
+  '.local-docker',
+  '.tmp',
+];
+const DSH_SANDBOX_PROJECT_HIDDEN_FILES = [
+  '.env',
+  '.env.local',
+  '.gateway-sandbox2.log',
+  '.lead-model-test.env',
+];
+let dshBwrapProbeCache = null;
+let dshSandboxDegradeWarned = false;
 
 /** Atomically publish the run's delivery state so the MCP child can read it. */
 function writeDeliveryState(file, state) {
@@ -207,6 +241,383 @@ function dshSessionExists(sessionId) {
 function isPathInside(parent, child) {
   const rel = path.relative(parent, child);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isPathInsideOrEqual(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Find an executable on PATH (honours PATH order); null when absent. */
+function findExecutableOnPath(name) {
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+      if (lstatSync(candidate).isFile() || lstatSync(candidate).isSymbolicLink()) return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+/** Run a tiny bwrap probe once per process; cached per binary. */
+function probeBwrap(binary) {
+  if (dshBwrapProbeCache && dshBwrapProbeCache.binary === binary) return dshBwrapProbeCache.ok;
+  let ok = false;
+  try {
+    const r = spawnSync(binary, [
+      '--unshare-all', '--share-net', '--die-with-parent',
+      '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev',
+      '--', '/bin/true',
+    ], { timeout: 4000, stdio: 'ignore' });
+    ok = r.status === 0;
+  } catch {
+    ok = false;
+  }
+  dshBwrapProbeCache = { binary, ok };
+  return ok;
+}
+
+/**
+ * Decide whether the DSH sandbox should wrap this run.
+ * MIRROR_DSH_SANDBOX=off always disables; any other value enables when a
+ * working bwrap is available. Missing/unusable bwrap degrades to the host
+ * launch (caller warns once) rather than making the product unusable.
+ */
+export function resolveDshSandbox() {
+  const raw = String(process.env[DSH_SANDBOX_ENV] ?? '').trim().toLowerCase();
+  if (['off', '0', 'false', 'no', 'disabled'].includes(raw)) {
+    return { enabled: false, binary: null, reason: 'disabled-by-env', warn: false };
+  }
+  const forced = ['on', '1', 'true', 'yes', 'enabled'].includes(raw);
+  // Compatibility: the offline fake-DSH tests point MIRROR_DSH_BIN at a
+  // throwaway script under os.tmpdir() and rely on host PIDs in capture
+  // filenames. Keep that dev/test override on the legacy launch unless the
+  // caller explicitly forces MIRROR_DSH_SANDBOX=on. The bundled runtime (and
+  // any other MIRROR_DSH_BIN outside the temp dir) is sandboxed by default.
+  if (!forced && mirrorConfig.dshBinExplicit) {
+    let bin = mirrorConfig.dshBin;
+    let tmp = os.tmpdir();
+    try { bin = realpathSync(bin); } catch { /* keep */ }
+    try { tmp = realpathSync(tmp); } catch { /* keep */ }
+    if (isPathInsideOrEqual(tmp, bin)) {
+      return { enabled: false, binary: null, reason: 'fake-dsh-test-override', warn: false };
+    }
+  }
+  const binary = findExecutableOnPath('bwrap');
+  if (!binary) return { enabled: false, binary: null, reason: 'bwrap-not-found', warn: true };
+  if (!probeBwrap(binary)) return { enabled: false, binary: null, reason: 'bwrap-probe-failed', warn: true };
+  return { enabled: true, binary, reason: 'bwrap', warn: false };
+}
+
+function warnDshSandboxDegraded(reason) {
+  if (dshSandboxDegradeWarned) return;
+  dshSandboxDegradeWarned = true;
+  console.warn(`[agent-runner] WARN: DSH sandbox disabled (${reason}); DSH runs with host filesystem access`);
+}
+
+/** DSH's session directory key for a cwd (mirrors dsh-session-persistence-jsonl). */
+export function dshProjectKey(cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) throw new Error('cannot encode an empty project path');
+  let readable = '';
+  let separatorRun = false;
+  for (let i = 0; i < cwd.length; i += 1) {
+    const code = cwd.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-';
+      separatorRun = true;
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch;
+      separatorRun = false;
+    } else {
+      readable += `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      separatorRun = false;
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`;
+}
+
+/** Own session directory for a workspace (canonical cwd, like DSH's getcwd). */
+function dshSessionDirFor(workspace) {
+  let cwd = workspace;
+  try { cwd = realpathSync(workspace); } catch { /* keep the given path */ }
+  return path.join(SESSIONS_ROOT, dshProjectKey(cwd));
+}
+
+/**
+ * Directory that must be re-exposed for a runtime binary that lives outside
+ * the read-only system roots and the project root (e.g. a fake DSH in /tmp or
+ * an nvm node). Refuses whole home/tmp roots.
+ */
+function runtimeDirForBin(bin, projectRoot) {
+  if (typeof bin !== 'string' || !bin) return null;
+  let real = bin;
+  try { real = realpathSync(bin); } catch { /* keep the given path */ }
+  const visible = [...DSH_SANDBOX_SYSTEM_ROOTS, projectRoot];
+  if (visible.some((root) => real === root || real.startsWith(`${root}${path.sep}`))) return null;
+  let dir = path.dirname(real);
+  if (path.basename(dir) === 'bin') dir = path.dirname(dir);
+  if (!dir || dir === path.sep || dir === path.dirname(dir)) return null;
+  if (dir === os.homedir() || dir === path.dirname(os.homedir()) || dir === os.tmpdir() ||
+      dir === '/home' || dir === '/tmp' || dir === '/root') return null;
+  try {
+    if (!lstatSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  return dir;
+}
+
+/**
+ * Build throwaway host directories used to make hidden paths fail rather than
+ * merely appear empty:
+ *   - a mode-000 dir/file, bind-mounted over sensitive dirs/files
+ *     (gateway .data, .git, model.env's config dir, .lead-*, ...);
+ *   - a mode-0111 "veil" for /home ancestors down to the project root and for
+ *     the workspace root chain, so `ls /home/aoi`, `ls .agent-workspaces` and
+ *     `ls ..` fail with EACCES while the exact project/workspace paths remain
+ *     traversable and bindable.
+ * The temp root lives in the host /tmp and is never visible inside the sandbox
+ * (the sandbox has its own tmpfs /tmp). Caller must invoke cleanup().
+ */
+export function createDshSandboxVeil(options = {}) {
+  const projectRoot = path.resolve(options.projectRoot || mirrorConfig.root);
+  const workspacesRoot = path.resolve(options.workspacesRoot || WORKSPACES_ROOT);
+  const workspace = path.resolve(options.workspace);
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-dsh-veil-'));
+  const zeroDir = path.join(root, 'zero-dir');
+  const zeroFile = path.join(root, 'zero-file');
+  mkdirSync(zeroDir, { mode: 0o700 });
+  writeFileSync(zeroFile, '', { mode: 0o600 });
+  chmodSync(zeroDir, 0o000);
+  chmodSync(zeroFile, 0o000);
+
+  // DSH rewrites profiles/headless/cordis.yml on every boot. Give it a
+  // throwaway copy (bound read-write) so the real profile files stay
+  // immutable and the agent cannot persist profile/policy changes.
+  let profileShadow = null;
+  if (options.dshHome) {
+    const sourceProfile = path.join(path.resolve(options.dshHome), 'profiles', 'headless');
+    if (existsSync(sourceProfile)) {
+      const target = path.join(root, 'profile-headless');
+      try {
+        cpSync(sourceProfile, target, { recursive: true });
+        chmodSync(target, 0o700);
+        profileShadow = target;
+      } catch {
+        profileShadow = null;
+      }
+    }
+  }
+
+  const makeChain = (name, base, target) => {
+    const relParts = path.relative(base, target).split(path.sep).filter(Boolean);
+    if (relParts.length === 0) return null;
+    const chainRoot = path.join(root, name);
+    mkdirSync(chainRoot, { recursive: true, mode: 0o700 });
+    const chain = [chainRoot];
+    let current = chainRoot;
+    for (const part of relParts) {
+      current = path.join(current, part);
+      mkdirSync(current, { mode: 0o700 });
+      chain.push(current);
+    }
+    // Every ancestor is execute-only; only the final target (overmounted by
+    // the real project/workspace bind) is readable.
+    for (let i = 0; i < chain.length; i += 1) {
+      chmodSync(chain[i], i === chain.length - 1 ? 0o755 : 0o111);
+    }
+    return chainRoot;
+  };
+
+  let homeSkeleton = null;
+  if (projectRoot === '/home' || projectRoot.startsWith('/home/')) {
+    homeSkeleton = makeChain('home', '/home', projectRoot);
+  }
+  let workspacesSkeleton = null;
+  if (workspace !== workspacesRoot && isPathInsideOrEqual(workspacesRoot, workspace)) {
+    workspacesSkeleton = makeChain('workspaces', workspacesRoot, workspace);
+  }
+  return {
+    root,
+    zeroDir,
+    zeroFile,
+    homeSkeleton,
+    workspacesSkeleton,
+    profileShadow,
+    cleanup() {
+      const restore = (target, depth = 0) => {
+        if (depth > 16) return;
+        let st = null;
+        try { st = lstatSync(target); } catch { return; }
+        if (!st.isDirectory()) return;
+        try { chmodSync(target, 0o700); } catch { /* ignore */ }
+        let entries = [];
+        try { entries = readdirSync(target); } catch { return; }
+        for (const entry of entries) restore(path.join(target, entry), depth + 1);
+      };
+      restore(root);
+      try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
+    },
+  };
+}
+
+/**
+ * Build the bubblewrap argv prefix for one DSH run (without the bwrap binary
+ * itself and without the final command). Exported so the v81 regression test
+ * can assert the exact boundary without spawning a model.
+ *
+ * @param {object} options
+ * @param {string} options.workspace absolute conversation workspace
+ * @param {string} [options.projectRoot]
+ * @param {string} [options.dshHome]
+ * @param {string} [options.workspacesRoot]
+ * @param {string} [options.runtimeBin] resolved DSH executable
+ * @param {string} [options.nodeBin]
+ * @param {string[]} [options.patchPaths] per-run --patch files that must stay readable
+ * @param {string} [options.sessionDir] own cwd-slug directory under DSH_HOME/sessions
+ * @param {string} [options.sandboxHome]
+ * @returns {string[]} bwrap args, ending with `--`
+ */
+export function buildDshSandboxArgs(options = {}) {
+  const projectRoot = path.resolve(options.projectRoot || mirrorConfig.root);
+  const dshHome = path.resolve(options.dshHome || DSH_HOME);
+  const workspacesRoot = path.resolve(options.workspacesRoot || WORKSPACES_ROOT);
+  const workspace = path.resolve(options.workspace);
+  const sandboxHome = options.sandboxHome || DSH_SANDBOX_HOME;
+  const args = [
+    // Explicit namespaces: PID is separate (host processes / /proc/<pid> are
+    // invisible), while the network stays shared for the gateway + MCP tools.
+    '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+    '--unshare-cgroup', '--share-net',
+    '--hostname', 'dsh-sandbox',
+    '--die-with-parent', '--new-session',
+    '--cap-drop', 'ALL',
+    // Minimal root: only the explicit bind mounts below exist in the sandbox.
+    // /home, /root, /var, /run, /mnt, /media, /boot, /srv and /sys are absent
+    // by construction; /opt is mounted read-only for the bundled node runtime.
+    '--tmpfs', '/',
+  ];
+  for (const dir of DSH_SANDBOX_SYSTEM_ROOTS) {
+    if (existsSync(dir)) args.push('--ro-bind', dir, dir);
+  }
+  // Private PID namespace: /proc/1 inside is the sandbox reaper, never the
+  // host gateway process, and the agent cannot enumerate host processes.
+  args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', sandboxHome);
+
+  const veil = options.veil && typeof options.veil === 'object' ? options.veil : null;
+
+  // Parents of the project path under /home: execute-only chain so that
+  // `ls /home`, `ls /home/aoi` fail, while the exact project path can be bound.
+  if (veil && veil.homeSkeleton) args.push('--ro-bind', veil.homeSkeleton, '/home');
+
+  // Runtime binaries living outside /usr,/opt and the project (fake DSH in
+  // tests, nvm node). Node is read-only; the DSH binary directory is writable
+  // because the fake-DSH tests write their capture/env files beside the binary.
+  if (typeof options.nodeBin === 'string' && options.nodeBin) {
+    const nodeDir = runtimeDirForBin(options.nodeBin, projectRoot);
+    if (nodeDir) args.push('--ro-bind', nodeDir, nodeDir);
+  }
+  if (typeof options.runtimeBin === 'string' && options.runtimeBin) {
+    const runtimeDir = runtimeDirForBin(options.runtimeBin, projectRoot);
+    if (runtimeDir) args.push('--bind', runtimeDir, runtimeDir);
+  }
+
+  if (existsSync(projectRoot)) {
+    args.push('--ro-bind', projectRoot, projectRoot);
+    const hidden = new Set();
+    const addHidden = (candidate) => {
+      const abs = path.resolve(projectRoot, candidate);
+      if (abs === projectRoot || !isPathInsideOrEqual(projectRoot, abs)) return;
+      hidden.add(abs);
+    };
+    for (const rel of DSH_SANDBOX_PROJECT_HIDDEN_DIRS) addHidden(rel);
+    for (const rel of DSH_SANDBOX_PROJECT_HIDDEN_FILES) addHidden(rel);
+    try {
+      for (const name of readdirSync(projectRoot)) {
+        if (name.startsWith('.lead-')) addHidden(name);
+      }
+    } catch { /* best effort */ }
+    // workspacesRoot is handled below with an execute-only chain instead.
+    if (isPathInsideOrEqual(projectRoot, workspacesRoot) && workspacesRoot !== projectRoot) {
+      hidden.delete(path.resolve(workspacesRoot));
+    }
+    for (const abs of hidden) {
+      let st = null;
+      try { st = lstatSync(abs); } catch { continue; }
+      if (st.isDirectory()) {
+        if (veil && veil.zeroDir) args.push('--ro-bind', veil.zeroDir, abs);
+        else args.push('--tmpfs', abs);
+      } else if (veil && veil.zeroFile) {
+        args.push('--ro-bind', veil.zeroFile, abs);
+      } else {
+        args.push('--ro-bind', os.devNull, abs);
+      }
+    }
+  }
+
+  // Workspace root chain: execute-only ancestors (tenant/user) so other
+  // workspaces and even `ls .agent-workspaces` fail; the own workspace itself
+  // is bound read-write below.
+  if (veil && veil.workspacesSkeleton) {
+    args.push('--ro-bind', veil.workspacesSkeleton, workspacesRoot);
+  } else if (existsSync(workspacesRoot) && workspacesRoot !== projectRoot &&
+             isPathInsideOrEqual(projectRoot, workspacesRoot)) {
+    args.push('--tmpfs', workspacesRoot);
+  }
+
+  // Hide the outer PID 1 (bubblewrap's reaper, which still carries the
+  // launcher environment) from tools that read the sandbox's /proc directly.
+  if (veil && veil.zeroDir) args.push('--ro-bind', veil.zeroDir, '/proc/1');
+
+  // The conversation workspace is the only writable project data.
+  args.push('--bind', workspace, workspace);
+
+  // Rebuild DSH_HOME from scratch: profile + user patch read-only, own
+  // cwd-slug session directory writable, plus per-run tmp files. Other
+  // session slugs, .credentials.yaml, storages and caches live in a fresh
+  // tmpfs (ephemeral scratch, no cross-session data visible).
+  args.push('--tmpfs', dshHome);
+  if (veil && veil.profileShadow) {
+    // Throwaway copy: writable only inside the sandbox, discarded after the run.
+    args.push('--bind', veil.profileShadow, path.join(dshHome, 'profiles', 'headless'));
+  } else {
+    const profilesDir = path.join(dshHome, 'profiles');
+    if (existsSync(profilesDir)) args.push('--ro-bind', profilesDir, profilesDir);
+  }
+  for (const rel of ['cordis.patch.yml', '.anonymous-user-id']) {
+    const abs = path.join(dshHome, rel);
+    let st = null;
+    try { st = lstatSync(abs); } catch { continue; }
+    if (st.isDirectory() || st.isFile()) args.push('--ro-bind', abs, abs);
+  }
+  let workspaceCwd = workspace;
+  try { workspaceCwd = realpathSync(workspace); } catch { /* keep */ }
+  const sessionDir = options.sessionDir || path.join(dshHome, 'sessions', dshProjectKey(workspaceCwd));
+  if (existsSync(sessionDir)) args.push('--bind', sessionDir, sessionDir);
+
+  const seenFiles = new Set();
+  for (const file of Array.isArray(options.patchPaths) ? options.patchPaths : []) {
+    if (typeof file !== 'string' || !file) continue;
+    const abs = path.resolve(file);
+    if (seenFiles.has(abs) || !existsSync(abs)) continue;
+    seenFiles.add(abs);
+    try {
+      if (!lstatSync(abs).isFile()) continue;
+    } catch { continue; }
+    args.push('--ro-bind', abs, abs);
+  }
+  const deliveryDir = path.join(dshHome, 'tmp', 'delivery');
+  if (existsSync(deliveryDir)) args.push('--bind', deliveryDir, deliveryDir);
+
+  // All destination directories already exist; the sandbox root itself does
+  // not need to be writable (tmpfs /tmp and the workspace stay writable).
+  args.push('--remount-ro', '/', '--chdir', workspace, '--');
+  return args;
 }
 
 /**
@@ -498,6 +909,34 @@ export async function runAgentTask(opts = {}) {
   }
   const mkdirError = null;
 
+  // v81-dsh-sandbox: decide once per run; ensure the own cwd-slug session
+  // directory exists on the host so DSH's session files created inside the
+  // bind mount persist and can be resumed next turn.
+  const sandboxDecision = resolveDshSandbox();
+  if (sandboxDecision.warn) {
+    warnDshSandboxDegraded(sandboxDecision.reason);
+  }
+  let sandboxVeil = null;
+  const sandboxPatchCopies = [];
+  if (sandboxDecision.enabled) {
+    try {
+      mkdirSync(dshSessionDirFor(workspace), { recursive: true, mode: 0o700 });
+    } catch {
+      // Best effort: DSH can still run, but the session may not persist.
+    }
+    try {
+      sandboxVeil = createDshSandboxVeil({
+        projectRoot: path.resolve(mirrorConfig.root),
+        workspacesRoot: WORKSPACES_ROOT,
+        dshHome: DSH_HOME,
+        workspace,
+      });
+    } catch (e) {
+      console.warn(`[agent-runner] WARN: could not create DSH sandbox veil: ${e.message}`);
+      sandboxVeil = null;
+    }
+  }
+
   // v3.5: optional model override -> throwaway patch layered last so it wins
   // over the agent-default-model entry in cordis.patch.yml.
   let modelPatchPath = null;
@@ -641,12 +1080,69 @@ export async function runAgentTask(opts = {}) {
       // v72-dshupgrade: resolve on every spawn; a pointer switched by
       // update-dsh.mjs applies to the next task without a gateway restart.
       const runtime = resolveDshBin();
-      child = spawn(runtime.bin, args, {
+      let command = runtime.bin;
+      let commandArgs = args;
+      let spawnEnv = env;
+      let detached = false;
+      if (sandboxDecision.enabled) {
+        // The DSH runtime and its --patch overlays must stay readable inside
+        // the mount namespace. Overlays outside DSH_HOME/tmp (notably the
+        // gateway-generated connector patch under .data) are copied to a
+        // per-run file in DSH_HOME/tmp, so .data itself stays fully hidden.
+        const originalPatches = [resolvedPatchPath, modelPatchPath, policyPatchPath, connectorPatchPath]
+          .filter((value) => typeof value === 'string' && value);
+        const patchMap = new Map();
+        for (const original of originalPatches) {
+          if (!existsSync(original)) continue;
+          const abs = path.resolve(original);
+          if (isPathInsideOrEqual(path.resolve(DSH_TMP_DIR), abs)) continue;
+          const copyName = `sandbox-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}-${path.basename(abs)}`;
+          const copyPath = path.join(DSH_TMP_DIR, copyName);
+          try {
+            mkdirSync(DSH_TMP_DIR, { recursive: true, mode: 0o700 });
+            writeFileSync(copyPath, readFileSync(abs), { mode: 0o600 });
+            patchMap.set(original, copyPath);
+            patchMap.set(abs, copyPath);
+            sandboxPatchCopies.push(copyPath);
+          } catch {
+            // Keep the original path; the bind below may still work when the
+            // file is not inside a hidden directory.
+          }
+        }
+        const mappedArgs = patchMap.size > 0 ? args.map((value) => patchMap.get(value) ?? value) : args;
+        const patchPaths = [...new Set(originalPatches.map((value) => patchMap.get(value) || value))];
+        const bwrapArgs = buildDshSandboxArgs({
+          workspace,
+          projectRoot: path.resolve(mirrorConfig.root),
+          dshHome: DSH_HOME,
+          workspacesRoot: WORKSPACES_ROOT,
+          runtimeBin: runtime.bin,
+          nodeBin: mirrorConfig.nodeBin,
+          patchPaths,
+          sessionDir: dshSessionDirFor(workspace),
+          sandboxHome: DSH_SANDBOX_HOME,
+          veil: sandboxVeil,
+        });
+        command = sandboxDecision.binary;
+        commandArgs = [...bwrapArgs, runtime.bin, ...mappedArgs];
+        spawnEnv = {
+          ...env,
+          HOME: DSH_SANDBOX_HOME,
+          TMPDIR: '/tmp',
+          npm_config_cache: path.join(DSH_SANDBOX_HOME, '.npm'),
+        };
+        // New process group so SIGSTOP/SIGCONT/SIGTERM/SIGKILL reach bwrap's
+        // PID-namespace child (node/DSH), not only the bwrap monitor process.
+        detached = true;
+      }
+      child = spawn(command, commandArgs, {
         cwd: workspace,
-        env,
+        env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        detached,
       });
+      if (sandboxDecision.enabled) child.__dshProcessGroup = true;
     } catch (e) {
       if (signal) signal.removeEventListener('abort', onAbort);
       resolve({ ...emptyResult(`SPAWN_FAILED: ${e.message}`), sessionId });
@@ -687,6 +1183,11 @@ export async function runAgentTask(opts = {}) {
     };
     const signalChild = (sig) => {
       if (!child || !child.pid) return false;
+      // Sandboxed DSH runs in a new process group: signal the whole group so
+      // the PID-namespace child (not just bwrap) is paused/resumed.
+      if (child.__dshProcessGroup) {
+        try { process.kill(-child.pid, sig); return true; } catch { /* fall through */ }
+      }
       try { process.kill(child.pid, sig); return true; } catch { return false; }
     };
     const onSoftDeadline = () => {
@@ -906,18 +1407,31 @@ export async function runAgentTask(opts = {}) {
     cleanupDefaultPatch();
     cleanupPolicyPatch();
     cleanupDeliveryState();
+    for (const copy of sandboxPatchCopies) {
+      try { rmSync(copy, { force: true }); } catch { /* best effort */ }
+    }
+    if (sandboxVeil) {
+      try { sandboxVeil.cleanup(); } catch { /* best effort */ }
+      sandboxVeil = null;
+    }
   });
 }
 
 function killChild(child) {
+  const send = (sig) => {
+    // Sandboxed runs use a dedicated process group (see spawn); bwrap itself
+    // is only the monitor, so signals must reach the whole group.
+    if (child.__dshProcessGroup && child.pid) {
+      try { process.kill(-child.pid, sig); return true; } catch { /* group gone */ }
+    }
+    try { child.kill(sig); return true; } catch { return false; }
+  };
   const alreadyKilled = Boolean(child.killed);
   // A SIGSTOPped child would leave SIGTERM pending forever; wake it first.
-  try { child.kill('SIGCONT'); } catch { /* already gone */ }
-  try {
-    if (!alreadyKilled) child.kill('SIGTERM');
-  } catch { /* already gone */ }
+  send('SIGCONT');
+  if (!alreadyKilled) send('SIGTERM');
   const t = setTimeout(() => {
-    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    send('SIGKILL');
   }, 1000);
   if (typeof t.unref === 'function') t.unref();
 }
