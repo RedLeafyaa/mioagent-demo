@@ -1,0 +1,76 @@
+{
+  "fixtureVersion": 1,
+  "caseId": "browser-example-read",
+  "title": "V65 E2E-2 浏览器任务：打开 example.com 并读出页面一句话（真实模型/浏览器）",
+  "provenance": {
+    "source": ".lead-chrome-test/v65-verify-result.json",
+    "selector": "evidence.tasks.e2e2Result + evidence.sandbox.e2e2 + V65-VERIFY.md §3 E2E-2",
+    "report": "V65-VERIFY.md §1/§3",
+    "capturedAt": "2026-12-19T06:18:34Z (tag 20261219061834-392)",
+    "kind": "recorded-live-run",
+    "note": "真实审批卡点击批准 → GET /sandbox 取凭证 → 35 秒 done。V65 结果 JSON 未采集 receipt 步骤，因此 tools 留空；浏览器使用由 sandbox.sessionId + 页面原文 + 可见浏览器卡证明。"
+  },
+  "evidence": {
+    "task": {
+      "taskId": "d7cb1438-c4e2-409b-8df4-912adea773f3",
+      "status": "done",
+      "finalText": "页面上的一句话（英文原文）：\n\n> \"This domain is for use in documentation examples without needing permission.\"\n\n来源：https://example.com/（查询时刻：刚刚）",
+      "error": null
+    },
+    "tools": [],
+    "receipt": {
+      "steps": [],
+      "sources": [
+        "https://example.com/"
+      ]
+    },
+    "sandbox": {
+      "requestId": "7945cf88-9abe-421e-8acd-667a1d60095a",
+      "sessionId": "bae1eeae817834d593e8f711",
+      "approveClick": "approved",
+      "readyFrameKeys": [
+        "type",
+        "status",
+        "requestId",
+        "taskId",
+        "reason",
+        "host",
+        "autoApproved",
+        "autoApproveReason",
+        "scope",
+        "decisionScope",
+        "createdAt",
+        "updatedAt",
+        "decidedAt",
+        "expiresAt",
+        "ttlMs",
+        "cancelReason",
+        "runtime",
+        "viewport",
+        "quality",
+        "taskResult"
+      ],
+      "credentialViaGet": true,
+      "browserCardVisible": true
+    },
+    "ui": {
+      "footerKind": "done",
+      "footerText": "已完成 · 用时 35 秒",
+      "pageErrors": 0,
+      "consoleErrors": 0
+    },
+    "approvals": {
+      "count": 1,
+      "status": "approved"
+    },
+    "metrics": {
+      "durationMs": 35000,
+      "steps": null,
+      "toolCalls": null
+    },
+    "labels": {
+      "humanVerdict": "pass",
+      "note": "V65 E2E-2 PASS"
+    }
+  }
+}

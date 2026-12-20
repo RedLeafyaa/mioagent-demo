@@ -18,6 +18,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { accessSync, chmodSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,6 +89,34 @@ const MCP_TOKEN_SIG_CHARS = 32;
 const MCP_TOKEN_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const MCP_TOKEN_CONV_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 let mcpFallbackSecret = null;
+
+// v83-h1fix: the MCP child env is rendered as YAML literals per run instead of
+// being evaluated with `!!js` inside the DSH process. These are the only
+// variables the MCP browser server needs; they live in the per-run patch file
+// (mode 0600, inside the DSH tmp dir) and never in the DSH process env.
+const MCP_ENV_TEMPLATE_KEYS = [
+  'MUSE_BROWSER_SESSION_ID',
+  'MUSE_BROWSER_SESSION_TOKEN',
+  'MUSE_USER_ID',
+  'MUSE_TENANT_ID',
+  'MUSE_CONVERSATION_ID',
+  'MUSE_TASK_ID',
+  'MUSE_MCP_TOKEN',
+  'MUSE_MCP_SOCKET',
+  'MUSE_DELIVERY_STATE_FILE',
+  'MUSE_SOFT_DEADLINE_AT',
+  'MUSE_HARD_DEADLINE_AT',
+];
+const MCP_ENV_TOKEN_PREFIX = '@@MCP_ENV_';
+const MCP_ENV_TOKEN_SUFFIX = '@@';
+
+// v83-h1fix: keep the real model API key out of the DSH process environment by
+// pointing the DSH model transport at a tiny gateway-owned loopback proxy that
+// injects the upstream Authorization header. DSH receives only a random
+// per-run placeholder as DEEPSEEK_API_KEY.
+const MODEL_PROXY_MAX_REQUEST_BYTES = 160 * 1024 * 1024;
+const MODEL_PROXY_IDLE_TIMEOUT_MS = 300_000;
+const MODEL_PROXY_ALLOWED_METHODS = new Set(['GET', 'POST', 'DELETE', 'HEAD']);
 
 function mcpTokenSecret() {
   const fromEnv = process.env[MCP_TOKEN_SECRET_ENV];
@@ -168,6 +198,234 @@ export function verifyMcpToken(token, { nowMs = Date.now() } = {}) {
   } catch {
     return invalid();
   }
+}
+
+/**
+ * v83-h1fix: gateway-owned loopback model proxy. DSH's model transport points
+ * at this listener instead of the real upstream; only requests carrying the
+ * per-run placeholder credential are accepted, only the DeepSeek Messages /
+ * Files API paths under /v1 are forwarded, and the real provider key is
+ * injected here. The real key therefore never appears in the DSH (or sandbox)
+ * process environment.
+ *
+ * Residual risk (documented in SECURITY-FIX-H1.md): the agent's bash shares
+ * the host network and can read the placeholder from its own /proc environ,
+ * so it can still spend model tokens through the proxy, but it cannot obtain
+ * the provider key. Exfiltration of arbitrary URLs is blocked by the path
+ * allowlist.
+ */
+function startModelProxy({ apiKey, upstreamBaseURL }) {
+  return new Promise((resolve, reject) => {
+    let upstream;
+    try {
+      upstream = new URL(upstreamBaseURL);
+      if (!['http:', 'https:'].includes(upstream.protocol) || upstream.username ||
+          upstream.password || upstream.search || upstream.hash) {
+        throw new Error('invalid upstream');
+      }
+    } catch {
+      reject(new Error('MODEL_PROXY_INVALID_UPSTREAM'));
+      return;
+    }
+    const upstreamPath = upstream.pathname.replace(/\/+$/, '');
+    const upstreamRootPath = upstreamPath.endsWith('/v1') ? upstreamPath : `${upstreamPath}/v1`;
+    const transport = upstream.protocol === 'https:' ? https : http;
+    const placeholder = `dsh-local-${crypto.randomBytes(24).toString('hex')}`;
+    const server = http.createServer((req, res) => {
+      const sendJson = (status, error) => {
+        try {
+          if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error }));
+        } catch { /* ignore */ }
+      };
+      const rejectRequest = (status, error) => {
+        try { req.resume(); } catch { /* ignore */ }
+        sendJson(status, error);
+      };
+      // DSH's api-key provider sends the key as `x-api-key` (Messages style);
+      // accept the placeholder there or as a Bearer Authorization header.
+      const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+      const provided = String(req.headers['x-api-key'] || '') || (bearer ? bearer[1].trim() : '');
+      if (provided !== placeholder) {
+        rejectRequest(401, 'MODEL_PROXY_UNAUTHORIZED');
+        return;
+      }
+      if (!MODEL_PROXY_ALLOWED_METHODS.has(String(req.method || '').toUpperCase())) {
+        rejectRequest(405, 'MODEL_PROXY_METHOD_NOT_ALLOWED');
+        return;
+      }
+      let parsed;
+      try {
+        parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch {
+        rejectRequest(400, 'MODEL_PROXY_BAD_URL');
+        return;
+      }
+      const pathname = parsed.pathname;
+      const allowedPath = pathname === '/v1/messages'
+        || pathname === '/v1/files'
+        || /^\/v1\/files\/[A-Za-z0-9._~%-]+$/.test(pathname);
+      if (!allowedPath || pathname.includes('..') || /%2e|%2f|%5c/i.test(pathname)) {
+        rejectRequest(403, 'MODEL_PROXY_PATH_NOT_ALLOWED');
+        return;
+      }
+      const declaredLength = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(declaredLength) && declaredLength > MODEL_PROXY_MAX_REQUEST_BYTES) {
+        rejectRequest(413, 'MODEL_PROXY_REQUEST_TOO_LARGE');
+        return;
+      }
+      const targetPath = `${upstreamRootPath}${pathname.slice(3)}${parsed.search || ''}`;
+      const headers = {};
+      for (const [name, value] of Object.entries(req.headers)) {
+        const lower = name.toLowerCase();
+        if (['host', 'authorization', 'x-api-key', 'cookie', 'connection', 'keep-alive',
+          'proxy-authorization', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer'].includes(lower)) {
+          continue;
+        }
+        if (value !== undefined) headers[name] = value;
+      }
+      headers.host = upstream.host;
+      // Inject the real provider credential (both wire styles carry the same key).
+      headers['x-api-key'] = apiKey;
+      headers.authorization = `Bearer ${apiKey}`;
+      let upstreamReq;
+      try {
+        upstreamReq = transport.request({
+          protocol: upstream.protocol,
+          hostname: upstream.hostname,
+          port: upstream.port || (upstream.protocol === 'https:' ? 443 : 80),
+          method: req.method,
+          path: targetPath,
+          headers,
+        }, (upstreamRes) => {
+          const responseHeaders = {};
+          for (const [name, value] of Object.entries(upstreamRes.headers)) {
+            const lower = name.toLowerCase();
+            if (['connection', 'keep-alive', 'proxy-authenticate', 'transfer-encoding', 'upgrade'].includes(lower)) continue;
+            if (value !== undefined) responseHeaders[name] = value;
+          }
+          try {
+            res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
+          } catch {
+            upstreamRes.destroy();
+            return;
+          }
+          upstreamRes.pipe(res);
+          upstreamRes.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+        });
+      } catch {
+        rejectRequest(502, 'MODEL_PROXY_UPSTREAM_FAILED');
+        return;
+      }
+      let received = 0;
+      let rejected = false;
+      req.on('data', (chunk) => {
+        received += chunk.length;
+        if (received > MODEL_PROXY_MAX_REQUEST_BYTES && !rejected) {
+          rejected = true;
+          try { upstreamReq.destroy(); } catch { /* ignore */ }
+          if (!res.headersSent) sendJson(413, 'MODEL_PROXY_REQUEST_TOO_LARGE');
+          else { try { res.destroy(); } catch { /* ignore */ } }
+          try { req.destroy(); } catch { /* ignore */ }
+        }
+      });
+      upstreamReq.setTimeout(MODEL_PROXY_IDLE_TIMEOUT_MS, () => {
+        try { upstreamReq.destroy(new Error('MODEL_PROXY_UPSTREAM_TIMEOUT')); } catch { /* ignore */ }
+        if (!res.headersSent) sendJson(504, 'MODEL_PROXY_UPSTREAM_TIMEOUT');
+        else { try { res.destroy(); } catch { /* ignore */ } }
+      });
+      upstreamReq.on('error', () => {
+        if (!res.headersSent) sendJson(502, 'MODEL_PROXY_UPSTREAM_FAILED');
+        else { try { res.destroy(); } catch { /* ignore */ } }
+      });
+      req.on('aborted', () => { try { upstreamReq.destroy(); } catch { /* ignore */ } });
+      res.on('close', () => {
+        if (!res.writableEnded) { try { upstreamReq.destroy(); } catch { /* ignore */ } }
+      });
+      req.pipe(upstreamReq);
+    });
+    server.once('error', () => reject(new Error('MODEL_PROXY_LISTEN_FAILED')));
+    server.listen(0, '127.0.0.1', () => {
+      let port = 0;
+      try { port = server.address().port; } catch { port = 0; }
+      if (!port) {
+        try { server.close(); } catch { /* ignore */ }
+        reject(new Error('MODEL_PROXY_LISTEN_FAILED'));
+        return;
+      }
+      resolve({
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        placeholder,
+        close() {
+          try { server.close(); } catch { /* ignore */ }
+          try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch { /* ignore */ }
+        },
+      });
+    });
+  });
+}
+
+function writeRunTmpPatch(prefix, text) {
+  const filename = `${prefix}-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `PATCH_GENERATE_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
+ * Render a per-run overlay that overrides only the `llm-deepseek` baseURL so
+ * DSH talks to the local model proxy. DSH row patches replace the whole config,
+ * so the user's other llm-deepseek config (models, ...) is preserved verbatim.
+ * Returns `{ok:true, text:null}` when the user patch has no llm-deepseek row
+ * (then the DEEPSEEK_BASE_URL env fallback is used instead).
+ */
+function renderLlmDeepseekProxyPatch(proxyBaseURL) {
+  let text;
+  try {
+    text = readFileSync(path.join(DSH_HOME, 'cordis.patch.yml'), 'utf8');
+  } catch {
+    return { ok: true, text: null };
+  }
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^-\s+id:\s*['"]?llm-deepseek['"]?\s*$/.test(line));
+  if (start < 0) return { ok: true, text: null };
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^-\s/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  const block = lines.slice(start, end);
+  const configIdx = block.findIndex((line) => /^\s+config:\s*$/.test(line));
+  const out = [block[0]];
+  if (configIdx < 0) {
+    out.push(...block.slice(1).filter((line) => line.trim() !== ''));
+    out.push('  config:');
+    out.push(`    baseURL: ${JSON.stringify(proxyBaseURL)}`);
+  } else {
+    out.push(...block.slice(1, configIdx));
+    const configLine = block[configIdx];
+    const indent = /^(\s*)/.exec(configLine)?.[1] || '  ';
+    out.push(configLine);
+    out.push(`${indent}  baseURL: ${JSON.stringify(proxyBaseURL)}`);
+    for (const line of block.slice(configIdx + 1)) {
+      if (/^\s+baseURL\s*:/.test(line)) continue;
+      out.push(line);
+    }
+  }
+  const yaml = `${out.join('\n').replace(/\n+$/, '')}\n`;
+  return { ok: true, text: yaml };
 }
 
 // v81-dsh-sandbox: launch the WHOLE DSH process tree (headless CLI, its file
@@ -281,22 +539,66 @@ function parseEnvFile(file) {
   return out;
 }
 
+// v83-h1fix: DSH child env is an explicit allowlist. The old
+// `{ ...process.env }` inherited MIRROR_TOKEN_SECRET (the gateway HMAC signing
+// key for session/task/MCP tokens), MIRROR_DATA_DIR, MIRROR_HOST/PORT, provider
+// keys from the launching shell, and other gateway internals; DSH's grep tool
+// could read them through /proc/<dsh-node>/environ.
+const DSH_ENV_PASSTHROUGH_EXACT = new Set(['PATH', 'HOME', 'TZ']);
+const DSH_ENV_PASSTHROUGH_PREFIXES = ['LC_'];
+// Non-secret delivery/budget hints consumed by the MCP child (the v58
+// regression asserts they reach the DSH child env; they reveal no credentials).
+const DSH_ENV_DELIVERY_KEYS = new Set(['MUSE_DELIVERY_STATE_FILE', 'MUSE_SOFT_DEADLINE_AT', 'MUSE_HARD_DEADLINE_AT']);
+const DSH_ENV_OVERRIDE_ALLOW = new Set([COMPACT_RUN_ENV, 'MUSE_GRADER_RUN', ...DSH_ENV_DELIVERY_KEYS]);
+// Offline tests pass FAKE_DSH_* / V<n>_* capture hooks through the gateway env.
+// Keep those working without opening the door to arbitrary host variables.
+const DSH_ENV_TEST_HOOK_RE = /^(?:FAKE_DSH_|V\d+_[A-Z0-9_]+$)/;
+const DSH_ENV_SENSITIVE_RE = /(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|APIKEY|API_KEY|CREDENTIALS?|COOKIE|AUTH)(?:$|_)/i;
+const DSH_ENV_FORBIDDEN_PREFIXES = ['MIRROR_', 'DSH_', 'MUSE_'];
+
+function isSafeDshOverrideName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  if (DSH_ENV_OVERRIDE_ALLOW.has(name)) return true;
+  if (DSH_ENV_FORBIDDEN_PREFIXES.some((prefix) => name.startsWith(prefix))) return false;
+  if (DSH_ENV_SENSITIVE_RE.test(name)) return false;
+  return DSH_ENV_TEST_HOOK_RE.test(name);
+}
+
 /**
  * Build the isolated environment for a DSH headless child.
  * Exported so the gateway/tests can inspect it without spawning. The API key is
- * injected but never printed by this module.
+ * injected from model.env (or replaced by the local model proxy placeholder by
+ * runAgentTask) but never printed by this module.
+ *
+ * Only an explicit allowlist is forwarded: PATH/HOME/TZ/LC_*, the DSH_* home
+ * and telemetry switch, model route variables, the delivery budget hints, and
+ * test-hook variables. Gateway secrets (MIRROR_TOKEN_SECRET, all MIRROR_*) are
+ * never included.
  *
  * @param {object} [overrides] extra env vars (opts.env)
  * @returns {object} child env
  */
 export function buildDshEnv(overrides = {}) {
   const model = parseEnvFile(MODEL_ENV);
-  const env = { ...process.env, ...overrides };
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== 'string') continue;
+    if (DSH_ENV_PASSTHROUGH_EXACT.has(key) || DSH_ENV_PASSTHROUGH_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      env[key] = value;
+    } else if (DSH_ENV_TEST_HOOK_RE.test(key) && !DSH_ENV_SENSITIVE_RE.test(key)) {
+      env[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(overrides && typeof overrides === 'object' ? overrides : {})) {
+    if (typeof value !== 'string') continue;
+    if (!isSafeDshOverrideName(key)) continue;
+    env[key] = value;
+  }
   // Hard isolation: these cannot be overridden by callers.
   env.DSH_HOME = DSH_HOME;
   env.DSH_TELEMETRY_MODE = 'DISABLED';
   // A compaction-only run carries a provider hint; the gateway sanitizes output.
-  if (typeof overrides[COMPACT_RUN_ENV] !== 'undefined') env[COMPACT_RUN_ENV] = '1';
+  if (typeof overrides?.[COMPACT_RUN_ENV] !== 'undefined') env[COMPACT_RUN_ENV] = '1';
   env.npm_config_cache = NPM_CACHE;
   // Force the model route from model.env; never fall back to host ~/.dsh creds.
   if (model.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = model.DEEPSEEK_API_KEY;
@@ -386,14 +688,18 @@ function probeBwrap(binary) {
 
 /**
  * Decide whether the DSH sandbox should wrap this run.
- * MIRROR_DSH_SANDBOX=off always disables; any other value enables when a
- * working bwrap is available. Missing/unusable bwrap degrades to the host
- * launch (caller warns once) rather than making the product unusable.
+ * MIRROR_DSH_SANDBOX=off explicitly opts into the legacy UNSAFE host launch;
+ * any other value enables the sandbox when a working bwrap is available.
+ * v83-h1fix (H3): missing/unusable bwrap is FAIL-CLOSED — resolveDshSandbox
+ * reports `blocked: true` and runAgentTask refuses to start instead of
+ * silently running DSH with host filesystem access. The only ways past it are
+ * installing bubblewrap or explicitly setting MIRROR_DSH_SANDBOX=off (which
+ * logs an UNSAFE MODE warning).
  */
 export function resolveDshSandbox() {
   const raw = String(process.env[DSH_SANDBOX_ENV] ?? '').trim().toLowerCase();
   if (['off', '0', 'false', 'no', 'disabled'].includes(raw)) {
-    return { enabled: false, binary: null, reason: 'disabled-by-env', warn: false };
+    return { enabled: false, binary: null, reason: 'disabled-by-env', warn: true, blocked: false, unsafe: true };
   }
   const forced = ['on', '1', 'true', 'yes', 'enabled'].includes(raw);
   // Compatibility: the offline fake-DSH tests point MIRROR_DSH_BIN at a
@@ -407,19 +713,19 @@ export function resolveDshSandbox() {
     try { bin = realpathSync(bin); } catch { /* keep */ }
     try { tmp = realpathSync(tmp); } catch { /* keep */ }
     if (isPathInsideOrEqual(tmp, bin)) {
-      return { enabled: false, binary: null, reason: 'fake-dsh-test-override', warn: false };
+      return { enabled: false, binary: null, reason: 'fake-dsh-test-override', warn: false, blocked: false };
     }
   }
   const binary = findExecutableOnPath('bwrap');
-  if (!binary) return { enabled: false, binary: null, reason: 'bwrap-not-found', warn: true };
-  if (!probeBwrap(binary)) return { enabled: false, binary: null, reason: 'bwrap-probe-failed', warn: true };
-  return { enabled: true, binary, reason: 'bwrap', warn: false };
+  if (!binary) return { enabled: false, binary: null, reason: 'bwrap-not-found', warn: false, blocked: true };
+  if (!probeBwrap(binary)) return { enabled: false, binary: null, reason: 'bwrap-probe-failed', warn: false, blocked: true };
+  return { enabled: true, binary, reason: 'bwrap', warn: false, blocked: false };
 }
 
-function warnDshSandboxDegraded(reason) {
+function warnDshSandboxUnsafe(reason) {
   if (dshSandboxDegradeWarned) return;
   dshSandboxDegradeWarned = true;
-  console.warn(`[agent-runner] WARN: DSH sandbox disabled (${reason}); DSH runs with host filesystem access`);
+  console.warn(`[agent-runner] WARN: 不安全模式 (UNSAFE MODE): DSH sandbox disabled (${reason}); DSH runs with host filesystem access`);
 }
 
 /** DSH's session directory key for a cwd (mirrors dsh-session-persistence-jsonl). */
@@ -811,13 +1117,19 @@ export function ensureWorkspaceDir(tenantId, userId, conversationId) {
  * @@MIRROR_MCP_BROWSER_SERVER@@ placeholders; values are inserted as quoted
  * YAML scalars via JSON.stringify so spaces/backslashes stay valid.
  *
- * @param {{nodeBin?:string, mcpBrowserServer?:string, templatePath?:string}} [options]
+ * v83-h1fix: every @@MCP_ENV_<NAME>@@ placeholder is replaced with a YAML-safe
+ * JSON string literal, so the rendered patch carries the task-scoped MCP token
+ * / socket / identity directly. No `!!js process.env.*` expression remains: the
+ * DSH process env no longer needs (or gets) any MUSE_* gateway value.
+ *
+ * @param {{nodeBin?:string, mcpBrowserServer?:string, templatePath?:string, env?:object}} [options]
  * @returns {{ok:true,text:string}|{ok:false,error:string}}
  */
 export function renderMcpBrowserPatch(options = {}) {
   const nodeBin = options.nodeBin || mirrorConfig.nodeBin;
   const mcpBrowserServer = options.mcpBrowserServer || mirrorConfig.mcpBrowserServer;
   const templatePath = options.templatePath || DEFAULT_PATCH_TEMPLATE;
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
   let template;
   try {
     template = readFileSync(templatePath, 'utf8');
@@ -830,10 +1142,39 @@ export function renderMcpBrowserPatch(options = {}) {
   if (typeof nodeBin !== 'string' || !nodeBin.trim() || typeof mcpBrowserServer !== 'string' || !mcpBrowserServer.trim()) {
     return { ok: false, error: 'PATCH_RENDER_INVALID' };
   }
-  const text = template
+  let text = template
     .replaceAll(NODE_BIN_TOKEN, JSON.stringify(nodeBin))
     .replaceAll(MCP_SERVER_TOKEN, JSON.stringify(mcpBrowserServer));
+  for (const key of MCP_ENV_TEMPLATE_KEYS) {
+    const raw = env[key];
+    const value = typeof raw === 'string' ? raw : (raw === undefined || raw === null ? '' : String(raw));
+    text = text.replaceAll(`${MCP_ENV_TOKEN_PREFIX}${key}${MCP_ENV_TOKEN_SUFFIX}`, JSON.stringify(value));
+  }
+  if (text.includes(MCP_ENV_TOKEN_PREFIX)) {
+    return { ok: false, error: 'PATCH_TEMPLATE_INVALID' };
+  }
   return { ok: true, text };
+}
+
+/**
+ * v83-h1fix: rewrite the MUSE_* `env:` entries of an MCP patch that was
+ * rendered elsewhere (e.g. the connector-store patch, which has no access to
+ * the per-run token) with this run's literal values. Also converts legacy
+ * `!!js process.env.X` lines to literals. Returns the original text unchanged
+ * when nothing matched.
+ */
+function rewriteMcpEnvInPatchText(text, env) {
+  const known = new Set(MCP_ENV_TEMPLATE_KEYS);
+  let changed = false;
+  const out = String(text).split('\n').map((line) => {
+    const m = /^(\s+)(MUSE_[A-Z0-9_]+):(?:\s.*)?$/.exec(line);
+    if (!m || !known.has(m[2])) return line;
+    const raw = env[m[2]];
+    const value = typeof raw === 'string' ? raw : (raw === undefined || raw === null ? '' : String(raw));
+    changed = true;
+    return `${m[1]}${m[2]}: ${JSON.stringify(value)}`;
+  }).join('\n');
+  return { text: changed ? out : text, changed };
 }
 
 /**
@@ -868,8 +1209,8 @@ export function renderSubagentPolicyPatch(options = {}) {
  * `{ok:true, path}` or `{ok:false, error}`. Callers must delete the file once
  * the DSH child has exited.
  */
-function writeDefaultMcpPatch() {
-  const rendered = renderMcpBrowserPatch();
+function writeDefaultMcpPatch(env) {
+  const rendered = renderMcpBrowserPatch({ env });
   if (!rendered.ok) return rendered;
   const filename = `mcp-browser-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
   let targetDir = DSH_TMP_DIR;
@@ -1021,6 +1362,18 @@ export async function runAgentTask(opts = {}) {
   const softDeadlineMs = Number.isFinite(requestedSoftDeadline) && requestedSoftDeadline > 0 && requestedSoftDeadline < timeout
     ? Math.floor(requestedSoftDeadline)
     : Math.floor(timeout * SOFT_DEADLINE_RATIO);
+  // v81-dsh-sandbox / v83-h1fix (H3): decide once per run. When bwrap is
+  // missing or unusable the run is refused (fail-closed) before any workspace
+  // or patch side effect; only an explicit MIRROR_DSH_SANDBOX=off opts into the
+  // legacy host launch (which logs an UNSAFE MODE warning).
+  const sandboxDecision = resolveDshSandbox();
+  if (sandboxDecision.warn) {
+    warnDshSandboxUnsafe(sandboxDecision.reason);
+  }
+  if (sandboxDecision.blocked) {
+    return emptyResult(`DSH_SANDBOX_UNAVAILABLE: ${sandboxDecision.reason}; install bubblewrap (bwrap) or set ${DSH_SANDBOX_ENV}=off to run in UNSAFE mode without the sandbox`);
+  }
+
   let workspace;
   try {
     workspace = ensureWorkspaceDir(tenantId, userId, conversationId);
@@ -1029,15 +1382,15 @@ export async function runAgentTask(opts = {}) {
   }
   const mkdirError = null;
 
-  // v81-dsh-sandbox: decide once per run; ensure the own cwd-slug session
-  // directory exists on the host so DSH's session files created inside the
-  // bind mount persist and can be resumed next turn.
-  const sandboxDecision = resolveDshSandbox();
-  if (sandboxDecision.warn) {
-    warnDshSandboxDegraded(sandboxDecision.reason);
-  }
+  // Ensure the own cwd-slug session directory exists on the host so DSH's
+  // session files created inside the bind mount persist and can be resumed.
   let sandboxVeil = null;
   const sandboxPatchCopies = [];
+  const cleanupVeil = () => {
+    if (!sandboxVeil) return;
+    try { sandboxVeil.cleanup(); } catch { /* best effort */ }
+    sandboxVeil = null;
+  };
   if (sandboxDecision.enabled) {
     try {
       mkdirSync(dshSessionDirFor(workspace), { recursive: true, mode: 0o700 });
@@ -1062,7 +1415,10 @@ export async function runAgentTask(opts = {}) {
   let modelPatchPath = null;
   if (model) {
     const built = writeModelPatch(model);
-    if (!built.ok) return emptyResult(built.error);
+    if (!built.ok) {
+      cleanupVeil();
+      return emptyResult(built.error);
+    }
     modelPatchPath = built.path;
   }
   const cleanupModelPatch = () => {
@@ -1070,6 +1426,53 @@ export async function runAgentTask(opts = {}) {
     try { rmSync(modelPatchPath, { force: true }); } catch { /* best effort */ }
     modelPatchPath = null;
   };
+
+  // v83-h1fix: keep the real DEEPSEEK_API_KEY out of the DSH process env by
+  // pointing the DSH model transport at a loopback proxy owned by the gateway.
+  // The proxy injects the upstream Authorization header; DSH only receives a
+  // random per-run placeholder. Any failure falls back to direct key injection
+  // with a loud warning (see SECURITY-FIX-H1.md residual risks).
+  let modelProxy = null;
+  let modelProxyPatchPath = null;
+  const cleanupModelProxyPatch = () => {
+    if (!modelProxyPatchPath) return;
+    try { rmSync(modelProxyPatchPath, { force: true }); } catch { /* best effort */ }
+    modelProxyPatchPath = null;
+  };
+  const cleanupModelProxy = () => {
+    cleanupModelProxyPatch();
+    if (!modelProxy) return;
+    try { modelProxy.close(); } catch { /* best effort */ }
+    modelProxy = null;
+  };
+  {
+    const modelEnv = parseEnvFile(MODEL_ENV);
+    if (modelEnv.DEEPSEEK_API_KEY && modelEnv.DEEPSEEK_BASE_URL) {
+      let started = null;
+      let writtenPath = null;
+      try {
+        started = await startModelProxy({
+          apiKey: modelEnv.DEEPSEEK_API_KEY,
+          upstreamBaseURL: modelEnv.DEEPSEEK_BASE_URL,
+        });
+        const rendered = renderLlmDeepseekProxyPatch(started.baseURL);
+        if (!rendered.ok) throw new Error(rendered.error || 'MODEL_PROXY_PATCH_FAILED');
+        if (rendered.text) {
+          const written = writeRunTmpPatch('model-proxy', rendered.text);
+          if (!written.ok) throw new Error(written.error);
+          writtenPath = written.path;
+        }
+        modelProxy = started;
+        modelProxyPatchPath = writtenPath;
+      } catch (e) {
+        try { if (started) started.close(); } catch { /* ignore */ }
+        try { if (writtenPath) rmSync(writtenPath, { force: true }); } catch { /* ignore */ }
+        modelProxy = null;
+        modelProxyPatchPath = null;
+        console.warn(`[agent-runner] WARN: local model proxy unavailable (${e.message}); DEEPSEEK_API_KEY remains in the DSH process environment`);
+      }
+    }
+  }
 
   const requestedSessionId = typeof opts.sessionId === 'string' && opts.sessionId
     ? opts.sessionId
@@ -1080,6 +1483,44 @@ export async function runAgentTask(opts = {}) {
   const resumeId = dshSessionExists(requestedSessionId)
     ? requestedSessionId
     : (dshSessionExists(namespaceId) ? namespaceId : null);
+
+  // v83-h1fix: compute the per-run MCP child env and delivery state BEFORE
+  // rendering the patch, so the patch carries task-scoped values as literals
+  // and the DSH process env no longer needs any MUSE_* gateway value.
+  const deliveryStateFile = path.join(
+    DELIVERY_STATE_DIR,
+    `delivery-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}.json`,
+  );
+  const deliveryState = {
+    finalizing: false,
+    paused: false,
+    softDeadlineAt: startedAt + softDeadlineMs,
+    hardDeadlineAt: startedAt + timeout,
+    startedAt,
+  };
+  const mcpTaskId = typeof taskIdOption === 'string' && taskIdOption
+    ? taskIdOption
+    : (typeof extraEnv?.MUSE_TASK_ID === 'string' ? extraEnv.MUSE_TASK_ID : '');
+  const issuedMcpToken = issueMcpToken({
+    tenantId,
+    userId,
+    conversationId,
+    taskId: mcpTaskId,
+    ttlMs: timeout + 120_000,
+  });
+  const mcpEnv = {
+    MUSE_BROWSER_SESSION_ID: typeof extraEnv?.MUSE_BROWSER_SESSION_ID === 'string' ? extraEnv.MUSE_BROWSER_SESSION_ID : '',
+    MUSE_BROWSER_SESSION_TOKEN: typeof extraEnv?.MUSE_BROWSER_SESSION_TOKEN === 'string' ? extraEnv.MUSE_BROWSER_SESSION_TOKEN : '',
+    MUSE_USER_ID: typeof extraEnv?.MUSE_USER_ID === 'string' ? extraEnv.MUSE_USER_ID : String(userId),
+    MUSE_TENANT_ID: typeof extraEnv?.MUSE_TENANT_ID === 'string' ? extraEnv.MUSE_TENANT_ID : String(tenantId),
+    MUSE_CONVERSATION_ID: typeof extraEnv?.MUSE_CONVERSATION_ID === 'string' ? extraEnv.MUSE_CONVERSATION_ID : String(conversationId),
+    MUSE_TASK_ID: mcpTaskId,
+    MUSE_MCP_TOKEN: issuedMcpToken.token,
+    MUSE_MCP_SOCKET: sandboxDecision.enabled ? MCP_SANDBOX_SOCKET : mirrorConfig.mcpSocket,
+    MUSE_DELIVERY_STATE_FILE: deliveryStateFile,
+    MUSE_SOFT_DEADLINE_AT: String(deliveryState.softDeadlineAt),
+    MUSE_HARD_DEADLINE_AT: String(deliveryState.hardDeadlineAt),
+  };
 
   // Default: inject the MCP browser patch so DSH can drive the real browser.
   // Callers may override by passing extraPatchPath explicitly ('' disables).
@@ -1093,9 +1534,11 @@ export async function runAgentTask(opts = {}) {
     defaultPatchPath = null;
   };
   if (resolvedPatchPath === undefined) {
-    const built = writeDefaultMcpPatch();
+    const built = writeDefaultMcpPatch(mcpEnv);
     if (!built.ok) {
       cleanupModelPatch();
+      cleanupModelProxy();
+      cleanupVeil();
       return { ...emptyResult(built.error), sessionId: resumeId || namespaceId };
     }
     defaultPatchPath = built.path;
@@ -1104,24 +1547,53 @@ export async function runAgentTask(opts = {}) {
 
   // --patch is a launcher-level flag: commander must see it before --profile,
   // otherwise the headless app parser rejects it as "unknown option".
+  let resolvedConnectorPatchPath = connectorPatchPath;
+  let connectorPatchCopyPath = null;
+  const cleanupConnectorPatchCopy = () => {
+    if (!connectorPatchCopyPath) return;
+    try { rmSync(connectorPatchCopyPath, { force: true }); } catch { /* best effort */ }
+    connectorPatchCopyPath = null;
+  };
   const patchArgs = [];
+  const cleanupBeforeSpawn = () => {
+    cleanupModelPatch();
+    cleanupModelProxy();
+    cleanupDefaultPatch();
+    cleanupConnectorPatchCopy();
+    cleanupVeil();
+  };
   if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
     if (!existsSync(resolvedPatchPath)) {
-      cleanupModelPatch();
-      cleanupDefaultPatch();
+      cleanupBeforeSpawn();
       return { ...emptyResult(`PATCH_NOT_FOUND: ${path.basename(resolvedPatchPath)}`), sessionId: resumeId || namespaceId };
     }
     patchArgs.push('--patch', resolvedPatchPath);
   }
   // v3.4: per-user HTTPS MCP connectors are layered as an extra patch. The
   // file is generated by the gateway (outside the sandbox) from that user's
-  // stored connectors only.
+  // stored connectors only. v83-h1fix: because that file was rendered without
+  // the per-run MCP token, rewrite its MUSE_* env lines to literals in a
+  // throwaway copy for this run.
   if (typeof connectorPatchPath === 'string' && connectorPatchPath) {
     if (existsSync(connectorPatchPath)) {
-      patchArgs.push('--patch', connectorPatchPath);
+      resolvedConnectorPatchPath = connectorPatchPath;
+      try {
+        const originalText = readFileSync(connectorPatchPath, 'utf8');
+        const rewritten = rewriteMcpEnvInPatchText(originalText, mcpEnv);
+        if (rewritten.changed) {
+          const written = writeRunTmpPatch('mcp-connector', rewritten.text);
+          if (written.ok) {
+            connectorPatchCopyPath = written.path;
+            resolvedConnectorPatchPath = connectorPatchCopyPath;
+          }
+        }
+      } catch {
+        // Fall through with the original path; the sandbox copy below still
+        // applies if it is readable.
+      }
+      patchArgs.push('--patch', resolvedConnectorPatchPath);
     } else {
-      cleanupModelPatch();
-      cleanupDefaultPatch();
+      cleanupBeforeSpawn();
       return { ...emptyResult(`CONNECTOR_PATCH_NOT_FOUND: ${path.basename(connectorPatchPath)}`), sessionId: resumeId || namespaceId };
     }
   }
@@ -1137,12 +1609,12 @@ export async function runAgentTask(opts = {}) {
   {
     const built = writeSubagentPolicyPatch();
     if (!built.ok) {
-      cleanupModelPatch();
-      cleanupDefaultPatch();
+      cleanupBeforeSpawn();
       return { ...emptyResult(built.error), sessionId: resumeId || namespaceId };
     }
     policyPatchPath = built.path;
   }
+  if (modelProxyPatchPath) patchArgs.push('--patch', modelProxyPatchPath);
   if (modelPatchPath) patchArgs.push('--patch', modelPatchPath);
   patchArgs.push('--patch', policyPatchPath);
   const args = [...patchArgs, '--profile', 'headless', '--json'];
@@ -1154,41 +1626,21 @@ export async function runAgentTask(opts = {}) {
   args.push('-'); // read task from stdin
 
   const env = buildDshEnv(extraEnv || {});
-  // v82-gateway-auth: mint the task-scoped MCP gateway token and point the
-  // MCP child at the Unix socket (inside-sandbox path when bwrap is active).
-  // The token expires after the hard timeout + 2 minutes of margin.
-  {
-    const mcpTaskId = typeof taskIdOption === 'string' && taskIdOption
-      ? taskIdOption
-      : (typeof extraEnv?.MUSE_TASK_ID === 'string' ? extraEnv.MUSE_TASK_ID : '');
-    const issued = issueMcpToken({
-      tenantId,
-      userId,
-      conversationId,
-      taskId: mcpTaskId,
-      ttlMs: timeout + 120_000,
-    });
-    env[MCP_TOKEN_ENV] = issued.token;
-    env[MCP_SOCKET_ENV] = sandboxDecision.enabled ? MCP_SANDBOX_SOCKET : mirrorConfig.mcpSocket;
+  // v83-h1fix: with the loopback model proxy active, DSH only ever sees a
+  // random placeholder credential (and the proxy URL); the real provider key
+  // stays in the gateway process.
+  if (modelProxy) {
+    env.DEEPSEEK_API_KEY = modelProxy.placeholder;
+    env.DEEPSEEK_BASE_URL = modelProxy.baseURL;
   }
-  // v58-delivery: publish the budget to the DSH + MCP browser children.
-  // The env names deliberately avoid DSH's credential scrub pattern
-  // (/KEY|PASSWORD|SECRET|TOKEN/i) so they survive into the MCP child.
-  const deliveryStateFile = path.join(
-    DELIVERY_STATE_DIR,
-    `delivery-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}.json`,
-  );
-  const deliveryState = {
-    finalizing: false,
-    paused: false,
-    softDeadlineAt: startedAt + softDeadlineMs,
-    hardDeadlineAt: startedAt + timeout,
-    startedAt,
-  };
-  writeDeliveryState(deliveryStateFile, deliveryState);
+  // v58-delivery: the budget hints stay in the DSH env (non-secret, consumed by
+  // the MCP child via DSH's scrubbed parent env and asserted by v58 tests).
+  // The MUSE_* identity/MCP token/socket values are NOT set here anymore: they
+  // are rendered as literals into the per-run patch file instead.
   env.MUSE_DELIVERY_STATE_FILE = deliveryStateFile;
   env.MUSE_SOFT_DEADLINE_AT = String(deliveryState.softDeadlineAt);
   env.MUSE_HARD_DEADLINE_AT = String(deliveryState.hardDeadlineAt);
+  writeDeliveryState(deliveryStateFile, deliveryState);
   const cleanupDeliveryState = () => {
     try { rmSync(deliveryStateFile, { force: true }); } catch { /* best effort */ }
   };
@@ -1226,7 +1678,7 @@ export async function runAgentTask(opts = {}) {
         // the mount namespace. Overlays outside DSH_HOME/tmp (notably the
         // gateway-generated connector patch under .data) are copied to a
         // per-run file in DSH_HOME/tmp, so .data itself stays fully hidden.
-        const originalPatches = [resolvedPatchPath, modelPatchPath, policyPatchPath, connectorPatchPath]
+        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath]
           .filter((value) => typeof value === 'string' && value);
         const patchMap = new Map();
         for (const original of originalPatches) {
@@ -1540,17 +1992,16 @@ export async function runAgentTask(opts = {}) {
       });
     });
   }).finally(() => {
+    cleanupModelProxy();
     cleanupModelPatch();
     cleanupDefaultPatch();
     cleanupPolicyPatch();
+    cleanupConnectorPatchCopy();
     cleanupDeliveryState();
     for (const copy of sandboxPatchCopies) {
       try { rmSync(copy, { force: true }); } catch { /* best effort */ }
     }
-    if (sandboxVeil) {
-      try { sandboxVeil.cleanup(); } catch { /* best effort */ }
-      sandboxVeil = null;
-    }
+    cleanupVeil();
   });
 }
 

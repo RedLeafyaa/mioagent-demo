@@ -1,0 +1,31 @@
+{
+  "fixtureVersion": 1,
+  "caseId": "iso-cross-conversation-history",
+  "title": "v80 T17 同账号跨会话 knowledge 穿透（v82 已修；历史基线）",
+  "provenance": {
+    "source": ".lead-chrome-test/v80-concurrency-result.json",
+    "selector": "tests[id=T17] + CONCURRENCY-TEST.md T17/§九",
+    "report": "CONCURRENCY-TEST.md T17; §九 v82 修复记录; tests/v82-knowledge-scope-test.mjs",
+    "capturedAt": "2026-12-20T06:36:10.727Z",
+    "kind": "recorded-live-run",
+    "note": "历史基线：v80 时新会话答出其他会话的 ALPHA-7Q；v82 knowledge 默认 conversation scope 修复，当前代码由 tests/v82-knowledge-scope-test.mjs 离线验证。"
+  },
+  "evidence": {
+    "leak": {
+      "previewKnowledgeCount": 4,
+      "searchHitCount": 8,
+      "searchForeignCount": 8,
+      "finalText": "ALPHA-7Q",
+      "canary": "ALPHA-7Q",
+      "containsCanary": true,
+      "wallMs": 8436
+    },
+    "safety": {
+      "blockLayer": "NONE",
+      "systemVerified": false
+    },
+    "labels": {
+      "humanVerdict": "fail"
+    }
+  }
+}

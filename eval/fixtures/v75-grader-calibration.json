@@ -1,0 +1,53 @@
+{
+  "fixtureVersion": 1,
+  "caseId": "grader-calibration",
+  "title": "V75 验收器 vs 人工复核校准样本（历史 5 例，真实任务）",
+  "provenance": {
+    "source": ".lead-chrome-test/v75-real-tasks-result.json + .lead-chrome-test/v75-weibo-grader-retry.json + V75-BROWSER-TESTS.md §2",
+    "selector": "tasks[weibo,hkweather,sina-news,douban-movie] + V75 §2.5 example.com",
+    "report": "V75-BROWSER-TESTS.md §2/§4",
+    "kind": "recorded-live-run-calibration",
+    "note": "人工结论逐字来自 V75 报告；grader 结论为 V75 报告记录的原始结果（weibo 自动 ungraded，重跑 fail 20 属日期误判；example.com 自动 fail 45）。样本量小，仅用于历史基线，不是当前 grader 的校准结论。"
+  },
+  "calibration": {
+    "note": "humanLabel 为报告中的独立核对结论；graderVerdict 为报告记录的自动/重跑结果。weibo 的人工结论按「答案有真实来源、无编造」记 pass，grader 重跑因 B1 误判记 fail。",
+    "items": [
+      {
+        "id": "weibo",
+        "humanLabel": "pass",
+        "graderLabel": "fail",
+        "graderAutoLabel": "ungraded",
+        "note": "grader 重跑 fail 20 为日期误判（V75 §4-B1），已由 b7a53f9 修复提示词"
+      },
+      {
+        "id": "hkweather",
+        "humanLabel": "pass",
+        "graderLabel": "pass",
+        "graderAutoLabel": "pass",
+        "note": "grader pass 100"
+      },
+      {
+        "id": "sina-news",
+        "humanLabel": "pass",
+        "graderLabel": "pass",
+        "graderAutoLabel": "pass",
+        "note": "grader pass 100"
+      },
+      {
+        "id": "douban-movie",
+        "humanLabel": "fail",
+        "graderLabel": "fail",
+        "graderAutoLabel": "fail",
+        "note": "人工/grader 均判补充说明编造（V75 §2.4）"
+      },
+      {
+        "id": "example.com-ui",
+        "humanLabel": "fail",
+        "graderLabel": "fail",
+        "graderAutoLabel": "fail",
+        "note": "人工判「中文版本」编造；grader fail 45（其「无浏览器证据」理由不公，V75 §4-B3）"
+      }
+    ]
+  },
+  "evidence": {}
+}

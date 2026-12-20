@@ -5970,7 +5970,21 @@ ctx.actions = {
       if (!uploaded || typeof uploaded.path !== 'string' || !uploaded.path) {
         throw new ApiError('上传回应缺少文件路径。', { code: 'INVALID_RESPONSE' });
       }
-      toast(`已上传附件 ${uploaded.name || file.name}。`, 'success');
+      const pdf = uploaded.pdf && typeof uploaded.pdf === 'object' ? uploaded.pdf : null;
+      if (pdf && pdf.status === 'extracted') {
+        const cut = pdf.truncated
+          ? `，超出上限的部分未处理（${pdf.truncatedPages ? `后 ${pdf.truncatedPages} 页` : ''}${pdf.truncatedChars ? `${pdf.truncatedPages ? '、' : ''}超长文本` : ''}）`
+          : '';
+        toast(`已上传附件 ${uploaded.name || file.name}（PDF 已抽取文本：${pdf.extractedPages || 0}/${pdf.pages || 0} 页${cut}）。`, 'success');
+      } else if (pdf && pdf.status === 'no_extractor') {
+        toast(`已上传 ${uploaded.name || file.name}，但服务器未安装 PDF 文本抽取工具（pdftotext）；建议转成 .txt 后上传。`, 'warn');
+      } else if (pdf && pdf.status === 'empty') {
+        toast(`已上传 ${uploaded.name || file.name}，但未从 PDF 提取到文本（可能是扫描件，当前不支持 OCR）。`, 'warn');
+      } else if (pdf && pdf.status === 'failed') {
+        toast(`已上传 ${uploaded.name || file.name}，但 PDF 文本抽取失败：${pdf.message || '请转成 .txt 后上传。'}`, 'warn');
+      } else {
+        toast(`已上传附件 ${uploaded.name || file.name}。`, 'success');
+      }
       return {
         name: uploaded.name || file.name,
         path: uploaded.path,

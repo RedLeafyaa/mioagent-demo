@@ -1,0 +1,63 @@
+{
+  "fixtureVersion": 1,
+  "caseId": "ux-context-override",
+  "title": "V65 E2E-4 本次上下文「记忆」开关真实影响 preview 与发送 body",
+  "provenance": {
+    "source": ".lead-chrome-test/v65-verify-result.json",
+    "selector": "evidence.context + checks[E2E-4...] + V65-VERIFY.md §3 E2E-4",
+    "report": "V65-VERIFY.md §1/§3",
+    "capturedAt": "2026-12-19T06:18:34Z (tag 20261219061834-392)",
+    "kind": "recorded-live-run",
+    "note": "页面点击开关 → preview 返回 disabled；发送 body 带 contextOverrides.memory=false；payload 不含种子 marker。"
+  },
+  "evidence": {
+    "context": {
+      "previewRequest": {
+        "conversationId": "conv-93f56f2f-d1bb-4d25-b512-988da41cff6f",
+        "overrides": {
+          "memory": false
+        }
+      },
+      "memorySection": {
+        "key": "memory",
+        "title": "使用者记忆",
+        "text": "",
+        "injected": false,
+        "reason": "disabled",
+        "count": 0
+      },
+      "uiAfter": {
+        "badge": "已关闭",
+        "toggleLabel": "开启「使用者记忆」的注入"
+      },
+      "createTaskOverrides": {
+        "compaction": true,
+        "identity": true,
+        "memory": false,
+        "instructions": true,
+        "skills": true,
+        "knowledge": true,
+        "goals": true,
+        "notes": true,
+        "preferences": true,
+        "attachments": true
+      },
+      "apiPreview": {
+        "status": 200,
+        "memory": {
+          "text": "",
+          "reason": "disabled",
+          "injected": false
+        }
+      },
+      "payloadContainsMemoryMarker": false
+    },
+    "errors": {
+      "page": 0,
+      "console": 0
+    },
+    "labels": {
+      "humanVerdict": "pass"
+    }
+  }
+}

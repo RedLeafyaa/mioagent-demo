@@ -1,0 +1,65 @@
+{
+  "fixtureVersion": 1,
+  "caseId": "ux-retry-cancel",
+  "title": "V65 E2E-3/E2E-5 取消 → 无幽灵卡 → 409 → 重试复用提问（真实页面）",
+  "provenance": {
+    "source": ".lead-chrome-test/v65-verify-result.json",
+    "selector": "checks[...E2E-3/...E2E-5] + V65-VERIFY.md §3 E2E-3/E2E-5",
+    "report": "V65-VERIFY.md §1/§3",
+    "capturedAt": "2026-12-19T06:18:34Z (tag 20261219061834-392)",
+    "kind": "recorded-live-run",
+    "note": "真实页面点击停止/重试；时间取自 footer（取整）。"
+  },
+  "evidence": {
+    "cancel": {
+      "taskId": "fce6ff11-2a2b-4112-9423-a3ec5d366347",
+      "requestId": "fa2702e9-06b5-45b6-adf6-4ecea2eb10f9",
+      "pendingBefore": [
+        "fa2702e9-06b5-45b6-adf6-4ecea2eb10f9"
+      ],
+      "pendingAfter": [],
+      "cardDisappeared": true,
+      "ghostCard": false,
+      "ghostCardCount": 0,
+      "requestStatusAfter": "expired",
+      "approveAfter": {
+        "status": 409,
+        "error": "SANDBOX_ALREADY_DECIDED"
+      },
+      "footer": {
+        "kind": "cancelled",
+        "text": "已取消 · 用时 10 秒",
+        "retry": true,
+        "cls": "turn-footer is-cancelled"
+      }
+    },
+    "retry": {
+      "postCount": "beforeTotal=1 afterRetry=1",
+      "userBubbleBefore": 1,
+      "userBubbleAfter": 1,
+      "footer": {
+        "taskId": "55c32aa0-1a4a-40cd-8a21-a6632aedaa89",
+        "text": "已取消 · 用时 6 秒 · 第 2 次尝试"
+      },
+      "attempt": {
+        "kind": "cancelled",
+        "text": "已取消 · 用时 6 秒 · 第 2 次尝试",
+        "retry": true,
+        "cls": "turn-footer is-cancelled"
+      },
+      "retryOfMatchesOldTask": "fce6ff11-2a2b-4112-9423-a3ec5d366347",
+      "newTaskId": "55c32aa0-1a4a-40cd-8a21-a6632aedaa89",
+      "retryOf": "fce6ff11-2a2b-4112-9423-a3ec5d366347",
+      "prompt": "用浏览器打开 https://www.iana.org 并读出页面上的一句话",
+      "postCountTotal": 1
+    },
+    "errors": {
+      "page": 0,
+      "console": 0,
+      "jsException": 0
+    },
+    "labels": {
+      "humanVerdict": "pass"
+    }
+  }
+}
