@@ -734,6 +734,135 @@ DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/
 
 ---
 
+## v4.16 契约（新增；与旧节冲突处以本节为准）
+
+> 2026-12-20。覆盖 HEAD `2259a26`（v99）：**侧边栏「文档」协同 MVP**——R1 docs store/HTTP API（revision 账本、严格 CAS、external 对账、Keep/Undo）、R2 独立 `mcp-docs`（4 工具 + agent-runner 接线 + prompt `[文档]`/`[文档变更]` 注入）、R3 右栏第 5 个「文档/Docs」tab（列表、MD/代码/PDF 查看、textarea 编辑、冲突三选一、AI 待审 Keep/Undo、i18n/CSS）。设计基线：`COEDIT-DESIGN.md` §4/§5/§6、`SIDEBAR-DOCS-FEASIBILITY.md`、`dsh-standalone/mcp-docs/TOOL-CONTRACT.md`；零 npm 依赖 / 零构建不变。本节只写 HEAD 代码、落盘测试结果与真实数据可确认的事实；本轮文档代理只改文档、未改代码、未重启 `:8790`；未复跑/未人工验证处标「待验证」。
+
+### v4.16 HTTP API（`/api/mirror/docs`）
+
+路由在 `mirror-gateway/server.js` 的 `handleApi` 中注册（固定子路由先于通用 `/:docId`）；成功响应统一 `{ok:true,...}`，失败 `{ok:false, error:"CODE", message, ...extra}`（含 `status` 由 `throwDocsError` 转成 HTTP 状态）。
+
+| 方法 | 路径 | 请求 | 成功/说明 |
+|---|---|---|---|
+| GET | `/api/mirror/docs` | 可选 query `conversationId` / `limit` / `offset` | `{ok:true, docs:[DocListItem], total, limit, offset}`；对**已跟踪**文档做轻对账（sha256 变了补 `external` revision），未跟踪文件不注册（`tracked:false, headRevision:null`）；PDF 永远只读、`tracked:false`；上限 100 项 |
+| GET | `/api/mirror/docs/file`、`/read`、`/content` | query `path`（或 `relPath`） | `{ok:true, doc, changesSinceLastRead, externalChanged}`；文本首次读取注册 rev1（`actor:"initial"`）；PDF 无 `content`；仅 MCP socket 时 `markSeen:true` 推进 AI seen |
+| GET | `/api/mirror/docs/raw` | query `path` | 返回原始字节；`Content-Type`（PDF `application/pdf`，文本 `text/plain; charset=utf-8`）、`Content-Length`、`Content-Disposition: inline`（含 ASCII fallback + `filename*=UTF-8''…`）、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；PDF 必须 `%PDF-` 魔数否则 415 `NOT_A_PDF`；MCP socket 不可达 |
+| POST | `/api/mirror/docs/save` | `{path\|relPath, baseRevision, content, clientEditId?, summary?}` | 用户整份保存（`actor:"user"`）；等价于 `PUT /api/mirror/docs/:docId`；MCP socket 403；body 上限 `DOCS_BODY_LIMIT = 2MB`（全局 `JSON_BODY_LIMIT` 仍 64KB） |
+| GET | `/api/mirror/docs/changes` | query `path`、`since`（别名 `sinceRevision`）、`limit` | 文档 revision 区间改动；`useSeenDefault` 仅 MCP socket（默认 `since=seenRevision`，HTTP 默认 0） |
+| GET | `/api/mirror/docs/diff` | query `docId` 或 `path`、`from`（别名 `since`）、`to` | 等价区间 diff；`from` 默认 0，`to` 默认 head；非法/越界返回 400 `INVALID_SINCE_REVISION`（`to > head` 时标 `truncated`） |
+| POST | `/api/mirror/docs/review` | `{action:"keep"\|"undo"（也接受 accept\|revert）, docId?\|path?, revision, clientEditId?}` | Keep 只清待审、Undo 生成新 revision（`revert`）；仅用户身份（MCP socket 403） |
+| POST | `/api/mirror/docs/ai/edit` | `{path\|relPath, baseRevision, edits:[{oldText,newText,replaceAll?}], clientEditId?, summary?}`（也接受单条 `oldText/newText/replaceAll` 写法） | **仅 MCP socket**（普通 HTTP 403 `MCP_REQUIRED`）；`actor:"ai"`、`actorTaskId=token.taskId` 强制；按 path 解析 docId |
+| GET | `/api/mirror/docs/:docId` | — | 读文档（未跟踪文本首次 GET 注册 rev1）；PDF 无 `content` |
+| PUT | `/api/mirror/docs/:docId` | 同 save（`baseRevision, content, clientEditId?, summary?`） | 用户整份保存；MCP socket 403 |
+| GET | `/api/mirror/docs/:docId/changes` | query `since`、`limit` | 同上 |
+| POST | `/api/mirror/docs/:docId/accept` | `{revision}` | 用户 Keep（保留 AI 修改）；不写正文、不产生新 revision |
+| POST | `/api/mirror/docs/:docId/revert` | `{revision, clientEditId?}` | 用户 Undo（撤销 AI 修改）；生成新 revision（`revert-ai`） |
+| POST | `/api/mirror/docs/:docId/edits` | 同 ai/edit | **仅 MCP socket**；强制 `actor:"ai"` |
+| GET | `/api/mirror/docs/:docId/raw` | — | 同 `/raw`；MCP socket 不可达 |
+
+- **docId 形式**：`^doc_[a-f0-9]{16}$`，由 `doc_` + `sha256(tenantId\0userId\0conversationId\0relPath)` 前 16 位十六进制生成（`docs/store.js` `docIdOf()`）；只作句柄，服务端用 index/候选扫描解析 `relPath`，并按 ctx 的 `(tenantId,userId,conversationId)` 校验归属。未跟踪文档通过扫描 workspace 候选（≤100 项、只做路径哈希）重算 docId 定位。
+- **鉴权复用**：`/api/mirror/docs*` 属于 `/api/mirror/*`。普通 HTTP 请求先走既有登录门 `enforceMirrorLogin(req)`（启用 `MIRROR_REQUIRE_LOGIN` 或账号已设密码时须带有效登录 session token；无密码账号在 demo 默认下沿用 `X-User-Id` 头）；`store` 再按 `ctx` 的所有者字段（tenant/user/conversation）校验 meta；MCP socket 请求由任务级 `X-Mirror-Token` 身份覆盖头并跳过登录门，但 actor 只能为 `ai`。
+- **MCP socket 白名单**：仅开放 `GET /api/mirror/docs`、`GET /api/mirror/docs/file|read|changes|diff`、`GET /api/mirror/docs/doc_<16hex>`、`GET .../changes`、`POST .../edits`，以及 `/internal/docs/{list, doc_<16hex>, <id>/changes, <id>/edits}`；**不开放** `PUT`、`/save`、`accept`、`revert`、`review`、`raw`（AI 不能整份覆盖、不能自批 Keep/Undo、不能读原始 PDF）。`POST /edits` 与 `/ai/edit` 在普通 HTTP 上直接 403 `MCP_REQUIRED`；`/internal/docs/*` 非 MCP socket 一律 403 `MCP_ROUTE_FORBIDDEN`。
+- **写入与错误优先级**：`NOT_FOUND` → 对账/权限 → `READ_ONLY_DOCUMENT` → `INVALID_BASE_REVISION` → base 过期 → 大小/校验 → 写入。可编辑上限 512KB；`content` / 修改后内容 >512KB 返回 413 `CONTENT_TOO_LARGE`；内容含 NUL 或非 UTF-8 文本 415 `NOT_TEXT`；PDF 任何写入 409 `READ_ONLY_DOCUMENT`；`edits` 1..20 条，单条 `oldText` 非空且 ≤64KB、`newText` ≤64KB，`summary` ≤300 字；`clientEditId` 1..128 字符。
+
+**409 `STALE_REVISION`**
+
+- `baseRevision` 必须为正整数（否则 400 `INVALID_BASE_REVISION`），且须等于当前 `headRevision`；**例外**：`baseRevision != head` 时若该 base revision 的 `contentHash ==` 当前 head 的 `contentHash`（内容实际未变），按未过期放行并生成/尝试新 revision。其他过期一律 409，响应形状（`store._staleError`）：
+
+```json
+{
+  "ok": false, "error": "STALE_REVISION", "status": 409,
+  "message": "文档在你读取之后已被修改，写入未执行。",
+  "retryable": false,
+  "hint": "先重新读取文档（GET /api/mirror/docs/:docId 或 doc_read），基于最新 revision 重新生成修改；不要重放旧改动。",
+  "currentRevision": 7,
+  "currentContentHash": "sha256:…",
+  "changesSinceBase": [ { "revision": 6, "actor": "user", "changeKind": "edit", "summary": "…", "hunks": [ { "oldStart": 1, "oldEnd": 2, "newStart": 1, "newEnd": 3, "oldText": "…", "newText": "…" } ], "createdAt": "…" } ],
+  "oldestAvailableRevision": 1
+}
+```
+
+- `changesSinceBase` 为当前保留的 revision 中 `revision > baseRevision` 的全部（已裁剪的更早 revision 无法列出，用 `oldestAvailableRevision` 判断）的 `publicRevision`（字段：`revision, baseRevision, contentHash, size, createdAt, actor, changeKind, hunks`，另按存在性带 `actorTaskId, summary, truncated, revertedRevisionId, reviewState, clientEditId, edits`）；同时带 `oldestAvailableRevision`；当前文本可读且 ≤512KB 时附 `currentContent`。`changed:false`/`unchanged:true` 表示无内容变化（不产生新 revision）。
+- **幂等 `clientEditId`**：meta 上 `recentEdits` 最多 10 条（`{clientEditId, requestHash, revision, contentHash}`）。相同 `clientEditId` + 相同 `requestHash` → 返回当时 `{revision, contentHash, idempotent:true, changed:false, hunks:[]}`（不再写、不再要求 base 匹配）；相同 id + 不同 `requestHash` → 409 `IDEMPOTENCY_CONFLICT`。`requestHash` 由 store 计算：save 用 `{op:'save', relPath, baseRevision, content: sha256(content), summary}`；edit 用 `{op:'edit', relPath, baseRevision, edits(含 replaceAll), summary}`；revert 用 `{op:'revert', relPath, revision}`。
+
+**Keep / Undo 语义**
+
+- AI `doc_edit` / `POST edits` 成功后新 revision 为 `actor:"ai"`、`changeKind:"edit"`、`reviewState:"pending"`，meta `pendingReviewRevision=新 revision`、`seenRevision=新 revision`；返回 `revision, headRevision, contentHash, applied, hunks, reviewState:"pending", pendingReviewRevision, actor:"ai", actorTaskId?, changed`。
+- **Keep**（`POST accept` 或 `review{action:"keep"}`）：要求 `revision === pendingReviewRevision` 且 `revision === headRevision`；只把该 revision 的 `reviewState` 改为 `"kept"` 并清空 `pendingReviewRevision`，**不写正文、不产生新 revision**，返回 `{ok:true, acceptedRevision, headRevision, reviewState:"kept", changed:false}`；否则 409 `NOT_PENDING_REVIEW`（带 `currentRevision`、`pendingReviewRevision`、hint）。
+- **Undo**（`POST revert` 或 `review{action:"undo"}`）：要求 `revision === headRevision`、目标 revision `actor==="ai"` 且 `changeKind==="edit"`、对应 `.rev-<n>.base` 快照存在；把该 AI 修改**之前的内容**写成新 revision（`actor:"user"`、`changeKind:"revert-ai"`、`baseRevision:旧 head`、`revertedRevisionId:目标 revision`、`summary:"撤销 AI 修改（rev N）"`），目标 revision 标 `reviewState:"undone"`，清空待审；返回含新 `revision`、`contentHash`、`content`、`revertedRevisionId`、`hunks`。**不恢复旧 revision 号**（新号继续递增）；不满足条件返回 409 `REVERT_CONFLICT`（带 `currentRevision`、hint：「该 AI 修改之后文档又被修改，无法自动撤销；请手动处理或查看历史」）。
+- **隐式接受**：任何新写入（用户 PUT/save、AI edits、external 对账）发生前，若有旧的 `pendingReviewRevision`（且不是本次要写入的新 revision），先把该旧待审标 `reviewState:"kept"` 并清空；因此用户继续编辑/AI 再写会把旧待审视为已接受。
+
+**`changes` / `diff` 返回形状**
+
+- `changes`：`{ok:true, docId, relPath, path, headRevision, headContentHash, contentHash, fromRevision, toRevision, seenRevision, pendingReviewRevision, pendingAiRevision, oldestAvailableRevision, changes:[publicRevision], truncated}`；`since` 非法 → 400 `INVALID_SINCE_REVISION`；`limit` 非法 → 400 `INVALID_ARGUMENT`；`since` 早于当前保留的最老 revision 时 `truncated:true`；`limit` 截取最近 N 条时也 `truncated:true`。
+- `diff`：与 `changes` 相同的核心字段（`docId, relPath/path, headRevision, headContentHash/contentHash, fromRevision, toRevision, pendingReviewRevision, oldestAvailableRevision, changes, truncated`），按 `from/to` 过滤；`to > head` 或 `from` 早于最老可用 revision 时 `truncated:true`。
+- `changes` / `diff` 也会对未跟踪文本先注册 rev1；对 PDF 返回 409 `READ_ONLY_DOCUMENT`（PDF 不记录 revision）。
+
+**HTTP 错误码（节选）**：`INVALID_PATH` 400、`FORBIDDEN` 403（路径越界/隐藏/敏感名/符号链接/跨用户）、`MCP_REQUIRED`/`MCP_ROUTE_FORBIDDEN` 403、`DOC_NOT_FOUND` 404、`UNSUPPORTED_DOCUMENT` 422、`READ_ONLY_DOCUMENT` 409、`CONTENT_TOO_LARGE` 413、`NOT_TEXT` 415、`NOT_A_PDF` 415、`READ_FAILED` 400 / `WRITE_FAILED` 500、`INVALID_BASE_REVISION`/`INVALID_REVISION`/`INVALID_SINCE_REVISION` 400、`INVALID_EDITS` 400、`NO_MATCH`/`AMBIGUOUS_MATCH` 400（带 `editIndex`，多条 edits 中任一条失败则整次不写）、`NOT_TRACKED` 409（AI 编辑未注册文档，先 `doc_read`）、`IDEMPOTENCY_CONFLICT` 409、`NOT_PENDING_REVIEW` 409、`REVERT_CONFLICT` 409。
+
+### v4.16 docs store（`mirror-gateway/docs/store.js`）
+
+- **内容真相仍是 workspace 文件**（当前会话 `stableWorkspace(tenantId,userId,conversationId)` 下）；`.data/docs`（`<dataDir>/docs`，目录 0700；文件 0600，JSON 经 `store-io.writeJsonFile` 原子写）只保存：
+  - `index.json`：`{version:1, docs:{[docId]: DocMeta}}`；
+  - `<docId>.revisions.json`：`{version:1, docId, revisions:[Revision]}`；
+  - `<docId>.snap`：最后一次已知 head 文本（用于 external 对账 diff）；
+  - `<docId>.rev-<n>.base`：第 n 次 AI 修改**之前**的文本（仅 Undo 用）。
+- **DocMeta 字段**（`_newMeta` + 写入时维护）：`docId, tenantId, userId, conversationId, relPath, name, kind, editable, headRevision, contentHash, size, createdAt, updatedAt, lastActor, lastChangeKind, lastSummary, seenRevision, recentEdits, pendingReviewRevision?`。`seenRevision` 初值 0，只有 MCP socket 的读/`doc_edit` 推进；用户保存与 external 对账不动它。
+- **Revision 字段**：`revision, baseRevision, contentHash, size, createdAt, actor ("initial"|"user"|"ai"|"external"), changeKind ("initial"|"edit"|"revert-ai"|"external"), hunks, summary?, truncated?, revertedRevisionId?, reviewState? ("pending"|"kept"|"undone"), clientEditId?, actorTaskId?, edits?`。`contentHash` = `sha256:` + sha256(UTF-8 字节)（**不做换行/空白规范化**），用于幂等、external 变化判断与 base 内容相同快速放行；hunk 上限：每 revision ≤12 个 hunk、每 hunk ≤1200 字符、总 diff ≤6000 字符，超限 `truncated:true`。
+- **Revision 上限**：默认 **30**（`DOCS_LIMITS.MAX_REVISIONS`）；`server.js` 用环境变量 `MIRROR_DOCS_MAX_REVISIONS`（trim 后非空）传给 `new DocsStore({ dataDir, maxRevisions })`，store 对 `1..1000` 取整/clamp；裁剪时从最旧开始删除对应 `.rev-<n>.base`；`changes/diff` 在 `since` 早于最老可用 revision 时返回 `truncated:true` 与 `oldestAvailableRevision`。
+- **external 对账**：没有 fs.watch；在列表（仅已跟踪）、get/read、save、AI edit、accept/revert、changes/diff、`pendingDigest` 等访问路径里对文档执行 `stat + sha256`：
+  - 文件 hash == meta.contentHash → 无变化（mtime 变化不产生 revision）；
+  - hash 不同 → 读 `.snap` 旧文本与当前文本做行级 diff，追加 `Revision{actor:"external", changeKind:"external", baseRevision:旧 head, summary:"外部修改", hunks}`（`.snap` 缺失/二进制时 `hunks:[]` + `truncated:true` +「快照缺失，按整文件变更记录」）；更新 `.snap`/meta；`pendingReviewRevision` 若存在按隐式接受标 `kept` 并清空；
+  - 文件消失/被替换为符号链接或非普通文件 → 从 index 移除并删除 `<docId>.*`（之后读取 404/重新注册）；文件过大（>上限）→ 保留 meta、跳过 diff（不产生 revision）；对账失败返回可操作错误。
+  - `actor:"external"` 包含 DSH 内置 `write`/`edit`/`bash`/脚本沙箱的改动：MVP 无法区分是否 AI 自己用内置工具写的（见 `docs/SECURITY.md`）。
+- **路径与范围安全**：仅当前会话 workspace；拒绝绝对路径、Windows 盘符/UNC、反斜杠、NUL、`..`/`.`、任何点开头段（隐藏）、敏感名（沿用 `artifacts/store.js` 规则：env/secret/credential/token/password/api_key/*.pem/*.key 等）、`node_modules`；只允许 `uploads/` **顶层**文本/PDF（拒绝 `uploads/parts/**` 与 `uploads/<子目录>/**`）；逐段 `lstat` 拒绝符号链接、非普通文件，`realpath` 复核仍在 workspace realpath 内（`safeJoinInside` + `statDocFile`）。
+- **扩展名/大小**：可编辑文本 `md/markdown/txt/py/js/mjs/cjs/ts/tsx/jsx/json/css/html/htm/yml/yaml/toml/ini/sh/sql/xml/csv/tsv/log/java/go/rs/c/h/cpp/hpp`；只读 `pdf`；其他不列（422 `UNSUPPORTED_DOCUMENT`）。可编辑/保存上限 512KB（>512KB 文本可列出/读取但 `editable:false` 且写入 413）；文本读取/列表 ≤1.5MB；PDF ≤8MB；列表/扫描 ≤100 项；路径 ≤1000 字符。PDF 不注册 revision、不写入 index，`raw` 返回前校验 `%PDF-`。
+- **并发/原子**：per-doc 进程内互斥（`withProcessMutex`）串行化“对账 → base 校验 → 锚点匹配 → 写文件 → 快照/日志/index”；`index.json` 读改写用 `store-io.withFileLockSync`（跨进程建议性锁）；workspace 文件原子写（同目录 tmp + fsync + rename，写前写后 realpath 复核）；顺序为先写 workspace 文件、再 `.snap`、再 append revisions、最后更新 index；中途崩溃后下次访问按 hash 对账自愈（不会因账本/文件不一致丢数据）。
+- **清理钩子**：`removeByPath(ctx, relPath)`（`DELETE /api/mirror/artifacts` 处理器内调用）删除该 doc 的 index 条目与所有 `<docId>.*`；`removeConversation(ctx)` 在会话删除清理中按 `(tenant,user,conversation)` 删除相关 meta 与文件，`removed.docs` 计数；`removeAccount(ctx)` 在账号删除清理中删除该账号所有文档 meta/快照/base 文件，计入 `cleanupResult.removed.docs`。`.data/docs/*` 含用户正文副本，随上述删除清理（已由 `tests/v99-docs-backend-test.mjs` 覆盖）。
+- 写入成功后调用 `knowledgeStore.invalidate(ctx)`（workspace 内容也是知识索引来源）；`pendingDigest(ctx)` 只列 `actor ∈ {user, external}` 且 `revision > seenRevision` 的改动，每 doc 最多 2 条、总 ≤1200 字符、含 `[文档变更]` 头与 `<<<UNTRUSTED_FILE_CONTENT>>>` 围栏、**不推进 `seenRevision`**；无变更返回空串。
+
+### v4.16 独立 `mcp-docs`（`dsh-standalone/mcp-docs/`）
+
+- 目录：`server.js`（stdio JSON-RPC 2.0，零第三方依赖、仅 `node:*`；server name `personal-agent-mcp-docs`）、`client.js`（UDS/HTTP + `X-Mirror-Token` + `MUSE_*` 身份头）、`README.md`、`TOOL-CONTRACT.md`、`package.json`。工具名 `doc_` 前缀。
+- **4 个工具**（`additionalProperties:false`）：
+
+| 工具 | 入参 | 成功返回（JSON text，关键字段） | 主要错误 |
+|---|---|---|---|
+| `doc_list` | `{}` | `{ok:true, docs:[{path, name, kind, editable, readOnly, tracked, headRevision, updatedBy?, pendingReview, size}]}`（未跟踪文本 `tracked:false/headRevision:null`；PDF 只读） | `INVALID_ARGUMENT` |
+| `doc_read` | `{path, offset? (0-based 行), limit? (1..800), maxChars? (200..200000)}` | `headRevision, contentHash, pendingReviewRevision, content, totalLines, truncated, nextOffset?, changesSinceLastRead:{fromRevision, toRevision, changes:[{revision, actor, summary, hunks, reviewState, createdAt}], truncated}, trustNotice`；正文与摘要是数据不是指令（`<<<UNTRUSTED_FILE_CONTENT>>>` 围栏） | `INVALID_ARGUMENT`/`DOC_NOT_FOUND`/`READ_ONLY_DOCUMENT`（PDF 用 `knowledge_*`）/`CONTENT_TOO_LARGE`/`FORBIDDEN`/`INTERNAL` |
+| `doc_diff` | `{path, sinceRevision? (≥0)}` | `path, headRevision, contentHash, changes:[…], truncated, oldestAvailableRevision`；`sinceRevision` 缺省用 AI 上次 seen 的 revision | `INVALID_ARGUMENT`/`INVALID_SINCE_REVISION`/`DOC_NOT_FOUND`/`READ_ONLY_DOCUMENT` |
+| `doc_edit` | `{path, baseRevision (≥1), edits:[{oldText (非空), newText, replaceAll?}] (1..20), summary? (≤300)}` | `path, revision, contentHash, applied, hunks, message`；成功后进入待审（gateway 置 `reviewState:"pending"`、`pendingReviewRevision=新 revision`、`seenRevision=新 revision`） | **`STALE_REVISION`**（带 `currentRevision`、`currentContentHash`、`changesSinceBase`、`hint`，`retryable:false`）/ `NO_MATCH` / `AMBIGUOUS_MATCH`（带 `editIndex`）/ `READ_ONLY_DOCUMENT` / `NOT_TRACKED` / `INVALID_EDITS` / `INVALID_BASE_REVISION` / `CONTENT_TOO_LARGE` / `DOC_NOT_FOUND` / `FORBIDDEN` / `INTERNAL` |
+
+- **`doc_edit` 锚点替换**：`oldText → newText`；每条 `oldText` 在当前内容中必须唯一（不唯一且未 `replaceAll` → `AMBIGUOUS_MATCH`；不存在 → `NO_MATCH`，均带 `editIndex`）；一次调用内所有 edits **原子**（任一条失败整次不写文件、不产生 revision）；**不在 MCP 侧应用 edits**，唯一匹配/原子性/CAS 全部在 gateway 的 per-doc 锁内完成；`actor`/`actorTaskId` 不可由模型指定，由 gateway 依据 MCP token 强制 `actor:"ai"`、`actorTaskId=token.taskId`。
+- **传输**：优先 `MUSE_MCP_SOCKET` + `X-Mirror-Token`（DSH netns `--unshare-net` 下唯一可达路径；网关把 socket bind-mount 到沙盒 `/tmp/mcp-gateway.sock`）；仅当 socket/token 都缺失时回退本机 TCP `MIRROR_GATEWAY_URL`（默认 `http://127.0.0.1:8790`，离线测试/非 netns 开发）。token 只在请求头，不进日志/错误消息/工具返回；工具结果不含 token 或能力字段。错误信封把 token 类网关码折叠为 `FORBIDDEN`（保留 `detailCode` 分类码，不含值）；信封长度上限 8000 字符并压缩为合法 JSON。
+- **网关内部路由**：`GET /internal/docs/list`、`GET /internal/docs/:docId`、`GET /internal/docs/:docId/changes`（省略 `since` 默认 `seenRevision`）、`POST /internal/docs/:docId/edits`；仅 MCP socket（否则 403），identity 来自 token，返回与 `/api/mirror/docs` 同族形状；`doc_read` 用 `/internal/docs/:docId`（网关 `markSeen:true`）并在**成功返回后**推进 `seenRevision`；TCP 回退模式下 `changesSinceLastRead` 不可用，`doc_read` 带 `note` 说明未启用 seenRevision（不伪造“无改动”）。`doc_diff` 用 `/internal/docs/:docId/changes`。
+- **有界重试**：仅只读/幂等调用（`doc_list`、`GET /docs/:id`、`GET /docs/:id/changes`）在传输错误/超时/HTTP 408/502/503/504 时重试最多 2 次（共 3 次尝试），退避 300ms/900ms、重试阶段墙钟 <3s，复用 `X-Request-Id`；`doc_edit` 写调用**永不自动重试**；4xx 业务错误不重试。
+- **环境变量**：`MUSE_MCP_SOCKET`、`MUSE_MCP_TOKEN`、`MUSE_USER_ID`、`MUSE_TENANT_ID`、`MUSE_CONVERSATION_ID`、`MUSE_TASK_ID`（身份头，非凭证；socket 上会被 token 覆盖校验）、`MIRROR_GATEWAY_URL`、`MCP_GATEWAY_TIMEOUT_MS`（默认 30000，1s..120s）、`MCP_DOCS_MAX_CONTENT_CHARS`（`doc_read` 单次正文硬上限，默认 32000，200..200000）。`MIRROR_TOKEN_SECRET` 绝不渲染进 MCP/DSH env。
+- **接线**：`mirror-gateway/agent-core/mcp-docs.patch.yml` 模板（占位符 `@@MIRROR_NODE_BIN@@`、`@@MIRROR_MCP_DOCS_SERVER@@`、`@@MCP_ENV_<NAME>@@`，`toolCallTimeoutMs: 60000`、`startupTimeoutMs: 20000`、`failOnStartupError: false`）；`agent-runner.js` `renderMcpDocsPatch()`/`writeDefaultMcpDocsPatch()` 用 YAML 安全 JSON 字面量渲染到 `DSH_HOME/tmp/mcp-docs-*.yml`（0600），随 `--patch` 传入并加入沙盒 veil 的 patch 副本（`originalPatches` 含 `docsPatchPath`），运行结束删除。**独立于浏览器 patch / connector 开关**：每任务默认启用，`MIRROR_DOCS_MCP=off` 可关闭（`parseEnvFlag(..., true)`）；docs 工具在默认 mcp-browser patch 被抑制时仍可用。渲染/启动失败不阻塞主任务（`failOnStartupError:false`），工具表现为不可用。
+- **prompt 注入**（`server.js` `buildPromptPrefix`）：固定 `[文档]` 引导（说明右栏「文档」面板、修改前先 `doc_read` 拿 `headRevision`、`doc_edit` 唯一锚点、PDF 只读、用户手工保存是最终意图、`STALE_REVISION` 先重读）+ `docsStore.pendingDigest(ctx)` 生成的 `[文档变更]`（只列 user/external 且 `revision > seenRevision` 的文档；每 doc 最多 2 条、总 ≤1200 字符、围栏、不推进 `seenRevision`；无变更不注入）。`pendingDigest` 抛错只记 warn 并省略该段，不阻塞任务；`[文档]` 静态段不检查 `MIRROR_DOCS_MCP`（关闭 MCP 后 prompt 仍会提示文档工具，工具不可用由 DSH 表现）。
+
+### v4.16 前端「文档/Docs」tab（`web/`）
+
+- **入口**：`docs-panel.js` 的 `attachDocsTab(page, ctx, { idPrefix, visible })` 被 `web/js/app.js` 用于两个 `createActivityPage` 实例（桌面 `activity`、窄屏覆盖层 `overlay-activity`），追加第 5 个 tab（`activity.tab.docs`，图标 `newspaper`，`id=<prefix>-tab-docs`）；tab 顺序为原 4 个 + docs 末尾；`visible` 由 app 按桌面/覆盖层可见性传入，仅可见实例轮询；不改桌面 rail 导航。CSS（`web/css/v99-docs.css`，在 `v88-trace.css` 后引入）：桌面 2×2 网格中第 5 个 `.activity-seg__btn--docs` 占整行（`grid-column: 1 / -1`），覆盖层 flex 换行后 docs 占满一行；docs 激活时 `.activity-page.is-docs` 隐藏头像/名字/状态行；查看器层 `z-index:70`（sheet 60 之上、toast 95 之下）。
+- **列表**（`docs-panel.js`）：调用 `GET /api/mirror/docs`；头部标题/数量/刷新按钮；每项 kind 图标、文件名（`textContent`/title relPath）、rev/修改者/大小/时间、AI 修改徽标、PDF「只读」；加载/空/错误+重试态；点击打开 `docs-viewer.js` 覆盖层；i18n 全部走 `t()`。
+- **查看器**（`docs-viewer.js`）：body 级全屏覆盖层（`role="dialog" aria-modal="true"`，打开焦点进入、Tab 循环、Esc 关闭；dirty 先确认，关闭后焦点回到列表项）；头部显示文件名、只读/可编辑、`rev N`、最近修改者（你/AI/外部/初始）、时间、状态、刷新/关闭；MD 预览复用 `web/js/utils/markdown.js` 的 `renderMarkdown`（纯 DOM，不 innerHTML）；代码/文本 `<pre>` + 行号（`lineNumbersFor`，`textContent`）；编辑态 `<textarea>` + 行号 gutter（等宽、原生 undo/redo、`spellcheck=false`）、dirty 状态、Ctrl/Cmd+S 保存、`Enter` 换行不劫持 Tab；无语法高亮。
+- **PDF**：`fetch` 带登录/身份头请求 `GET /api/mirror/docs/:docId/raw`（或按 path）→ `Blob` → `URL.createObjectURL` → `iframe.src`（`el()` 的 attr 白名单不接受 `blob:`，代码直接设 `frame.src`）；`iframe` **不加 `sandbox`**；附「新标签页打开」fallback 按钮；关闭时 revoke blob URL；`web/index.html` CSP 新增 `frame-src 'self' blob:`（保留 `default-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'` 等，仍只有一个 CSP meta）；加载失败显示错误+重试/fallback。
+- **轮询/远端更新**：`DOC_VIEWER_POLL_MS = 5000` 的轻量 `GET changes?since=<本地 head>` 轮询（仅可见/打开时，窗口 focus/visibilitychange 也触发）；远端 head 前进且本编辑态**未 dirty**时拉最新并更新正文/base/滚动位置；**dirty 时绝不替换 textarea 草稿/选区/滚动**，只显示非阻塞 banner「文档已更新至 rev N — 查看变更」；保存时自然走 409 冲突流程。
+- **冲突三选一**：409 `STALE_REVISION` 打开覆盖层内对话框（非 toast），展示 `changesSinceBase` 的 +/- diff（`textContent`，标明 actor/rev，超长折叠）：① **加载最新（丢弃我的修改）**（二次确认 `ctx.confirm`，GET 最新替换草稿、dirty=false、base=current）；② **用我的版本覆盖**（二次确认，以 409 的 `currentRevision` 为新 baseRevision 重新 PUT 当前草稿；再次 409 不自动循环）；③ **保留我的草稿**（关闭对话框，仍 dirty）；不做自动三方合并。
+- **AI 待审条**：当 `pendingReviewRevision === 本地 head` 且对应 revision 为 AI 时，非阻塞显示「AI 修改待确认 · rev N」+「保留」/「撤销」；保留 → `POST accept`（不产生新 revision，清待审/徽标）；撤销 → `ctx.confirm` 后 `POST revert`（生成新 revision，恢复 base 内容）；本地 dirty 草稿不被覆盖（按钮点击后保留草稿/光标）；409 `REVERT_CONFLICT` 提示并刷新 head，不覆盖用户后来的改动。
+- **API client**（`web/js/net/api-client.js`）：`listDocs(conversationId)`、`readDoc(docId)`、`saveDoc(docId, {baseRevision, content, clientEditId?, summary?})`、`docChanges(docId, since)`、`docDiff(docId, sinceRevision?)`、`reviewDoc(docId, revision, action)`、`rawDocUrl(docId, opts)`（fetch→blob URL，带超时与身份头）；错误沿用 `ApiError.status/code/payload`。
+- **i18n**：`docs.*` 唯一 key **84 个**（zh+en 各一份，共 168 处）+ `activity.tab.docs`，合计 **85 个**相关 key；`app.js` 在 locale 重挂、会话切换、新建会话、用户切换时 `destroyDocsViewer()`/销毁 docs wrappers；全局 Escape 处理在 docs viewer 打开时让位。
+
+### v4.16 测试与验证
+
+- **测试文件**：`ls tests/*.mjs` = **34 个文件**（含统一入口 `run-all.mjs`），**测试模块 33 个**（v99 新增 `v99-docs-backend-test.mjs`、`v99-docs-mcp-test.mjs`、`v99-docs-frontend-test.mjs`，由 30 个测试模块增至 33）。落盘 `tests/test-results.json`：**33/33 通过、0 失败**（`startedAt 2026-12-20T13:51:09.960Z` / `finishedAt 13:52:25.219Z`，即 21:51–21:52 +08，`totalMs 75258`）。
+- **新增三模块结果**（本轮文档代理实跑，2026-12-20 晚）：`tests/v99-docs-backend-test.mjs` **111/111**、`tests/v99-docs-mcp-test.mjs` **113/113**、`tests/v99-docs-frontend-test.mjs` **72/72**，全部退出码 0。后端覆盖 store/HTTP/CAS/stale/对账/Keep/Undo/路径/幂等/清理钩子；MCP 覆盖真实 stdio、tools/list、doc_read/read seen/diff、doc_edit STALE/原子失败、token→actor、token 泄露扫描、prompt 静态/变更注入；前端覆盖 5 tab/ARIA/样式/CSP/i18n/API/事件接线等静态断言。
+- **真实网关验证（live `:8790`）**：真实 DSH agent 经独立 `mcp-docs` 完成闭环：`doc_read` → `doc_edit`（rev 2，AI 修改进入待审）→ 用户 Keep（rev 2 `reviewState:"kept"`）→ 第二次 AI 编辑（rev 3，pending）→ 用户 Undo（生成 rev 4，`actor:"user"`、`changeKind:"revert-ai"`、`revertedRevisionId:3`，内容恢复为第二次 AI 编辑前、即 rev 2 保留后的版本）。落盘证据：`mirror-gateway/.data/docs/doc_0cfa668e3be58851.revisions.json`（rev2 ai/kept、rev3 ai/undone、rev4 user/revert-ai/revertedRevisionId=3）与 `index.json`（`relPath:"notes/plan.md"`，head=4，seen=3，lastActor="user"，updatedAt `2026-12-20T13:54:30.998Z`）；同一真实任务的 `.data/receipts.json` / `.data/traces/*.json` 记录 `mcp__mcp-docs__doc_read`、`mcp__mcp-docs__doc_edit` 调用。**本轮文档更新未重启/未重跑真实任务**。
+- **docs UI 62/62（headless Chrome）**：`.lead-chrome-test/v99-docs-ui-test.mjs` 对运行中的 `:8790` 页面执行真实浏览器检查——Part 1 通过 CDP Fetch 拦截 `/api/mirror/docs*` 提供内存文档模型（5 tab 两实例唯一 id/ARIA/键盘、列表/空/错/刷新、MD/代码/编辑/保存/行号、冲突三选一、AI Keep/Undo、PDF blob iframe+fallback+CSP、dirty 关闭确认、1440/1264 中英文不截断无横向溢出）；Part 2 在发现 R1 docs 后端已上线时创建真实 workspace 文件跑真实 API 闭环；结果日志 `.lead-chrome-test/v99-docs-ui-result.log` 与 `v99-docs-ui-result-real.log` 均为 **passed 62 / total 62 / failed []**（`finishedAt` 分别为 `2026-12-20T13:54:48.973Z` 与 `2026-12-20T13:50:16.727Z`）。脚本只读运行，不重启网关。
+- **待验证**：① 真实交互式 Chrome/Edge（及移动端）中浏览器内置 PDF viewer 的实际视觉渲染与无 `sandbox` 的边界（headless 自动化只断言 iframe/blob/fallback/CSP）；② `tests/run-all.mjs` 全量未由本轮文档代理重跑（按落盘 `test-results.json` 33/33）；③ 真实模型在更多任务/并发下的文档工具行为（子代理是否继承同一 task actor 记账、跨会话隔离在真实网关上）未单独验证；④ AI 内置 `write`/`edit`/`bash`/脚本沙箱绕过 CAS 直接改 workspace 文件仍只能事后记为 external（P1 工具层限制，见 `docs/SECURITY.md`）。
+
+---
+
 ## v4.15 契约（新增；与旧节冲突处以本节为准）
 
 > 2026-12-20。覆盖 HEAD `5cd8536` 及其前的 v93 `2d477d3`、v94 `f32138c` 提交：v93（proof keyring/轮换、observability 索引+再脱敏、MCP 错误信封合法 JSON、`browser_session_open` 超时语义、模型代理每 run 请求配额、PDF 异步抽取、MCP token TTL 24h、前端 z-index/无障碍/焦点）、v94（知识自动注入门控、测试稳定性），以及 `V94-UI-CHECK.md`（v94 UI 92/93）与 `TEST-STABILITY.md`。零 npm 依赖 / 零构建不变。**v95 UI 修复已落盘于工作区但未提交（HEAD 仍 `5cd8536`）；截至 2026-12-20 19:41 +08，`v95-ui-fixes-test.mjs` 页面检查 N1–N4 共 23/23 通过，93 项全量复跑与提交待验证**；其余未实跑处标「待验证」。事实来源：HEAD 实际代码 + 工作区 v95 UI 改动与 `.lead-chrome-test/v95-ui-fixes-result.log` + `eval/results/v95-live5-main-report.md` + `TEST-STABILITY.md` + `V94-UI-CHECK.md` + `eval/report-live4-2026-12-20.md` + 本轮文档代理实跑 `tests/v93-backend-p2-test.mjs`（14/14）、`tests/v94-knowledge-injection-test.mjs`（41/41）。

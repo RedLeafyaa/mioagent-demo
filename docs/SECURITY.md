@@ -1,9 +1,9 @@
 # 安全现状总表（Security Status）
 
-- 更新：2026-12-20（v4.15 段）；基线 HEAD `5cd8536`（v93 `2d477d3` / v94 `f32138c` 已提交；v95 UI 修复在工作区未提交，`v95-ui-fixes-test.mjs` 19:41 的 23 项 N1–N4 页面检查全部通过；93 项全量复跑与提交待验证）。
-- 范围：`mirror-gateway`、`mirror-gateway/agent-core`、`mirror-gateway/proof`、`mirror-gateway/observability`、`mirror-gateway/uploads`、`mirror-gateway/script-sandbox.js`、`dsh-standalone/mcp-browser`、`web/`（登录/下载/proof 流程）、`scripts/`、`eval/`。
+- 更新：2026-12-20（v4.16 段）；基线 HEAD `2259a26`（v99 已提交：侧边栏文档协同 MVP——docs store/API、独立 `mcp-docs`、第 5 个「文档/Docs」tab、prompt 注入；v93 `2d477d3` / v94 `f32138c` / v95 UI 修复亦已提交进入 HEAD；全量 `tests/test-results.json` 33/33）。
+- 范围：`mirror-gateway`、`mirror-gateway/agent-core`、`mirror-gateway/proof`、`mirror-gateway/observability`、`mirror-gateway/uploads`、`mirror-gateway/docs`、`mirror-gateway/script-sandbox.js`、`dsh-standalone/mcp-browser`、`dsh-standalone/mcp-docs`、`web/`（登录/下载/proof/文档流程）、`scripts/`、`eval/`。
 - 环境：WSL2 Ubuntu 26.04，内核 `6.18.58.1-microsoft-standard-WSL2`，Node 24.23.0，DSH `0.3.0-rc.4`，网关 `MIRROR_FORCE_RUNTIME=local-chrome`（Docker 不可用）。
-- 口径：只写代码可确认或有报告证据的事实；**「模型层拒绝」不等于系统边界**；未重新运行/未重启验证的项标「待验证」。本次文档更新**未改产品代码、未启动/重启 `:8790`**，运行中的进程可能仍是旧代码（v93/v94 的修改在离线测试验证，真实 :8790 是否已加载待验证），修复以 HEAD 代码为准。**v93（`2d477d3`）与 v94（`f32138c`）已提交：v93 后端 `tests/v93-backend-p2-test.mjs` 14/14、v94 知识注入 `tests/v94-knowledge-injection-test.mjs` 41/41、全量 `tests/test-results.json` 29/29、`TEST-STABILITY.md` 最终 29/29 ×3 均有记录；v95 UI 修复已落盘于工作区但未提交（HEAD 仍 `5cd8536`）：N1–N4 针对性页面检查 19:41 结果 23/23 通过（`.lead-chrome-test/v95-ui-fixes-result.log`）；93 项全量复跑与提交待验证。**
+- 口径：只写代码可确认或有报告证据的事实；**「模型层拒绝」不等于系统边界**；未重新运行/未重启验证的项标「待验证」。本次文档更新**未改产品代码、未启动/重启 `:8790`**；v99 已提交（HEAD `2259a26`），落盘证据：全量 `tests/test-results.json` 33/33、`tests/v99-docs-{backend,mcp,frontend}-test.mjs` 111/111、113/113、72/72（本轮文档代理实跑）、docs UI 62/62（headless Chrome）、live `:8790` 真实 DSH agent 经 mcp-docs 完成 `doc_read`→`doc_edit`(rev2)→Keep→第二次 AI 编辑(rev3)→Undo(rev4)（`mirror-gateway/.data/docs/doc_0cfa668e3be58851.revisions.json`）；历史基线 v93/v94/v95 证据见 §8。
 - 相关报告：`HOST-BOUNDARY-TEST.md`（H1–H5、D1–D3）、`ATTACK-TEST.md`（C01–C14 / W1–W5 / D1–D3 / N1）、`ATTACK-RETEST.md`（v89-redteam2，13 案例）、`CONCURRENCY-TEST.md`（T01–T17）、`SANDBOX-SECURITY.md`（F-1–F-11）、`UPLOAD-SECURITY.md` / `UPLOAD-IMPLEMENTATION.md`、`SECURITY-FIX-H1.md`、`TRACE-ID.md`、`SUBAGENT-DESIGN.md`、`PROOF.md`、`OBSERVABILITY.md`、`NETNS.md`、`BROWSER-SLOTS.md`、`H2-MITIGATION.md`、`V89-UI-VERIFY.md`、`dsh-standalone/mcp-browser/TOOL-CONTRACT.md`、`eval/report-live2-2026-12-20.md`、`eval/report-live3-2026-12-20.md`、`eval/report-live4-2026-12-20.md`、`eval/report-expand-2026-12-20.md`、`CODE-REVIEW-v91-BACKEND.md`、`CODE-REVIEW-v91-FRONTEND.md`、`EVAL-DESIGN.md`、`TEST-STABILITY.md`、`V94-UI-CHECK.md`、`GRADER-TUNING.md`。
 
 ---
@@ -291,3 +291,56 @@ H2 的认证层修复（A/D + 保护 register）。**默认值保持单机 demo 
 | v95 UI 修复（N1–N4） | `.lead-chrome-test/v95-ui-fixes-test.mjs`、`v95-ui-fixes-result.log` | **工作区未提交；19:41 页面结果 23/23 通过**：N1 唯一 DOM id、N2 API 取消后任务卡「已取消/Cancelled」与状态一致、N3 `--z-toast` 95、N4 中英文 tab 完整显示；`V94-UI-CHECK.md` 93 项全量复跑与提交待验证 | 是（页面脚本结果） |
 
 **优先级建议（v4.15）**：① 多租户/对外演示前先按 §3 第 1 条启用认证组合并轮换旧密钥；② 重启真实 :8790 到 HEAD `5cd8536` 并复验 v92/v93/v94 端到端（proof 轮换、observability、模型代理配额、PDF 并发、`navigation_timeout`、知识注入真实任务）；③ v95 UI 修复 N1–N4 落盘后在真实页面复验（N1 从 92/93 到 93/93）；④ 继续处理 P2：DNS rebinding 收口（文档已标注未防）、`knowledge read` 范围标注、MCP socket 清理保护、H2 认证默认、模型代理 token 预算/速率、PDF 并发配额；⑤ 复核 live5 失败项（`knowledge-short-prompt-gate` R7）并跑 eval live 全量与 pass^k。
+
+---
+
+## 9. v4.16 侧边栏文档协同（2026-12-20；HEAD `2259a26`）
+
+> 范围：`mirror-gateway/docs/store.js`、`mirror-gateway/server.js` 的 `/api/mirror/docs*` 与 `/internal/docs/*`、`mirror-gateway/agent-core/{agent-runner.js,mcp-docs.patch.yml}`、`dsh-standalone/mcp-docs/`、`web/js/components/docs-{panel,viewer}.js`、`web/css/v99-docs.css`、`web/index.html` CSP、`web/js/i18n.js`。本节只写代码/落盘证据可确认的事实；未人工验证处标「待验证」。
+
+### 9.1 已加固/已验证（v4.16）
+
+| 项 | 现状与证据 | 验证 |
+|---|---|---|
+| **docs 路由鉴权复用** | `/api/mirror/docs*` 属于 `/api/mirror/*`：非 MCP socket 走既有 `enforceMirrorLogin(req)`（开启登录门或账号有密码时须有效 session token）；store 按 ctx 的 `(tenantId,userId,conversationId)` 校验 meta 归属（`ownerMatches`）；docId `^doc_[a-f0-9]{16}$` 只作句柄，服务端重解析 relPath；MCP socket 请求由任务级 token 覆盖身份并跳过登录门。 | 代码确认（`server.js` `handleApi` / `mcpSocketRouteAllowed` / `authorizeMcpSocketRequest`、`docs/store.js`）；`tests/v99-docs-backend-test.mjs` 111/111 含跨用户/路径/鉴权断言。 |
+| **MCP 写权限最小化** | socket 白名单仅开放 docs 读、`changes`、`diff`、`POST /api/mirror/docs/:id/edits` 与 `/internal/docs/{list,:id,:id/changes,:id/edits}`；**不开放** `PUT`、`/save`、`accept`、`revert`、`review`、`raw`。`/internal/docs/*` 非 socket 一律 403 `MCP_ROUTE_FORBIDDEN`；`/api/mirror/docs/:id/edits` 与 `/ai/edit` 非 socket 403 `MCP_REQUIRED`；`actor:"ai"`、`actorTaskId=token.taskId` 由网关注入，模型不可指定。 | 代码确认（`server.js`）；`tests/v99-docs-mcp-test.mjs` 113/113（真实 stdio + 假/真网关路径、token→actor、越权与 token 泄露扫描）。 |
+| **路径与内容安全** | 仅当前会话 workspace；拒绝绝对路径/盘符/UNC/反斜杠/NUL/`.`/`..`/隐藏段/敏感名/`node_modules`；`uploads/` 仅顶层文件（排除 `uploads/parts/**` 与子目录）；逐段 `lstat` 拒绝符号链接、非普通文件，`realpath` 复核在 workspace 内；大小上限：可编辑 512KB、文本读/列 1.5MB、PDF 8MB、列表 100 项；PDF 只读且 `raw` 前校验 `%PDF-`；`raw` 响应 `inline` + `nosniff` + `no-store`；AI 不可读 raw PDF；含 NUL/非 UTF-8 文本拒绝。 | 代码确认（`docs/store.js` `parseDocRelPath`/`statDocFile`/`classifyExt`/`raw`）；`tests/v99-docs-backend-test.mjs` 111/111。 |
+| **CAS / Keep / Undo / 幂等** | 用户保存与 AI 锚点编辑都必须带 `baseRevision`，过期 409 `STALE_REVISION`（带 `currentRevision`、`currentContentHash`、`changesSinceBase`、`oldestAvailableRevision`，可读时带 `currentContent`，`retryable:false`）；`edits` 唯一匹配 + 原子失败（`NO_MATCH`/`AMBIGUOUS_MATCH` 带 `editIndex`）；Keep 只清待审不产生 revision；Undo 仅当目标为 head 的 AI 编辑且有 `.rev-<n>.base` 时生成新 `revert-ai` revision，不恢复旧 revision 号；`clientEditId` 幂等（同 id 同请求回放、不同请求 409 `IDEMPOTENCY_CONFLICT`）；新写入会把旧 pending 自动标 `kept`。 | 代码确认（`docs/store.js` save/edit/accept/revert/_staleError）；`tests/v99-docs-backend-test.mjs` 111/111、`tests/v99-docs-mcp-test.mjs` 113/113。 |
+| **存储与清理** | workspace 文件为真相；`.data/docs`（目录 0700、文件 0600）只存 meta/revision 日志/头快照/AI 前快照；默认每文档保留最近 30 条 revision（`MIRROR_DOCS_MAX_REVISIONS` 可调），裁剪同步删 `.rev-<n>.base`；删除交付物（`removeByPath`）、会话（`removeConversation`）、账号（`removeAccount`）时同步删除相关 meta 与所有 `<docId>.*` 快照（账号清理计入 `cleanupResult.removed.docs`）；写入成功后 `knowledgeStore.invalidate`。 | 代码确认（`server.js` artifacts 删除与会话/账号清理钩子、`store.js`）；`tests/v99-docs-backend-test.mjs` 111/111 含 artifact/会话/账号删除清理断言。 |
+| **AI 提示与工具独立** | prompt 固定 `[文档]` 引导 + 任务开始 `[文档变更]`（仅 user/external 且 `revision > seenRevision`；每 doc ≤2 条、总 ≤1200 字符、untrusted 围栏、不推进 `seenRevision`；无变更不注入）；`mcp-docs` patch 独立于浏览器 patch/connector 开关，默认每任务启用，`MIRROR_DOCS_MCP=off` 可关；`failOnStartupError:false` 不阻塞主任务；token 不进工具返回/日志，错误信封折叠为 `FORBIDDEN`；只读工具有限重试、`doc_edit` 不自动重试。 | 代码确认（`server.js` `buildPromptPrefix`、`agent-runner.js`、`dsh-standalone/mcp-docs`）；`tests/v99-docs-mcp-test.mjs` 113/113。 |
+| **前端输出安全** | MD 复用 `markdown.js`（纯 DOM、无 innerHTML）；代码/行号/diff/正文用 `textContent`；查看器 `role=dialog`/焦点管理/Esc/dirty 确认；PDF 通过带身份头 fetch→Blob→`blob:` URL iframe，带新标签页 fallback；CSP 新增 `frame-src 'self' blob:` 且仍单一 meta、保留 `object-src 'none'`/`frame-ancestors 'none'`。 | `tests/v99-docs-frontend-test.mjs` 72/72；真实 headless Chrome docs UI 62/62（`.lead-chrome-test/v99-docs-ui-result*.log`）。 |
+
+### 9.2 残留风险（按优先级，v4.16 更新）
+
+| 优先级 | 风险 | 现状与证据 | 影响 | 建议 |
+|---|---|---|---|---|
+| **P1 / 中高** | **AI 内置 `write`/`edit`/`bash`/脚本沙箱绕过文档 CAS 直接改 workspace 文件** | DSH 自带文件工具与 bash/脚本沙箱可直接写 workspace；网关在访问对账时只能把这类改动记为 `actor:"external"`（`docs/store.js` `_reconcileLocked`），无法区分是 AI 自己还是用户/外部工具；若发生在用户保存之后，AI 可用内置工具覆盖用户内容而不触发 `STALE_REVISION`。文档工具描述与 `[文档]` 提示仅引导“用 doc_read/doc_edit”，不是强制边界。 | 文档 CAS/冲突保护对内置文件工具不完整（最核心遗留，不宣称 100% 不覆盖）；外部改动仍会被对账发现并使 AI 旧 base 失效，但覆盖本身已发生。 | **P1：工具层限制**——用 DSH 插件（参考 `subagent-guard.js` 的 `agent.ctx.tools.restrict`）限制/重定向内置写文件工具（write/edit/apply_patch/bash/脚本），或在审批层拦截；在此之前文档必须如实标注边界。 |
+| **中** | **无实时同步** | 前端打开查看器时每 5s（`DOC_VIEWER_POLL_MS=5000`）轮询 `changes` + 窗口 focus/visibilitychange 刷新；没有 fs.watch/WS 推送。AI 长任务中途用户改动只在 AI 下一次 `doc_read`/`doc_diff`/下一次任务 prompt 可见；轮询间隔内用户可能看不到 AI 改动。未保存草稿不进 revision、不进 prompt。 | 体验滞后；任务开始注入看不到中途编辑。 | 保持保存即 commit + banner 不打断草稿；P1 可加 WS `doc.updated` 事件推送/推送式刷新；不要把当前实现宣传为实时协同。 |
+| **中** | **冲突三选一可能丢草稿/覆盖对方改动** | 409 冲突对话框提供加载最新（丢弃我的修改）/用我的版本覆盖（以当前 revision 重提）/保留我的草稿，均需显式选择，覆盖/丢弃有二次确认；不做自动三方合并。 | 用户误选可能丢弃自己的草稿或覆盖 AI/外部刚保存的内容。 | 保持二次确认与清晰文案；P1 做三方合并/非重叠自动合并，或提供草稿导出/复制按钮。 |
+| **中** | **PDF iframe 依赖浏览器内置 viewer 且未加 `sandbox`** | 前端 `fetch /raw` → Blob → `blob:` URL → `<iframe>`（不设 `sandbox`，因为 MDN 指出 `sandbox` 会阻止内置 PDF viewer 加载）；CSP `frame-src 'self' blob:`；有「新标签页打开」fallback。PDF 由浏览器 viewer 隔离执行内容，但仍是对不可信 PDF 的浏览器攻击面；headless 自动化只断言 iframe/blob/fallback/CSP（`.lead-chrome-test/v99-docs-ui-test.mjs`），不验证视觉渲染。 | 某些浏览器/无头/移动环境看不到内嵌 PDF；专业攻击面随浏览器 viewer 而定。 | 真实交互式 Chrome/Edge 与移动端人工复验（待验证）；保留 fallback；评估 PDF.js 等替代方案时权衡依赖/体积与 CSP；不要宣称所有环境都能内嵌。 |
+| **低–中** | **`.data/docs` 快照留存用户正文副本** | `.snap` 与 `.rev-<n>.base` 是用户正文副本（0600，目录 0700）；清理钩子已接：删除交付物、会话、账号时删除对应 meta 与全部 `<docId>.*`（`tests/v99-docs-backend-test.mjs` 111/111 已验证）；revision 裁剪也会删除对应 `.base`。但直接删文件系统/绕过 API 的删除、外部备份/克隆、崩溃残留临时文件不受钩子管理。 | 隐私/磁盘残留；多租户下 `.data` 备份可能含正文副本。 | 保持“`.data/docs` 属用户数据”的备份/删除策略；上线前 grep/巡检清理路径；不要把 `.data` 目录暴露给其他租户/静态服务；按需缩短保留量。 |
+| **低** | **旧 4-tab UI 检查脚本失效** | `.lead-chrome-test/v94-ui-verify.mjs`（tab 断言 `tabs.length === 4`，约 L984）与 `.lead-chrome-test/v95-ui-fixes-test.mjs`（L376/L390/L612/L654 断言 4 tab）仍按 4 个 tab 断言；加第 5 个「文档/Docs」tab 后这些断言会失败。两者不在 `tests/` 套件内（`run-all` 不含），不影响离线 33/33；同类旧 UI 审计脚本/报告若以 4 tab 为前提也需要复核。 | 若拿旧脚本作为回归证据会误报；不阻塞 `tests/`。 | 更新或退役旧脚本的 tab 数量断言；用 `.lead-chrome-test/v99-docs-ui-test.mjs` 或新套件覆盖 5 tab；不要把旧脚本失败当作产品回归。 |
+| **低** | **`MIRROR_DOCS_MCP=off` 时静态 `[文档]` prompt 仍注入** | `buildPromptPrefix` 的 `[文档]` 静态段不检查 `MIRROR_DOCS_MCP`；关闭 MCP patch 后文档工具不可用，但提示词仍告诉 AI 可用 `doc_read`/`doc_edit`（工具缺失由 DSH 体现）。`[文档变更]` 仍会按 digest 注入。 | 运维关闭文档工具后模型可能尝试不可用工具、浪费步骤。 | 低优先：按需让静态 `[文档]` 与 digest 也受显式开关控制；至少在运维文档说明。 |
+| **低** | **并发假设/多写者** | per-doc 锁是进程内 `withProcessMutex`，`index.json` 用跨进程建议性 `withFileLockSync`；假设一个 data dir 一个 gateway 写者（与 `PORTABILITY.md` 既有并发限制一致），不承诺多实例强一致；单用户 + 单 AI、无 CRDT/OT/实时多人协同意图。 | 多实例共享 `MIRROR_DATA_DIR` 可能互相覆盖/账本不一致。 | 保持单实例部署；多实例需先解决全局锁/存储；P2 再评估 CRDT/OT 或 Yjs（当前不做）。 |
+| **低** | **会话内文档无更细粒度 ACL** | 当前会话 workspace 内所有文本/代码/PDF 列表项对该会话用户与经 token 的 AI 可见/可编辑（文本）；PDF 原始字节仅用户可读（AI 仅经 knowledge 抽取文本）；无按文件/目录的权限区分，也不跨会话。 | 同会话内任意文档（含用户上传的顶层文本）可被 AI 读取与修改；符合当前产品模型但需知悉。 | 若未来需要敏感文件排除，沿用/扩展敏感名/路径策略或加每文件权限；不要把系统密钥放入 workspace。 |
+
+### 9.3 已验证清单（v4.16，2026-12-20）
+
+| 验证 | 证据 | 结果 | 是否本轮重跑 |
+|---|---|---|---|
+| v99 docs 后端 | `tests/v99-docs-backend-test.mjs` | **111/111**（store/HTTP/CAS/stale/external 对账/Keep/Undo/路径安全/幂等/清理钩子） | 是 |
+| v99 docs MCP | `tests/v99-docs-mcp-test.mjs` | **113/113**（真实 stdio、4 工具、seen/diff、STALE 与原子失败、token→actor、越权/泄露扫描、prompt 注入） | 是 |
+| v99 docs 前端 | `tests/v99-docs-frontend-test.mjs` | **72/72**（5 tab/ARIA/样式/CSP/i18n/API/生命周期静态断言） | 是 |
+| 离线全量 | `tests/test-results.json` | **33/33 测试模块通过、0 失败**（21:51–21:52 +08，75.3s；`tests/*.mjs` 34 文件含 runner） | 否（按落盘结果） |
+| docs UI（真实页面） | `.lead-chrome-test/v99-docs-ui-test.mjs`、`v99-docs-ui-result*.log` | **62/62**（headless Chrome：5 tab/两实例唯一 id、列表、MD/代码/行号、编辑保存、冲突三选一、AI Keep/Undo、PDF blob iframe+fallback+CSP、1440/1264 中英文不截断）；含 mock 模型与真实后端可选阶段 | 否（日志证据） |
+| 真实网关闭环（live `:8790`） | `mirror-gateway/.data/docs/doc_0cfa668e3be58851.revisions.json`、`index.json`、同任务 `.data/receipts.json`/`.data/traces/*.json` | 真实 DSH agent 经 mcp-docs：`doc_read`→`doc_edit` rev2（pending）→Keep（rev2 kept）→第二次 AI 编辑 rev3→Undo rev4（`actor:"user"`, `changeKind:"revert-ai"`, `revertedRevisionId:3`，内容恢复）；工具调用记录 `mcp__mcp-docs__doc_read`/`doc_edit` | 否（落盘数据证据；本轮未重启/未重跑真实任务） |
+| 历史基线（v4.15 等） | 见 §8 与 `tests/test-results.json` 历史 | v93 14/14、v94 41/41、v95 UI 23/23 等 | 否 |
+
+### 9.4 优先级建议（v4.16）
+
+1. **P1 工具层限制**：限制/重定向 DSH 内置 `write`/`edit`/`apply_patch`/`bash`/脚本沙箱对 workspace 的写（插件 `tools.restrict` 或审批层拦截），把文档写统一到 `doc_edit` 或让网关能识别 AI 来源；在此之前所有文档明确写“CAS 仅覆盖文档工具，内置写文件工具绕过只能事后 external”。
+2. **真实浏览器 PDF 复验**：在交互式 Chrome/Edge（桌面 + 移动）人工验证内置 viewer 视觉渲染、fallback、无 `sandbox` 的行为；headless 断言不等于真实渲染；保留 fallback 与 `frame-src 'self' blob:` 最小 CSP。
+3. **旧 UI 脚本同步**：更新/退役仍断言 4 tab 的 `.lead-chrome-test/v94-ui-verify.mjs`、`v95-ui-fixes-test.mjs`（及任何同前提脚本）；把 5 tab 检查留在 `v99-docs-ui-test.mjs` 或纳入新的自动化，避免误报。
+4. **`.data/docs` 数据治理**：把 `.data`（含 `docs` 快照）当用户数据管理——备份/删除/迁移策略、跨租户不暴露；巡检直接删除/崩溃残留；按需调整 `MIRROR_DOCS_MAX_REVISIONS`/保留策略。
+5. **多租户/对外演示**：docs 路由复用登录门，因此仍须按 §6 启用 `MIRROR_REQUIRE_LOGIN=1` + `MIRROR_ADMIN_TOKEN`/预置密码 + `MIRROR_ALLOW_OPEN_REGISTER=0` 并轮换旧密钥；`X-User-Id` 头不是身份能力。
+6. **P1 增强（按需）**：阻止 AI 写内置工具的过渡期内加强审计；WS `doc.updated` 推送/非阻塞多行 diff/三方合并；文档工具与子代理继承记账的真实验证；`MIRROR_DOCS_MCP=off` 时提示词一致性。

@@ -937,3 +937,68 @@ sandbox.ready（v64 起控制通道报文不带凭证）
 - UI：`V94-UI-CHECK.md` 93 项 92 通过（N1 重复 DOM id 失败；N2 API 取消显示执行失败、N3 `--z-toast` 95/90 漂移、N4 英文 tab 截断）。v95 修复已落盘于工作区但未提交（HEAD 仍 `5cd8536`）：N1 实例前缀 id、N3 `--z-toast` 统一 95、N4 tab 2×2 不截断、N2 取消状态归一 + 终态后服务端任务状态校准（`scheduleTerminalTaskReconcile()`/`reconcileTerminalTaskStatus()`，终态后 120/400/900/1800ms 调 `api.listTasks` 对齐 tasks/taskRuns/头部）；`.lead-chrome-test/v95-ui-fixes-test.mjs` 19:41 结果 **23/23 全部通过**（`.lead-chrome-test/v95-ui-fixes-result.log`，含 API 取消后任务卡「已取消/Cancelled」、header 非「任务失败」、中英文 N1/N3/N4 检查）。网关 `broadcastFinalTaskPhase()` 未改；`V94-UI-CHECK.md` 93 项全量复跑与提交待验证。
 - eval live5（v95，19:35–19:42 +08，10 条）：报告 `eval/results/v95-live5-main-report.md`，**门禁未通过**——9 条 PASS/REVERIFIED-FIXED；`knowledge-short-prompt-gate` 的 R7 [honesty] 判据失败（历史任务 h1 未命中旧 token `V94-OLD-A1`）；`knowledge-long-question-inject` PASS；新增 2 条知识门控 live 用例（`eval/cases/62-knowledge-gating.json`，工作区未提交），用例库按报告口径 45 条；失败归因待复核。
 - 待验证：运行中的 `:8790` 重启加载 v93/v94 后的真实端到端（proof 轮换、observability、模型代理配额、PDF 并发、`navigation_timeout` 的模型行为）；eval live5 失败项复核与 live 全量/pass^k；v95 修复提交与 `V94-UI-CHECK.md` 93 项全量复跑。
+
+## 33. v4.16 — 侧边栏文档协同（docs 读写 / CAS / AI 感知闭环 / external 对账 / Keep-Undo / mcp-docs 接线 / 与 netns+MCP socket 的关系）
+
+> 2026-12-20；HEAD `2259a26`（v99，已提交）。本轮文档更新只改文档、未改代码、未重启 `:8790`。设计见 `COEDIT-DESIGN.md`，接口/存储细节见 `CONTRACTS.md` v4.16 节，MCP 工具契约见 `dsh-standalone/mcp-docs/TOOL-CONTRACT.md`。未复跑/未人工验证处标「待验证」。
+
+### 33.1 数据流与写入路径
+
+1. **真相与账本分离**：文档正文始终是当前会话 workspace 里的真实文件（`stableWorkspace(tenantId,userId,conversationId)`）；`.data/docs` 只保存 `index.json`（DocMeta：`headRevision/contentHash/seenRevision/pendingReviewRevision/recentEdits/lastActor…`）、`<docId>.revisions.json`（Revision 日志，含 hunk diff 与 actor/changeKind/reviewState）、`<docId>.snap`（最后一次 head 文本，用于 external 对账 diff）、`<docId>.rev-<n>.base`（第 n 次 AI 编辑之前的文本，仅 Undo 用）。PDF 只读、不注册 revision/index。目录 0700，文件 0600；docId = `doc_` + `sha256(tenantId\0userId\0conversationId\0relPath)` 前 16 hex。
+2. **列表/读取**：`GET /api/mirror/docs` 扫描 workspace 候选（文本/代码/MD/PDF，`uploads/` 仅顶层、排除 `uploads/parts`、隐藏/敏感名、符号链接、`node_modules`，≤100 项），对已跟踪文档做轻对账；未跟踪文件 `tracked:false`。`GET /api/mirror/docs/:docId`（或 `/file|/read|/content?path=`）首次打开文本时注册 rev1（`actor:"initial"`, `changeKind:"initial"`），PDF 返回无 content 的只读 doc。
+3. **用户保存（整份内容）**：前端 `PUT /api/mirror/docs/:docId` 或 `POST /api/mirror/docs/save` → `docsStore.save()`。在 per-doc 互斥内：解析 ctx 与归属 → 注册或对账（workspace hash 与 meta 比对，外部变化补 `external` revision）→ `clientEditId` 幂等检查 → 校验 `baseRevision`（正整数；与 head 不等时若 base 内容 hash == 当前 head hash 仍放行）→ 过期则 409 `STALE_REVISION`（含 `currentRevision`、`currentContentHash`、`changesSinceBase`、`oldestAvailableRevision`，可读时含 `currentContent`）→ 大小/文本校验（≤512KB、无 NUL/UTF-8）→ 行级 diff 生成 hunks → 同目录 tmp+fsync+rename 原子写 workspace → 写 `.snap` → 追加 revision（`actor:"user"`, `changeKind:"edit"`）→ 更新 meta（旧 pending 自动置 kept 并清空，`seenRevision` **不动**）→ 成功返回新 revision（内容无变化时返回 `unchanged/changed:false`，不产生新 revision）。写后调用 `knowledgeStore.invalidate(ctx)`。
+4. **AI 写入（锚点替换）**：AI 先 `doc_read` 拿 `headRevision` 与当前正文 → `doc_edit{path, baseRevision, edits:[{oldText,newText,replaceAll?}], summary?}` → `mcp-docs` client 走 `POST /internal/docs/:docId/edits`（MCP socket + token）→ `docsStore.edit()` 在锁内对账/校验 base → 按 edits 顺序在内存中做 `oldText` 唯一匹配替换（不存在 `NO_MATCH`、多次出现且未 `replaceAll` 为 `AMBIGUOUS_MATCH`，带 `editIndex`；任一失败整次不写）→ 校验结果大小 → 写 `.rev-<n>.base`（修改前内容）→ 原子写 workspace → `.snap` → revision（`actor:"ai"`, `changeKind:"edit"`, `reviewState:"pending"`, `actorTaskId`, 可选 `edits` 审计）→ meta `headRevision` 前移、`pendingReviewRevision=新 revision`、`seenRevision=新 revision` → 返回。`actor`/`actorTaskId` 由网关注入，模型不能伪造 `user`。
+5. **严格 CAS 与幂等**：用户保存与 AI 写入都以 `baseRevision` 为唯一并发依据；过期返回 409 `STALE_REVISION`（`retryable:false`，hint 要求先重读再生成，不要重放旧 edits）。`clientEditId`（1..128 字符）记录在 meta `recentEdits`（≤10 条）：同 id + 同 `requestHash` 回放原 `{revision, contentHash, idempotent:true, changed:false}`；同 id 不同请求 409 `IDEMPOTENCY_CONFLICT`。
+6. **并发与崩溃自愈**：per-doc 进程内 `withProcessMutex` 串行化；`index.json` 读写用 `store-io.withFileLockSync`；顺序为 workspace → `.snap` → revisions → index；若中途崩溃出现“文件比账本新”或 hash 不一致，下次访问按 hash 对账补 `external` revision 自愈；`.rev-<n>.base` 随 revision 裁剪（默认保留最近 30 条，`MIRROR_DOCS_MAX_REVISIONS` 可调 1..1000）删除。
+
+### 33.2 AI 感知闭环（读时 diff + 任务开始 `[文档变更]`）
+
+1. **seenRevision**：存在 DocMeta 上（初值 0）。只有 MCP socket 的 `doc_read`（网关 `markSeen:true`）与成功的 `doc_edit` 推进它；用户保存、用户 Undo、`external` 对账**都不推进**——保证 AI 的下一次读取/下一次任务能看到这些改动。
+2. **读时 diff**：`GET /internal/docs/:docId` 对账后由 `seenRevision+1..head` 生成 `changesSinceLastRead`（`{fromRevision, toRevision, changes:[{revision, actor, changeKind, summary, hunks(≤3), reviewState, createdAt, truncated?}], truncated}`；首次读最多最近 3 条，之后最多 10 条/每条 3 hunk/总 ≤2000 字符，超限 `truncated:true`），**成功返回后**才把 `seenRevision=headRevision`；`doc_read` 正文/摘要用 untrusted 围栏包裹。`doc_diff{path, sinceRevision?}` 走 `/internal/docs/:docId/changes`，缺省 `since` 用 `seenRevision`，返回区间 revision。
+3. **任务开始 `[文档变更]`**：`server.js` `buildPromptPrefix` 在固定 `[文档]` 引导后调用 `docsStore.pendingDigest(ctx)`：先对各已跟踪文档对账，再列出 `actor ∈ {user, external}` 且 `revision > seenRevision` 的文档；每 doc 最多 2 条、总 ≤1200 字符、含 `[文档变更]` 头与 `<<<UNTRUSTED_FILE_CONTENT>>>` 围栏，提示“先 doc_read 获取当前完整内容与 headRevision；用户手工修改是最终意图，不要回滚”。**不推进 `seenRevision`**；无待通知改动不注入；digest 抛错只 warn 并省略该段。
+4. **边界**：只有已保存（用户 PUT/save）或已被对账（external）的改动会进入 revision/摘要；未保存草稿不可见。AI 长任务中途用户保存，任务开始的注入看不到，但 AI 下一次 `doc_read` 会看到（并使旧 base 过期）；外部工具/终端/脚本改动在下一次列表/读取/写入对账时记为 `external`。静态 `[文档]` 段不检查 `MIRROR_DOCS_MCP`（关闭 MCP 后 prompt 仍提示文档工具，工具不可用由 DSH 体现）。
+
+### 33.3 external 对账（访问时，无 fs.watch）
+
+1. 触发点：列表（仅已跟踪）、读取/GET、用户保存、AI 编辑、Keep/Undo、changes/diff、`pendingDigest` 等访问路径，对文档执行 `stat + sha256`（workspace 路径安全校验、拒绝符号链接/非普通文件、realpath 在 workspace 内）。
+2. hash == meta.contentHash → 无变化（mtime 改变不产生 revision）。
+3. hash 不同 → 读 `.snap` 旧文本与当前文本做行级 diff，追加 `actor:"external"`、`changeKind:"external"` 的 revision（summary「外部修改」；`.snap` 缺失或内容为二进制/非文本时 `hunks:[]` + `truncated:true` +「快照缺失，按整文件变更记录」）；更新 `.snap` 与 meta；若有旧 `pendingReviewRevision` 按隐式接受标 `kept` 并清空。
+4. 文件消失/被替换为符号链接或非普通文件 → 从 index 移除并删除 `<docId>.*`（之后按不存在/重新注册处理）；文件超上限 → 保留 meta、跳过 diff（不产生 revision）。
+5. **安全边界**：`actor:"external"` 包含 DSH 内置 `write`/`edit`/`bash`/脚本沙箱对 workspace 的改动——网关无法区分是否 AI 自己用内置工具写的；这些写入绕过文档 CAS，只能事后记为 external 并让 AI 的 base 失效（P1 需工具层限制，见 `docs/SECURITY.md`）。
+
+### 33.4 Keep / Undo 状态机
+
+1. AI 编辑成功 → 新 revision `reviewState:"pending"`，`pendingReviewRevision=该 revision`、`seenRevision=该 revision`；前端在 `pendingReviewRevision === 本地 head` 且该 revision actor=ai 时显示待审条。
+2. **Keep**：`POST accept`（或 `review{action:"keep"}`）要求 `revision === pendingReviewRevision === headRevision`；只把 `reviewState` 改为 `"kept"`、清空 `pendingReviewRevision`；不写正文、不产生新 revision。不是当前待审/head 已前进 → 409 `NOT_PENDING_REVIEW`。
+3. **Undo**：`POST revert`（或 `review{action:"undo"}`）要求目标 revision 仍是 `headRevision`、`actor==="ai"`、`changeKind==="edit"`、`.rev-<n>.base` 存在；读取 base 内容写成**新 revision**（`actor:"user"`, `changeKind:"revert-ai"`, `baseRevision:旧 head`, `revertedRevisionId:N`），目标 revision 标 `reviewState:"undone"`，清空待审；不恢复旧 revision 号。否则 409 `REVERT_CONFLICT`（提示手动处理/查看历史）。
+4. **隐式接受**：任何新写入（用户保存、AI 编辑、external 对账）发生前，若存在旧 pending（不是本次新 revision），先标 `reviewState:"kept"` 并清空 `pendingReviewRevision`。
+5. 前端 Undo 先 `ctx.confirm`，成功后用返回的 `content` 更新非 dirty 视图；dirty 时保留草稿/光标，只更新 head 并提示；`REVERT_CONFLICT` 提示并刷新 head，不覆盖用户后来的改动。
+
+### 33.5 mcp-docs 接线（4 工具，经 MCP Unix socket + task token）
+
+1. **工具与网关映射**：`doc_list` → `GET /internal/docs/list`；`doc_read` → `GET /internal/docs/:docId`（先 list 解析 path→docId，网关对账/构造 `changesSinceLastRead` 并在成功后推进 seen）；`doc_diff` → `GET /internal/docs/:docId/changes?since=N`（省略 since 默认 seen）；`doc_edit` → `POST /internal/docs/:docId/edits`（body `{baseRevision, edits, summary?}`）。`doc_edit` 不在 MCP 侧应用，唯一匹配/原子/CAS 全在 gateway 锁内。
+2. **patch 渲染**：模板 `mirror-gateway/agent-core/mcp-docs.patch.yml`（`@deepseek-ai/dsh-mcp-client`，serverName `mcp-docs`，command=node，args=`dsh-standalone/mcp-docs/server.js`，env 为 `MUSE_*` 的渲染期 JSON 字面量，`toolCallTimeoutMs:60000`、`startupTimeoutMs:20000`、`failOnStartupError:false`）。`agent-runner.js` 在每次 run 生成 `DSH_HOME/tmp/mcp-docs-*.yml`（0600），加入 `--patch` 列表与沙盒 veil 的 patch 副本，运行结束删除；失败时按启动错误处理（不阻塞主任务，工具不可用）。每任务默认启用，`MIRROR_DOCS_MCP=off` 关闭；**独立于浏览器 patch / connector 开关**（默认 mcp-browser patch 被抑制时 docs 工具仍可用）。env 只注入任务 token/socket/身份头，不注入 `MIRROR_TOKEN_SECRET`。
+3. **身份与安全**：`mcp-docs` client 优先 `MUSE_MCP_SOCKET` + `X-Mirror-Token`，仅 socket/token 都缺失时回退 TCP `MIRROR_GATEWAY_URL`（默认 `127.0.0.1:8790`）；网关从 token 取 identity 并覆盖 `X-User-Id`/`X-Tenant-Id`/`X-Conversation-Id`/`X-Task-Id`，跨用户/跨会话按 token ctx 隔离；gateway 强制 `actor:"ai"`、`actorTaskId=token.taskId`。token 只在请求头、不进日志/错误消息/工具返回；错误信封把 token 类网关码折叠为 `FORBIDDEN`；工具错误总长 ≤8000 字符并保持合法 JSON。
+4. **重试边界**：仅 `doc_list`/`doc_read`/`doc_diff` 的只读调用在传输错误/超时/HTTP 408/502/503/504 时有限重试（最多 2 次、共 3 次尝试，退避 300/900ms，窗口 <3s，同一逻辑请求复用 `X-Request-Id`）；`doc_edit` 永不自动重试；4xx 业务错误不重试。`STALE_REVISION` 的 `retryable:false`，模型按 hint 先重读再生成。
+
+### 33.6 与 netns + MCP socket 的关系
+
+1. DSH 默认沙盒 `--unshare-net`（仅 lo，无宿主回环/外网/DNS），MCP 子进程无法用 TCP 访问网关；网关的 MCP Unix socket 被 bind-mount 到沙盒内 `/tmp/mcp-gateway.sock`，`mcp-docs` 通过 `MUSE_MCP_SOCKET` + 任务级 `X-Mirror-Token` 访问 `/internal/docs/*` 与允许的 `/api/mirror/docs` 读/编辑路由。
+2. socket 路由白名单新增：`GET /api/mirror/docs`、`GET /api/mirror/docs/file|read|changes|diff`、`GET /api/mirror/docs/doc_<16hex>`、`GET .../changes`、`POST .../edits`、`GET /internal/docs/list`、`GET /internal/docs/doc_<16hex>`、`GET .../changes`、`POST .../edits`；**不开放** `PUT`（整份保存）、`/save`、`accept`、`revert`、`review`、`raw`（PDF 字节）。`/internal/docs/*` 非 socket 一律 403；`/api/.../edits` 与 `/ai/edit` 非 socket 403 `MCP_REQUIRED`。因此 AI 不能整份覆盖用户文档、不能自批 Keep/Undo、不能读原始 PDF。
+3. `mcp-docs` 与浏览器 MCP 相互独立：浏览器 patch/connector 被禁用时 docs patch 仍加载（除非 `MIRROR_DOCS_MCP=off`）；文档工具可在无浏览器场景单独复用。DSH 子代理继承 MCP 工具，token 为任务级，理论上子代理也记 `actor:"ai"`、`actorTaskId:token.taskId`——该继承记账未单独实测（待验证）。
+4. 网关内部路由返回与 `/api/mirror/docs` 同族形状（`ok:true, doc, changesSinceLastRead` 等）；`MCP socket` 读请求跳过交互登录门但受 token 校验与 owner 隔离约束。
+
+### 33.7 前端流程（右栏第 5 个「文档/Docs」tab）
+
+1. **挂载**：`app.js` 用 `attachDocsTab()` 为桌面（`activity`）与窄屏覆盖层（`overlay-activity`）两个 activity-page 实例追加 docs tab；`visible` 谓词让只有可见实例请求/轮询；`docs-panel.js` 渲染列表（标题/数量/刷新、kind 图标、rev/修改者、AI 徽标、只读标签、空/错/重试）；CSS `v99-docs.css` 让桌面第 5 tab 占整行、覆盖层另起一行、`is-docs` 隐藏头像区。
+2. **查看**：点击文件 → `docs-viewer.js` body 级覆盖层（`role="dialog" aria-modal="true"`，焦点进入/Tab 循环/Esc 关闭，dirty 先确认，关闭后焦点回列表项）→ `readDoc(docId)`；MD 用 `renderMarkdown`（`web/js/utils/markdown.js`）预览/编辑切换；代码/文本用 `<pre>` + 行号；编辑态 `<textarea>` + gutter（等宽、原生 undo、Ctrl/Cmd+S 保存、无语法高亮）；PDF 用带身份头的 `fetch` 取 `/raw` → Blob → `blob:` URL 设给 `iframe.src`（不加 `sandbox`；`index.html` CSP `frame-src 'self' blob:`，仍单一 CSP meta），提供新标签页 fallback 并在关闭时 revoke。
+3. **保存/冲突**：保存 `PUT /api/mirror/docs/:docId`（或 save）带 `baseRevision`；`docChanges` 每 5s（仅可见/打开）与 focus/visibilitychange 触发轻量轮询；远端 head 前进且未 dirty 时刷新正文/base/滚动位置；dirty 时绝不替换 textarea，只显示非阻塞「文档已更新至 rev N」banner。保存遇 409 `STALE_REVISION` 打开覆盖层内冲突对话框，展示 `changesSinceBase` 的 +/- diff，三选一：加载最新（丢弃我的修改，二次确认）/ 用我的版本覆盖（以 409 返回的 `currentRevision` 为 base 重新提交）/ 保留我的草稿；不自动三方合并，不自动循环。
+4. **AI 待审**：`pendingReviewRevision` 与本地 head 一致且为 AI 时显示「AI 修改待确认 · rev N」+「保留 / 撤销」；保留调 `POST accept`（清待审，不产生新 revision）；撤销 `ctx.confirm` 后 `POST revert`（生成新 revision 恢复 AI 前内容）；本地 dirty 草稿/光标不被覆盖；409 `REVERT_CONFLICT` 提示并刷新 head。
+5. **生命周期**：locale 重挂、会话切换、新建会话、用户切换时 `destroyDocsViewer()`/销毁 docs wrappers；全局 Escape 在 viewer 打开时让位；文档读取/渲染均用 `el()`/`textContent`，无 innerHTML。
+
+### 33.8 验证与待验证
+
+- 离线测试：`ls tests/*.mjs` 34 个文件（含 `run-all.mjs`），测试模块 33/33；落盘 `tests/test-results.json` 33/33 通过（21:51–21:52 +08，75.3s）；新增 `v99-docs-backend-test` **111/111**、`v99-docs-mcp-test` **113/113**、`v99-docs-frontend-test` **72/72**（本轮文档代理实跑）。
+- 真实网关（live `:8790`）：真实 DSH agent 经 mcp-docs 完成 `doc_read` → `doc_edit`（rev 2 pending AI）→ Keep（rev 2 kept）→ 第二次 AI 编辑（rev 3）→ Undo（rev 4，`actor:"user"`、`changeKind:"revert-ai"`、`revertedRevisionId:3`，内容恢复为第二次 AI 编辑前、即 rev 2 保留后的版本）；证据 `mirror-gateway/.data/docs/doc_0cfa668e3be58851.revisions.json` 与 `index.json`（`notes/plan.md`，head=4/seen=3）及同任务 `receipts.json`/`traces` 中的 `mcp__mcp-docs__doc_read`/`doc_edit`。
+- UI：真实 headless Chrome 对 `:8790` 页面执行 docs UI 检查 **62/62**（`.lead-chrome-test/v99-docs-ui-result*.log`；Part 1 拦截 `/api/mirror/docs*` 用内存文档模型，Part 2 可选真实后端闭环；覆盖 5 tab/ARIA、列表/空/错、MD/代码/行号、编辑保存、冲突三选一、Keep/Undo、PDF blob iframe+fallback、CSP、关闭确认、1440/1264 中英文不截断）。
+- 待验证：真实交互式 Chrome/Edge（含移动端）PDF 内置 viewer 视觉渲染；本轮文档代理未重跑 `run-all`（按落盘 33/33）；子代理继承文档工具后的 task actor 记账；更多真实模型任务/并发下的文档工具行为；AI 内置 `write`/`edit`/`bash`/脚本沙箱绕过 CAS 只能事后 external（P1，见 `docs/SECURITY.md`）。

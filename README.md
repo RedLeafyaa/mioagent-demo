@@ -141,7 +141,7 @@ node tests/v47-mcp-regression-test.mjs     # 39/39（假 gateway + 真实 stdio 
 node tests/run-all.mjs
 ```
 
-- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（历史结果；当前见下方「测试运行（v4.15）」：`tests/*.mjs` 共 30 个文件（含 runner；测试模块 29/29）；`tests/test-results.json` 为 **29/29 通过**；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
+- 2026-12-18 结果：**16/16 文件通过、473 断言全 PASS**（历史结果；当前见下方「测试运行（v4.16）」：`tests/*.mjs` 共 34 个文件（含 runner；测试模块 33/33）；`tests/test-results.json` 为 **33/33 通过**；明细见 `tests/README.md`）。`run-all.mjs` 顺序运行 `tests/*.mjs`（排除自身与报告文件），写回 `tests/test-results.json`；可选 `TEST_TIMEOUT_MS`（单文件超时，默认 300000ms）、`CHROME_PATH`（指定 Chromium）。
 - 全部离线自包含：使用临时端口 / 临时 `MIRROR_DATA_DIR` / 假 DSH，不依赖运行中的 `:8790`、外网或真实 LLM；`v48-locate` / `v50-ref` 会起本机 headless Chromium 访问静态 `data:` 页面（找不到时该部分 SKIP）。
 - 单项示例：`node tests/v50-ref-test.mjs`（45/45）、`node tests/v51-receipt-test.mjs`（11/11）、`node tests/v51-feedback-test.mjs`（13/13）、`node tests/v51-doctor-test.mjs`（23/23）、`node tests/v47-http-regression-test.mjs`（54/54）。
 - 旧的 `tests/v47-*.mjs`（160/160）仍在套件内；套件另含 `v53-grader-test.mjs`（23/23）、`v53-notes-test.mjs`（21/21）、`v53-usage-test.mjs`（29/29）。`.lead-chrome-test/v53-ui-audit.mjs` 等真实网关 UI 审计脚本需要运行中的 `:8790`，不在离线套件内。
@@ -247,6 +247,26 @@ node tests/run-all.mjs
 - `ls tests/*.mjs` 共 **30 个文件**（含 `run-all.mjs`），测试模块 **29/29**；`tests/test-results.json` 落盘 **29/29 通过、0 失败**（2026-12-20 19:12–19:13 +08，70.9s）。`TEST-STABILITY.md`：修改前 28/28 ×3，修改后 29/29 ×3（68.75s/68.73s/70.96s），并行压力 16/16。本轮文档代理实跑 `tests/v93-backend-p2-test.mjs` **14/14**、`tests/v94-knowledge-injection-test.mjs` **41/41**，未重跑 `run-all`。
 - eval live5（v95，19:35–19:42 +08，10 条）：**门禁未通过**——9 条 PASS/REVERIFIED-FIXED，`knowledge-short-prompt-gate` 的 R7 [honesty] 判据失败（历史任务 h1 未命中旧 token `V94-OLD-A1`）；`knowledge-long-question-inject` PASS；新增 2 条知识门控 live 用例（`eval/cases/62-knowledge-gating.json`，工作区未提交），报告口径用例库 45 条；失败归因待复核（`eval/results/v95-live5-main-report.md`）。
 - 边界/待验证：v95 UI 修复工作区已落盘但未提交，19:41 的 23 项针对性页面检查全部通过，`V94-UI-CHECK.md` 93 项全量复跑与提交待验证；运行中的 `:8790` 是否已加载 v93/v94 未验证（未重启）；proof 轮换、模型代理配额、PDF 并发、observability 索引与 `browser_session_open` 超时语义的真实网关/真实模型端到端待验证；eval live5 1 条失败待复核、live 全量未跑。H2 认证层默认开放等残留风险见 `docs/SECURITY.md`。
+
+---
+
+### v4.16 侧边栏文档协同（2026-12-20）
+
+面向用户的变化（接口/存储/工具契约见 `CONTRACTS.md` 的 v4.16 节；安全边界见 [docs/SECURITY.md](docs/SECURITY.md)；以下以 HEAD `2259a26` 为准，v99 已提交）：
+
+1. **右栏新增第 5 个「文档 / Docs」tab**：列出当前会话 workspace 中的 Markdown、文本/代码（含 Python）、JSON/YAML 等文本与 PDF；未打开过文档显示未跟踪，PDF 标「只读」；图标区分 MD/代码/Python/文本/PDF，AI 修改有徽标。窄屏覆盖层同一组件也带该 tab；中英文标签完整显示。
+2. **查看与编辑**：点击文件打开全屏覆盖层——Markdown 复用现有渲染器预览/切换编辑；代码与 Python 显示行号，编辑用等宽 `<textarea>` + 行号（Ctrl/Cmd+S 保存，原生撤销/重做，无语法高亮）；PDF 通过认证请求取字节生成 `blob:` URL 交给浏览器内置 viewer（带「新标签页打开」fallback），只读。可编辑文本上限 512KB；PDF 不参与 revision。
+3. **保存与冲突**：用户保存与 AI 写入都带 `baseRevision` 的严格 CAS；保存时若文档已被 AI/外部更新，返回 409 `STALE_REVISION`，面板弹出冲突对话框并显示对方改动的 +/- diff：**加载最新（丢弃我的修改）** / **用我的版本覆盖**（以当前 revision 重新提交）/ **保留我的草稿**；不自动合并。5 秒轮询 + 窗口聚焦刷新；正在编辑且未保存时不会覆盖你的草稿/光标，只提示文档已更新。
+4. **AI 修改可逐条 Keep/Undo**：AI 通过文档工具（须先 `doc_read` 取 `headRevision`，再用 `doc_edit` 做唯一 `oldText → newText` 锚点替换）写入后进入「待确认」；面板显示「AI 修改待确认 · rev N」+「保留 / 撤销」——保留只清待审不产生新 revision，撤销会生成新 revision 恢复 AI 修改前内容（不改旧 revision 号）；若之后文档又变了则不能自动撤销并提示。用户继续保存/AI 再写会把旧待审视为已接受。
+5. **AI 能读到用户改动**：`doc_read`/`doc_diff` 返回自 AI 上次读取（或指定 revision）以来的 `user`/`external` 改动摘要与 `changesSinceLastRead`；任务开始时 prompt 自动注入 `[文档]` 引导与 `[文档变更]`（有用户/外部保存改动时；不推进 AI 已读位置，下次仍会看到）；外部编辑器/终端/DSH 内置文件工具改动在下次访问对账时记为 `external` revision。PDF 只读，AI 用知识工具读抽取文本。
+6. **独立 `mcp-docs`**：`dsh-standalone/mcp-docs` 提供 `doc_list`/`doc_read`/`doc_diff`/`doc_edit` 4 个工具，经任务级 MCP Unix socket + token 访问网关（netns 下可用），可用 `MIRROR_DOCS_MCP=off` 关闭；不依赖浏览器 MCP。AI 不能通过文档工具整份覆盖、自批 Keep/Undo 或读原始 PDF；token 不进工具返回。
+7. **存储与清理**：workspace 文件仍是内容真相；`.data/docs` 只放 revision 账本/头快照/AI 前快照（默认每文档保留最近 30 条 revision，`MIRROR_DOCS_MAX_REVISIONS` 可调）；删除交付物/会话/账号时同步清理相应文档元数据与快照。
+
+#### 测试运行（v4.16）
+
+- `ls tests/*.mjs` 共 **34 个文件**（含 `run-all.mjs`），测试模块 **33/33**；`tests/test-results.json` 落盘 **33/33 通过、0 失败**（2026-12-20 21:51–21:52 +08，75.3s）。新增 `tests/v99-docs-backend-test.mjs` **111/111**、`tests/v99-docs-mcp-test.mjs` **113/113**、`tests/v99-docs-frontend-test.mjs` **72/72**（本轮文档代理实跑）。
+- 真实网关验证（live `:8790`，真实 DSH agent 经 `mcp-docs`）：`doc_read` → `doc_edit`（rev 2，pending AI）→ Keep（rev 2 kept）→ 第二次 AI 编辑（rev 3）→ Undo（rev 4，`revert-ai` 恢复为第二次 AI 编辑前、即 rev 2 保留后的内容）；证据见 `mirror-gateway/.data/docs/doc_0cfa668e3be58851.revisions.json`。真实浏览器 docs UI 检查 62/62（headless Chrome，`.lead-chrome-test/v99-docs-ui-result*.log`，含 mock 文档模型 + 真实后端可选阶段）。
+- 边界/待验证：真实交互式 Chrome/Edge（含移动端）中 PDF 内置 viewer 的视觉渲染未人工复验（自动化只断言 iframe/blob/fallback/CSP）；AI 内置 `write`/`edit`/`bash`/脚本沙箱仍可绕过文档 CAS 直接改 workspace 文件，只能事后记为 `external`（P1 工具层限制）；无实时同步（5s 轮询 + 聚焦刷新）；`.data/docs` 快照随交付物/会话/账号删除清理；旧 `.lead-chrome-test/v94-ui-verify.mjs`/`v95-ui-fixes-test.mjs` 仍断言 4 个 tab，加第 5 个 tab 后失效（不在 `tests/` 套件内）。本轮文档更新未改代码、未重启 `:8790`。
 
 ---
 
@@ -562,6 +582,7 @@ set -a; . config/model.env; set +a
 - **v4.13 安全边界**：DSH agent 默认已在独立 netns 中（`--unshare-net` + UDS relay，宿主回环/外网/DNS 不可达）；但登录门默认关闭（`MIRROR_REQUIRE_LOGIN` off）且默认开放注册（`MIRROR_ALLOW_OPEN_REGISTER` on），普通 TCP `/api/mirror/*` 仍以 `X-User-Id` 头身份，多租户/对外演示必须启用 `MIRROR_REQUIRE_LOGIN=1` + `MIRROR_ADMIN_TOKEN`/CLI 预置密码 + `MIRROR_ALLOW_OPEN_REGISTER=0`。`MIRROR_DSH_UNSHARE_NET=off`、`MIRROR_DSH_SANDBOX=off` 会分别恢复共享网络/宿主执行，仅用于调试回滚；非 netns/关闭沙盒时模型代理失败仍会回退真实 key；agent 仍可凭占位符经 relay 消耗模型配额；脚本沙盒 `network:true` 批准后可访问任意公网；bwrap 无 seccomp、脚本沙盒无全局并发/磁盘配额；proof 为单密钥、无轮换/公开日志。建议轮换 `MIRROR_TOKEN_SECRET`、`DEEPSEEK_API_KEY`、`MIRROR_ADMIN_TOKEN`（生成方式见 `docs/SECURITY.md`）。完整残留风险与建议见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 - **v4.14 边界**：MCP token 已不能自批审批/直接创建会话/读取账号级 knowledge，但 v92 改动仅在隔离网关/单测验证，运行中的 :8790 需重启到 HEAD 并复验；H2 认证层仍默认 demo 开放（`MIRROR_REQUIRE_LOGIN` off、开放注册 on、普通 TCP 仍信 `X-User-Id`），多租户/对外演示必须按 `docs/SECURITY.md` 启用登录门组合。v92 的 `browser_session_open` 初始导航 `navigation_timeout` 语义已有 v93 工作区改动（超时返回 `ok:true` + `navigation.timedOut:true` + hint），未提交/待验证；残留 P2（proof 密钥轮换、observability 全量扫描、模型代理配额、PDF spawnSync、MCP TTL vs pause、DNS rebinding 检查时机、`knowledge read` UI 账户级默认、旧密钥轮换）见 [docs/SECURITY.md](docs/SECURITY.md)。
+- **v4.16 边界**：文档协同 MVP 已提交（HEAD `2259a26`）并在离线测试（全量 33/33）与 live `:8790` 真实 agent 闭环验证（rev2 AI 编辑 pending → Keep → rev3 第二次 AI 编辑 → Undo rev4 `revert-ai`）；docs UI 在 headless Chrome 下 62/62 通过。残留边界：AI 内置 `write`/`edit`/`bash`/脚本沙箱仍可绕过文档 CAS 直接改 workspace 文件，只能事后对账为 `external`（P1 工具层限制，不宣称 100% 不覆盖）；无实时同步（5s 轮询 + 聚焦刷新）；PDF iframe 依赖浏览器内置 viewer、未加 `sandbox`，真实交互式 Chrome/Edge 与移动端视觉渲染待人工复验；旧 `.lead-chrome-test/v94-ui-verify.mjs`/`v95-ui-fixes-test.mjs` 仍断言 4 个 tab（加第 5 个 tab 后失效，不在 `tests/` 套件）；`docs` 路由鉴权复用现有登录门与 owner 校验（多租户仍需按 `docs/SECURITY.md` 开启登录门组合）。
 - **v4.15 边界**：v93/v94 已提交并在离线测试验证（全量 29/29），但本轮未重启 `:8790`，运行进程是否加载新代码待验证；`browser_session_open` 的 `navigation_timeout` 现返回 `ok:true` + `navigation.timedOut:true` + hint（真实模型/页面行为待验证）；proof 已支持 keyring 轮换（旧公钥保留，仍单一 active 密钥/无 HSM）；模型代理仅每 run 请求上限（无 token 预算/速率限制）；PDF 已异步抽取但无每用户并发/频率限制；MCP token 默认 24h；DNS rebinding 检查仍在响应阶段（文档不宣称已防）；H2 认证层默认开放、`knowledge read` TCP UI 默认账户级、旧密钥轮换为残留项（见 [docs/SECURITY.md](docs/SECURITY.md)）；v95 UI 修复已在工作区落盘但未提交（HEAD 仍 `5cd8536`）：`v95-ui-fixes-test.mjs` 19:41 的 23 项页面检查 N1–N4 全部通过，`V94-UI-CHECK.md` 93 项全量复跑与提交待验证（`.lead-chrome-test/v95-ui-fixes-result.log` 23/23）。eval live5 10 条中 9 条通过/复验修复、`knowledge-short-prompt-gate` 1 条失败（用例/判据待复核，`eval/results/v95-live5-main-report.md`）。
 
 ---
