@@ -1093,16 +1093,6 @@ function finalizeTask({
       logger.warn('[inbox] finalize notification failed', { taskId, error: errorText(error) });
     }
     releaseTaskResources(taskId, { terminate, sandboxReason });
-    // v86-browser-slots: the task is over — drop sandboxKeep so the browser
-    // session is reclaimed on the short released TTL instead of holding a slot.
-    try {
-      const taskSessionId = browserSessionId
-        ? String(browserSessionId)
-        : String((sandboxStore.findByTask(taskId) || {}).sessionId || '');
-      if (taskSessionId) markSandboxSession(taskSessionId, false);
-    } catch (error) {
-      logger.warn('[sandbox] release keep failed', { taskId, error: errorText(error) });
-    }
     // v85-obs: persist spans + metrics + failure attribution on every terminal
     // path (done / failed / cancelled / denied / timed out).
     try {
