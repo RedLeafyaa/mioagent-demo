@@ -672,6 +672,108 @@ export function createApiClient({
       });
     },
 
+    // v99 — sidebar documents (COEDIT-DESIGN §5.1). All calls go through
+    // request() so the identity headers (X-User-Id / X-Tenant-Id /
+    // X-Conversation-Id / X-Session-Token) and LOGIN_REQUIRED handling apply.
+    // `docId` is an opaque server handle; when a list item predates docId we
+    // fall back to the relPath (encoded as a single path segment).
+    listDocs(conversationId) {
+      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/docs${query}`);
+    },
+
+    readDoc(docId) {
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}`);
+    },
+
+    saveDoc(docId, payload = {}) {
+      const body = { baseRevision: payload.baseRevision, content: payload.content };
+      if (payload.clientEditId) body.clientEditId = String(payload.clientEditId);
+      if (payload.summary) body.summary = String(payload.summary);
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}`, {
+        method: 'PUT',
+        body,
+      });
+    },
+
+    // Revision journal since a local head. Maps to GET .../changes?since=N.
+    docDiff(docId, sinceRevision) {
+      const params = new URLSearchParams();
+      if (sinceRevision !== undefined && sinceRevision !== null && Number.isFinite(Number(sinceRevision))) {
+        params.set('since', String(Math.max(0, Math.trunc(Number(sinceRevision)))));
+      }
+      const query = params.toString() ? `?${params.toString()}` : '';
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}/changes${query}`);
+    },
+
+    // Keep / Undo the pending AI revision. `action` is 'keep' | 'undo'.
+    reviewDoc(docId, revision, action) {
+      const verb = action === 'keep' ? 'accept' : action === 'undo' ? 'revert' : '';
+      if (!verb) {
+        return Promise.reject(
+          new ApiError('未知的审阅操作。', { code: 'INVALID_ACTION' }),
+        );
+      }
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}/${verb}`, {
+        method: 'POST',
+        body: { revision },
+      });
+    },
+
+    // PDF / raw bytes. A plain iframe/link cannot carry X-Session-Token (H2-A),
+    // so fetch with identity headers and hand back a blob: URL for the viewer.
+    // The caller owns the URL and must URL.revokeObjectURL() it when done.
+    async rawDocUrl(docId, { timeoutMs: rawTimeout = 120_000 } = {}) {
+      const rawPath = `/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}/raw`;
+      const headers = { Accept: 'application/pdf,*/*' };
+      if (identity && typeof identity.headers === 'function') {
+        for (const [key, value] of Object.entries(identity.headers())) {
+          if (key && value) headers[key] = String(value);
+        }
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => {
+        try { controller.abort(); } catch { /* ignore */ }
+      }, Number.isFinite(rawTimeout) ? rawTimeout : 120_000);
+      let response;
+      try {
+        response = await fetchImpl(`${baseUrl}${rawPath}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+          credentials: 'omit',
+          cache: 'no-store',
+        });
+      } catch (error) {
+        if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+          throw new ApiError('读取文档超时，网关没有及时响应。', { code: 'TIMEOUT', cause: error });
+        }
+        throw new ApiError(
+          '无法连接网关。请确认 mirror-gateway 已在本机启动（默认 http://127.0.0.1:8790）。',
+          { code: 'NETWORK_ERROR', cause: error },
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (!response.ok) {
+        let text = '';
+        try { text = await response.text(); } catch { text = ''; }
+        let payload = null;
+        if (text) {
+          try { payload = JSON.parse(text); } catch { payload = null; }
+        }
+        errorFromResponse(response, { text, payload });
+      }
+      const blob = await response.blob();
+      const contentType = response.headers?.get?.('content-type') || blob.type || 'application/octet-stream';
+      const filename =
+        filenameFromContentDisposition(response.headers?.get?.('content-disposition')) ||
+        'document.pdf';
+      const canObjectUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+      const url = canObjectUrl ? URL.createObjectURL(blob) : '';
+      return { url, blob, contentType, filename, size: blob.size };
+    },
+
     // v3.7 — approval scopes (permission center). Consumed by the settings
     // block and the sandbox approval card wired by the approval agent.
     getApprovalScopes() {

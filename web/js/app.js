@@ -31,6 +31,9 @@ import {
   releasePendingSandboxCards,
 } from './components/sandbox-card.js';
 import { createActivityPage } from './components/activity-page.js';
+// v99 — sidebar Docs tab (5th activity segment) + body-level viewer/editor.
+import { attachDocsTab } from './components/docs-panel.js';
+import { destroyDocsViewer, isDocsViewerOpen } from './components/docs-viewer.js';
 import { createDrawer } from './components/drawer.js';
 import { createSearchPalette } from './components/search-palette.js';
 import { createSkillsPage } from './components/skills-page.js';
@@ -1297,8 +1300,24 @@ function createShell() {
   // v95 (N1): keep each activity-page instance's DOM ids unique. The overlay
   // page (narrow screens) gets its own prefix; the desktop push panel keeps
   // the historical 'activity' ids for compatibility.
-  activityPage = createActivityPage(ctx, { idPrefix: 'overlay-activity' });
-  desktopActivityPage = createActivityPage(ctx, { idPrefix: 'activity' });
+  // v99: decorate both instances with the 5th Docs tab. Visibility is passed
+  // per render so only the on-screen instance polls the docs API.
+  activityPage = attachDocsTab(
+    createActivityPage(ctx, { idPrefix: 'overlay-activity' }),
+    ctx,
+    {
+      idPrefix: 'overlay-activity',
+      visible: (state) => !isDesktop() && Boolean(state.ui.activityOpen),
+    },
+  );
+  desktopActivityPage = attachDocsTab(
+    createActivityPage(ctx, { idPrefix: 'activity' }),
+    ctx,
+    {
+      idPrefix: 'activity',
+      visible: (state) => isDesktop() && state.ui.rightPanelVisible !== false,
+    },
+  );
   drawer = createDrawer(ctx);
   dom.activity.append(activityPage.el);
   dom.desktopActivity.append(desktopActivityPage.el);
@@ -1355,6 +1374,23 @@ function syncStaticChrome() {
 }
 
 function destroyShell() {
+  // v99: the docs viewer lives on <body>; close + detach it before the shell
+  // is rebuilt so no stale-locale overlay survives a language switch.
+  try {
+    destroyDocsViewer();
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (activityPage && typeof activityPage.destroy === 'function') activityPage.destroy();
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (desktopActivityPage && typeof desktopActivityPage.destroy === 'function') desktopActivityPage.destroy();
+  } catch {
+    /* ignore */
+  }
   try {
     if (chatStream && typeof chatStream.destroy === 'function') chatStream.destroy();
   } catch {
@@ -2052,6 +2088,9 @@ function switchConversation(conversationId) {
   const state = store.getState();
   const target = state.conversations.find((item) => item.id === conversationId);
   if (!target || target.id === state.activeConversationId) return false;
+  // v99: a document viewer belongs to the conversation workspace it was
+  // opened from; never carry it across a conversation switch.
+  try { destroyDocsViewer(); } catch { /* ignore */ }
   flushConversationSave();
   resetConversationRuntime();
   conversationEpoch += 1;
@@ -2096,6 +2135,8 @@ function createConversation(rawTitle, seed = null) {
     toast(`会话数量已达上限（${MAX_CONVERSATIONS}）。`, 'warn');
     return false;
   }
+  // v99: close the old conversation's document viewer before switching.
+  try { destroyDocsViewer(); } catch { /* ignore */ }
   flushConversationSave();
   const id = uid('conv');
   const now = Date.now();
@@ -4562,6 +4603,8 @@ function switchUser(next) {
     toast(`已是用户 ${previousId}。`, 'info');
     return false;
   }
+  // v99: the docs viewer is scoped to the previous user's workspace.
+  try { destroyDocsViewer(); } catch { /* ignore */ }
   rememberUser(previousId);
   flushConversationSave();
   resetConversationRuntime();
@@ -6703,6 +6746,9 @@ if (desktopMediaQuery) {
 
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  // v99: the docs viewer (and its conflict/confirm dialogs) owns Escape while
+  // open — don't let the global handler also collapse the right panel.
+  if (isDocsViewerOpen()) return;
   const state = store.getState();
   if (state.ui.browserExpanded) updateUi({ browserExpanded: false });
   // v43: Esc collapses the full-page activity overlay.

@@ -84,6 +84,8 @@ import { UsageStore } from './usage/store.js';
 import { IdentityStore } from './identity/store.js';
 import { InboxStore } from './inbox/store.js';
 import { ArtifactStore } from './artifacts/store.js';
+// v99-docs: workspace document revisions / CAS / review (COEDIT-DESIGN §4/§5.1).
+import { DocsStore } from './docs/store.js';
 // v3.8 task control / plan mode (all isolated by tenant+user).
 import { TaskControlStore } from './task-control/store.js';
 import { PlanStore } from './plan/store.js';
@@ -144,6 +146,9 @@ const SERVE_WEB = mirrorConfig.serveWeb;
 const MCP_SOCKET = mirrorConfig.mcpSocket;
 const BRIDGE_TOKEN = mirrorConfig.bridgeToken;
 const JSON_BODY_LIMIT = 64 * 1024;
+// v99-docs: whole-document saves carry content (editable cap is 512KB, but the
+// JSON envelope can be larger); independent of the 64KB default limit above.
+const DOCS_BODY_LIMIT = 2 * 1024 * 1024;
 // v84-proof: a fully populated proof (prompt/steps/sources/final/grader) can
 // exceed the normal API body limit, so /proof/verify accepts up to 1 MiB.
 const PROOF_BODY_LIMIT = 1024 * 1024;
@@ -354,6 +359,21 @@ function mcpSocketRouteAllowed(pathname, method) {
   if (pathname === '/api/mirror/script-sandbox/pending' || pathname === '/api/mirror/script-sandbox/status') return m === 'GET';
   if (pathname === '/api/mirror/models') return m === 'GET';
   if (pathname === '/api/mirror/context/preview') return m === 'POST';
+  // v99-docs: the AI may only read docs, read changes and POST anchored edits.
+  // PUT (whole save), save, accept/revert/review, raw (PDF bytes) and AI
+  // self-approval are deliberately NOT reachable from the MCP socket.
+  if (pathname === '/api/mirror/docs') return m === 'GET';
+  if (pathname === '/api/mirror/docs/file' || pathname === '/api/mirror/docs/read'
+    || pathname === '/api/mirror/docs/changes' || pathname === '/api/mirror/docs/diff') return m === 'GET';
+  if (/^\/api\/mirror\/docs\/doc_[a-f0-9]{16}$/.test(pathname)) return m === 'GET';
+  if (/^\/api\/mirror\/docs\/doc_[a-f0-9]{16}\/changes$/.test(pathname)) return m === 'GET';
+  if (/^\/api\/mirror\/docs\/doc_[a-f0-9]{16}\/edits$/.test(pathname)) return m === 'POST';
+  // v99-docs: internal docs routes used by dsh-standalone/mcp-docs; they force
+  // actor=ai / actorTaskId=token.taskId and are rejected on plain TCP.
+  if (pathname === '/internal/docs/list') return m === 'GET';
+  if (/^\/internal\/docs\/doc_[a-f0-9]{16}$/.test(pathname)) return m === 'GET';
+  if (/^\/internal\/docs\/doc_[a-f0-9]{16}\/changes$/.test(pathname)) return m === 'GET';
+  if (/^\/internal\/docs\/doc_[a-f0-9]{16}\/edits$/.test(pathname)) return m === 'POST';
   return false;
 }
 
@@ -621,6 +641,12 @@ const usageStore = new UsageStore();
 const identityStore = new IdentityStore({ memoryStore, skillStore });
 const inboxStore = new InboxStore();
 const artifactStore = new ArtifactStore();
+// v99-docs: revision ledger over workspace files; metadata/snapshots in
+// <dataDir>/docs. MIRROR_DOCS_MAX_REVISIONS is a test/ops override (default 30).
+const docsStore = new DocsStore({
+  dataDir: mirrorConfig.dataDir,
+  maxRevisions: String(process.env.MIRROR_DOCS_MAX_REVISIONS || '').trim() || undefined,
+});
 // v3.8: task control and plan drafts.
 const taskControlStore = new TaskControlStore();
 const planStore = new PlanStore();
@@ -2993,6 +3019,18 @@ async function buildPromptPrefix(ctx, task, knowledgeSink = null) {
     '\n' +
     imageHint;
   const knowledgeSection = disabled('knowledge') ? '' : buildKnowledgeSection(ctx, task, knowledgeSink);
+  // v99-docs (§5.4): static [文档] guidance + pending user/external changes since
+  // the AI's last read. Never advances seenRevision; empty digest is omitted.
+  let docsSection = '';
+  try {
+    const staticDocs = '[文档]\n用户右侧「文档」面板管理与你共享当前会话 workspace 的文本/代码文档；修改前先 doc_read 拿 headRevision 作 baseRevision，再用 doc_edit 做唯一锚点替换；PDF 只读（用 knowledge_*）；用户手工保存是最终意图；收到 STALE_REVISION 先重读，不要回滚用户改动。';
+    const digest = await docsStore.pendingDigest(ctx);
+    const digestText = typeof digest === 'string' ? digest.trim() : '';
+    docsSection = digestText ? `${staticDocs}\n${digestText}` : staticDocs;
+  } catch (error) {
+    logger.warn('[docs] prompt digest failed', { error: errorText(error) });
+    docsSection = '';
+  }
   // v53: [站点经验] hints for hosts mentioned in the prompt (or task.hosts).
   let siteSection = '';
   if (!disabled('notes')) {
@@ -3015,7 +3053,7 @@ async function buildPromptPrefix(ctx, task, knowledgeSink = null) {
   if (!disabled('preferences')) {
     try {
       const prefHeader = '[偏好参考]';
-      const reservedTail = [knowledgeSection, siteSection, hint].filter(Boolean).join('\n');
+      const reservedTail = [knowledgeSection, siteSection, docsSection, hint].filter(Boolean).join('\n');
       const prefLimit = Math.min(600, PROMPT_PREFIX_MAX_CHARS - reservedTail.length - 2);
       if (prefLimit > prefHeader.length + 12) {
         const rawHints = feedbackStore.preferenceHints(ctx);
@@ -3033,6 +3071,7 @@ async function buildPromptPrefix(ctx, task, knowledgeSink = null) {
   const tailParts = [];
   if (knowledgeSection) tailParts.push(knowledgeSection);
   if (siteSection) tailParts.push(siteSection);
+  if (docsSection) tailParts.push(docsSection);
   if (preferenceSection) tailParts.push(preferenceSection);
   tailParts.push(hint);
   const tail = tailParts.join('\n');
@@ -6711,7 +6750,318 @@ async function handleArtifactsRemove(req, res, url) {
   }
   // Artifacts are workspace files indexed by knowledge; drop the stale cache.
   knowledgeStore.invalidate(ctx);
+  // v99-docs: deleting a workspace file also drops its docs metadata/snapshots.
+  try { docsStore.removeByPath(ctx, result.relPath); } catch (error) {
+    logger.warn('[docs] artifact cleanup failed', { error: errorText(error) });
+  }
   sendJson(res, 200, { ok: true, relPath: result.relPath });
+}
+
+// ----- v99-docs: document store routes (COEDIT-DESIGN §4/§5.1) -----
+
+function throwDocsError(result) {
+  if (result && result.ok === false) {
+    const { status = 400, error = 'BAD_REQUEST', message = '文档操作失败', ...rest } = result;
+    throw new HttpError(status, { ok: false, error, message, ...rest });
+  }
+  throw new HttpError(500, { ok: false, error: 'INTERNAL_ERROR', message: '文档操作失败' });
+}
+
+function docsBodyPayload(result) {
+  if (!result || result.ok !== true) return result;
+  const { ok: _ok, ...rest } = result;
+  return { ok: true, ...rest };
+}
+
+function invalidateDocsKnowledge(ctx) {
+  try { knowledgeStore.invalidate(ctx); } catch { /* cache only */ }
+}
+
+function docsTaskIdFrom(req, body) {
+  const token = req && req.__mcpToken;
+  if (token && typeof token.taskId === 'string' && token.taskId) return token.taskId;
+  if (body && typeof body.taskId === 'string') return body.taskId.trim();
+  return '';
+}
+
+function rejectDocsOnMcpSocket(req) {
+  if (req && req.__viaMcpSocket) {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'MCP_ROUTE_FORBIDDEN',
+      message: '该路由不允许通过 MCP socket 访问',
+    });
+  }
+}
+
+function assertInternalDocsSocket(req) {
+  if (!req || !req.__viaMcpSocket) {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'MCP_ROUTE_FORBIDDEN',
+      message: '该接口仅允许通过 MCP socket 访问',
+    });
+  }
+}
+
+async function handleDocsList(req, res, url) {
+  const requested = url.searchParams.get('conversationId');
+  const ctx = userContextFrom(req, requested ? { conversationId: requested } : {});
+  const limit = url.searchParams.get('limit');
+  const offset = url.searchParams.get('offset');
+  const result = await docsStore.list(ctx, {
+    limit: limit === null || limit === '' ? undefined : limit,
+    offset: offset === null || offset === '' ? undefined : offset,
+  });
+  sendJson(res, 200, {
+    ok: true,
+    docs: result.docs || [],
+    total: result.total || 0,
+    limit: result.limit,
+    offset: result.offset,
+  });
+}
+
+async function handleDocsGet(req, res, docId) {
+  const ctx = userContextFrom(req, {});
+  const result = await docsStore.getDoc(ctx, { docId, markSeen: Boolean(req.__viaMcpSocket) });
+  if (!result.ok) throwDocsError(result);
+  if (result.externalChanged) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, {
+    ok: true,
+    doc: result.doc,
+    changesSinceLastRead: result.changesSinceLastRead,
+    externalChanged: Boolean(result.externalChanged),
+  });
+}
+
+async function handleDocsGetByPath(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const relPath = url.searchParams.get('path') ?? url.searchParams.get('relPath') ?? '';
+  const result = await docsStore.getDoc(ctx, { path: relPath, markSeen: Boolean(req.__viaMcpSocket) });
+  if (!result.ok) throwDocsError(result);
+  if (result.externalChanged) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, {
+    ok: true,
+    doc: result.doc,
+    changesSinceLastRead: result.changesSinceLastRead,
+    externalChanged: Boolean(result.externalChanged),
+  });
+}
+
+async function handleDocsSave(req, res, { docId } = {}) {
+  rejectDocsOnMcpSocket(req);
+  const body = await readJsonBody(req, DOCS_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await docsStore.save(ctx, {
+    docId,
+    path: body.path ?? body.relPath,
+    baseRevision: body.baseRevision,
+    content: body.content,
+    clientEditId: body.clientEditId,
+    summary: body.summary,
+  });
+  if (!result.ok) throwDocsError(result);
+  if (result.changed) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, docsBodyPayload(result));
+}
+
+async function handleDocsEdits(req, res, { docId, byPath = false } = {}) {
+  if (!req.__viaMcpSocket) {
+    throw new HttpError(403, {
+      ok: false,
+      error: 'MCP_REQUIRED',
+      message: 'AI 编辑路由仅允许通过 MCP socket 的任务令牌访问',
+    });
+  }
+  const body = await readJsonBody(req, DOCS_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  let edits = body.edits;
+  if (!Array.isArray(edits) && byPath
+    && (body.oldText !== undefined || body.newText !== undefined)) {
+    const single = { oldText: body.oldText, newText: body.newText };
+    if (body.replaceAll !== undefined) single.replaceAll = body.replaceAll;
+    edits = [single];
+  }
+  const result = await docsStore.edit(ctx, {
+    docId,
+    path: byPath ? (body.path ?? body.relPath) : undefined,
+    baseRevision: body.baseRevision,
+    edits,
+    clientEditId: body.clientEditId,
+    summary: body.summary,
+    taskId: docsTaskIdFrom(req, body),
+  });
+  if (!result.ok) throwDocsError(result);
+  if (result.changed) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, docsBodyPayload(result));
+}
+
+async function handleDocsChanges(req, res, url, { docId, byPath = false } = {}) {
+  const ctx = userContextFrom(req, {});
+  const sinceRaw = url.searchParams.get('since') ?? url.searchParams.get('sinceRevision');
+  const limitRaw = url.searchParams.get('limit');
+  const result = await docsStore.changes(ctx, {
+    docId,
+    path: byPath ? (url.searchParams.get('path') ?? url.searchParams.get('relPath') ?? '') : undefined,
+    since: sinceRaw === null || sinceRaw === '' ? undefined : sinceRaw,
+    limit: limitRaw === null || limitRaw === '' ? undefined : limitRaw,
+    useSeenDefault: Boolean(req.__viaMcpSocket),
+  });
+  if (!result.ok) throwDocsError(result);
+  sendJson(res, 200, result);
+}
+
+async function handleDocsDiff(req, res, url) {
+  const ctx = userContextFrom(req, {});
+  const pathParam = url.searchParams.get('path') ?? url.searchParams.get('relPath');
+  const docId = url.searchParams.get('docId') || undefined;
+  const fromRaw = url.searchParams.get('from') ?? url.searchParams.get('since');
+  const toRaw = url.searchParams.get('to');
+  const result = await docsStore.diff(ctx, {
+    docId,
+    path: pathParam === null ? undefined : pathParam,
+    from: fromRaw === null || fromRaw === '' ? undefined : fromRaw,
+    to: toRaw === null || toRaw === '' ? undefined : toRaw,
+  });
+  if (!result.ok) throwDocsError(result);
+  sendJson(res, 200, result);
+}
+
+async function handleDocsAccept(req, res, docId) {
+  rejectDocsOnMcpSocket(req);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await docsStore.accept(ctx, { docId, revision: body.revision });
+  if (!result.ok) throwDocsError(result);
+  sendJson(res, 200, docsBodyPayload(result));
+}
+
+async function handleDocsRevert(req, res, docId) {
+  rejectDocsOnMcpSocket(req);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await docsStore.revert(ctx, {
+    docId,
+    revision: body.revision,
+    clientEditId: body.clientEditId,
+  });
+  if (!result.ok) throwDocsError(result);
+  if (result.changed) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, docsBodyPayload(result));
+}
+
+async function handleDocsReview(req, res) {
+  rejectDocsOnMcpSocket(req);
+  const body = await readJsonBody(req, JSON_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const action = body.action;
+  const common = {
+    docId: typeof body.docId === 'string' ? body.docId : undefined,
+    path: body.path ?? body.relPath,
+    revision: body.revision,
+  };
+  let result;
+  if (action === 'keep' || action === 'accept') {
+    result = await docsStore.accept(ctx, common);
+  } else if (action === 'undo' || action === 'revert') {
+    result = await docsStore.revert(ctx, { ...common, clientEditId: body.clientEditId });
+  } else {
+    throw new HttpError(400, {
+      ok: false,
+      error: 'INVALID_ARGUMENT',
+      message: "action 必须是 'keep' 或 'undo'",
+    });
+  }
+  if (!result.ok) throwDocsError(result);
+  if (result.changed) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, docsBodyPayload(result));
+}
+
+async function handleDocsRaw(req, res, { docId, byPath = false, url } = {}) {
+  const ctx = userContextFrom(req, {});
+  const result = await docsStore.raw(ctx, {
+    docId,
+    path: byPath ? (url?.searchParams.get('path') ?? url?.searchParams.get('relPath') ?? '') : undefined,
+  });
+  if (!result.ok) throwDocsError(result);
+  const name = String(result.name || 'document');
+  const asciiName = (path.basename(name).replace(/[^\x20-\x7E]/g, '_').replace(/["\\\r\n]/g, '_')) || 'document';
+  const disposition = `inline; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  res.writeHead(200, {
+    'Content-Type': result.mime || 'application/octet-stream',
+    'Content-Length': result.buffer.length,
+    'Content-Disposition': disposition,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(result.buffer);
+}
+
+// Internal docs routes for dsh-standalone/mcp-docs: MCP socket ONLY, identity
+// from the task token, actor forced to "ai", actorTaskId from token.taskId.
+async function handleInternalDocsList(req, res, url) {
+  assertInternalDocsSocket(req);
+  const ctx = userContextFrom(req, {});
+  const limit = url?.searchParams.get('limit');
+  const offset = url?.searchParams.get('offset');
+  const result = await docsStore.list(ctx, {
+    limit: limit === null || limit === undefined || limit === '' ? undefined : limit,
+    offset: offset === null || offset === undefined || offset === '' ? undefined : offset,
+  });
+  sendJson(res, 200, {
+    ok: true,
+    docs: result.docs || [],
+    total: result.total || 0,
+    limit: result.limit,
+    offset: result.offset,
+  });
+}
+
+async function handleInternalDocsGet(req, res, docId) {
+  assertInternalDocsSocket(req);
+  const ctx = userContextFrom(req, {});
+  const result = await docsStore.getDoc(ctx, { docId, markSeen: true });
+  if (!result.ok) throwDocsError(result);
+  if (result.externalChanged) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, {
+    ok: true,
+    doc: result.doc,
+    changesSinceLastRead: result.changesSinceLastRead,
+    externalChanged: Boolean(result.externalChanged),
+  });
+}
+
+async function handleInternalDocsChanges(req, res, url, docId) {
+  assertInternalDocsSocket(req);
+  const ctx = userContextFrom(req, {});
+  const sinceRaw = url.searchParams.get('since');
+  const limitRaw = url.searchParams.get('limit');
+  const result = await docsStore.changes(ctx, {
+    docId,
+    since: sinceRaw === null || sinceRaw === '' ? undefined : sinceRaw,
+    limit: limitRaw === null || limitRaw === '' ? undefined : limitRaw,
+    useSeenDefault: true,
+  });
+  if (!result.ok) throwDocsError(result);
+  sendJson(res, 200, result);
+}
+
+async function handleInternalDocsEdits(req, res, docId) {
+  assertInternalDocsSocket(req);
+  const body = await readJsonBody(req, DOCS_BODY_LIMIT);
+  const ctx = userContextFrom(req, body);
+  const result = await docsStore.edit(ctx, {
+    docId,
+    baseRevision: body.baseRevision,
+    edits: body.edits,
+    clientEditId: body.clientEditId,
+    summary: body.summary,
+    taskId: docsTaskIdFrom(req, body),
+  });
+  if (!result.ok) throwDocsError(result);
+  if (result.changed) invalidateDocsKnowledge(ctx);
+  sendJson(res, 200, docsBodyPayload(result));
 }
 
 async function handleMemoryGet(req, res) {
@@ -7091,6 +7441,7 @@ async function cleanupConversationData(ctx) {
     feedback: 0,
     inbox: 0,
     library: 0,
+    docs: 0,
     traces: 0,
     workspace: false,
   };
@@ -7132,6 +7483,14 @@ async function cleanupConversationData(ctx) {
   removeByConversation('inbox', inboxStore.list(ctx), (id) => inboxStore.remove(ctx, id));
   removeByConversation('library', libraryStore.list(ctx), (id) => libraryStore.remove(ctx, id));
   try { knowledgeStore.invalidate(ctx); } catch { /* cache only */ }
+  // v99-docs: drop this conversation's doc metadata, revision logs and snapshots
+  // (including user content copies in `.data/docs`).
+  try {
+    const result = docsStore.removeConversation(ctx);
+    removed.docs = Number(result?.removed) || 0;
+  } catch (error) {
+    logger.warn('[conversation] docs cleanup failed', { error: errorText(error) });
+  }
   // v80-hashid: drop trace registry entries owned by this conversation.
   try {
     removed.traces = forgetTraceConversation(ctx);
@@ -7425,6 +7784,8 @@ async function cleanupAccountData(ctx) {
     knowledgeStore.invalidate(ctx);
     return true;
   });
+  // v99-docs: drop every doc (metadata + revision logs + snapshots) this account owns.
+  run('docs', () => Number(docsStore.removeAccount(ctx)?.removed) || 0);
   // v92 (P2-1): drop this owner's session-owner entries.
   run('sessionOwners', () => {
     let removedCount = 0;
@@ -9666,6 +10027,74 @@ async function handleApi(req, res, pathname, method) {
     return handleArtifactsDownload(req, res, new URL(req.url || '/', 'http://localhost'));
   }
 
+  // v99-docs: document store API (COEDIT-DESIGN §5.1). Fixed sub-routes must
+  // be registered before the generic /api/mirror/docs/:docId match.
+  if (pathname === '/api/mirror/docs') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleDocsList(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/docs/file' || pathname === '/api/mirror/docs/read'
+    || pathname === '/api/mirror/docs/content') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleDocsGetByPath(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/docs/raw') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleDocsRaw(req, res, { byPath: true, url: new URL(req.url || '/', 'http://localhost') });
+  }
+  if (pathname === '/api/mirror/docs/save') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleDocsSave(req, res, {});
+  }
+  if (pathname === '/api/mirror/docs/changes') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleDocsChanges(req, res, new URL(req.url || '/', 'http://localhost'), { byPath: true });
+  }
+  if (pathname === '/api/mirror/docs/diff') {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    return handleDocsDiff(req, res, new URL(req.url || '/', 'http://localhost'));
+  }
+  if (pathname === '/api/mirror/docs/review') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleDocsReview(req, res);
+  }
+  if (pathname === '/api/mirror/docs/ai/edit') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    return handleDocsEdits(req, res, { byPath: true });
+  }
+  let v99DocsMatch = /^\/api\/mirror\/docs\/([^/]+)\/(changes|accept|revert|edits|raw)$/.exec(pathname);
+  if (v99DocsMatch) {
+    const docId = decodeParam(v99DocsMatch[1]);
+    const action = v99DocsMatch[2];
+    if (action === 'changes') {
+      if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+      return handleDocsChanges(req, res, new URL(req.url || '/', 'http://localhost'), { docId });
+    }
+    if (action === 'accept') {
+      if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+      return handleDocsAccept(req, res, docId);
+    }
+    if (action === 'revert') {
+      if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+      return handleDocsRevert(req, res, docId);
+    }
+    if (action === 'edits') {
+      if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+      return handleDocsEdits(req, res, { docId, byPath: false });
+    }
+    if (action === 'raw') {
+      if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+      return handleDocsRaw(req, res, { docId });
+    }
+  }
+  v99DocsMatch = /^\/api\/mirror\/docs\/([^/]+)$/.exec(pathname);
+  if (v99DocsMatch) {
+    const docId = decodeParam(v99DocsMatch[1]);
+    if (method === 'GET') return handleDocsGet(req, res, docId);
+    if (method === 'PUT') return handleDocsSave(req, res, { docId });
+    return methodNotAllowed(res, ['GET', 'PUT']);
+  }
+
   if (pathname === '/api/mirror/scheduled') {
     if (method === 'GET') return handleScheduledList(req, res);
     if (method === 'POST') return handleScheduledCreate(req, res);
@@ -9898,6 +10327,42 @@ async function handleRequest(req, res) {
       } else {
         await handleInternalKnowledgeRead(req, res);
       }
+      return;
+    }
+    // v99-docs: MCP-only internal docs routes for dsh-standalone/mcp-docs.
+    if (pathname === '/internal/docs/list') {
+      if (method !== 'GET') {
+        methodNotAllowed(res, ['GET']);
+        return;
+      }
+      await handleInternalDocsList(req, res, url);
+      return;
+    }
+    let internalDocsMatch = /^\/internal\/docs\/([^/]+)\/(changes|edits)$/.exec(pathname);
+    if (internalDocsMatch) {
+      const docId = decodeParam(internalDocsMatch[1]);
+      if (internalDocsMatch[2] === 'changes') {
+        if (method !== 'GET') {
+          methodNotAllowed(res, ['GET']);
+          return;
+        }
+        await handleInternalDocsChanges(req, res, url, docId);
+      } else {
+        if (method !== 'POST') {
+          methodNotAllowed(res, ['POST']);
+          return;
+        }
+        await handleInternalDocsEdits(req, res, docId);
+      }
+      return;
+    }
+    internalDocsMatch = /^\/internal\/docs\/([^/]+)$/.exec(pathname);
+    if (internalDocsMatch) {
+      if (method !== 'GET') {
+        methodNotAllowed(res, ['GET']);
+        return;
+      }
+      await handleInternalDocsGet(req, res, decodeParam(internalDocsMatch[1]));
       return;
     }
     if (pathname === '/internal' || pathname.startsWith('/internal/')) {

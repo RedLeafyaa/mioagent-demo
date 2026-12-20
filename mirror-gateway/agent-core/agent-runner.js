@@ -53,6 +53,11 @@ const PROJ_CACHE_SESSIONS = path.join(DSH_HOME, 'storages/session_projcache/sess
 const DEFAULT_PATCH_TEMPLATE = path.join(__dirname, 'mcp-browser.patch.yml');
 const NODE_BIN_TOKEN = '@@MIRROR_NODE_BIN@@';
 const MCP_SERVER_TOKEN = '@@MIRROR_MCP_BROWSER_SERVER@@';
+// v99-coedit: MCP docs patch template. Independent of the browser patch /
+// connector switch; rendered with the same per-run literal MUSE_* env values.
+const DOCS_PATCH_TEMPLATE = path.join(__dirname, 'mcp-docs.patch.yml');
+const MCP_DOCS_SERVER_TOKEN = '@@MIRROR_MCP_DOCS_SERVER@@';
+const MCP_DOCS_ENV = 'MIRROR_DOCS_MCP';
 // v79: the one-layer subagent policy is always applied, independently of the
 // MCP browser patch (see renderSubagentPolicyPatch / writeSubagentPolicyPatch).
 const SUBAGENT_POLICY_TEMPLATE = path.join(__dirname, 'subagent-policy.patch.yml');
@@ -1363,6 +1368,58 @@ export function renderMcpBrowserPatch(options = {}) {
 }
 
 /**
+ * v99-coedit: resolve the mcp-docs server path. Same portability rule as
+ * mcp-browser: derive from MIRROR_ROOT, allow a test/operator override.
+ */
+function resolveMcpDocsServer() {
+  const raw = process.env.MIRROR_MCP_DOCS_SERVER;
+  if (typeof raw === 'string' && raw.trim()) return path.resolve(raw.trim());
+  return path.join(mirrorConfig.root, 'dsh-standalone', 'mcp-docs', 'server.js');
+}
+
+/**
+ * Render the checked-in MCP docs patch template (v99-coedit). Same literal-env
+ * contract as renderMcpBrowserPatch: @@MIRROR_NODE_BIN@@,
+ * @@MIRROR_MCP_DOCS_SERVER@@ and every @@MCP_ENV_<NAME>@@ placeholder become
+ * YAML-safe JSON string literals. The MCP token/socket/identity therefore live
+ * only in the per-run 0600 patch file, never in the DSH process env, and
+ * MIRROR_TOKEN_SECRET is never rendered.
+ *
+ * @param {{nodeBin?:string, mcpDocsServer?:string, templatePath?:string, env?:object}} [options]
+ * @returns {{ok:true,text:string}|{ok:false,error:string}}
+ */
+export function renderMcpDocsPatch(options = {}) {
+  const nodeBin = options.nodeBin || mirrorConfig.nodeBin;
+  const mcpDocsServer = options.mcpDocsServer || resolveMcpDocsServer();
+  const templatePath = options.templatePath || DOCS_PATCH_TEMPLATE;
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env;
+  let template;
+  try {
+    template = readFileSync(templatePath, 'utf8');
+  } catch {
+    return { ok: false, error: `PATCH_TEMPLATE_MISSING: ${path.basename(templatePath)}` };
+  }
+  if (!template.includes(NODE_BIN_TOKEN) || !template.includes(MCP_DOCS_SERVER_TOKEN)) {
+    return { ok: false, error: 'PATCH_TEMPLATE_INVALID' };
+  }
+  if (typeof nodeBin !== 'string' || !nodeBin.trim() || typeof mcpDocsServer !== 'string' || !mcpDocsServer.trim()) {
+    return { ok: false, error: 'PATCH_RENDER_INVALID' };
+  }
+  let text = template
+    .replaceAll(NODE_BIN_TOKEN, JSON.stringify(nodeBin))
+    .replaceAll(MCP_DOCS_SERVER_TOKEN, JSON.stringify(mcpDocsServer));
+  for (const key of MCP_ENV_TEMPLATE_KEYS) {
+    const raw = env[key];
+    const value = typeof raw === 'string' ? raw : (raw === undefined || raw === null ? '' : String(raw));
+    text = text.replaceAll(`${MCP_ENV_TOKEN_PREFIX}${key}${MCP_ENV_TOKEN_SUFFIX}`, JSON.stringify(value));
+  }
+  if (text.includes(MCP_ENV_TOKEN_PREFIX)) {
+    return { ok: false, error: 'PATCH_TEMPLATE_INVALID' };
+  }
+  return { ok: true, text };
+}
+
+/**
  * v83-h1fix: rewrite the MUSE_* `env:` entries of an MCP patch that was
  * rendered elsewhere (e.g. the connector-store patch, which has no access to
  * the per-run token) with this run's literal values. Also converts legacy
@@ -1419,6 +1476,30 @@ function writeDefaultMcpPatch(env) {
   const rendered = renderMcpBrowserPatch({ env });
   if (!rendered.ok) return rendered;
   const filename = `mcp-browser-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
+  let targetDir = DSH_TMP_DIR;
+  try {
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  } catch {
+    targetDir = os.tmpdir();
+  }
+  const file = path.join(targetDir, filename);
+  try {
+    writeFileSync(file, rendered.text, { encoding: 'utf8', mode: 0o600 });
+  } catch (e) {
+    return { ok: false, error: `PATCH_GENERATE_FAILED: ${e.message}` };
+  }
+  return { ok: true, path: file };
+}
+
+/**
+ * v99-coedit: write a throwaway rendered MCP docs patch for one run (0600).
+ * Returns `{ok:true, path}` or `{ok:false, error}`. Callers must delete the
+ * file once the DSH child has exited.
+ */
+function writeDefaultMcpDocsPatch(env) {
+  const rendered = renderMcpDocsPatch({ env });
+  if (!rendered.ok) return rendered;
+  const filename = `mcp-docs-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
   let targetDir = DSH_TMP_DIR;
   try {
     mkdirSync(targetDir, { recursive: true, mode: 0o700 });
@@ -1797,12 +1878,21 @@ export async function runAgentTask(opts = {}) {
     try { rmSync(connectorPatchCopyPath, { force: true }); } catch { /* best effort */ }
     connectorPatchCopyPath = null;
   };
+  // v99-coedit: the docs MCP patch is independent of the browser patch /
+  // connector switch. It is created below unless MIRROR_DOCS_MCP=off.
+  let docsPatchPath = null;
+  const cleanupDocsPatch = () => {
+    if (!docsPatchPath) return;
+    try { rmSync(docsPatchPath, { force: true }); } catch { /* best effort */ }
+    docsPatchPath = null;
+  };
   const patchArgs = [];
   const cleanupBeforeSpawn = () => {
     cleanupModelPatch();
     cleanupModelProxy();
     cleanupDefaultPatch();
     cleanupConnectorPatchCopy();
+    cleanupDocsPatch();
     cleanupVeil();
   };
   if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
@@ -1839,6 +1929,18 @@ export async function runAgentTask(opts = {}) {
       cleanupBeforeSpawn();
       return { ...emptyResult(`CONNECTOR_PATCH_NOT_FOUND: ${path.basename(connectorPatchPath)}`), sessionId: resumeId || namespaceId };
     }
+  }
+  // v99-coedit: always layer the docs MCP patch for a task (independent of
+  // the browser patch/connector switch). MIRROR_DOCS_MCP=off opts out; the
+  // rendered file carries the per-run token/socket/identity as literals.
+  if (parseEnvFlag(process.env[MCP_DOCS_ENV], true)) {
+    const builtDocs = writeDefaultMcpDocsPatch(mcpEnv);
+    if (!builtDocs.ok) {
+      cleanupBeforeSpawn();
+      return { ...emptyResult(builtDocs.error), sessionId: resumeId || namespaceId };
+    }
+    docsPatchPath = builtDocs.path;
+    patchArgs.push('--patch', docsPatchPath);
   }
   // v79: the one-layer subagent policy is always layered last. It must not
   // depend on the MCP browser patch (which callers can disable) or on a
@@ -1922,7 +2024,7 @@ export async function runAgentTask(opts = {}) {
         // the mount namespace. Overlays outside DSH_HOME/tmp (notably the
         // gateway-generated connector patch under .data) are copied to a
         // per-run file in DSH_HOME/tmp, so .data itself stays fully hidden.
-        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath]
+        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath, docsPatchPath]
           .filter((value) => typeof value === 'string' && value);
         const patchMap = new Map();
         for (const original of originalPatches) {
@@ -2261,6 +2363,7 @@ export async function runAgentTask(opts = {}) {
     cleanupModelProxy();
     cleanupModelPatch();
     cleanupDefaultPatch();
+    cleanupDocsPatch();
     cleanupPolicyPatch();
     cleanupConnectorPatchCopy();
     cleanupDeliveryState();

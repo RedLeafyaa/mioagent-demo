@@ -1,0 +1,20 @@
+{
+  "name": "@personal-agent/mcp-docs",
+  "version": "1.0.0",
+  "description": "MCP docs server: DSH brain <-> co-edited workspace documents. Native JSON-RPC over stdio, zero dependencies.",
+  "type": "module",
+  "bin": {
+    "mcp-docs": "./server.js"
+  },
+  "main": "server.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {},
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check client.js"
+  }
+}
