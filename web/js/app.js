@@ -495,6 +495,45 @@ const api = new Proxy(rawApi, {
     };
   },
 });
+// v91 (F1): remember sandbox approvals initiated from this page's UI. Raw API
+// / other-tab approvals must not surface credential-resolution failures; only
+// the local approval flow may show the credential error hint.
+const LOCAL_SANDBOX_APPROVAL_TTL_MS = 10 * 60 * 1000;
+const localSandboxApprovals = new Map();
+function markLocalSandboxApproval(requestId) {
+  const id = sanitizeId(requestId);
+  if (!id) return;
+  const now = Date.now();
+  for (const [key, at] of localSandboxApprovals) {
+    if (now - at > LOCAL_SANDBOX_APPROVAL_TTL_MS) localSandboxApprovals.delete(key);
+  }
+  localSandboxApprovals.set(id, now);
+}
+function isLocalSandboxApproval(requestId) {
+  const id = sanitizeId(requestId);
+  if (!id) return false;
+  const at = localSandboxApprovals.get(id);
+  if (!at) return false;
+  if (Date.now() - at > LOCAL_SANDBOX_APPROVAL_TTL_MS) {
+    localSandboxApprovals.delete(id);
+    return false;
+  }
+  return true;
+}
+const approveSandboxBase = rawApi.approveSandbox;
+if (typeof approveSandboxBase === 'function') {
+  // The sandbox approval card holds the raw api-client object (not the login
+  // proxy), so patch the method on rawApi itself to observe local approvals.
+  rawApi.approveSandbox = function approveSandboxTracked(requestId, body) {
+    const id = sanitizeId(requestId);
+    if (id) markLocalSandboxApproval(id);
+    return approveSandboxBase.call(rawApi, requestId, body).catch((error) => {
+      // A rejected approve never produces credentials; drop the local marker.
+      if (id) localSandboxApprovals.delete(id);
+      throw error;
+    });
+  };
+}
 let conversationEpoch = 0;
 
 // ---------------------------------------------------------------------------
@@ -2582,15 +2621,26 @@ function registerSandboxSessionFromPayload(payload, label = '沙盒浏览器') {
  * v65: the v64 control-channel fix deliberately strips token/sessionId/wsPath
  * from `sandbox.ready`. The owner-scoped GET /api/mirror/sandbox/:requestId
  * response is now the only place the UI can obtain the browser credentials.
- * Retry while the approved session is still being attached, and surface a
- * clear error if every attempt fails.
+ * Retry while the approved session is still being attached. Missing/ended
+ * credentials degrade silently; only a real lookup failure for an approval
+ * made on this page surfaces a hint. The shared promise never rejects.
  */
+function sandboxCredentialError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 async function resolveSandboxReadyCredentials(requestId) {
   const id = sanitizeId(requestId);
   if (!id) return null;
+  // The shared entry is already a handled, never-rejecting promise: sandbox.ready
+  // can arrive on more than one channel (control WS + session socket/viewport),
+  // and a second caller must not receive the raw in-flight rejection.
   if (sandboxReadyResolutions.has(id)) return sandboxReadyResolutions.get(id);
   const ownerUser = identity.getUserId();
   const ownerConversation = identity.getConversationId();
+  const localApproval = isLocalSandboxApproval(id);
   const pending = (async () => {
     let lastError = null;
     const delays = [0, 350, 800, 1600];
@@ -2618,24 +2668,51 @@ async function resolveSandboxReadyCredentials(requestId) {
           return payload;
         }
         const ended = ['denied', 'expired', 'cancelled'].includes(String(payload.status || ''));
-        lastError = new Error(ended ? `沙盒请求已结束（${payload.status}）` : '会话凭证尚未就绪');
+        lastError = ended
+          ? sandboxCredentialError('SANDBOX_REQUEST_ENDED', `沙盒请求已结束（${payload.status}）`)
+          : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', '会话凭证尚未就绪');
         if (ended) break;
       } catch (error) {
+        // getSandboxRequest() rejection is fully caught here; the loop retries
+        // and the final failure is classified below.
         lastError = error;
       }
     }
-    throw lastError instanceof Error ? lastError : new Error('沙盒会话凭证获取失败');
+    throw lastError instanceof Error
+      ? lastError
+      : sandboxCredentialError('SANDBOX_CREDENTIALS_NOT_READY', '沙盒会话凭证获取失败');
   })();
-  sandboxReadyResolutions.set(id, pending);
-  try {
-    return await pending;
-  } catch (error) {
-    addActivity('error', `无法获取沙盒会话凭证：${describeApiError(error)}`, { source: 'server' });
-    toast(`沙盒已批准，但获取会话凭证失败：${describeApiError(error)}`, 'error');
-    return null;
-  } finally {
+  const handled = pending.then(
+    (payload) => payload,
+    (error) => {
+      const code = error && typeof error === 'object' ? String(error.code || '') : '';
+      // Missing credentials / ended requests / vanished requests are normal
+      // degradation (e.g. a raw API approve with no parked browser acquire):
+      // no toast, no error activity, no rejection.
+      const expectedDegradation =
+        code === 'SANDBOX_CREDENTIALS_NOT_READY'
+        || code === 'SANDBOX_REQUEST_ENDED'
+        || code === 'INVALID_RESPONSE'
+        || Boolean(error && Number(error.status) === 404);
+      // Only a real lookup failure for an approval made on this page is worth
+      // surfacing; external/other-page approvals stay silent.
+      if (!expectedDegradation && localApproval) {
+        try {
+          addActivity('error', `无法获取沙盒会话凭证：${describeApiError(error)}`, { source: 'server' });
+          toast(`沙盒已批准，但获取会话凭证失败：${describeApiError(error)}`, 'error');
+        } catch {
+          /* a notification failure must not turn into an unhandled rejection */
+        }
+      }
+      return null;
+    },
+  ).finally(() => {
     sandboxReadyResolutions.delete(id);
-  }
+    // Do not repeat the local-approval hint if the same ready event is replayed.
+    localSandboxApprovals.delete(id);
+  });
+  sandboxReadyResolutions.set(id, handled);
+  return handled;
 }
 
 function onSandboxReady(message) {
@@ -2657,7 +2734,8 @@ function onSandboxReady(message) {
     addActivity('warn', '沙盒已批准，但事件缺少 requestId，无法获取会话凭证。', { source: 'server' });
     return;
   }
-  void resolveSandboxReadyCredentials(requestId);
+  // Never leave a rejecting promise behind: the resolver degrades silently.
+  void resolveSandboxReadyCredentials(requestId).catch(() => null);
 }
 
 // v3.2 sandbox.idle (10-minute TTL): keep the card mounted; show a light hint.
@@ -5826,7 +5904,8 @@ ctx.actions = {
   saveContextOverrides,
   // v65: fetch sandbox.ready credentials via the owner-scoped GET (the
   // control-channel broadcast is credential-free since v64).
-  resolveSandboxReady: resolveSandboxReadyCredentials,
+  // v91 (F1): callers may `void` this action; it never rejects.
+  resolveSandboxReady: (requestId) => resolveSandboxReadyCredentials(requestId).catch(() => null),
   openConnectors,
   openSettings,
   renameMioAgent,

@@ -315,6 +315,7 @@ function failureSection(trace) {
   if (!attribution && !error) return null;
 
   const rows = [];
+  let evidenceErrorCode = '';
   if (attribution) {
     const category = String(attribution.category || 'unknown');
     rows.push(
@@ -339,6 +340,7 @@ function failureSection(trace) {
     if (evidence.tool) rows.push(detailRow(t('trace.attr.tool'), String(evidence.tool), { code: true }));
     if (evidence.callId) rows.push(detailRow(t('trace.attr.callId'), String(evidence.callId), { code: true }));
     if (evidence.errorCode) {
+      evidenceErrorCode = String(evidence.errorCode).trim();
       rows.push(detailRow(t('trace.attr.errorCode'), String(evidence.errorCode), { code: true }));
     }
     if (evidence.taskErrorCode) {
@@ -350,7 +352,15 @@ function failureSection(trace) {
     }
   }
   if (error) {
-    if (error.code) rows.push(detailRow(t('trace.error.code'), String(error.code), { code: true }));
+    // v91 (F2): the attribution evidence and the task error often carry the
+    // same code (e.g. ABORTED); show it once instead of duplicating the row.
+    const errorCode = error.code ? String(error.code).trim() : '';
+    if (
+      errorCode
+      && errorCode.toLowerCase() !== evidenceErrorCode.toLowerCase()
+    ) {
+      rows.push(detailRow(t('trace.error.code'), String(error.code), { code: true }));
+    }
     if (error.message) {
       rows.push(detailRow(t('trace.error.message'), clampText(error.message, 200)));
     }

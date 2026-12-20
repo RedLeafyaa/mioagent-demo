@@ -13,6 +13,31 @@ const SEGMENTS = [
   { id: 'activity', icon: 'activity', labelKey: 'activity.tab.activity' },
 ];
 
+// v91 (F4): task cards used to print the raw server status (done / cancelled /
+// error). Map every known lifecycle status through t(); unknown values fall
+// back to the raw text so new server statuses stay visible instead of blank.
+const TASK_STATUS_KEYS = {
+  queued: 'activity.taskStatus.queued',
+  running: 'activity.taskStatus.running',
+  cancelling: 'activity.taskStatus.cancelling',
+  pending: 'activity.taskStatus.pending',
+  done: 'activity.taskStatus.done',
+  ok: 'activity.taskStatus.done',
+  success: 'activity.taskStatus.done',
+  cancelled: 'activity.taskStatus.cancelled',
+  canceled: 'activity.taskStatus.cancelled',
+  error: 'activity.taskStatus.error',
+  failed: 'activity.taskStatus.error',
+  timeout: 'activity.taskStatus.error',
+};
+
+function taskStatusLabel(status) {
+  const raw = String(status == null ? '' : status).trim();
+  if (!raw) return '';
+  const key = TASK_STATUS_KEYS[raw.toLowerCase()];
+  return key ? t(key) : raw;
+}
+
 function sameDay(a, b) {
   return (
     a.getFullYear() === b.getFullYear() &&
@@ -40,7 +65,7 @@ function entriesFor(state, segment) {
         id: `task:${task.taskId}`,
         taskId: task.taskId,
         title: task.title || t('activity.realTask'),
-        body: task.status === 'queued' ? t('activity.queuedHint') : task.status || '',
+        body: taskStatusLabel(task.status),
         meta: [task.taskId, formatRelative(task.createdAt)],
         ts: task.createdAt || Date.now(),
       });
@@ -282,7 +307,12 @@ export function createActivityPage(ctx) {
       lastName = name;
     }
     let status;
-    if (state.connection === 'offline' || state.agentPhase === 'error') status = t('header.error');
+    // v91 (F3): keep connection health and the task terminal state separate.
+    // An agent error while online is a task failure, not a connection error.
+    const connectionOffline = state.connection === 'offline';
+    const taskFailed = !connectionOffline && state.agentPhase === 'error';
+    if (connectionOffline) status = t('header.error');
+    else if (taskFailed) status = t('activity.status.error');
     else if (state.agentPhase === 'planning') status = t('activity.status.planning');
     else if (state.agentPhase === 'running') status = t('activity.status.running');
     else if (state.agentPhase === 'browsing') status = t('header.browsing');
@@ -293,13 +323,12 @@ export function createActivityPage(ctx) {
       status = state.activeSessionId ? t('header.connected') : t('header.idle');
     } else status = t('header.connected');
     if (statusNode.classList) {
-      statusNode.classList.toggle(
-        'is-error',
-        state.connection === 'offline' || state.agentPhase === 'error',
-      );
+      statusNode.classList.toggle('is-error', connectionOffline || taskFailed);
       statusNode.classList.toggle(
         'is-ok',
-        state.owner !== 'human' &&
+        !connectionOffline &&
+          !taskFailed &&
+          state.owner !== 'human' &&
           (state.agentPhase === 'idle' || state.agentPhase === 'done') &&
           Boolean(state.activeSessionId),
       );

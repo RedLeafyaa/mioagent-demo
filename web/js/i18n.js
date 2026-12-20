@@ -446,6 +446,16 @@ const ZH = {
   'activity.status.planning': '正在规划',
   'activity.status.running': '执行中',
   'activity.status.awaitingApproval': '等待批准',
+  // v91 (F3/F4): the right-panel status separates connection health from the
+  // task's terminal state, and task-card bodies localize server statuses.
+  'activity.status.error': '任务失败',
+  'activity.taskStatus.queued': '排队中',
+  'activity.taskStatus.running': '执行中',
+  'activity.taskStatus.cancelling': '正在取消',
+  'activity.taskStatus.done': '已完成',
+  'activity.taskStatus.cancelled': '已取消',
+  'activity.taskStatus.error': '执行失败',
+  'activity.taskStatus.pending': '等待中',
 
   // ---- usage page -----------------------------------------------------------
   'usage.title': '用量',
@@ -1847,6 +1857,15 @@ const EN = {
   'activity.status.planning': 'Planning',
   'activity.status.running': 'Running',
   'activity.status.awaitingApproval': 'Awaiting approval',
+  // v91 (F3/F4): connection health vs. task terminal state; localized task statuses.
+  'activity.status.error': 'Task failed',
+  'activity.taskStatus.queued': 'Queued',
+  'activity.taskStatus.running': 'Running',
+  'activity.taskStatus.cancelling': 'Cancelling',
+  'activity.taskStatus.done': 'Completed',
+  'activity.taskStatus.cancelled': 'Cancelled',
+  'activity.taskStatus.error': 'Failed',
+  'activity.taskStatus.pending': 'Pending',
 
   // ---- usage -------------------------------------------------------------------------------------
   'usage.title': 'Usage',
