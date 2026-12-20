@@ -5,10 +5,94 @@
 // Docker and local-chrome managers expose the same session API, so the HTTP
 // and WebSocket layers stay runtime-agnostic.
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { getDockerStatus } from './docker-probe.js';
 import { ContainerManager, SessionNotFoundError } from './container-manager.js';
 import { LocalChromeManager } from './local-chrome-manager.js';
+import { getConfig } from './config.js';
 import { logger } from './logger.js';
+
+/**
+ * v88-slots2: remove stale Unix socket files under <ROOT>/.tmp at startup.
+ *
+ * Only `*.sock` entries older than maxAgeMs are removed. The gateway's own
+ * MCP socket (cfg.mcpSocket) is always protected, and regular files (logs,
+ * data, test artifacts) are never touched. This clears model-proxy sockets
+ * left behind by a SIGKILLed agent run (v87 netns UDS relay) and sockets from
+ * dead ephemeral gateways, without racing the live gateway.
+ */
+export async function cleanupStaleSockets({
+  dir = null,
+  maxAgeMs = null,
+  now = Date.now(),
+  protect = [],
+  log = logger,
+} = {}) {
+  const cfg = getConfig(process.env);
+  const tmpDir = path.resolve(dir || path.join(cfg.root, '.tmp'));
+  const requestedAge = Number(maxAgeMs);
+  const ageLimitMs = maxAgeMs !== null && maxAgeMs !== undefined
+    && Number.isFinite(requestedAge) && requestedAge >= 0
+    ? Math.floor(requestedAge)
+    : cfg.staleSocketMaxAgeMs;
+  const protectedPaths = new Set(
+    [cfg.mcpSocket, ...protect]
+      .filter((value) => typeof value === 'string' && value.trim())
+      .map((value) => path.resolve(value)),
+  );
+  const result = { dir: tmpDir, maxAgeMs: ageLimitMs, removed: [], skipped: [], errors: [] };
+  let entries;
+  try {
+    entries = await fs.readdir(tmpDir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      result.errors.push({ name: null, error: error?.message || String(error) });
+      log.warn('[runtime] stale socket cleanup could not read .tmp', {
+        dir: tmpDir,
+        error: error?.message || String(error),
+      });
+    }
+    return result;
+  }
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.sock')) continue;
+    const full = path.join(tmpDir, entry.name);
+    if (protectedPaths.has(path.resolve(full))) {
+      result.skipped.push({ name: entry.name, reason: 'protected' });
+      continue;
+    }
+    let stat;
+    try {
+      stat = await fs.lstat(full);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      result.errors.push({ name: entry.name, error: error?.message || String(error) });
+      continue;
+    }
+    const ageMs = now - stat.mtimeMs;
+    if (ageMs < ageLimitMs) {
+      result.skipped.push({ name: entry.name, reason: 'fresh', ageMs });
+      continue;
+    }
+    try {
+      await fs.unlink(full);
+      result.removed.push(entry.name);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      result.errors.push({ name: entry.name, error: error?.message || String(error) });
+    }
+  }
+  if (result.removed.length > 0 || result.errors.length > 0) {
+    log.info('[runtime] stale socket cleanup', {
+      dir: tmpDir,
+      maxAgeMs: ageLimitMs,
+      removed: result.removed,
+      errors: result.errors.length,
+    });
+  }
+  return result;
+}
 
 export class BrowserUnavailableError extends Error {
   constructor(reason) {
@@ -42,6 +126,14 @@ export class RuntimeManager extends EventEmitter {
   }
 
   async init() {
+    // v88-slots2: clean stale .tmp/*.sock files before starting managers.
+    try {
+      await cleanupStaleSockets();
+    } catch (error) {
+      logger.warn('[runtime] stale socket cleanup failed', {
+        error: error?.message || String(error),
+      });
+    }
     const results = await Promise.allSettled([this.docker.init(), this.local.init()]);
     for (const result of results) {
       if (result.status === 'rejected') {

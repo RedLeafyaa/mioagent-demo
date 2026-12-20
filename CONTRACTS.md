@@ -497,6 +497,144 @@ DSH headless 把 stdin 交给 `agent.followup()`，不会触发 DSH 交互式 `/
 
 ---
 
+## v4.13 契约（新增；与旧节冲突处以本节为准）
+
+> 2026-12-20。覆盖 v84–v87 提交与 HEAD `8c9ba70`：v84（`6acdd3b`）可验证执行回执 + 统一工具错误契约；v85（`38bd20c`）任务级可观测性 spans + 全局搜索/命令面板 + 安全回归测试；v86（`2a9dbbb`）grader trace 摘要 + initialUrl 来源 + 浏览器槽位/TTL 配置化 + 剩余组件 i18n；v87（`b567dbd`）账号登录门/register 保护/限流 + DSH netns 网络隔离 + 模型代理 UDS relay；`8c9ba70` 清理调试日志并**移除**任务收尾时的 `markSandboxSession(id,false)`（任务结束仍保留 sandbox 10 分钟，`released_ttl` 仅在显式清除 keep 时生效）。零 npm 依赖 / 零构建不变。事实来源：HEAD 实际代码 + `PROOF.md` / `dsh-standalone/mcp-browser/TOOL-CONTRACT.md` / `OBSERVABILITY.md` / `NETNS.md` / `BROWSER-SLOTS.md` / `H2-MITIGATION.md` / `eval/report-live2-2026-12-20.md` / `EVAL-DESIGN.md` / `docs/SECURITY.md`。未实跑项标「待验证」。**本次文档更新时工作区存在并行未提交改动**（如 `web/js/components/task-trace.js`、`GRADER-TUNING.md`、grader 摘要/槽位压力等 WIP），未纳入本节；本节以 HEAD `8c9ba70` 为准，WIP 提交后另立版本补充。
+
+### v4.13 可验证执行回执（v84）
+
+- 每个回执可生成一份可离线校验的证明：把 `request → step* → approval* → sources → answer → usage? → grader` 规范化 JSON 串成哈希链，链头 `rootHash` 用网关 Ed25519 私钥签名。`grader` 条目**始终存在**（未验收时为 `{graded:false,verdict:"ungraded",success:null,score:null,criteria:[],injectionDetected:false}`，不默认通过）。
+- 规范化 JSON：对象 key 按 UTF-16 code unit 排序、无空白、`undefined` 对象字段省略/数组写 `null`、`NaN/Infinity/函数/Symbol` 抛错。条目 `{seq,kind,prevHash,hash,meta}`；创世 `prevHash="0".repeat(64)`；`hash=sha256_hex(prevHash + canonicalJson({seq,kind,meta}))`；`seq` 从 0 连续递增；`rootHash=最后一条链的 hash`；`MAX_CHAIN_ENTRIES=500`。哈希不包含条目自身 `hash`，验证器始终重算。
+- 证明对象顶层：`version:1`、`payloadVersion:1`、`receiptId`、`traceId`、`taskId`、`algorithm:"ed25519"`、`publicKey`（SPKI DER base64）、`publicKeyFormat:"spki-der-base64"`、`keyId`（`sha256(SPKI DER)` 前 16 位 hex）、`rootHash`、`signature`（`Ed25519(rootHash 的 UTF-8 字节)` base64）、`signatureEncoding:"base64"`、`chain`、`createdAt`。`createdAt` 不参与签名，无 TSA/存在性证明。
+- 存储：`<MIRROR_DATA_DIR>/proof-key.json`（私钥仅本机，0600，目录 0700）；`<MIRROR_DATA_DIR>/proofs/<receiptId>.json`（`{version,ownerKey:"tenant\0user",updatedAt,proof}`，0600）；`receipts.json` 新增 `approvals[]` / `usage` / `grader`（有上限与白名单；不含 token、脚本代码正文）。`ReceiptStore.add()` 写回执后立即签发证明；自动/手动验收通过 `attachGrader()` 写回并**重新签名**；删除回执、每 owner 100 条淘汰、会话/账号级联删除时同步清理证明。证明签发前先自验，失败不落盘；旧回执首次取 proof 时懒签发。
+- 路由（均走现有 `/api/mirror/*` 身份/登录校验）：
+  - `GET /api/mirror/receipts/:id/proof`：owner-scoped；200 返回 `{ok:true, ...proof}`；非本人/不存在 404 `{ok:false,error:"NOT_FOUND",message:"回执不存在"}`；密钥不可用 500 `PROOF_UNAVAILABLE`；证明缺失或与当前回执期望 root 不一致时立即重签。响应绝不含 `privateKey`。
+  - `POST /api/mirror/proof/verify`：body `{proof}`（也接受直接传 proof 对象，最大 1 MiB）；服务端**固定使用网关自己的公钥**验签并重算链；HTTP 200 返回 `{ok,valid,reason,rootHash?,receiptId?,keyId?}`，无效证明同样 200 但 `ok:false,valid:false,reason:"<CODE>"`（如 `ENTRY_HASH_MISMATCH`、`ROOT_HASH_MISMATCH`、`SIGNATURE_INVALID`、`PUBLIC_KEY_MISMATCH`、`SEQ_MISMATCH` 等）；缺 proof 400 `MISSING_PROOF`；密钥不可用 500 `PROOF_KEY_UNAVAILABLE`。
+  - `GET /api/mirror/proof/public-key`：返回 `{ok:true,algorithm,publicKey,publicKeyFormat,keyId,note}`；不返回私钥；密钥不可用 500 `PROOF_KEY_UNAVAILABLE`。
+- 离线 CLI：`node scripts/verify-proof.mjs <proof.json> [--public-key <base64> | --public-key-file <file>] [--key-id <16hex>] [--json] [--quiet]`；输入可为原始证明、`{proof}`、`GET /proof` 响应或磁盘包装 `{version,ownerKey,proof}`；`-` 读 stdin；零依赖（仅 `node:fs` / `node:crypto`）；退出码 `0=PASS`、`1=FAIL`、`2=用法/读文件错误`。未固定公钥时只证明「证明自洽」；审计方应通过 `--public-key`/`--key-id` 固定，或调用网关 `/proof/verify`。
+- 前端：`receipt-card.js` 在提供 `onProof` 时渲染「可验证回执」区块与「验证回执」按钮，优先调用 `api.getProof`/`api.verifyProof`（v87 起带 `X-Session-Token`），失败时回退到同源 fetch；显示「验证通过：哈希链完整、Ed25519 签名有效 · root …」或「验证失败：<reason>」。无 `onProof` 的旧渲染不变。
+- 边界（详见 `PROOF.md` §1.2/§7）：只证明「网关签发后回执未被改」，不证明现实执行、不判断答案语义正确；单密钥、无 `kid` 轮换/多密钥过渡/公开透明日志；旧证明可重放（无 `supersedes`）；审批只记安全元数据；不覆盖工具原始输入/输出、截图 hash、模型/提示版本。验证：`.lead-chrome-test/v84-proof-test.mjs` **12 passed / 0 failed**（本次文档代理实跑）。
+
+### v4.13 工具错误信封与只读重试（v84，`dsh-standalone/mcp-browser/TOOL-CONTRACT.md`）
+
+- 适用范围：`dsh-standalone/mcp-browser/server.js` 暴露的 19 个 MCP 工具（13 个 `browser_*`、2 个 `knowledge_*`、4 个 `script_*`）及其传输层 `client.js`。
+- 失败信封：所有**失败**工具调用返回 MCP `isError:true`，`content` 仅一个 `text` 块，内容为 JSON：`{ok:false, code, message, retryable, hint, error:{code, detailCode?, message, retryable, hint}}`。机器消费读 `error.code` / `error.retryable` / `error.hint`；`error.code` 为闭合规范分类，`detailCode` 仅当网关细分码与规范分类不同时出现；顶层 `ok/code/message/retryable/hint` 是旧调用方兼容别名（顶层 `code` 保留旧细分码，网关仅给原生状态码时回落规范分类）。`message` 脱敏（`Bearer ...` → `Bearer [redacted]`）并截断 2000 字符，信封整体 ≤8000 字符；`hint` 永不为空。客户端不得依赖 `message` 文本分类。
+- 非 `isError` 特例：① `browser_session_open` 初始导航失败仍是正常工具结果（`ok:false`、`status:"navigation_failed"|"navigation_timeout"`，带同一套 `error{code,message,retryable,hint}`、顶层 `code/retryable/hint` 与 `navigation{ok:false,code,message,...}`）；② `script_run` **已执行**结果（`ok:false` + `failureKind`/`exitCode`/`timedOut`，如 `NONZERO_EXIT`/`TIMEOUT`/`MEMORY_LIMIT`/`OUTPUT_LIMIT`/`SPAWN_FAILED`）是正常执行输出，不套信封；未执行的拒绝（审批被拒、参数非法、沙盒不存在）才返回信封；③ 成功结果格式不变，不新增 `outputSchema`。
+- 规范错误码（`retryable:true` 仅表示瞬时类别，幂等只读请求可能被传输层有限重试；不代表可无条件重放副作用调用）：
+
+| 规范 code | retryable | 触发/映射摘要 |
+|---|---|---|
+| `INVALID_ARGUMENT` | false | 本地参数校验；网关 `INVALID_*`、`EMPTY_CODE`、`CODE_TOO_LARGE`、`EVALUATION_FAILED`、HTTP 400/413/422；`knowledge_read` 未知/越权 sourceId（404 `NOT_FOUND`）也归此码 |
+| `NAVIGATION_BLOCKED` | false | 回环/私网/链路本地/云元数据/非 http(s) URL 被拦截 |
+| `NAVIGATION_FAILED` | false | 页面加载失败、Chrome 错误页、`NAVIGATE_FAILED`/`NAVIGATION_ERROR` |
+| `NAVIGATION_TIMEOUT` | false | 页面等待预算内未完成加载 |
+| `TIME_UP` | false | 只交付模式 deadline/`finalizing` 后拒绝 `browser_*`/`script_*` |
+| `SANDBOX_DENIED` | false | 用户拒绝浏览器/脚本沙盒申请、`USER_DENIED_SANDBOX`、`SANDBOX_REQUEST_NOT_APPROVED` |
+| `SANDBOX_REQUEST_EXPIRED` | false | 沙盒审批约 5 分钟未决定（HTTP 408） |
+| `SANDBOX_TASK_FINISHED` | false | 任务结束/取消导致审批撤销（HTTP 409） |
+| `NETWORK_DENIED` | false | 用户拒绝 `network:true` 完整出网审批（HTTP 403） |
+| `NETWORK_REQUEST_EXPIRED` | false | 联网审批超时（HTTP 408） |
+| `NETWORK_REQUEST_CANCELLED` | false | 联网审批因任务取消撤销（HTTP 409） |
+| `STALE_REF` | false | 页面/ref/revision 已变化，操作未执行；应重新 locate/find |
+| `SELECTOR_NOT_FOUND` | false | `NO_MATCH`/`TARGET_NOT_FOUND`/`SELECTOR_NOT_FOUND` |
+| `AMBIGUOUS_MATCH` | false | `AMBIGUOUS`（多元素匹配） |
+| `ACTION_FAILED` | false | `ELEMENT_DISABLED`/`OBSCURED`/`POINT_OUT_OF_BOUNDS`/`FILL_FAILED` |
+| `BROWSER_UNAVAILABLE` | true | `GATEWAY_UNREACHABLE`/`CDP_UNAVAILABLE`/`BROWSER_UNAVAILABLE`/`SESSION_CREATE_FAILED`/`MAX_SESSIONS`/HTTP 502/503/其他传输网络错误（重试耗尽后） |
+| `SESSION_REQUIRED` | false | `NO_SESSION`/`SESSION_NOT_FOUND`/`TOKEN_EXPIRED`/`UNAUTHORIZED`/HTTP 401（续期失败后） |
+| `TIMEOUT` | true | 传输层超时、`REQUEST_TIMEOUT`/`GATEWAY_TIMEOUT`/HTTP 408/504（非审批专属码） |
+| `INTERNAL` | false | 网关/工具内部错误、`GATEWAY_ERROR`/`INTERNAL_ERROR`/`BAD_RESPONSE`/HTTP 403/404/其他 5xx、部署/身份问题、未知代码 |
+| `SCRIPT_SANDBOX_CLOSED` | false | `NO_SANDBOX`/`SANDBOX_NOT_FOUND`/`SANDBOX_DESTROYED`/`SCRIPT_SANDBOX_CLOSED` |
+| `SEARCH_FAILED` | false | `browser_search` 两个引擎都没有可用结果 |
+
+  `script_sandbox_close` 在无活动沙盒时把 `NO_SANDBOX`/`SANDBOX_NOT_FOUND` 容忍为 `ok:true,closed:false`（不是错误）。`hint` 为可执行建议（如 `TIME_UP→立即停止并交付`、`SANDBOX_DENIED/NETWORK_DENIED→不要重试、如实告知`、`STALE_REF→重新 browser_locate`）。
+- 传输层重试（`client.js`）：`HTTP_RETRY_POLICY={maxRetries:2, backoffMs:[300,900], totalRetryWindowMs:3000}`。仅对**纯读/幂等**调用重试：`POST /internal/browser/:id/evaluate`；`POST /internal/browser/:id/action` 且 `type∈{locate,find,screenshot}`；`POST /internal/knowledge/search`、`POST /internal/knowledge/read`；`GET /api/mirror/script-sandbox/status`。可重试失败：网络/连接错误、请求超时（`TimeoutError`/`AbortError`）、HTTP 408/502/503/504。不重试：全部 4xx 业务错误（含 401 续期失败、403、409）、HTTP 500、`ok:false` 业务结果、任何非幂等调用。最多重试 2 次（共 3 次尝试），退避 300ms/900ms，重试阶段（退避+重试尝试）墙钟受 3000ms 约束，初始尝试仍用调用方 timeout。
+- 幂等键：每次逻辑请求生成一个 `X-Request-Id`，在 token 续期重放与所有瞬时重试中保持不变。**永不自动重试的副作用调用**：`POST /api/mirror/sandbox/acquire`、`POST /api/mirror/sessions/:id/navigate`、`DELETE /api/mirror/sessions/:id`、`POST /api/mirror/script-sandbox/open|run|close`、`POST /api/mirror/sessions/:id/token`（仅 401 过期时显式续期一次，不属于瞬时重试）。
+- 工具 description 写清「何时用/何时不要用/失败后怎么办」；工具名与 `inputSchema` 不变，`TOOLS` 仅新增描述文本，`initialize.instructions` 补充错误契约摘要。验证：`.lead-chrome-test/v84-tools-test.mjs` **129/129**（本次文档代理实跑）。
+
+### v4.13 任务级可观测性（v85，`OBSERVABILITY.md`）
+
+- 数据文件：`<MIRROR_DATA_DIR>/traces/<taskId>.json`（默认 `.data/traces/<taskId>.json`，原子写 tmp+fsync+rename，0600/目录 0700；不安全/超长 taskId 映射为 `t_<sha256 前 32 hex>.json`）。`finalizeTask` 的每条终态路径落盘；grader 完成后追加 `grader.run` 并重写；运行中任务内存可查（`status:"running"`），重启后仍可查；损坏文件备份为 `.corrupt-<ts>` 并跳过。
+- Trace 文档字段：`version:1`、`taskId`、`tenantId`、`userId`、`conversationId`、`taskTraceId`、`conversationTraceId`、`groupTraceId`、`userMessageId`、`status`（`running|done|error|cancelled`）、`startedAt`、`endedAt`、`durationMs`、`spans[]`、`metrics`、`failureAttribution`（成功为 `null`）、`error`（`{code,message}`，脱敏/截断）、`grader`、`tokens`、`usage`、`budgetHit`、`partial`、`createdAt`、`updatedAt`。
+- Span：`{spanId:"sp_0001", traceId=taskTraceId, parentSpanId, name, kind, startedAt, endedAt, durationMs, status:"ok|error|cancelled|running", attrs}`。`kind` 取值 `task|agent|llm_turn|tool|approval|sandbox|script|grader`；采集 `task.start`、`agent.phase`、`chat.message`、`tool_call`/`tool_result`、`approval.required`/`approval.decided`、`sandbox.acquire`/`sandbox.ready`、`script.sandbox.open`、`script.run`、`grader.run`、`error`、`task.finish`。**只记结构化元数据，不记 prompt/思维/正文/工具输入输出值/脚本代码/页面正文/密钥**：工具输入只记 `inputKeys`，消息只记 `textLength`/`messageId`，脚本只记 `language`/`runId`/`exitCode`/`errorCode` 等；错误文本截断 300 字符并脱敏（`sk-*`、`Bearer ...`、`password=...`、URL query），attrs 有键名黑名单与大小上限。
+- `metrics`（由 spans 聚合，读取时实时重算）：`llmTurns`、`toolCalls`、`toolErrors`、`approvalsRequested`、`approvalsDecided`、`approvalWaitMs`、`sandboxAcquireMs`、`sandboxReady`、`scriptRuns`、`scriptErrors`、`graderRuns`、`graderErrors`、`totalDurationMs`、`timeToFirstUsableMs`（任务创建到第一条 `chat.message` 的毫秒数，无文本为 `null`）、`tokens{inputTokens,outputTokens,cacheReadTokens,uncachedInputTokens,totalTokens}`、`totalTokens`。审批等待只计入 `approval.decided`，不计入模型耗时；未决 span 在任务收尾关闭并标 `TASK_ENDED`，未配对 `tool_call` 补 `tool_result`（`TOOL_RESULT_MISSING`）。
+- `failureAttribution`（失败/取消时确定性计算，优先级）：`budget`（`budgetHit==='time'` 或 `TIME_UP`/`TIMEOUT`/`BUDGET`）→ `policy-user`（取消/`CANCEL`/`ABORT`/审批拒绝/过期/`SANDBOX_DENIED`/`APPROVAL_DENIED`/`NETWORK_DENIED` 等）→ `environment`（`SANDBOX_*`/`AGENT_CORE_*`/`DSH_*`/`ENOENT`/`SPAWN*`）→ `grader`（`GRADER`/`GRADE_`）→ `model`（`MODEL`/`LLM`/`PROVIDER`/`RATE_LIMIT`/`CONTEXT_`）→ `tool`（失败 `tool_result` 或 `script.run` span）→ `unknown`。结构 `{category,spanId?,stepIndex?,evidence}`。
+- 保留/清理：每 owner 最多 **200** 个任务 trace、全局最多 **2000** 个文件，按 `updatedAt`（并列按文件 mtime）淘汰最旧；环境变量 `MIRROR_OBS_MAX_TASKS_PER_USER`、`MIRROR_OBS_MAX_TRACE_FILES`；删除会话/账号时 `removeConversation`/`removeOwner` 清理并在删除响应 `removed.taskTraces` 计数。
+- 路由（owner-scoped，按 `tenantId+userId` 匹配；跨用户/跨租户/未知 taskId 一律 404 `TRACE_NOT_FOUND`，不泄露存在性；非 GET 405）：
+  - `GET /api/mirror/tasks/:id/trace`（别名 `GET /api/mirror/traces/:taskId`）：200 返回 `{ok:true,...trace 文档平铺字段}`，含 `spans`/`metrics`/`failureAttribution`。
+  - `GET /api/mirror/traces?limit=&conversationId=`：列表摘要；`limit` 默认 20、范围 0–100；按任务 `startedAt` 倒序；返回 `{ok:true,items:[{taskId,taskTraceId,conversationTraceId,conversationId,status,startedAt,endedAt,durationMs,metrics,failureAttribution,error,grader,spanCount,createdAt,updatedAt}]}`；支持 `conversationId` 过滤；不含完整 `spans`。
+  - `GET /api/mirror/traces/stats`：聚合当前 owner 的 `tasks/completed/failed/cancelled/running`、`failureCategories`、`errorCodes[{code,count}]`、`tools[{tool,calls,failures}]`、`spanCounts`、`totalDurationMs/finishedTasks/avgDurationMs`、`totalTokens/totalLlmTurns/totalToolCalls/totalToolErrors`、`approvalWaitMs`、`sandboxAcquireMs`、`graderRuns/graderErrors`。`errorCodes` 聚合任务级 `trace.error.code` 与叶子失败 span（`tool_result`/`script.run`/`approval.decided`/`grader.run`/`error`），不重复计 `task.finish`/`agent.phase`。
+- 定位：spans 是调试/性能记录，**不进入签名链、不是防篡改证据**（有数据目录写权限者可改）；需要可验证证据用 `proof`。验证：`.lead-chrome-test/v85-obs-test.mjs` **56/56**（本次文档代理实跑）。
+
+### v4.13 全局搜索 / 命令面板（v85）
+
+- 前端组件 `web/js/components/search-palette.js` + `web/css/v85-search.css`；`⌘K`/`Ctrl+K` 切换开关（`isComposing`/`repeat` 忽略），`Esc` 关闭，`↑↓` 移动，`Enter` 打开；打开时关闭抽屉（避免重复搜索）；带 `role="dialog"`/`aria-modal="true"`、列表 `aria-label`/`aria-live="polite"`、`aria-activedescendant`、焦点恢复到触发元素；语言切换后重绘文案。入口：头部搜索 pill（`muse-header.js`，窄屏隐藏）、左栏/抽屉搜索入口。
+- 搜索范围（无后端改动）：① 会话——来自本地会话快照，匹配标题与消息正文，最多 8 条会话、每会话最多 2 条消息命中，片段用 DOM 节点构造 `<mark>` 高亮（不拼 `innerHTML`）；② 资料——调用既有 `POST /api/mirror/knowledge/search`（`api.searchKnowledge(query,20)`，服务端该路由 `scope:'user'` 按账号跨会话检索；请求 20 条、展示最多 8 条；220ms 防抖 + 序号防陈旧结果；有 loading/error/重试/未接线状态）；③ 页面与命令——`NAV_ITEMS` + 新建会话/打开设置/切换账号/打开活动与任务/打开浏览器，最多 8 条页面结果；空查询显示最近会话与常用命令；无结果显示提示与建议。
+- 文案键 `search.*`（zh/en 均有：`search.open`、`search.aria`、`search.placeholder`、`search.groups.*`、`search.recent`、`search.commands`、`search.sectionTitle`、`search.noResults`、`search.noResultsHint`、`search.knowledgeLoading`、`search.knowledgeNotWired`、`search.knowledgeFailed`、`search.matchTitle`、`search.roleUser`、`search.roleAgent`、`search.untitledConversation`、`search.pageSub`、`search.cmd*`、`search.hint*`）。验证：`.lead-chrome-test/v85-search-test.mjs` **67 passed / 0 failed**（本次文档代理实跑）。
+
+### v4.13 grader trace 与 initialUrl 来源（v86）
+
+- `mirror-gateway/receipt/store.js` 导出 `GRADER_TRACE_LIMITS={maxChars:4000,maxItems:20,excerptChars:300,inputChars:160,maxSources:30,maxUrlChars:2048,maxTitleChars:200}` 与 `graderTraceSummary(steps, sources)`：输出「已打开网页: …」、工具名列表（含 `(失败)`）与最多 20 条工具输出摘要（每条含入参 ≤160 字符、输出 ≤300 字符；总摘要 ≤4000 字符，超限截断加 `…`）；先做密钥脱敏（`Bearer/Basic`、token/password/secret/api_key/cookie 等键值、URL query 凭据、`sk-*`/`ghp_*`/`AKIA*`），再压平控制字符/空白；不读模型思维。
+- 回执来源：`receiptSourceCandidates()` 把浏览器导航（含 `browser_session_open` 的 `initialUrl`）的请求 URL 与最终 URL、`browser_search` 搜索页 URL 记入 `receipt.sources`；失败工具调用不贡献来源；URL 去重、脱敏、限长（`maxUrlChars`）。回执单步 `detail` 仍由 `RECEIPT_STEP_DETAIL_MAX=400` 截断（`server.js`）；grader 输入为回执 steps/sources 生成的 `traceSummary`。
+- Grader rubric 新增说明（`grader/run-grader.js` 第 5 条）：验收「页面上的事实」以 `[执行摘要]` 里工具输出原文为准，不因页面后来变化判错；只有执行摘要也无法支持答案时才判失败。
+- 已知限制（`eval/report-live2-2026-12-20.md`）：摘要 head-only 截断仍导致 4 条 grader 误判（豆瓣/主机列举/微博为截断，T17 为否定式回答无法验收）；live2 为 v86 网关 HEAD `2a9dbbb`（进程启动早于并行 v87 改动，未含 v87 代码）实测：8/8 trial 自动规则门禁通过（4 PASS + 4 `reverified-fixed`），`browser_session_open(initialUrl)` 已进入 receipt sources，`maxSessions=5` 生效。验证：`.lead-chrome-test/v86-grader-trace-test.mjs` **46/46**（本次文档代理实跑）。
+
+### v4.13 浏览器槽位与 TTL（v86，`BROWSER-SLOTS.md`）
+
+- 仅 `LocalChromeManager` / `config.js` 读取下列新环境变量（启动/构造时生效，改后需重启；新变量优先，旧变量兼容回退）：
+
+| 用途 | 新环境变量 | 旧环境变量（回退） | 默认值 |
+|---|---|---|---|
+| 并发会话上限 | `MIRROR_MAX_BROWSER_SESSIONS` | `MIRROR_MAX_SESSIONS` / `MAX_SESSIONS` | **5**（原 3） |
+| 空闲 TTL | `MIRROR_BROWSER_IDLE_TTL_MS` | `IDLE_TTL_SEC` | 600000ms（600s） |
+| detached TTL | `MIRROR_BROWSER_DETACHED_TTL_MS` | `DETACHED_TTL_SEC` | 120000ms（120s） |
+| 任务结束后的释放 TTL | `MIRROR_BROWSER_RELEASED_TTL_MS` | — | 默认等于 detached TTL |
+| 最大寿命 | `MIRROR_BROWSER_MAX_SESSION_TTL_MS` | `MAX_SESSION_TTL_SEC` | 3600000ms（1h） |
+| 回收扫描间隔 | `MIRROR_BROWSER_REAPER_INTERVAL_MS` | `MIRROR_REAPER_INTERVAL_MS` | 5000ms |
+
+- 毫秒变量允许 `0`；秒变量 ×1000。`config.js` 新增快照字段 `browserMaxSessions`/`browserIdleTtlMs`/`browserDetachedTtlMs`/`browserReleasedTtlMs`/`browserMaxSessionTtlMs`/`browserReaperIntervalMs`。`LocalChromeManager` 保留旧属性 `maxSessions`/`idleTtlSec`/`detachedTtlSec`/`maxSessionTtlSec`/`releasedTtlSec`；构造参数可覆盖 env。`RuntimeManager` 的 `maxSessions`/`idleTtlSec` 优先取 local manager 的值（health 的 `maxSessions` 因此显示 5；Docker 模式仍用 `ContainerManager` 旧逻辑，新 `MIRROR_BROWSER_*` 不作用于 Docker）。
+- 回收行为：`createSession()` 在启动 Chromium 前 `ensureCapacity()`：满槽先 `reapIdle({pressure:true})`（正常按 `max_ttl`/`released_ttl`/`detached_ttl`/`idle_ttl`，另立即回收非 `sandboxKeep` 且 `clients===0` 的会话），仍满则抛 `SessionLimitError`（`code=MAX_SESSIONS`，`server.js` 映射 HTTP 429 `{ok:false,error:'MAX_SESSIONS'}`），不死等。`sandboxKeep===true` 跳过 `detached_ttl` 与 `pressure_detached`，只按 `max_ttl` 或 `idle_ttl`（`lastActivityAt+idleTtlMs`，默认 600s）回收。
+- `released_ttl` 语义：manager 观察到 `sandboxKeep` 从 true 变为 false（或调用 `releaseSession(id,{ttlMs})`）时记 `releasedAtMs`，之后按 `releasedTtlMs` 回收（原因 `released_ttl`）。**截至 HEAD `8c9ba70`，`server.js` 只在任务收尾调用 `markSandboxSession(id,true)`（任务结束保留沙盒 10 分钟），没有调用 `markSandboxSession(id,false)` / `releaseSession`；因此 `released_ttl` 路径在生产任务收尾不会触发**，sandbox 会话仍按 `idle_ttl` 600s 或 `max_ttl` 回收（用户 DELETE 会话则立即销毁）。`releaseSession` 返回 `{found,released,destroyed,...}`，`ttlMs:0` 立即销毁。此为当前代码事实；live2 报告（v86 进程）同样观察到任务结束后 `sandboxKeep=true`、`releasedAt=null`、槽位满 5 后第 6 个浏览器任务 `browser_session_open` 失败并回退 `web_fetch`（eval FAIL）。**待验证**：重启到 HEAD 后的槽位回收行为。
+- 其他偏差：`server.js` 的 `SANDBOX_IDLE_TTL_SEC=600` 仍硬编码，若把 `MIRROR_BROWSER_IDLE_TTL_MS` 调成非 600s，复用判断与 reaper 可能不一致（需后续改 server）；`manager.getSummary()` 已实现但 health 尚未调用。验证：`.lead-chrome-test/v86-browser-slots-test.mjs` **47/47**（本次文档代理实跑）。
+
+### v4.13 剩余组件 i18n（v86）
+
+- `web/js/i18n.js` 的 zh/en 词典各 **1229** 键、键集合完全一致（缺键 0；本次文档代理用 Node 导入核对）。v86 补齐剩余组件文案：`artifact-strip`、`ask-user-card`、`browser-viewport`、`context-lens`、`grader-card`、`muse-header`、`plan-review`、`receipt-card`（均改用 `t()`），并新增 `search.*` 等键；`input-bridge.js` 无用户可见文案。所有带用户可见文案的组件均通过 `t()` 取文案。locale 仍为 `zh|en`，持久化 `localStorage["mioagent.ui.locale.v1"]`，默认按 `navigator.language`（en→en，否则 zh），缺失回退中文再回退 key，`<html lang>` 同步 `zh-CN`/`en`。验证：`.lead-chrome-test/v86-i18n-rem-test.mjs` **15/15**（本次文档代理实跑）。
+
+### v4.13 账号登录门、register 保护与限流（v87-auth，H2-A）
+
+- 环境变量：
+
+| 变量 | 默认 | 规则 |
+|---|---|---|
+| `MIRROR_REQUIRE_LOGIN` | 关（`false`） | 开启后所有 `/api/mirror/*`（`/api/mirror/health` 仍匿名）必须带有效账号登录 token；有密码账号无 token → 401 `LOGIN_REQUIRED`（`hint:"LOGIN_REQUIRED"`）；无密码账号 → 401 `LOGIN_REQUIRED` + `hint:"SET_PASSWORD_REQUIRED"` + `setupRequired:true`；`/api/auth/*` 不受门限制；MCP socket 由任务级 HMAC token 鉴权、不走登录门。关闭时无密码账号保持开放（demo 行为）。 |
+| `MIRROR_ADMIN_TOKEN` | 空 | 设置后 `POST /api/auth/register` 必须带 `X-Admin-Token: <token>` 或 `Authorization: Bearer <admin token>`（常量时间比较），否则 403 `ADMIN_REQUIRED`（即使有该账号登录会话）；admin token 不会被当作账号会话 token 接受；不写日志、不进入 DSH 沙盒（`MIRROR_*` 不在 `buildDshEnv` 白名单）。 |
+| `MIRROR_ALLOW_OPEN_REGISTER` | 开（`true`） | 仅在未设 admin token 且 `MIRROR_REQUIRE_LOGIN=0` 时生效。设 `0`：无密码账号匿名 register → 403 `ADMIN_REQUIRED`（`hint:"SET_PASSWORD_BY_ADMIN"`）；已有密码账号改密需该账号有效登录 token，否则 401 `LOGIN_REQUIRED`。默认 `1` 保持 demo 兼容（任何能连网关的进程可覆盖密码，**不要用于多租户**）。 |
+
+- `registerAccessError()` 判定顺序：① 设了 `MIRROR_ADMIN_TOKEN` → 必须 admin token，否则 403 `ADMIN_REQUIRED`；② 未设 admin 且 `MIRROR_REQUIRE_LOGIN=1` → 无密码账号 403 `ADMIN_REQUIRED`（只能 CLI/管理员预置），已有密码账号改密需该账号登录 token，否则 401；③ 未设 admin、REQUIRE_LOGIN=0、ALLOW_OPEN_REGISTER=1 → 开放（demo）；④ 未设 admin、REQUIRE_LOGIN=0、ALLOW_OPEN_REGISTER=0 → 新账号 403 `ADMIN_REQUIRED`，已有密码账号改密需登录 token，否则 401。register 成功会吊销该账号全部旧会话并返回新 token。
+- 登录限流：`POST /api/auth/login` 同一 `(tenant,user)` 5 分钟内连续失败 **5 次**：第 5 次失败即返回 429 `TOO_MANY_ATTEMPTS` + `Retry-After`；窗口内后续请求（即使密码正确）先 429；成功登录清零；内存 Map 上限 5000 条并懒清理过期项。register 与 CLI 不参与限流。
+- 登录 token：`createAuthSession()` 生成 `randomBytes(32).toString('hex')`，仅存网关进程内存 `authSessions`，TTL 12 小时；网关重启即失效。请求头接受 `X-Session-Token` 或 `Authorization: Bearer <账号登录 token>`（`sessionTokenFromRequest` 统一支持；`/api/auth/*` 还接受 body `token`）；MCP 的 `X-Mirror-Token` 是另一套凭据，不混用；账号登录 token 不能替代浏览器会话 `issueToken`，反之亦然。`POST /api/auth/logout` 可删除当前 token（前端暂无退出 UI）。
+- `scripts/set-password.mjs`：`node scripts/set-password.mjs --user <id> [--tenant default] [--password <pw>|--generate] [--data-dir <dir>]`；复用 `AccountStore`（scrypt 哈希、文件锁、原子写）直接写 `MIRROR_DATA_DIR/accounts.json`（默认 `mirror-gateway/.data`）；网关每次鉴权重读文件，无需重启；`--password` 不回显，`--generate` 打印一次随机密码；退出码 0/1；不输出 token（只给 curl 提示）。
+- 前端：`identity.headers()` 自动附带 `X-Session-Token`（`sessionStorage`，同标签刷新有效，新标签需重登）；artifact 下载改为带 token 的 `fetch`+`Blob`+`Content-Disposition` 文件名（5 分钟超时，不再裸 URL/`window.open`）；`api-client` 新增 `getProof`/`verifyProof`，`receipt-card` 优先使用；401 `LOGIN_REQUIRED` 弹登录 sheet，`SET_PASSWORD_REQUIRED`/`setupRequired:true` 弹「设置账号密码」sheet；register 失败在 sheet 内显示错误。已知：无退出登录 UI、token 存 JS 可读的 sessionStorage（XSS 可窃取）、无密码强度策略/会话列表/全部登出。
+- 验证：`.lead-chrome-test/v87-auth-test.mjs` **49/49**（隔离临时网关 + mock fetch；本次文档代理实跑）；`tests/v87-auth-test.mjs` 已并入 `run-all`。多租户启用组合与注意事项见 `docs/SECURITY.md` §6。
+
+### v4.13 DSH netns 网络隔离与模型代理 UDS relay（v87-netns，H2-C）
+
+- 默认开启：`runAgentTask()` 在沙盒启用时默认 `--unshare-net`；`resolveDshSandbox()` 的 bwrap 探针改用 `--unshare-all`（含 netns）；`buildDshSandboxArgs()` 默认输出 `--unshare-net`，仅 `unshareNet:false` 时输出旧 `--share-net`。netns 内只有 `lo`（bwrap 0.11.1 自带 UP），无宿主回环/网关/其他 TCP 路由，无 DNS/外网。MCP 仍经 `/tmp/mcp-gateway.sock`（UDS bind-mount），不依赖网络命名空间。
+- 模型代理：`startModelProxy()` 支持 UDS 监听（每次 run 唯一短路径 `<ROOT>/.tmp/model-proxy-<pid>-<ts>-<rand>.sock`，超 100 字节改用 `/tmp/mirror-model-*.sock`，chmod 0600；close 时删除）与 TCP 回退（非 netns 模式保留 `127.0.0.1:<随机端口>`；`MIRROR_MODEL_PROXY_TCP=1` 在非 netns 下强制只开 TCP）。**netns 模式必须拿到 UDS**，否则任务失败，不回退宿主 TCP/真实 key。
+- 沙盒内 relay：`mirror-gateway/agent-core/model-relay.mjs`（只读 bind 到 `/tmp/model-relay.mjs`）作为沙盒 PID 1，监听 `127.0.0.1:<relayPort>`（默认 18080；每个沙盒独立 netns 不冲突），逐连接转发到 bind 挂载的 `/tmp/model-proxy.sock`，再 spawn DSH 并转发 SIGTERM/SIGINT/SIGHUP、随 DSH 退出。DSH 只见 `DEEPSEEK_BASE_URL=http://127.0.0.1:<relayPort>/v1` 与随机占位符 `DEEPSEEK_API_KEY=dsh-local-<48hex>`；真实 key 只在网关进程注入上游 `x-api-key` + `Authorization: Bearer`；relay 配置经 argv 传递，不进入 DSH env，DSH env 仍无 `MIRROR_*`/真实 key。
+- Fail-closed：netns 模式下以下情况直接返回 `DSH_MODEL_PROXY_UNAVAILABLE`（不 spawn DSH、不注入真实 key、不回退宿主网络）：`model.env` 缺 `DEEPSEEK_API_KEY`/`DEEPSEEK_BASE_URL`；上游 URL 非法或模型代理启动失败；UDS 监听失败（即使 TCP 回退成功也拒绝）；沙盒 relay 监听失败（退出码 86 + stderr marker）、UDS 探测失败或启动 DSH 失败。
+- 开关：`MIRROR_DSH_UNSHARE_NET` 默认 **on**；`off/0/false/no/disabled` 恢复旧 `--share-net` + TCP 模型代理、不启动 relay（仅调试/回滚，会重新暴露 H2 网络风险）；`MIRROR_MODEL_PROXY_TCP=1` 非 netns 强制 TCP（netns 下仍必须 UDS，可额外开 TCP 仅诊断）；`MIRROR_MODEL_RELAY_PORT` 默认 18080（非法值 relay fail-closed）；`MIRROR_DSH_SANDBOX=off` 仍为显式 UNSAFE 宿主运行（无 bwrap/netns），生产不应设置。
+- 清理：`finally` 关闭 listener、删除 `model-proxy-*.sock` 与临时 patch；relay 随 DSH 退出；SIGKILL 可能留下唯一命名的 stale socket（不影响后续 run，可手工清理）。验证：`.lead-chrome-test/v87-netns-test.mjs` **30/30**（真实 bwrap + netns：宿主 TCP `ECONNREFUSED`、`127.0.0.1:8790` refused、relay→mock upstream 真实 key 注入、真实 bundled DSH 完成 `NETNS-OK`、MCP UDS 200、opt-out 恢复共享网络、fail-closed 3 例、无 socket 残留）；`v81-dsh-sandbox-test.mjs` 33/33（更新为不可达断言）、`v83-h1fix-test.mjs` 33/33、`v82-gateway-auth-test.mjs` 55/55（本次文档代理实跑 v87-netns；其余为 `NETNS.md` 报告/日志）。**待验证**：真实 provider 回归（当前用 mock upstream SSE 验证 relay/UDS/真实 key 注入）。
+
+### v4.13 验证状态与待验证
+
+- `node tests/run-all.mjs`：**25/25 文件通过、0 失败**（`tests/test-results.json`：`startedAt 2026-12-20T09:01:22.394Z` / `finishedAt 09:02:15.689Z`，即 17:01–17:02 +08；含 v85 安全回归与 v87-auth；本次文档代理未重跑 `run-all`，按落盘结果 + `.lead-chrome-test/v87-run-all*.log`）。`tests/` 实际 25 个 `*test.mjs`（另 `run-all.mjs` 不计）：`v42-mcp-links`、`v42-rate-backpressure`、`v47-http-regression`、`v47-mcp-regression`、`v47-store-regression`、`v48-knowledge`、`v48-locate`、`v49-budget`、`v49-prompt-injection`、`v50-ref`、`v51-doctor`、`v51-feedback`、`v51-receipt`、`v53-grader`、`v53-notes`、`v53-usage`、`v57-failreceipt`、`v58-delivery`、`v70-chat-timeline`、`v70-event-stream`、`v72-dshupgrade`、`v82-knowledge-scope`、`v85-security-gateway`、`v85-security-regression`、`v87-auth`（均 `*-test.mjs`）。
+- 本次文档代理实际运行/复核的专项（`.lead-chrome-test/`）：`v87-auth-test.mjs` **49/49**、`v87-netns-test.mjs` **30/30**、`v85-security-gateway-test.mjs` **38/38** + `v85-security-regression-test.mjs` **15/15**（合计 **53**）、`v84-proof-test.mjs` **12 passed / 0 failed**、`v84-tools-test.mjs` **129/129**、`v85-obs-test.mjs` **56/56**、`v85-search-test.mjs` **67 passed / 0 failed**、`v86-grader-trace-test.mjs` **46/46**、`v86-browser-slots-test.mjs` **47/47**、`v86-i18n-rem-test.mjs` **15/15**。未重跑：`v81-dsh-sandbox`（33/33）、`v83-h1fix`（33/33）、`v82-gateway-auth`（55/55）、`v80-hashid`（81 checks）、`v79-sandbox-security`（33/33）、`v83-upload`（58/58），以 `NETNS.md` / 既有报告为准。
+- 评估：offline `node eval/run-eval.mjs --mode offline` 最近落盘 **17 PASS + 4 known-defect + 0 意外失败**（`eval/results/v87-offline-final*`）；live2（v86 网关，8 条用例）**8/8 trial 规则门禁通过：4 PASS + 4 `reverified-fixed`**，但 grader 仍有 4 条误判（摘要截断/否定式），见 `eval/report-live2-2026-12-20.md`。**真实模型 live 全量（30 条）与 pass^k 仍未跑**；live 的 `llm`/`human` 判据仍 `not_evaluated`；本轮未采集 token/TTFC。
+- **待验证**：① 真实网关重启到 HEAD `8c9ba70` 后的 v87 端到端（登录门开启组合、netns relay + 真实 provider、观测 spans/proof 路由、`MIRROR_DSH_UNSHARE_NET=off` 调试回退）；② 浏览器槽位任务结束回收（HEAD 已移除 finalize release，`released_ttl` 生产不触发；需决定是否恢复任务结束释放或维持 10 分钟保留）；③ 前端真实浏览器下的 ⌘K 搜索、i18n 全组件、登录 sheet/artifact 下载/proof 验证 UI 端到端；④ 真实模型 live 全量评估与 grader 摘要截断/否定式误判改进；⑤ `start-dsh.sh` 跟随版本指针未接线（v4.11 遗留）；⑥ H2 剩余项：demo 默认登录门关闭/开放注册、模型占位符配额、脚本 `network:true` 任意公网、bwrap 无 seccomp/磁盘配额、proof 单密钥无轮换（详见 `docs/SECURITY.md`）。
+
+---
+
 ## v3.5 契约（新增，最高优先级；以下旧章节保留）
 
 v3.5 不引入 npm 依赖；存储仍在 gateway 侧 `mirror-gateway/.data/*.json`，按 `tenantId\0userId` 隔离、原子写（临时文件 + rename）。新增模块：`memory/store.js`、`skills/store.js`、`library/store.js`、`uploads/store.js`、`scheduler/store.js`、`share/store.js`；扩展 `connectors/store.js`、`agent-core/agent-runner.js`、`server.js`、`web/`。

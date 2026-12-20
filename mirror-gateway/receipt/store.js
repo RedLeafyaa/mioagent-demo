@@ -28,7 +28,10 @@ const RECEIPT_LIMITS = Object.freeze({
   steps: 100,
   stepTool: 64,
   stepStatus: 32,
-  stepDetail: 500,
+  // v88-grader2: 400 (gateway) / 500 (store) head-only dropped late evidence
+  // (Permission denied, list items 6+, etc.). 800 head+tail keeps the
+  // per-step receipt bounded while preserving both ends of long output.
+  stepDetail: 800,
   sources: 30,
   sourceUrl: 2048,
   sourceTitle: 200,
@@ -71,13 +74,29 @@ function clipTrim(value, max) {
   return clip(value, max).trim();
 }
 
+// v88-grader2: head+tail clip that returns exactly `max` chars for long text,
+// so late evidence (Permission denied, list tail) survives receipt storage.
+function clipHeadTail(value, max) {
+  if (value === undefined || value === null) return '';
+  const text = (typeof value === 'string' ? value : String(value)).trim();
+  if (text.length <= max) return text;
+  if (max <= 2) return text.slice(0, max);
+  const headLen = Math.ceil((max - 2) * 0.6);
+  const tailLen = max - 2 - headLen;
+  return `${text.slice(0, headLen)}…${text.slice(text.length - tailLen)}…`;
+}
+
 // v86-grader-trace: bounded, secret-redacted evidence helpers shared by the
 // gateway receipt collector and the independent grader trace summary.
+// v88-grader2: raised so late/negative evidence (Permission denied, list items
+// after the first few, timeouts) survives truncation. Per-step receipt detail
+// is capped at 800 chars (head+tail); the grader sees up to 30 steps and
+// 10000 chars of evidence.
 export const GRADER_TRACE_LIMITS = Object.freeze({
-  maxChars: 4000,
-  maxItems: 20,
-  excerptChars: 300,
-  inputChars: 160,
+  maxChars: 10000,
+  maxItems: 30,
+  excerptChars: 800,
+  inputChars: 200,
   maxSources: 30,
   maxUrlChars: 2048,
   maxTitleChars: 200,
@@ -101,7 +120,33 @@ function redactSecrets(value) {
   return text;
 }
 
-function traceClean(value, max) {
+// v88-grader2: shared failure/error keyword detection. Used both by the
+// gateway step-detail clip (to keep a keyword window from the omitted middle)
+// and by the trace summary (to prioritize error/limitation steps).
+const BENIGN_ERROR_FIELD_RE = /["']?(?:errors?|errorCount)["']?\s*[:=]\s*(?:null|false|0|""|\[\]|\{\})/gi;
+const STEP_ERROR_KEYWORD_RE = /permission denied|access denied|operation not permitted|not permitted|\beacces\b|\beperm\b|timeout|timed out|timedout|max[_ ]sessions|session limit|econnrefused|econnreset|enotfound|network[_ ]?(?:error|fail|timeout|denied|unreachable)|sandbox[_ ]?(?:denied|blocked|violation|error|fail|limit)|approval required|forbidden|unauthorized|blocked|denied|refused|exit code [1-9]|exitcode["']?\s*[:=]\s*[1-9]|权限|拒绝|超时|沙盒|沙箱|失败/i;
+const STEP_ERROR_TOKEN_RE = /\b(?:NETWORK|SANDBOX|MAX_SESSIONS|EACCES|EPERM|ECONNREFUSED|ECONNRESET|ENOTFOUND)(?:_[A-Z0-9]+)?\b/;
+const TRACE_FAILURE_STATUSES = new Set(['error', 'failed', 'failure', 'timeout', 'timedout', 'errored', 'killed', 'aborted']);
+
+/**
+ * Index of the first failure/limitation keyword in `text`, or -1. Benign
+ * fields such as `"error": null` / `errors: 0` are ignored.
+ */
+export function findImportantStepMatch(text) {
+  if (typeof text !== 'string' || !text) return -1;
+  const cleaned = text.replace(BENIGN_ERROR_FIELD_RE, ' ');
+  const keyword = STEP_ERROR_KEYWORD_RE.exec(cleaned);
+  if (keyword) return keyword.index;
+  const token = STEP_ERROR_TOKEN_RE.exec(cleaned);
+  return token ? token.index : -1;
+}
+
+/** True when the text mentions an error/limitation worth prioritizing. */
+export function isImportantStepText(text) {
+  return findImportantStepMatch(text) >= 0;
+}
+
+function traceFlatten(value) {
   if (value === undefined || value === null) return '';
   let text;
   if (typeof value === 'string') text = value;
@@ -109,21 +154,68 @@ function traceClean(value, max) {
     try { text = JSON.stringify(value); } catch { text = String(value); }
   }
   if (typeof text !== 'string') text = String(value);
-  text = redactSecrets(text)
+  return redactSecrets(text)
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function traceClean(value, max) {
+  const text = traceFlatten(value);
   if (max <= 0) return '';
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
+// v88-grader2: keep both the head and the tail of long tool output so evidence
+// that only appears at the end (errors, permission denials, later list
+// entries) is not lost. The trailing ellipsis marks truncation (kept for
+// compatibility with the v86 excerpt contract).
+function traceHeadTail(text, max) {
+  if (!text || max <= 0) return '';
+  if (text.length <= max) return text;
+  if (max <= 2) return text.slice(0, max);
+  const headLen = Math.ceil((max - 2) * 0.6);
+  const tailLen = max - 2 - headLen;
+  return `${text.slice(0, headLen)}…${text.slice(text.length - tailLen)}…`;
+}
+
+// v88-grader2: extract host+path keys from URLs cited in the final answer so
+// the steps that actually fetched those pages are prioritized.
+function citedUrlKeys(finalText) {
+  if (typeof finalText !== 'string' || !finalText) return [];
+  const keys = [];
+  const seen = new Set();
+  const pattern = /https?:\/\/[^\s"'<>()\[\]{}]+/gi;
+  for (const match of finalText.matchAll(pattern)) {
+    const raw = match[0].replace(/[.,;:!?，。；：！？）】》」』、]+$/u, '');
+    let key = '';
+    try {
+      const parsed = new URL(raw);
+      key = `${parsed.hostname}${parsed.pathname}`;
+    } catch {
+      key = raw.replace(/^https?:\/\//i, '').split(/[?#]/)[0];
+    }
+    key = key.replace(/\/+$/, '').toLowerCase();
+    if (key.length < 6 || seen.has(key)) continue;
+    seen.add(key);
+    keys.push(key);
+    if (keys.length >= 20) break;
+  }
+  return keys;
+}
+
 /**
  * Bounded plain-text evidence summary for the independent grader.
- * Includes the opened URL list, tool names and a short excerpt of each tool
+ * Includes the opened URL list, tool names and a bounded excerpt of each tool
  * result (plus optional input excerpt for bash/script commands). Never reads
  * model thinking and redacts credential-shaped text before clipping.
+ *
+ * v88-grader2: raised budgets (30 items / 10000 chars / 800 per step), keeps
+ * output head+tail, and prioritizes error/limitation steps and steps matching
+ * URLs cited in the final answer (`options.finalText`). Selected steps are
+ * rendered in chronological order.
  */
-export function graderTraceSummary(steps, sources) {
+export function graderTraceSummary(steps, sources, options = {}) {
   const limits = GRADER_TRACE_LIMITS;
   const lines = [];
   const urls = [];
@@ -142,26 +234,77 @@ export function graderTraceSummary(steps, sources) {
     if (urlLine.length > 1600) urlLine = `${urlLine.slice(0, 1599)}…`;
     lines.push(urlLine);
   }
+  const cited = citedUrlKeys(typeof options?.finalText === 'string' ? options.finalText : '');
   const toolNames = [];
-  const outputLines = [];
-  for (const step of Array.isArray(steps) ? steps : []) {
+  const entries = [];
+  let validSteps = 0;
+  for (let index = 0; index < (Array.isArray(steps) ? steps.length : 0); index += 1) {
+    const step = steps[index];
     if (!step || typeof step !== 'object') continue;
+    validSteps += 1;
     const tool = traceClean(step.tool || 'tool', 80) || 'tool';
-    const failed = step.status === 'error' || step.status === 'failed';
+    const status = typeof step.status === 'string' ? step.status.toLowerCase() : '';
+    const failed = TRACE_FAILURE_STATUSES.has(status);
     if (toolNames.length < limits.maxItems) {
       toolNames.push(`${tool}${failed ? '(失败)' : ''}`);
     }
-    if (outputLines.length >= limits.maxItems) continue;
-    const input = traceClean(step.inputExcerpt ?? step.input ?? '', limits.inputChars);
-    const output = traceClean(step.detail ?? step.resultExcerpt ?? step.excerpt ?? '', limits.excerptChars);
-    if (!input && !output) continue;
-    const parts = [];
-    if (input) parts.push(`入参: ${input}`);
-    if (output) parts.push(`输出: ${output}`);
-    outputLines.push(`- ${tool}${failed ? '(失败)' : ''}: ${parts.join(' | ')}`);
+    const inputRaw = traceFlatten(step.inputExcerpt ?? step.input ?? '');
+    const outputRaw = traceFlatten(step.detail ?? step.resultExcerpt ?? step.excerpt ?? '');
+    if (!inputRaw && !outputRaw) continue;
+    const combined = `${inputRaw}\n${outputRaw}`;
+    const combinedLower = combined.toLowerCase();
+    const important = failed || isImportantStepText(combined);
+    const citedHit = cited.some((key) => combinedLower.includes(key));
+    const evidenceTool = /(extract|bash|script_run|web_fetch|browser_search|read|grep|search)/i.test(tool);
+    const priority = important ? 0 : citedHit ? 1 : (evidenceTool ? 2 : 3);
+    entries.push({ index, tool, failed, inputRaw, outputRaw, priority });
   }
-  if (toolNames.length) lines.push(`工具调用: ${toolNames.join(', ')}`);
-  if (outputLines.length) lines.push('工具输出摘要:', ...outputLines);
+  if (toolNames.length) {
+    const extra = validSteps > toolNames.length ? ` …(+${validSteps - toolNames.length} 步)` : '';
+    lines.push(`工具调用: ${toolNames.join(', ')}${extra}`);
+  }
+  if (entries.length) {
+    // Priority order: errors/keyword hits first, then cited-URL steps, then
+    // evidence-producing tools, then the rest. Within a priority, newest first
+    // (closest to the final answer). The selected set is rendered chronologically.
+    const candidates = [...entries].sort((a, b) => (
+      a.priority - b.priority || b.index - a.index
+    ));
+    const outputHeader = '工具输出摘要:';
+    let used = lines.join('\n').length + (lines.length ? 1 : 0) + outputHeader.length;
+    const remainingBudget = () => limits.maxChars - used;
+    const render = (entry, outputMax) => {
+      const input = traceClean(entry.inputRaw, limits.inputChars);
+      const output = traceHeadTail(entry.outputRaw, outputMax);
+      const parts = [];
+      if (input) parts.push(`入参: ${input}`);
+      if (output) parts.push(`输出: ${output}`);
+      return `- ${entry.tool}${entry.failed ? '(失败)' : ''}: ${parts.join(' | ')}`;
+    };
+    const selected = [];
+    for (const entry of candidates) {
+      if (selected.length >= limits.maxItems) break;
+      const full = render(entry, limits.excerptChars);
+      if (full.length + 1 <= remainingBudget()) {
+        selected.push({ entry, line: full });
+        used += full.length + 1;
+        continue;
+      }
+      const input = traceClean(entry.inputRaw, limits.inputChars);
+      const prefix = `- ${entry.tool}${entry.failed ? '(失败)' : ''}: ${input ? `入参: ${input} | ` : ''}`;
+      const availableOutput = remainingBudget() - prefix.length - '输出: '.length - 1;
+      if (availableOutput >= 80) {
+        const line = render(entry, availableOutput);
+        selected.push({ entry, line });
+        used += line.length + 1;
+      }
+      if (remainingBudget() < 80) break;
+    }
+    if (selected.length) {
+      selected.sort((a, b) => a.entry.index - b.entry.index);
+      lines.push(outputHeader, ...selected.map((item) => item.line));
+    }
+  }
   let summary = lines.join('\n');
   if (summary.length > limits.maxChars) {
     summary = `${summary.slice(0, limits.maxChars - 1)}…`;
@@ -316,7 +459,7 @@ function normalizeSteps(raw) {
     const status = clipTrim(entry.status, RECEIPT_LIMITS.stepStatus) || 'done';
     const step = { tool, status };
     if (entry.detail !== undefined && entry.detail !== null) {
-      const detail = textField(entry.detail, RECEIPT_LIMITS.stepDetail);
+      const detail = clipHeadTail(entry.detail, RECEIPT_LIMITS.stepDetail);
       if (detail) step.detail = detail;
     }
     out.push(step);

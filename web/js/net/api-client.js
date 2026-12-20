@@ -392,6 +392,26 @@ export function createApiClient({
       return request(`/api/mirror/tasks${query}`);
     },
 
+    // v88-ui-trace — task-level observability (spans + metrics + failure
+    // attribution; see OBSERVABILITY.md). All three go through request() so
+    // the identity headers and LOGIN_REQUIRED handling apply.
+    getTaskTrace(taskId) {
+      return request(`/api/mirror/tasks/${encodeURIComponent(String(taskId ?? ''))}/trace`);
+    },
+
+    listTraces({ limit } = {}) {
+      const params = new URLSearchParams();
+      if (limit !== undefined && limit !== null && String(limit) !== '') {
+        params.set('limit', String(limit));
+      }
+      const query = params.toString() ? `?${params.toString()}` : '';
+      return request(`/api/mirror/traces${query}`);
+    },
+
+    getTraceStats() {
+      return request('/api/mirror/traces/stats');
+    },
+
     getConnectors() {
       return request('/api/mirror/connectors');
     },

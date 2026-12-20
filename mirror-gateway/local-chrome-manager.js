@@ -910,6 +910,7 @@ export class LocalChromeManager extends EventEmitter {
     //   MIRROR_BROWSER_RELEASED_TTL_MS (default = detached TTL)
     //   MIRROR_BROWSER_MAX_SESSION_TTL_MS (default 3600000; legacy MAX_SESSION_TTL_SEC)
     //   MIRROR_BROWSER_REAPER_INTERVAL_MS (default 5000; legacy MIRROR_REAPER_INTERVAL_MS)
+    //   MIRROR_BROWSER_PRESSURE_IDLE_MS (default 60000; only used under slot pressure)
     const cfg = getConfig(process.env);
     const maxSessionsOpt = Number(options.maxSessions);
     this.maxSessions = Number.isFinite(maxSessionsOpt) && maxSessionsOpt > 0
@@ -919,6 +920,7 @@ export class LocalChromeManager extends EventEmitter {
     this.idleTtlMs = optionDurationMs(options, 'idleTtlMs', 'idleTtlSec', cfg.browserIdleTtlMs);
     this.maxSessionTtlMs = optionDurationMs(options, 'maxSessionTtlMs', 'maxSessionTtlSec', cfg.browserMaxSessionTtlMs);
     this.releasedTtlMs = optionDurationMs(options, 'releasedTtlMs', 'releasedTtlSec', cfg.browserReleasedTtlMs);
+    this.pressureIdleMs = optionDurationMs(options, 'pressureIdleMs', 'pressureIdleSec', cfg.browserPressureIdleMs);
     // Keep the second-based aliases (server.js / bridge registerSession read
     // manager.idleTtlSec; older callers may read the others).
     this.detachedTtlSec = Math.ceil(this.detachedTtlMs / 1000);
@@ -980,6 +982,15 @@ export class LocalChromeManager extends EventEmitter {
 
   async init() {
     this.chromeInfo = this.getInfo();
+    logger.info('[local-chrome] reaper config', {
+      maxSessions: this.maxSessions,
+      reaperIntervalMs: this.reaperIntervalMs,
+      idleTtlMs: this.idleTtlMs,
+      detachedTtlMs: this.detachedTtlMs,
+      releasedTtlMs: this.releasedTtlMs,
+      maxSessionTtlMs: this.maxSessionTtlMs,
+      pressureIdleMs: this.pressureIdleMs,
+    });
     if (!this.chromeInfo.available) {
       logger.info('[local-chrome] unavailable', { reason: this.chromeInfo.reason });
       return;
@@ -1056,6 +1067,7 @@ export class LocalChromeManager extends EventEmitter {
       releasedTtlMs: this.releasedTtlMs,
       maxSessionTtlMs: this.maxSessionTtlMs,
       reaperIntervalMs: this.reaperIntervalMs,
+      pressureIdleMs: this.pressureIdleMs,
       sessions,
     };
   }
@@ -1720,11 +1732,15 @@ export class LocalChromeManager extends EventEmitter {
    * - idle_ttl: sandboxKeep (or viewed agent) session with no activity.
    * - pressure_detached (only with pressure=true): non-kept session with no
    *   WS viewer, reclaimed immediately when all slots are full.
+   * - pressure_keep_idle (only with keepPressure=true): kept sandbox session
+   *   with no WS viewer that has been idle for at least pressureIdleMs. Used by
+   *   ensureCapacity() only after the normal pressure pass failed to free a
+   *   slot, and only for the oldest kept sessions needed to make room.
    *
-   * sandboxKeep sessions are never reclaimed by detached/pressure rules; they
-   * only expire via max_ttl or idle_ttl.
+   * sandboxKeep sessions are never reclaimed by detached/pressure rules; on the
+   * normal (no-pressure) path they only expire via max_ttl or idle_ttl (10 min).
    */
-  collectReapable(now = Date.now(), { pressure = false } = {}) {
+  collectReapable(now = Date.now(), { pressure = false, keepPressure = false } = {}) {
     const candidates = [];
     for (const session of this.sessions.values()) {
       if (session.closing) continue;
@@ -1767,10 +1783,17 @@ export class LocalChromeManager extends EventEmitter {
         reason = 'idle_ttl';
       } else if (pressure && !session.sandboxKeep && clients === 0) {
         reason = 'pressure_detached';
+      } else if (
+        keepPressure &&
+        session.sandboxKeep &&
+        clients === 0 &&
+        now - (session.lastActivityAt || session.createdAtMs || 0) >= this.pressureIdleMs
+      ) {
+        reason = 'pressure_keep_idle';
       }
       if (reason) candidates.push({ session, reason });
     }
-    if (pressure) {
+    if (pressure || keepPressure) {
       candidates.sort(
         (a, b) => (a.session.lastActivityAt || 0) - (b.session.lastActivityAt || 0),
       );
@@ -1779,19 +1802,40 @@ export class LocalChromeManager extends EventEmitter {
   }
 
   /**
-   * Make room for a new session. Reclaims idle/completed sessions first and
-   * throws MAX_SESSIONS if no slot can be freed (never waits for TTL).
+   * Make room for a new session. Reclaims idle/completed sessions first; if
+   * every slot is still held by kept sandboxes, reclaims only the oldest kept
+   * sessions that have been idle (clients===0) for at least pressureIdleMs.
+   * Throws MAX_SESSIONS if no slot can be freed (never waits for TTL).
    */
-  async ensureCapacity() {
+  async ensureCapacity({ now = Date.now() } = {}) {
     if (this.sessions.size + this.creating < this.maxSessions) {
       return { ok: true, reaped: [] };
     }
-    const reaped = await this.reapIdle({ pressure: true });
+    // Phase 1: TTL reclaims + immediate reclaim of non-kept detached sessions.
+    const reaped = await this.reapIdle({ now, pressure: true });
     if (this.sessions.size + this.creating < this.maxSessions) {
       return { ok: true, reaped };
     }
+    // Phase 2: still full — reclaim the oldest kept-but-idle sessions, one
+    // slot at a time, so a burst of new conversations does not wipe every
+    // retained sandbox at once. Active (clients>0) and recently used kept
+    // sessions are never touched; the 10-minute retention path stays intact
+    // whenever there is no pressure.
+    const keepReaped = [];
+    for (let attempt = 0; attempt <= this.maxSessions; attempt += 1) {
+      if (this.sessions.size + this.creating < this.maxSessions) break;
+      const needed = this.sessions.size + this.creating - this.maxSessions + 1;
+      const before = this.sessions.size;
+      const batch = await this.reapIdle({ now, keepPressure: true, limit: needed });
+      keepReaped.push(...batch);
+      if (batch.length === 0) break;
+      if (this.sessions.size >= before) break;
+    }
+    if (this.sessions.size + this.creating < this.maxSessions) {
+      return { ok: true, reaped: [...reaped, ...keepReaped] };
+    }
     throw new SessionLimitError(
-      `并发浏览器会话已达上限 ${this.maxSessions}（已尝试回收空闲/已完成会话；请稍后重试或调整 MIRROR_MAX_BROWSER_SESSIONS / TTL）`,
+      `并发浏览器会话已达上限 ${this.maxSessions}（已尝试回收空闲/已完成会话及空闲超过 ${this.pressureIdleMs}ms 的保留会话；请稍后重试或调整 MIRROR_MAX_BROWSER_SESSIONS / MIRROR_BROWSER_PRESSURE_IDLE_MS）`,
     );
   }
 
@@ -1852,13 +1896,34 @@ export class LocalChromeManager extends EventEmitter {
    * v86-browser-slots: deterministic sweep that waits for cleanup. Used by
    * tests/tools and by ensureCapacity(); returns one result per session.
    */
-  async reapIdle({ now = Date.now(), pressure = false } = {}) {
+  async reapIdle({ now = Date.now(), pressure = false, keepPressure = false, limit = null } = {}) {
     if (this.stopping) return [];
-    const candidates = this.collectReapable(now, { pressure });
+    const candidates = this.collectReapable(now, { pressure, keepPressure });
+    const maxReaps = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : null;
     const results = [];
     for (const { session, reason } of candidates) {
+      if (maxReaps !== null && results.length >= maxReaps) break;
       if (!this.sessions.has(session.sessionId)) continue;
-      logger.info('[local-chrome] reaping session', { sessionId: session.sessionId, reason });
+      if (reason === 'pressure_keep_idle') {
+        const idleMs = now - (session.lastActivityAt || session.createdAtMs || 0);
+        logger.warn('[local-chrome] pressure reclaiming kept idle session', {
+          sessionId: session.sessionId,
+          reason,
+          idleMs,
+          pressureIdleMs: this.pressureIdleMs,
+          clients: session.clients || 0,
+          maxSessions: this.maxSessions,
+        });
+        this.emit('pressureReclaim', {
+          sessionId: session.sessionId,
+          reason,
+          idleMs,
+          pressureIdleMs: this.pressureIdleMs,
+          clients: session.clients || 0,
+        });
+      } else {
+        logger.info('[local-chrome] reaping session', { sessionId: session.sessionId, reason });
+      }
       try {
         const result = await this.destroySession(session.sessionId, { reason });
         results.push({ sessionId: session.sessionId, reason, ...result });

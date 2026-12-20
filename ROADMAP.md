@@ -218,9 +218,24 @@
 
 ---
 
-## 6. v4.10–v4.12 状态追加（2026-12-20）
+## 6. v4.10–v4.12 状态追加（2026-12-20，历史；v4.13 见 §7）
 
 - 已完成并提交（HEAD `4aeca1c`，v4.12 段）：可溯源哈希 ID 与 `GET /api/mirror/trace/:id`；MCP 网关 Unix socket + 任务级 `X-Mirror-Token`（路由白名单、identity 来自 token）；knowledge 会话作用域（`scope:'user'` 例外）与 sessions owner 过滤；DSH agent bwrap 文件沙盒、env 白名单、MCP patch 字面量、本地模型代理占位 key、`MIRROR_DSH_SANDBOX` fail-closed；脚本沙盒 `/proc/1/environ` 修复与 `network:true` egress 代理；上传 PDF 抽取/分段、附件路径校验、不可信文件围栏；`eval/` 评估框架（29 用例、offline 17 PASS + 4 known-defect）；一层子代理限制。
 - 文档已同步：`CONTRACTS.md` v4.12 节、`README.md`「v4.10–v4.12 安全与评测」、`AGENT-FLOW.md` §29、新增 `docs/SECURITY.md`。
 - 离线套件：`node tests/run-all.mjs` **22/22** 文件通过（2026-12-20 15:33–15:34 +08，`tests/test-results.json`）。
 - 仍未完成 / 待验证（承接 `docs/SECURITY.md`）：H2（DSH agent bash 共享宿主网络 + 网关普通 API 仍信 `X-User-Id` 头）；模型代理失败回退真实 key；脚本 `network:true` 允许任意公网；无 seccomp / 磁盘配额；多租户需登录密码 / 反向代理并轮换 `MIRROR_TOKEN_SECRET`、`DEEPSEEK_API_KEY`；`PROOF` 路由 / `TOOL-CONTRACT.md` 未落地；真实模型 live eval 全量未跑（工作区已有未提交最小 live：2 用例 PASS、llm 判据待判）；真实网关重启后的端到端未验收；`start-dsh.sh` 跟随版本指针未接线（v4.11 遗留）。
+
+---
+
+## 7. v4.13 状态追加（2026-12-20）
+
+- 已完成并提交（HEAD `8c9ba70`，v4.13 段；覆盖 v84–v87）：
+  - v84：可验证执行回执（哈希链 + Ed25519 签名、`GET /api/mirror/receipts/:id/proof`、`POST /api/mirror/proof/verify`、`GET /api/mirror/proof/public-key`、离线 `scripts/verify-proof.mjs`、回执卡验证按钮）；统一工具错误信封（`error.code/retryable/hint`）与只读调用的有界传输重试（`dsh-standalone/mcp-browser/TOOL-CONTRACT.md`）。
+  - v85：任务级可观测性 spans（`/api/mirror/tasks/:id/trace`、`/api/mirror/traces`、`/api/mirror/traces/stats`、`.data/traces/`、失败归因）；⌘K 全局搜索/命令面板（会话/资料/页面与命令）；安全回归套件并入 `tests/`。
+  - v86：grader trace 有界工具输出摘要 + `browser_session_open(initialUrl)` 入 receipt sources + rubric 说明；浏览器槽位/TTL 环境变量化（默认 5、idle 600s、detached 120s、released、max 1h、`MAX_SESSIONS`）；剩余组件 i18n（zh/en 各 1229 键）。
+  - v87：账号登录门（`MIRROR_REQUIRE_LOGIN`）、register 保护（`MIRROR_ADMIN_TOKEN`/`MIRROR_ALLOW_OPEN_REGISTER`）、登录限流 5 次/5 分钟、`scripts/set-password.mjs`、`X-Session-Token`/Bearer、前端 artifact/proof/401 流程；DSH netns 网络隔离（`--unshare-net` + 模型代理 UDS relay，fail-closed `DSH_MODEL_PROXY_UNAVAILABLE`，`MIRROR_DSH_UNSHARE_NET=off` 调试开关）。
+  - `8c9ba70`：移除任务收尾的 keep-release；任务结束仍保留 sandbox 10 分钟，`released_ttl` 仅显式清除 keep 时生效（live2 观察到槽位满 5 后第 6 个浏览器任务失败并回退 `web_fetch`）。
+- 文档已同步：`CONTRACTS.md` v4.13 节、`README.md`「v4.13 安全/评测/可观测」、`AGENT-FLOW.md` §30、`docs/SECURITY.md`（v4.13 基线/已验证清单/残留风险）、本文件。
+- 离线套件：`node tests/run-all.mjs` **25/25** 文件通过（`tests/test-results.json` 2026-12-20 17:01–17:02 +08）。本次文档代理实跑专项：v87-auth 49/49、v87-netns 30/30、v85-security 53（38+15）、v84-proof 12、v84-tools 129/129、v85-obs 56/56、v85-search 67、v86-grader-trace 46/46、v86-browser-slots 47/47、v86-i18n-rem 15/15。
+- 评估：offline 17 PASS + 4 known-defect；live2（v86 网关，8 条）4 PASS + 4 `reverified-fixed`、8/8 规则门禁通过，grader 仍 4 条误判（摘要截断/否定式）；真实模型 live 全量（30 条）与 pass^k 待验证（`eval/report-live2-2026-12-20.md`）。
+- 仍未完成 / 待验证：真实网关重启到 HEAD 后的 v87 端到端（登录门组合、netns + 真实 provider、proof/observability 路由、槽位回收）；前端真实浏览器下的 ⌘K/i18n/登录/artifact/proof 验证；H2 剩余项（默认 demo 登录门关闭/开放注册、模型占位符配额、脚本 `network:true` 任意公网、bwrap 无 seccomp/磁盘配额、proof 单密钥无轮换）；`start-dsh.sh` 跟随版本指针未接线（v4.11 遗留）。详见 `docs/SECURITY.md`。

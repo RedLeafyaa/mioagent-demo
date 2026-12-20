@@ -4,6 +4,7 @@
 
 import { el, clear, svgIcon, formatRelative, formatClock } from '../utils/dom.js';
 import { t } from '../i18n.js';
+import { createTaskTracePanel } from './task-trace.js';
 
 const SEGMENTS = [
   { id: 'tasks', icon: 'list', labelKey: 'activity.tab.tasks' },
@@ -37,6 +38,7 @@ function entriesFor(state, segment) {
       entries.push({
         icon: 'zap',
         id: `task:${task.taskId}`,
+        taskId: task.taskId,
         title: task.title || t('activity.realTask'),
         body: task.status === 'queued' ? t('activity.queuedHint') : task.status || '',
         meta: [task.taskId, formatRelative(task.createdAt)],
@@ -183,9 +185,48 @@ export function createActivityPage(ctx) {
   let lastKey = '';
   let lastName = '';
   let lastStatus = '';
+  // v88-ui-trace: one open inline trace panel per activity-page instance.
+  let openTraceTaskId = '';
+  let tracePanel = null;
+
+  function destroyTracePanel() {
+    if (tracePanel && typeof tracePanel.destroy === 'function') tracePanel.destroy();
+    tracePanel = null;
+  }
+
+  function closeTrace() {
+    if (!openTraceTaskId && !tracePanel) return;
+    destroyTracePanel();
+    openTraceTaskId = '';
+    lastKey = '';
+    update(ctx.store.getState());
+  }
+
+  function toggleTrace(taskId, title) {
+    const id = String(taskId || '');
+    if (!id) return;
+    if (openTraceTaskId === id) {
+      closeTrace();
+      return;
+    }
+    destroyTracePanel();
+    openTraceTaskId = id;
+    tracePanel = createTaskTracePanel(ctx.api, {
+      taskId: id,
+      title: title || '',
+      onClose: closeTrace,
+    });
+    lastKey = '';
+    update(ctx.store.getState());
+    void tracePanel.load();
+  }
 
   function setSegment(id) {
     if (!SEGMENTS.some((item) => item.id === id)) return;
+    if (openTraceTaskId || tracePanel) {
+      destroyTracePanel();
+      openTraceTaskId = '';
+    }
     activeSegment = id;
     for (const [key, button] of segButtons) {
       button.setAttribute('aria-selected', String(key === id));
@@ -196,14 +237,40 @@ export function createActivityPage(ctx) {
 
   function cardNode(entry) {
     const time = entry.ts ? formatClock(entry.ts) : '';
+    const main = el(
+      'div',
+      { class: 'activity-card__main' },
+      el('div', { class: 'activity-card__title', text: entry.title }),
+      entry.body ? el('div', { class: 'activity-card__body', text: entry.body }) : null,
+    );
+    if (entry.taskId && activeSegment === 'tasks') {
+      const expanded = openTraceTaskId === entry.taskId;
+      main.append(
+        el(
+          'div',
+          { class: 'activity-card__trace-actions' },
+          el(
+            'button',
+            {
+              class: 'activity-card__trace-btn',
+              type: 'button',
+              attrs: {
+                'aria-expanded': String(expanded),
+                'aria-label': t('trace.openAria', { title: entry.title }),
+              },
+              on: { click: () => toggleTrace(entry.taskId, entry.title) },
+            },
+            svgIcon('activity', 12),
+            el('span', { text: expanded ? t('trace.hide') : t('trace.open') }),
+          ),
+        ),
+      );
+    }
     return el(
       'article',
       { class: 'activity-card' },
       el('span', { class: 'activity-card__icon', attrs: { 'aria-hidden': 'true' } }, svgIcon(entry.icon || 'circle', 16)),
-      el('div', { class: 'activity-card__main' },
-        el('div', { class: 'activity-card__title', text: entry.title }),
-        entry.body ? el('div', { class: 'activity-card__body', text: entry.body }) : null,
-      ),
+      main,
       time ? el('span', { class: 'activity-card__time', text: time }) : null,
     );
   }
@@ -243,7 +310,11 @@ export function createActivityPage(ctx) {
     }
 
     const entries = entriesFor(state, activeSegment);
-    const key = `${activeSegment}|${entries.map((item) => `${item.id}:${item.title}:${item.body}`).join('|')}`;
+    if (openTraceTaskId && !entries.some((entry) => entry.taskId === openTraceTaskId)) {
+      destroyTracePanel();
+      openTraceTaskId = '';
+    }
+    const key = `${activeSegment}|${openTraceTaskId}|${entries.map((item) => `${item.id}:${item.title}:${item.body}`).join('|')}`;
     if (key === lastKey) return;
     lastKey = key;
     clear(content);
@@ -292,7 +363,12 @@ export function createActivityPage(ctx) {
             : groupLabel,
         }),
       );
-      for (const entry of groups.get(group)) section.append(cardNode(entry));
+      for (const entry of groups.get(group)) {
+        section.append(cardNode(entry));
+        if (entry.taskId && entry.taskId === openTraceTaskId && tracePanel) {
+          section.append(tracePanel.el);
+        }
+      }
       content.append(section);
     }
   }

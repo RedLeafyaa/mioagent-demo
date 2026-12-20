@@ -1,0 +1,708 @@
+/* ==========================================================================
+   MioAgent v88 — task trace panel (spans timeline + metrics + failure
+   attribution), backed by GET /api/mirror/tasks/:id/trace.
+
+   Zero-build ES module. Every string goes through el()/textContent — no HTML
+   strings. Data is structured metadata only (see OBSERVABILITY.md): names,
+   statuses, durations, error codes and whitelisted attrs.
+   ========================================================================== */
+
+import { el, clear, svgIcon } from '../utils/dom.js';
+import { t } from '../i18n.js';
+
+const MAX_SPANS = 200;
+const MAX_ATTR_VALUE = 140;
+const MAX_NAME = 90;
+const MAX_DEPTH = 8;
+
+const STATUS_KEYS = {
+  running: 'trace.status.running',
+  ok: 'trace.status.ok',
+  done: 'trace.status.done',
+  success: 'trace.status.done',
+  error: 'trace.status.error',
+  failed: 'trace.status.error',
+  cancelled: 'trace.status.cancelled',
+  canceled: 'trace.status.cancelled',
+  pending: 'trace.status.pending',
+  queued: 'trace.status.queued',
+};
+
+const KIND_KEYS = {
+  task: 'trace.kind.task',
+  agent: 'trace.kind.agent',
+  llm_turn: 'trace.kind.llm_turn',
+  tool: 'trace.kind.tool',
+  approval: 'trace.kind.approval',
+  sandbox: 'trace.kind.sandbox',
+  script: 'trace.kind.script',
+  grader: 'trace.kind.grader',
+};
+
+const CATEGORY_KEYS = {
+  budget: 'trace.category.budget',
+  'policy-user': 'trace.category.policy_user',
+  environment: 'trace.category.environment',
+  grader: 'trace.category.grader',
+  model: 'trace.category.model',
+  tool: 'trace.category.tool',
+  unknown: 'trace.category.unknown',
+};
+
+// Only whitelisted, structured attrs are surfaced. Order is display order.
+const ATTR_KEYS = [
+  ['tool', 'trace.attr.tool'],
+  ['errorCode', 'trace.attr.errorCode'],
+  ['taskErrorCode', 'trace.attr.taskErrorCode'],
+  ['errorMessage', 'trace.attr.errorMessage'],
+  ['decision', 'trace.attr.decision'],
+  ['host', 'trace.attr.host'],
+  ['phase', 'trace.attr.phase'],
+  ['exitCode', 'trace.attr.exitCode'],
+  ['language', 'trace.attr.language'],
+  ['model', 'trace.attr.model'],
+  ['score', 'trace.attr.score'],
+  ['verdict', 'trace.attr.verdict'],
+  ['failureReason', 'trace.attr.failureReason'],
+  ['failureKind', 'trace.attr.failureKind'],
+  ['callId', 'trace.attr.callId'],
+  ['requestId', 'trace.attr.requestId'],
+  ['runId', 'trace.attr.runId'],
+  ['role', 'trace.attr.role'],
+  ['messageId', 'trace.attr.messageId'],
+  ['timedOut', 'trace.attr.timedOut'],
+  ['reused', 'trace.attr.reused'],
+  ['autoApproved', 'trace.attr.autoApproved'],
+  ['budgetHit', 'trace.attr.budgetHit'],
+  ['signal', 'trace.attr.signal'],
+];
+
+function asObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+function finiteNumber(value, fallback = 0) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return fallback;
+}
+
+function timeMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+function clampText(value, max) {
+  const text = String(value == null ? '' : value).trim();
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1)}…`;
+}
+
+function attrText(value) {
+  if (value === true) return t('trace.yes');
+  if (value === false) return t('trace.no');
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (typeof value === 'string') return clampText(value, MAX_ATTR_VALUE);
+  return '';
+}
+
+/** Format a millisecond duration as ms (<1s) or s (>=1s). */
+export function formatTraceDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1000) return t('trace.duration.ms', { n: Math.round(n) });
+  const seconds = n / 1000;
+  let text;
+  if (seconds >= 60) text = seconds.toFixed(0);
+  else if (seconds >= 10) text = seconds.toFixed(1);
+  else text = seconds.toFixed(2);
+  text = text.replace(/\.0+$/, '').replace(/(\.\d*?[1-9])0+$/, '$1');
+  return t('trace.duration.s', { n: text });
+}
+
+function durationMsOf(span) {
+  const direct = finiteNumber(span.durationMs, NaN);
+  if (Number.isFinite(direct)) return direct;
+  const start = timeMs(span.startedAt);
+  const end = timeMs(span.endedAt);
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) return end - start;
+  return NaN;
+}
+
+function statusKeyOf(value) {
+  const key = String(value == null ? '' : value).trim().toLowerCase();
+  return STATUS_KEYS[key] ? key : 'unknown';
+}
+
+function statusLabel(value) {
+  const key = statusKeyOf(value);
+  return STATUS_KEYS[key] ? t(STATUS_KEYS[key]) : t('trace.unknown');
+}
+
+function kindLabel(kind) {
+  const key = String(kind == null ? '' : kind).trim().toLowerCase();
+  if (!key) return '';
+  return KIND_KEYS[key] ? t(KIND_KEYS[key]) : clampText(key, 24);
+}
+
+function categoryLabel(category) {
+  const key = String(category == null ? '' : category).trim().toLowerCase();
+  return t(CATEGORY_KEYS[key] || CATEGORY_KEYS.unknown);
+}
+
+function traceSpans(trace) {
+  const raw = Array.isArray(trace.spans) ? trace.spans : [];
+  const out = [];
+  for (let index = 0; index < raw.length && out.length < MAX_SPANS; index += 1) {
+    const span = asObject(raw[index]);
+    if (span) out.push({ span, index });
+  }
+  return out;
+}
+
+function sortSpans(entries) {
+  return entries
+    .map(({ span, index }) => ({ span, index, start: timeMs(span.startedAt) }))
+    .sort((a, b) => {
+      const aTime = Number.isFinite(a.start) ? a.start : Number.MAX_SAFE_INTEGER;
+      const bTime = Number.isFinite(b.start) ? b.start : Number.MAX_SAFE_INTEGER;
+      if (aTime !== bTime) return aTime - bTime;
+      return a.index - b.index;
+    });
+}
+
+function spanDepths(entries) {
+  const byId = new Map();
+  for (const entry of entries) {
+    const id = String(entry.span.spanId || '');
+    if (id && !byId.has(id)) byId.set(id, entry.span);
+  }
+  const cache = new Map();
+  function depthOf(span, guard) {
+    if (cache.has(span)) return cache.get(span);
+    if (guard > 16) return 0;
+    const parentId = String(span.parentSpanId || '');
+    if (!parentId) return 0;
+    const parent = byId.get(parentId);
+    if (!parent) return 0;
+    const depth = Math.min(MAX_DEPTH, 1 + depthOf(parent, guard + 1));
+    cache.set(span, depth);
+    return depth;
+  }
+  return (span) => depthOf(span, 0);
+}
+
+function closeButton(onClose) {
+  if (typeof onClose !== 'function') return null;
+  return el(
+    'button',
+    {
+      class: 'task-trace__close',
+      type: 'button',
+      attrs: { 'aria-label': t('trace.close'), title: t('common.close') },
+      on: { click: () => onClose() },
+    },
+    svgIcon('x', 14),
+  );
+}
+
+function headNode({ taskId, status, subtitle, onClose }) {
+  const titleWrap = el(
+    'div',
+    { class: 'task-trace__head-main' },
+    el('span', { class: 'task-trace__head-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('activity', 16)),
+    el(
+      'div',
+      { class: 'task-trace__head-copy' },
+      el(
+        'div',
+        { class: 'task-trace__head-top' },
+        el('span', { class: 'task-trace__title', text: t('trace.title') }),
+        status
+          ? el('span', {
+              class: 'task-trace__status',
+              dataset: { status: statusKeyOf(status) },
+              text: statusLabel(status),
+            })
+          : null,
+      ),
+      subtitle ? el('div', { class: 'task-trace__subtitle', text: subtitle, attrs: { title: subtitle } }) : null,
+    ),
+  );
+  return el('header', { class: 'task-trace__head' }, titleWrap, closeButton(onClose));
+}
+
+function metricNode(key, label, value, title) {
+  return el(
+    'div',
+    { class: 'task-trace__metric', dataset: { metric: key } },
+    el('span', { class: 'task-trace__metric-label', text: label }),
+    el('span', {
+      class: 'task-trace__metric-value',
+      text: value,
+      attrs: title ? { title } : undefined,
+    }),
+  );
+}
+
+function metricsSection(trace, spans) {
+  const metrics = asObject(trace.metrics) || {};
+  const traceTokens = asObject(trace.tokens) || {};
+  const metricTokens = asObject(metrics.tokens) || {};
+  const inputTokens = finiteNumber(metricTokens.inputTokens, finiteNumber(traceTokens.inputTokens, 0));
+  const outputTokens = finiteNumber(metricTokens.outputTokens, finiteNumber(traceTokens.outputTokens, 0));
+  const totalTokens = finiteNumber(
+    metrics.totalTokens,
+    finiteNumber(metricTokens.totalTokens, finiteNumber(traceTokens.totalTokens, inputTokens + outputTokens)),
+  );
+  const llmTurns = finiteNumber(metrics.llmTurns, 0);
+  const toolCalls = finiteNumber(metrics.toolCalls, 0);
+  const spanErrors = spans.filter(({ span }) => String(span.status || '').toLowerCase() === 'error').length;
+  const failures = finiteNumber(metrics.toolErrors, spanErrors);
+  const durationMs = finiteNumber(
+    metrics.totalDurationMs,
+    finiteNumber(trace.durationMs, spans.length ? Math.max(0, ...spans.map(({ span }) => finiteNumber(durationMsOf(span), 0))) : 0),
+  );
+
+  const tokensTitle = t('trace.tokensDetail', {
+    input: inputTokens,
+    output: outputTokens,
+    total: totalTokens,
+  });
+
+  return el(
+    'div',
+    { class: 'task-trace__metrics-wrap' },
+    el('div', { class: 'task-trace__section-title', text: t('trace.metrics.title') }),
+    el(
+      'div',
+      { class: 'task-trace__metrics' },
+      metricNode('llm-turns', t('trace.metrics.llmTurns'), String(llmTurns)),
+      metricNode('tool-calls', t('trace.metrics.toolCalls'), String(toolCalls)),
+      metricNode('failures', t('trace.metrics.failures'), String(failures)),
+      metricNode('duration', t('trace.metrics.duration'), formatTraceDuration(durationMs) || '—'),
+      metricNode('tokens', t('trace.metrics.tokens'), String(totalTokens), tokensTitle),
+    ),
+  );
+}
+
+function detailRow(label, value, { mono = false, code = false } = {}) {
+  if (value === undefined || value === null || value === '') return null;
+  const node = code
+    ? el('code', { class: 'task-trace__detail-value task-trace__detail-value--mono', text: value })
+    : el('span', {
+        class: `task-trace__detail-value${mono ? ' task-trace__detail-value--mono' : ''}`,
+        text: value,
+      });
+  return el(
+    'div',
+    { class: 'task-trace__detail' },
+    el('span', { class: 'task-trace__detail-label', text: label }),
+    node,
+  );
+}
+
+function failureSection(trace) {
+  const attribution = asObject(trace.failureAttribution);
+  const error = asObject(trace.error);
+  if (!attribution && !error) return null;
+
+  const rows = [];
+  if (attribution) {
+    const category = String(attribution.category || 'unknown');
+    rows.push(
+      el(
+        'div',
+        { class: 'task-trace__detail' },
+        el('span', { class: 'task-trace__detail-label', text: t('trace.failure.category') }),
+        el('span', {
+          class: 'task-trace__category',
+          dataset: { category: category },
+          text: categoryLabel(category),
+        }),
+      ),
+    );
+    if (attribution.stepIndex !== undefined && attribution.stepIndex !== null) {
+      rows.push(detailRow(t('trace.failure.step'), String(attribution.stepIndex), { mono: true }));
+    }
+    if (attribution.spanId) {
+      rows.push(detailRow(t('trace.failure.span'), String(attribution.spanId), { code: true }));
+    }
+    const evidence = asObject(attribution.evidence) || {};
+    if (evidence.tool) rows.push(detailRow(t('trace.attr.tool'), String(evidence.tool), { code: true }));
+    if (evidence.callId) rows.push(detailRow(t('trace.attr.callId'), String(evidence.callId), { code: true }));
+    if (evidence.errorCode) {
+      rows.push(detailRow(t('trace.attr.errorCode'), String(evidence.errorCode), { code: true }));
+    }
+    if (evidence.taskErrorCode) {
+      rows.push(detailRow(t('trace.attr.taskErrorCode'), String(evidence.taskErrorCode), { code: true }));
+    }
+    const evidenceDuration = finiteNumber(evidence.durationMs, NaN);
+    if (Number.isFinite(evidenceDuration)) {
+      rows.push(detailRow(t('trace.metrics.duration'), formatTraceDuration(evidenceDuration)));
+    }
+  }
+  if (error) {
+    if (error.code) rows.push(detailRow(t('trace.error.code'), String(error.code), { code: true }));
+    if (error.message) {
+      rows.push(detailRow(t('trace.error.message'), clampText(error.message, 200)));
+    }
+  }
+
+  return el(
+    'section',
+    { class: 'task-trace__failure' },
+    el(
+      'div',
+      { class: 'task-trace__section-title' },
+      el('span', { class: 'task-trace__failure-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('alert-triangle', 14)),
+      el('span', { text: t('trace.failure.title') }),
+    ),
+    el('div', { class: 'task-trace__details' }, rows),
+  );
+}
+
+function attrsNode(span) {
+  const attrs = asObject(span.attrs);
+  if (!attrs) return null;
+  const chips = [];
+  for (const [key, labelKey] of ATTR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(attrs, key)) continue;
+    const text = attrText(attrs[key]);
+    if (!text) continue;
+    chips.push(
+      el(
+        'span',
+        { class: 'task-trace__attr', dataset: { attr: key } },
+        el('span', { class: 'task-trace__attr-key', text: t(labelKey) }),
+        el('code', { class: 'task-trace__attr-value', text, attrs: { title: text } }),
+      ),
+    );
+  }
+  if (!chips.length) return null;
+  return el('div', { class: 'task-trace__attrs' }, chips);
+}
+
+function spanNode({ span, depth, offsetMs }) {
+  const rawName = clampText(span.name || '', MAX_NAME);
+  const name = rawName || t('trace.span.unknown');
+  const statusKey = statusKeyOf(span.status);
+  const kind = kindLabel(span.kind);
+  const durationMs = durationMsOf(span);
+  const durationText = formatTraceDuration(durationMs);
+  const offsetText = Number.isFinite(offsetMs) && offsetMs >= 0 ? `+${formatTraceDuration(offsetMs)}` : '';
+
+  const meta = [];
+  if (offsetText) meta.push(el('span', { class: 'task-trace__offset', text: offsetText }));
+  if (durationText) meta.push(el('span', { class: 'task-trace__duration', text: durationText }));
+
+  const main = el(
+    'div',
+    { class: 'task-trace__span-main' },
+    el(
+      'div',
+      { class: 'task-trace__span-top' },
+      el('span', { class: 'task-trace__span-name', text: name }),
+      kind ? el('span', { class: 'task-trace__kind', text: kind }) : null,
+      el('span', {
+        class: 'task-trace__span-status',
+        dataset: { status: statusKey },
+        text: statusLabel(span.status),
+      }),
+    ),
+    attrsNode(span),
+    meta.length ? el('div', { class: 'task-trace__span-meta' }, meta) : null,
+  );
+
+  return el(
+    'li',
+    {
+      class: 'task-trace__span',
+      dataset: {
+        status: statusKey,
+        depth: String(depth),
+        spanId: String(span.spanId || ''),
+      },
+    },
+    el('span', { class: 'task-trace__span-dot', attrs: { 'aria-hidden': 'true' } }),
+    main,
+  );
+}
+
+function spansSection(trace, spans) {
+  const title = el(
+    'div',
+    { class: 'task-trace__section-title' },
+    el('span', { text: t('trace.spans.title') }),
+    spans.length
+      ? el('span', { class: 'task-trace__section-count', text: t('trace.spans.count', { count: spans.length }) })
+      : null,
+  );
+  if (!spans.length) {
+    return el(
+      'div',
+      { class: 'task-trace__spans-wrap' },
+      title,
+      el(
+        'div',
+        { class: 'task-trace__empty' },
+        el('span', { class: 'task-trace__empty-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('info', 16)),
+        el('span', { class: 'task-trace__empty-text', text: t('trace.empty') }),
+      ),
+    );
+  }
+
+  const sorted = sortSpans(spans);
+  const depthFor = spanDepths(sorted);
+  const traceStart = timeMs(trace.startedAt);
+  const list = el('ol', { class: 'task-trace__spans' });
+  for (const entry of sorted) {
+    const start = timeMs(entry.span.startedAt);
+    const offsetMs =
+      Number.isFinite(traceStart) && Number.isFinite(start) && start >= traceStart ? start - traceStart : NaN;
+    list.append(spanNode({ span: entry.span, depth: depthFor(entry.span), offsetMs }));
+  }
+  return el('div', { class: 'task-trace__spans-wrap' }, title, list);
+}
+
+function stateNode({ kind, icon, title, hint, onRetry, onClose, taskId }) {
+  const body = el(
+    'div',
+    { class: `task-trace__state task-trace__state--${kind}`, attrs: { role: 'status' } },
+    el(
+      'span',
+      { class: 'task-trace__state-icon', attrs: { 'aria-hidden': 'true' } },
+      svgIcon(icon, 18),
+    ),
+    el(
+      'div',
+      { class: 'task-trace__state-copy' },
+      el('div', { class: 'task-trace__state-title', text: title }),
+      hint ? el('div', { class: 'task-trace__state-hint', text: hint }) : null,
+    ),
+  );
+  if (typeof onRetry === 'function') {
+    body.append(
+      el(
+        'button',
+        { class: 'task-trace__retry', type: 'button', on: { click: () => onRetry() } },
+        svgIcon('refresh', 12),
+        el('span', { text: t('common.retry') }),
+      ),
+    );
+  }
+  return el(
+    'section',
+    {
+      class: `task-trace task-trace--${kind}`,
+      attrs: { 'aria-label': t('trace.title'), 'data-task-id': String(taskId || '') },
+    },
+    headNode({ taskId, onClose }),
+    body,
+  );
+}
+
+/**
+ * Pure renderer: build the trace panel for a loaded trace document.
+ * @param {object|null} trace
+ * @param {{taskId?:string,onClose?:Function}} [options]
+ * @returns {HTMLElement}
+ */
+export function renderTaskTrace(trace, options = {}) {
+  const opts = asObject(options) || {};
+  const source = asObject(trace);
+  if (!source) {
+    return stateNode({
+      kind: 'empty',
+      icon: 'info',
+      title: t('trace.emptyTitle'),
+      hint: t('trace.empty'),
+      onClose: opts.onClose,
+      taskId: opts.taskId,
+    });
+  }
+  const taskId = String(source.taskId || opts.taskId || '');
+  const status = source.status ? String(source.status) : '';
+  const spans = traceSpans(source);
+  const subtitleParts = [taskId, source.taskTraceId ? String(source.taskTraceId) : ''].filter(Boolean);
+
+  const body = el('div', { class: 'task-trace__body' });
+  body.append(metricsSection(source, spans));
+  const failure = failureSection(source);
+  if (failure) body.append(failure);
+  body.append(spansSection(source, spans));
+
+  return el(
+    'section',
+    {
+      class: 'task-trace',
+      attrs: {
+        'aria-label': t('trace.title'),
+        'data-task-id': taskId,
+        'data-status': statusKeyOf(status),
+      },
+    },
+    headNode({
+      taskId,
+      status,
+      subtitle: subtitleParts.join(' · '),
+      onClose: opts.onClose,
+    }),
+    body,
+  );
+}
+
+function unwrapTrace(result) {
+  const obj = asObject(result);
+  if (!obj) return null;
+  if (obj.ok === false) return null;
+  if (asObject(obj.trace)) return obj.trace;
+  if (asObject(obj.item)) return obj.item;
+  if (
+    Array.isArray(obj.spans) ||
+    asObject(obj.metrics) ||
+    asObject(obj.failureAttribution) ||
+    typeof obj.taskId === 'string'
+  ) {
+    return obj;
+  }
+  return null;
+}
+
+function errorDetail(error) {
+  if (error && typeof error === 'object') {
+    const message = typeof error.message === 'string' && error.message ? error.message : '';
+    const code = typeof error.code === 'string' && error.code && !message.includes(error.code) ? error.code : '';
+    const text = [message, code].filter(Boolean).join(' · ');
+    if (text) return clampText(text, 160);
+  }
+  return t('trace.unknownError');
+}
+
+/**
+ * Stateful trace panel: handles loading / error (retry) / empty / unavailable
+ * and swaps to the rendered timeline once `api.getTaskTrace(taskId)` resolves.
+ *
+ * @param {{getTaskTrace?:Function}|null} api
+ * @param {{taskId:string,title?:string,onClose?:Function}} [options]
+ * @returns {{el:HTMLElement,load:Function,retry:Function,destroy:Function}}
+ */
+export function createTaskTracePanel(api, options = {}) {
+  const opts = asObject(options) || {};
+  const taskId = String(opts.taskId || '');
+  const host = el('div', { class: 'task-trace-host', dataset: { taskId } });
+  let phase = 'loading';
+  let trace = null;
+  let errorText = '';
+  let seq = 0;
+
+  function render() {
+    clear(host);
+    if (phase === 'ready' && trace) {
+      host.append(renderTaskTrace(trace, { taskId, onClose: opts.onClose }));
+      return;
+    }
+    if (phase === 'loading') {
+      host.append(
+        stateNode({
+          kind: 'loading',
+          icon: 'clock',
+          title: t('trace.loading'),
+          onClose: opts.onClose,
+          taskId,
+        }),
+      );
+      return;
+    }
+    if (phase === 'error') {
+      host.append(
+        stateNode({
+          kind: 'error',
+          icon: 'alert-triangle',
+          title: t('trace.error'),
+          hint: t('trace.errorDetail', { detail: errorText || t('trace.unknownError') }),
+          onRetry: retry,
+          onClose: opts.onClose,
+          taskId,
+        }),
+      );
+      return;
+    }
+    if (phase === 'unavailable') {
+      host.append(
+        stateNode({
+          kind: 'unavailable',
+          icon: 'info',
+          title: t('trace.unavailableTitle'),
+          hint: t('trace.unavailable'),
+          onClose: opts.onClose,
+          taskId,
+        }),
+      );
+      return;
+    }
+    host.append(
+      stateNode({
+        kind: 'empty',
+        icon: 'info',
+        title: t('trace.emptyTitle'),
+        hint: t('trace.empty'),
+        onClose: opts.onClose,
+        taskId,
+      }),
+    );
+  }
+
+  async function load() {
+    const my = ++seq;
+    if (!api || typeof api.getTaskTrace !== 'function') {
+      phase = 'unavailable';
+      render();
+      return;
+    }
+    phase = 'loading';
+    trace = null;
+    errorText = '';
+    render();
+    try {
+      const result = await api.getTaskTrace(taskId);
+      if (my !== seq) return;
+      const doc = unwrapTrace(result);
+      if (!doc) {
+        phase = 'empty';
+        trace = null;
+        render();
+        return;
+      }
+      trace = doc;
+      phase = 'ready';
+      render();
+    } catch (error) {
+      if (my !== seq) return;
+      trace = null;
+      phase = 'error';
+      errorText = errorDetail(error);
+      render();
+    }
+  }
+
+  function retry() {
+    void load();
+  }
+
+  function destroy() {
+    seq += 1;
+  }
+
+  render();
+  return { el: host, load, retry, destroy };
+}
+
+export default createTaskTracePanel;

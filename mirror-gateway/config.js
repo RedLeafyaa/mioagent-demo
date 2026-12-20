@@ -213,6 +213,23 @@ export function loadConfig(env = process.env) {
     firstString(env, ['MIRROR_BROWSER_REAPER_INTERVAL_MS', 'MIRROR_REAPER_INTERVAL_MS']),
     5_000,
   );
+  // v88-slots2: under slot pressure (all slots full) a sandboxKeep session may
+  // be reclaimed only after it has been idle for this long with no WS client.
+  // The normal (no-pressure) retention path stays at browserIdleTtlMs (600s).
+  const browserPressureIdleMs = durationMsFromEnv(
+    env,
+    ['MIRROR_BROWSER_PRESSURE_IDLE_MS'],
+    [],
+    60_000,
+  );
+  // v88-slots2: startup cleanup age for stale .tmp/*.sock files (model-proxy
+  // sockets left behind by a killed run, dead ephemeral gateways, etc.).
+  const staleSocketMaxAgeMs = durationMsFromEnv(
+    env,
+    ['MIRROR_STALE_SOCKET_MAX_AGE_MS'],
+    [],
+    10 * 60_000,
+  );
 
   return Object.freeze({
     // repo / filesystem
@@ -256,6 +273,8 @@ export function loadConfig(env = process.env) {
     browserReleasedTtlMs,
     browserMaxSessionTtlMs,
     browserReaperIntervalMs,
+    browserPressureIdleMs,
+    staleSocketMaxAgeMs,
     // backward-compatible aliases used by older call sites/tests
     PROJECT_ROOT: root,
     WORKSPACES_ROOT: workspacesRoot,

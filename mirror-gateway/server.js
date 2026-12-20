@@ -91,7 +91,7 @@ import { PlanStore } from './plan/store.js';
 // dispatch its interactive /compact command from stdin).
 import { CompactionStore } from './compaction/store.js';
 // v52: task receipts (run evidence) and answer-feedback stores.
-import { ReceiptStore, graderTraceSummary, receiptSourceCandidates } from './receipt/store.js';
+import { ReceiptStore, graderTraceSummary, receiptSourceCandidates, findImportantStepMatch } from './receipt/store.js';
 import { FeedbackStore } from './feedback/store.js';
 import { NotesStore } from './notes/store.js';
 // v55: independent rubric grader (results stored outside the sandbox).
@@ -3288,7 +3288,9 @@ async function runSchedulerTick() {
 // v52: raw-event evidence collectors for task receipts. The normalized WS
 // events drop the callId/input pairing and the navigate URL, so receipts read
 // the raw DSH events directly (best effort; never throws into the task).
-const RECEIPT_STEP_DETAIL_MAX = 400;
+// v88-grader2: raised from 400; head+tail (plus a keyword window from the
+// omitted middle) keeps late evidence such as Permission denied / MAX_SESSIONS.
+const RECEIPT_STEP_DETAIL_MAX = 800;
 const RECEIPT_STEP_INPUT_MAX = 200;
 const RECEIPT_PENDING_CALLS_MAX = 100;
 const RECEIPT_MAX_STEPS = 100;
@@ -3303,6 +3305,28 @@ function receiptClip(value, max) {
   }
   if (typeof text !== 'string') text = String(value);
   return text.replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+// v88-grader2: like receiptClip but keeps head+tail of long step output and,
+// when the middle contains a failure/limitation keyword, a window around it.
+function receiptClipDetail(value, max) {
+  const text = receiptClip(value, Number.MAX_SAFE_INTEGER);
+  if (text.length <= max) return text;
+  const headLen = Math.floor(max * 0.55);
+  const tailLen = Math.floor(max * 0.35);
+  const windowLen = max - headLen - tailLen - 2;
+  if (windowLen >= 40) {
+    const middle = text.slice(headLen, text.length - tailLen);
+    const matchIndex = findImportantStepMatch(middle);
+    if (matchIndex >= 0) {
+      const start = Math.max(0, Math.min(middle.length - windowLen, matchIndex - Math.floor(windowLen / 3)));
+      const snippet = middle.slice(start, start + windowLen);
+      return `${text.slice(0, headLen)}…${snippet}…${text.slice(text.length - tailLen)}`;
+    }
+  }
+  const head = Math.ceil((max - 2) * 0.6);
+  const tail = max - 2 - head;
+  return `${text.slice(0, head)}…${text.slice(text.length - tail)}…`;
 }
 
 // v86-grader-trace: MCP tool results often wrap the human-readable output in a
@@ -3472,7 +3496,7 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     const failed = Boolean(raw.error) || raw.status === 'failed' || raw.status === 'error';
     const tool = pending?.tool || 'tool';
     const body = raw.error !== undefined && raw.error !== null ? raw.error : raw.result;
-    const detail = receiptClip(receiptResultText(body), RECEIPT_STEP_DETAIL_MAX);
+    const detail = receiptClipDetail(receiptResultText(body), RECEIPT_STEP_DETAIL_MAX);
     const inputExcerpt = receiptClip(pending?.input, RECEIPT_STEP_INPUT_MAX);
     if (receiptSteps.length < RECEIPT_MAX_STEPS) {
       receiptSteps.push({
@@ -3883,7 +3907,9 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
     result,
     finalRecord,
     browserSessionId,
-    traceSummary: graderTraceSummary(receiptSteps, receiptSources),
+    traceSummary: graderTraceSummary(receiptSteps, receiptSources, {
+      finalText: typeof result?.finalText === 'string' ? result.finalText : '',
+    }),
   });
 
   logger.info('[tenant] task finished', {
