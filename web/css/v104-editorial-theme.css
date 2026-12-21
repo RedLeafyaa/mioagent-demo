@@ -1,12 +1,17 @@
 /* ==========================================================================
    v104-editorial-theme.css — Official V3 Warm Editorial (Day) × Softened Nocturne (Night)
-   Full production theme layer loaded last over web/css/ so 100% of real features,
-   streaming, browser viewport, approvals, trace, docs, subagents & pages stay intact.
+   Overrides ALL legacy token namespaces (--canvas/--, --color-*, --v42/v51-*,
+   --sandbox-*, --v79-*, --v88-*, --td-*) so both static views AND dynamic
+   streaming outputs (Markdown, code blocks, tables, blockquotes, run-groups,
+   receipts, grader, sandbox approvals, trace, docs, soul editor, subagents)
+   stay 100% harmonious in Day and Night modes.
    ========================================================================== */
 
 :root,
 html[data-appearance="day"] {
   color-scheme: light;
+
+  /* Core tokens */
   --canvas: #faf7f2;
   --canvas-warm: #faf7f2;
   --nav-bg: #f3eee6;
@@ -20,7 +25,34 @@ html[data-appearance="day"] {
   --line: #e6dfd3;
   --line-soft: #eee8dd;
 
-  /* Single warm editorial accent (terracotta) replacing legacy cold blue */
+  /* v35-skin / --color-* tokens (drives markdown, cards, run-groups, modals) */
+  --color-bg: #faf7f2;
+  --color-surface: #ffffff;
+  --color-surface-2: #f4efe6;
+  --color-surface-3: #eae2d6;
+  --color-border: #e6dfd3;
+  --color-border-strong: #d5cbb9;
+  --color-border-subtle: #eee8dd;
+  --color-text-1: #241e1a;
+  --color-text-2: #4a4038;
+  --color-text-3: #7d7166;
+  --color-text-4: #94887c;
+  --color-accent: #c85a32;
+  --color-accent-hover: #af4924;
+  --color-accent-line: #edc6b7;
+  --color-accent-soft: #f9ece6;
+  --color-user-bubble: #efe8dc;
+  --color-danger: #b83d36;
+  --color-danger-soft: #faeae8;
+  --color-success: #2c7a5b;
+  --color-success-soft: #e8f3ee;
+  --color-warning: #a86420;
+  --color-warning-soft: #f9efe2;
+
+  /* Legacy accent tokens harmonized to warm editorial terracotta */
+  --accent: #c85a32;
+  --text: #241e1a;
+  --border: #e6dfd3;
   --blue: #c85a32;
   --blue-strong: #af4924;
   --blue-bright: #d46d47;
@@ -41,9 +73,40 @@ html[data-appearance="day"] {
   --violet-soft: #f1ece7;
   --violet-line: #dbd0c6;
 
-  --glass-bg: rgba(250, 247, 242, 0.86);
+  /* Soft surface / border tokens (v42 / v51 / sandbox / v79) */
+  --v42-soft-border: #e6dfd3;
+  --v42-soft-line: rgba(36, 30, 26, 0.08);
+  --v51-soft-highlight: #e6dfd3;
+  --v51-soft-line: rgba(108, 90, 62, 0.14);
+  --v51-soft-line-strong: rgba(108, 90, 62, 0.24);
+  --sandbox-accent: #c85a32;
+  --sandbox-ink: #241e1a;
+  --sandbox-line: #e6dfd3;
+  --sandbox-muted: #7d7166;
+  --sandbox-surface: #ffffff;
+  --v79-blue: #c85a32;
+  --v79-amber: #a86420;
+  --v79-ink: #241e1a;
+  --v79-muted: #7d7166;
+  --v79-line: #e6dfd3;
+  --v79-line-soft: #eee8dd;
+  --v79-surface: #f6f2eb;
+
+  /* Trace & Task-Detail panels (warm dark studio console accent) */
+  --td-accent: #d48c6a;
+  --td-accent-line: rgba(212, 140, 106, 0.36);
+  --td-accent-soft: rgba(212, 140, 106, 0.14);
+  --v88-accent: #d48c6a;
+  --v88-accent-line: rgba(212, 140, 106, 0.36);
+  --v88-accent-soft: rgba(212, 140, 106, 0.14);
+
+  --glass-bg: rgba(250, 247, 242, 0.88);
   --glass-bg-strong: rgba(255, 255, 255, 0.94);
   --glass-border: #e6dfd3;
+  --ring: 0 0 0 3px rgba(200, 90, 50, 0.16);
+  --shadow-1: 0 1px 2px rgba(36, 30, 26, 0.05);
+  --shadow-2: 0 8px 24px -12px rgba(36, 30, 26, 0.12);
+  --shadow-3: 0 22px 54px -24px rgba(36, 30, 26, 0.22);
   --shadow-xs: 0 1px 2px rgba(36, 30, 26, 0.04);
   --shadow-sm: 0 2px 8px rgba(36, 30, 26, 0.05);
   --shadow-md: 0 8px 26px -14px rgba(36, 30, 26, 0.14);
@@ -52,9 +115,10 @@ html[data-appearance="day"] {
   --font-serif: Georgia, "Noto Serif SC", "Songti SC", "STSong", serif;
 }
 
-/* Softened Nocturne Study (弱化柔和版暮色书斋) */
+/* Softened Nocturne Study (弱化柔和版暮色書齋) */
 html[data-appearance="night"] {
   color-scheme: dark;
+
   --canvas: #231f1c;
   --canvas-warm: #231f1c;
   --nav-bg: #2a2521;
@@ -65,10 +129,37 @@ html[data-appearance="night"] {
   --ink-2: #c2b8aa;
   --muted: #948a7d;
   --muted-2: #766d62;
-  --line: rgba(227, 219, 208, 0.1);
+  --line: rgba(227, 219, 208, 0.11);
   --line-soft: rgba(227, 219, 208, 0.06);
 
+  /* v35-skin / --color-* tokens for ALL dynamic outputs */
+  --color-bg: #231f1c;
+  --color-surface: #302a25;
+  --color-surface-2: #28231f;
+  --color-surface-3: #3a332d;
+  --color-border: rgba(227, 219, 208, 0.12);
+  --color-border-strong: rgba(227, 219, 208, 0.2);
+  --color-border-subtle: rgba(227, 219, 208, 0.07);
+  --color-text-1: #e4dcd1;
+  --color-text-2: #c9bfb1;
+  --color-text-3: #9a9082;
+  --color-text-4: #82786c;
+  --color-accent: #c48462;
+  --color-accent-hover: #b37453;
+  --color-accent-line: rgba(196, 132, 98, 0.32);
+  --color-accent-soft: rgba(196, 132, 98, 0.14);
+  --color-user-bubble: #37302a;
+  --color-danger: #cf6b6b;
+  --color-danger-soft: rgba(207, 107, 107, 0.14);
+  --color-success: #6ca389;
+  --color-success-soft: rgba(108, 163, 137, 0.15);
+  --color-warning: #c99254;
+  --color-warning-soft: rgba(201, 146, 84, 0.14);
+
   /* Desaturated warm clay accent for calm night reading */
+  --accent: #c48462;
+  --text: #e4dcd1;
+  --border: rgba(227, 219, 208, 0.12);
   --blue: #c48462;
   --blue-strong: #b37453;
   --blue-bright: #cf9677;
@@ -89,9 +180,56 @@ html[data-appearance="night"] {
   --violet-soft: rgba(168, 152, 136, 0.14);
   --violet-line: rgba(168, 152, 136, 0.28);
 
-  --glass-bg: rgba(35, 31, 28, 0.88);
+  /* Soft surface / border tokens (eliminates bright white borders in Night mode) */
+  --v42-soft-border: rgba(227, 219, 208, 0.12);
+  --v42-soft-line: rgba(227, 219, 208, 0.08);
+  --v51-soft-highlight: rgba(227, 219, 208, 0.12);
+  --v51-soft-line: rgba(227, 219, 208, 0.12);
+  --v51-soft-line-strong: rgba(227, 219, 208, 0.22);
+  --sandbox-accent: #c48462;
+  --sandbox-ink: #e4dcd1;
+  --sandbox-line: rgba(227, 219, 208, 0.12);
+  --sandbox-muted: #948a7d;
+  --sandbox-surface: #302a25;
+  --v79-blue: #c48462;
+  --v79-amber: #c99254;
+  --v79-ink: #e4dcd1;
+  --v79-muted: #948a7d;
+  --v79-line: rgba(227, 219, 208, 0.12);
+  --v79-line-soft: rgba(227, 219, 208, 0.07);
+  --v79-surface: #28231f;
+
+  /* Trace & Task-Detail panels harmonized with Nocturne Study */
+  --td-bg: #26211d;
+  --td-bg-soft: #2e2823;
+  --td-ink: #e4dcd1;
+  --td-ink-2: #c9bfb1;
+  --td-line: rgba(227, 219, 208, 0.12);
+  --td-line-soft: rgba(227, 219, 208, 0.07);
+  --td-muted: #9a9082;
+  --td-muted-2: #82786c;
+  --td-accent: #c48462;
+  --td-accent-line: rgba(196, 132, 98, 0.34);
+  --td-accent-soft: rgba(196, 132, 98, 0.14);
+  --v88-bg: #26211d;
+  --v88-bg-soft: #2e2823;
+  --v88-ink: #e4dcd1;
+  --v88-ink-2: #c9bfb1;
+  --v88-line: rgba(227, 219, 208, 0.12);
+  --v88-line-soft: rgba(227, 219, 208, 0.07);
+  --v88-muted: #9a9082;
+  --v88-muted-2: #82786c;
+  --v88-accent: #c48462;
+  --v88-accent-line: rgba(196, 132, 98, 0.34);
+  --v88-accent-soft: rgba(196, 132, 98, 0.14);
+
+  --glass-bg: rgba(35, 31, 28, 0.9);
   --glass-bg-strong: rgba(48, 42, 37, 0.96);
   --glass-border: rgba(227, 219, 208, 0.12);
+  --ring: 0 0 0 3px rgba(196, 132, 98, 0.2);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-2: 0 10px 30px -14px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 24px 58px -22px rgba(0, 0, 0, 0.48);
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.2);
   --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.22);
   --shadow-md: 0 10px 30px -14px rgba(0, 0, 0, 0.36);
@@ -131,7 +269,7 @@ body {
 }
 
 /* --------------------------------------------------------------------------
-   1. Fix Sidebar Collapse Button & Monochrome Icon Harmony
+   1. Sidebar Collapse Button & Monochrome Icon Harmony
    -------------------------------------------------------------------------- */
 .rail-brand {
   display: flex;
@@ -177,7 +315,6 @@ body {
   display: block;
 }
 
-/* Collapsed desktop rail: clean centered single column with zero clipping */
 @media (min-width: 1024px) {
   .workspace.rail-collapsed {
     --rail-w: 60px;
@@ -254,7 +391,6 @@ body {
   }
 }
 
-/* Monochrome editorial icons everywhere (sidebar, header, right panel, welcome) */
 .desktop-rail .rail-item__icon,
 .desktop-activity-panel .activity-seg__btn svg,
 .welcome__chip svg,
@@ -281,7 +417,7 @@ body {
 }
 
 /* --------------------------------------------------------------------------
-   2. Surface Harmonization (Day & Night)
+   2. Surface & Dynamic Streaming Output Harmonization (Day & Night)
    -------------------------------------------------------------------------- */
 .desktop-rail {
   background: var(--nav-bg);
@@ -329,6 +465,71 @@ body {
   background: var(--surface);
   color: var(--blue);
   border-color: var(--line);
+}
+
+/* Dynamic streamed Markdown & cards: guarantee crisp contrast in BOTH modes */
+#stream-slot pre,
+.md-pre,
+.msg pre {
+  background: var(--color-surface-2) !important;
+  color: var(--color-text-1) !important;
+  border: 1px solid var(--color-border) !important;
+}
+
+#stream-slot code,
+.msg code {
+  color: var(--color-text-1) !important;
+}
+
+#stream-slot :not(pre) > code,
+.msg :not(pre) > code {
+  background: var(--color-surface-2) !important;
+  border: 1px solid var(--color-border-subtle) !important;
+}
+
+#stream-slot table,
+.msg table {
+  color: var(--color-text-1) !important;
+  border-color: var(--color-border) !important;
+}
+
+#stream-slot th,
+.msg th {
+  background: var(--color-surface-2) !important;
+  color: var(--color-text-1) !important;
+  border-color: var(--color-border) !important;
+}
+
+#stream-slot td,
+.msg td {
+  color: var(--color-text-2) !important;
+  border-color: var(--color-border-subtle) !important;
+}
+
+#stream-slot blockquote,
+.msg blockquote {
+  color: var(--color-text-2) !important;
+  border-left-color: var(--color-accent-line) !important;
+  background: var(--color-surface-2);
+}
+
+.run-group,
+.receipt-card,
+.grader-card,
+.sandbox-card,
+.plan-card,
+.ask-user-card,
+.connector-card,
+.skill-card {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+  color: var(--color-text-1);
+}
+
+.desktop-activity-panel .activity-card {
+  background: var(--color-surface) !important;
+  border-color: var(--color-border) !important;
+  color: var(--color-text-1) !important;
 }
 
 .composer textarea,
@@ -379,7 +580,6 @@ html[data-appearance="night"] .boot-screen {
   color: var(--ink);
 }
 
-/* Welcome chips crisp monochrome alignment */
 .welcome__chip {
   display: inline-flex;
   align-items: center;
@@ -395,7 +595,6 @@ html[data-appearance="night"] .boot-screen {
   color: var(--blue);
 }
 
-/* Gentle send button contrast in both day & night */
 .composer__send,
 .send-btn {
   background: var(--blue);
