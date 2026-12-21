@@ -1,7 +1,7 @@
 {
-  "startedAt": "2026-12-21T03:43:38.739Z",
-  "finishedAt": "2026-12-21T03:45:24.578Z",
-  "totalMs": 105839,
+  "startedAt": "2026-12-21T06:58:58.174Z",
+  "finishedAt": "2026-12-21T07:00:43.834Z",
+  "totalMs": 105660,
   "passed": 38,
   "failed": 0,
   "results": [
@@ -9,266 +9,266 @@
       "file": "v101-docs-hunks-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3890,
+      "durationMs": 3902,
       "ok": true
     },
     {
       "file": "v101-fs-policy-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 12218,
+      "durationMs": 11086,
       "ok": true
     },
     {
       "file": "v103-soul-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 388,
+      "durationMs": 392,
       "ok": true
     },
     {
       "file": "v103-subagent-frontend-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 2162,
+      "durationMs": 2189,
       "ok": true
     },
     {
       "file": "v103-subagent-trace-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 5784,
+      "durationMs": 6178,
       "ok": true
     },
     {
       "file": "v42-mcp-links-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1483,
+      "durationMs": 1485,
       "ok": true
     },
     {
       "file": "v42-rate-backpressure-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 2616,
+      "durationMs": 2636,
       "ok": true
     },
     {
       "file": "v47-http-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 7130,
+      "durationMs": 7360,
       "ok": true
     },
     {
       "file": "v47-mcp-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 288,
+      "durationMs": 321,
       "ok": true
     },
     {
       "file": "v47-store-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 137,
+      "durationMs": 153,
       "ok": true
     },
     {
       "file": "v48-knowledge-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1353,
+      "durationMs": 1553,
       "ok": true
     },
     {
       "file": "v48-locate-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 6558,
+      "durationMs": 6638,
       "ok": true
     },
     {
       "file": "v49-budget-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 4141,
+      "durationMs": 4144,
       "ok": true
     },
     {
       "file": "v49-prompt-injection-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1049,
+      "durationMs": 1090,
       "ok": true
     },
     {
       "file": "v50-ref-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3228,
+      "durationMs": 3248,
       "ok": true
     },
     {
       "file": "v51-doctor-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 224,
+      "durationMs": 222,
       "ok": true
     },
     {
       "file": "v51-feedback-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1020,
+      "durationMs": 977,
       "ok": true
     },
     {
       "file": "v51-receipt-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 172,
+      "durationMs": 168,
       "ok": true
     },
     {
       "file": "v53-grader-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 410,
+      "durationMs": 443,
       "ok": true
     },
     {
       "file": "v53-notes-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 327,
+      "durationMs": 341,
       "ok": true
     },
     {
       "file": "v53-usage-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 65,
+      "durationMs": 61,
       "ok": true
     },
     {
       "file": "v57-failreceipt-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 104,
+      "durationMs": 115,
       "ok": true
     },
     {
       "file": "v58-delivery-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 13701,
+      "durationMs": 13709,
       "ok": true
     },
     {
       "file": "v70-chat-timeline-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 62,
+      "durationMs": 64,
       "ok": true
     },
     {
       "file": "v70-event-stream-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 47,
+      "durationMs": 48,
       "ok": true
     },
     {
       "file": "v72-dshupgrade-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 11680,
+      "durationMs": 11421,
       "ok": true
     },
     {
       "file": "v82-knowledge-scope-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 146,
+      "durationMs": 125,
       "ok": true
     },
     {
       "file": "v85-security-gateway-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3575,
+      "durationMs": 3578,
       "ok": true
     },
     {
       "file": "v85-security-regression-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 144,
+      "durationMs": 150,
       "ok": true
     },
     {
       "file": "v87-auth-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 4903,
+      "durationMs": 4904,
       "ok": true
     },
     {
       "file": "v90-netns-dns-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3108,
+      "durationMs": 3117,
       "ok": true
     },
     {
       "file": "v92-mcp-token-fix-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3680,
+      "durationMs": 3682,
       "ok": true
     },
     {
       "file": "v93-backend-p2-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3113,
+      "durationMs": 3119,
       "ok": true
     },
     {
       "file": "v94-knowledge-injection-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1137,
+      "durationMs": 1144,
       "ok": true
     },
     {
       "file": "v96-grader-knowledge-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 73,
+      "durationMs": 79,
       "ok": true
     },
     {
       "file": "v99-docs-backend-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 3841,
+      "durationMs": 3839,
       "ok": true
     },
     {
       "file": "v99-docs-frontend-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 94,
+      "durationMs": 113,
       "ok": true
     },
     {
       "file": "v99-docs-mcp-test.mjs",
       "exitCode": 0,
       "signal": null,
-      "durationMs": 1788,
+      "durationMs": 1866,
       "ok": true
     }
   ]

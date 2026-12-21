@@ -448,10 +448,26 @@ export function startModelProxy({ apiKey, upstreamBaseURL, socketPath = '', tcp 
           try { req.destroy(); } catch { /* ignore */ }
         }
       });
-      upstreamReq.setTimeout(proxyLimits.idleTimeoutMs, () => {
-        try { upstreamReq.destroy(new Error('MODEL_PROXY_UPSTREAM_TIMEOUT')); } catch { /* ignore */ }
-        if (!res.headersSent) sendJson(504, 'MODEL_PROXY_UPSTREAM_TIMEOUT');
-        else { try { res.destroy(); } catch { /* ignore */ } }
+      // v105: request.setTimeout() starts from socket creation, which fires
+      // during a slow TLS handshake (observed ~5s on llm.mioai.cloud) and
+      // aborts healthy upstream calls. Only arm the idle timer once the
+      // socket is connected, so the handshake window is not counted.
+      upstreamReq.on('socket', (socket) => {
+        if (socket.connecting) {
+          socket.once('connect', () => {
+            try { socket.setTimeout(proxyLimits.idleTimeoutMs, () => {
+              try { upstreamReq.destroy(new Error('MODEL_PROXY_UPSTREAM_TIMEOUT')); } catch { /* ignore */ }
+              if (!res.headersSent) sendJson(504, 'MODEL_PROXY_UPSTREAM_TIMEOUT');
+              else { try { res.destroy(); } catch { /* ignore */ } }
+            }); } catch { /* ignore */ }
+          });
+        } else {
+          try { socket.setTimeout(proxyLimits.idleTimeoutMs, () => {
+            try { upstreamReq.destroy(new Error('MODEL_PROXY_UPSTREAM_TIMEOUT')); } catch { /* ignore */ }
+            if (!res.headersSent) sendJson(504, 'MODEL_PROXY_UPSTREAM_TIMEOUT');
+            else { try { res.destroy(); } catch { /* ignore */ } }
+          }); } catch { /* ignore */ }
+        }
       });
       upstreamReq.on('error', () => {
         if (!res.headersSent) sendJson(502, 'MODEL_PROXY_UPSTREAM_FAILED');
