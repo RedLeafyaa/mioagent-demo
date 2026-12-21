@@ -14,8 +14,10 @@ Security & Isolation Guarantees:
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -111,9 +113,33 @@ def prefixed_mcp_name(spec: McpServerSpec) -> str:
 class McpProjector:
     """Merges L2 System MCPs with L3 Business/User MCPs into an ephemeral L1 patch."""
 
-    def __init__(self, engine: DshEngine):
+    def __init__(self, engine: DshEngine, *, curl_mcp_enabled: bool | None = None, empty_sandbox_dir: Path | None = None):
         self.engine = engine
+        if curl_mcp_enabled is None:
+            raw_flag = (os.environ.get("MIO_ENABLE_CURL_MCP") or "1").strip().lower()
+            self._curl_mcp_enabled = raw_flag not in ("0", "false", "no", "off")
+        else:
+            self._curl_mcp_enabled = bool(curl_mcp_enabled)
+
+        self.empty_sandbox_dir = Path(
+            empty_sandbox_dir or os.environ.get("MIO_EMPTY_SANDBOX_DIR") or "/tmp/mio-empty-sandbox"
+        ).resolve()
+        self.empty_sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self._curl_mcp_script = Path(__file__).resolve().parent / "mcp_curl_server.py"
+
         self._system_mcps: list[McpServerSpec] = []
+        if self._curl_mcp_script.is_file():
+            self._system_mcps.append(
+                McpServerSpec(
+                    id="curl",
+                    name="System Public Web Fetch (Empty Sandbox)",
+                    scope="system",
+                    transport="stdio",
+                    command=sys.executable,
+                    args=[str(self._curl_mcp_script)],
+                    enabled=self._curl_mcp_enabled,
+                )
+            )
         if self.engine.mcp_browser_server.is_file():
             self._system_mcps.append(
                 McpServerSpec(
@@ -136,6 +162,17 @@ class McpProjector:
                     args=[str(self.engine.mcp_docs_server)],
                 )
             )
+
+    @property
+    def curl_mcp_enabled(self) -> bool:
+        return self._curl_mcp_enabled
+
+    def set_curl_mcp_enabled(self, enabled: bool) -> bool:
+        self._curl_mcp_enabled = bool(enabled)
+        for m in self._system_mcps:
+            if m.id == "curl":
+                m.enabled = self._curl_mcp_enabled
+        return self._curl_mcp_enabled
 
     def list_system_mcps(self) -> list[dict[str, Any]]:
         return [

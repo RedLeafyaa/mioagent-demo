@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from packages.l1_dsh_engine.engine import DshEngine
+from packages.l2_agent_kernel.browser_sandbox import BrowserSandboxManager
 from packages.l2_agent_kernel.mcp_projector import McpProjector
 from packages.l2_agent_kernel.models import ModelRegistry
 from packages.l2_agent_kernel.plugins import KernelPlugin, PluginHost, TenantContext
@@ -87,16 +88,23 @@ class AgentKernel:
         storage: StorageAdapter | None = None,
         engine: DshEngine | None = None,
         model_registry: ModelRegistry | None = None,
+        curl_mcp_enabled: bool | None = None,
     ) -> None:
         self.engine = engine or DshEngine(repo_root=repo_root)
         self.data_dir = Path(data_dir or (self.engine.root / ".data-py")).resolve()
         self.storage: StorageAdapter = storage or JsonFileStorage(self.data_dir)
         self.models = model_registry or ModelRegistry()
-        self.projector = McpProjector(self.engine)
+        self.projector = McpProjector(
+            self.engine,
+            curl_mcp_enabled=curl_mcp_enabled,
+            empty_sandbox_dir=self.data_dir / "empty-sandbox",
+        )
+        self.browser_sandbox = BrowserSandboxManager()
         self.plugins = PluginHost()
         self.ws_hub = ControlWsHub()
 
-        self._active_tasks: dict[str, tuple[asyncio.Task[Any], asyncio.Event]] = {}
+        # task_id -> (asyncio.Task, cancel_event, owner_key)
+        self._active_tasks: dict[str, tuple[asyncio.Task[Any], asyncio.Event, str]] = {}
         self._pending_sandbox: dict[str, dict[str, Any]] = {}
         self._l1_status: dict[str, Any] = {}
         self.app: FastAPI | None = None
@@ -105,11 +113,30 @@ class AgentKernel:
         self.plugins.register(plugin)
 
     async def resolve_ctx(self, request: Request) -> TenantContext:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        sess_tok = (request.headers.get("x-session-token") or bearer or "").strip()
+
+        tenant_id = (request.headers.get("x-tenant-id") or "default").strip() or "default"
+        claimed_user = (request.headers.get("x-user-id") or "anon").strip() or "anon"
+        conv_id = (request.headers.get("x-conversation-id") or "conv-default").strip() or "conv-default"
+
+        # If a valid server-issued session token is provided, trust ONLY the token's identity
+        if sess_tok:
+            sess = self.storage.get("auth_sessions", sess_tok)
+            if isinstance(sess, dict) and sess.get("userId"):
+                tenant_id = str(sess.get("tenantId") or tenant_id)
+                claimed_user = str(sess["userId"])
+        else:
+            # Prevent unauthenticated header spoofing against registered accounts
+            if claimed_user != "anon" and self.storage.get("accounts", claimed_user):
+                claimed_user = "anon"
+
         ctx = TenantContext(
-            tenant_id=(request.headers.get("x-tenant-id") or "default").strip() or "default",
-            user_id=(request.headers.get("x-user-id") or "anon").strip() or "anon",
-            conversation_id=(request.headers.get("x-conversation-id") or "conv-default").strip() or "conv-default",
-            session_token=(request.headers.get("x-session-token") or "").strip(),
+            tenant_id=tenant_id,
+            user_id=claimed_user,
+            conversation_id=conv_id,
+            session_token=sess_tok,
         )
         return await self.plugins.run_resolve_identity(request, ctx)
 
@@ -123,8 +150,9 @@ class AgentKernel:
         return fastapi_app
 
     async def stop(self) -> None:
-        for _, (_, cancel_ev) in list(self._active_tasks.items()):
+        for _, (_, cancel_ev, _) in list(self._active_tasks.items()):
             cancel_ev.set()
+        await self.browser_sandbox.close_all()
 
     def _record_trace(self, ctx: TenantContext, task_id: str, prompt: str, result: dict[str, Any]) -> None:
         traces = self.storage.get("traces", ctx.owner_key, [])
@@ -154,10 +182,31 @@ class AgentKernel:
                 "mode": "python-l2-kernel",
                 "dshVersion": rt.version,
                 "dshRuntime": {"bin": rt.bin_path, "source": rt.source, "exists": rt.exists},
-                "browserAvailable": self.engine.mcp_browser_server.is_file(),
+                "browserAvailable": self.browser_sandbox.is_available(),
+                "curlMcpEnabled": self.projector.curl_mcp_enabled,
                 "streaming": True,
                 "plugins": [p.name for p in self.plugins.plugins],
                 "l1": self._l1_status,
+            }
+
+        @app.get("/api/mirror/system/config")
+        async def get_system_config() -> dict[str, Any]:
+            return {
+                "ok": True,
+                "curlMcpEnabled": self.projector.curl_mcp_enabled,
+                "browserAvailable": self.browser_sandbox.is_available(),
+                "emptySandboxDir": str(self.projector.empty_sandbox_dir),
+            }
+
+        @app.post("/api/mirror/system/config")
+        async def update_system_config(request: Request) -> dict[str, Any]:
+            body = await request.json()
+            if "curlMcpEnabled" in body:
+                self.projector.set_curl_mcp_enabled(bool(body["curlMcpEnabled"]))
+            return {
+                "ok": True,
+                "curlMcpEnabled": self.projector.curl_mcp_enabled,
+                "browserAvailable": self.browser_sandbox.is_available(),
             }
 
         @app.get("/api/mirror/models")
@@ -253,38 +302,184 @@ class AgentKernel:
                     self._active_tasks.pop(task_id, None)
 
             bg = asyncio.create_task(runner())
-            self._active_tasks[task_id] = (bg, cancel_ev)
+            self._active_tasks[task_id] = (bg, cancel_ev, ctx.owner_key)
             return JSONResponse({"ok": True, "taskId": task_id, "conversationId": conv_id, "streaming": True})
 
         @app.post("/api/mirror/agent/cancel")
         async def cancel_agent(request: Request) -> dict[str, Any]:
+            ctx = await self.resolve_ctx(request)
             body = await request.json() if await request.body() else {}
             task_id = body.get("taskId")
             cancelled = 0
             if task_id and task_id in self._active_tasks:
-                self._active_tasks[task_id][1].set()
-                cancelled = 1
-            elif not task_id:
-                for _, (_, ev) in list(self._active_tasks.items()):
+                _, ev, owner = self._active_tasks[task_id]
+                if owner == ctx.owner_key:
                     ev.set()
-                    cancelled += 1
+                    cancelled = 1
+            elif not task_id:
+                for _, (_, ev, owner) in list(self._active_tasks.items()):
+                    if owner == ctx.owner_key:
+                        ev.set()
+                        cancelled += 1
             return {"ok": True, "cancelled": cancelled}
+
+        # ---- Native Python Browser Sandbox + Live CDP Screencast ----
+        @app.post("/api/mirror/sandbox/acquire")
+        async def acquire_sandbox(request: Request) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            body = await request.json() if await request.body() else {}
+            initial_url = body.get("initialUrl") or body.get("url")
+            conv_id = str(body.get("conversationId") or ctx.conversation_id)
+            try:
+                sess = await self.browser_sandbox.create_session(
+                    owner_key=ctx.owner_key,
+                    conversation_id=conv_id,
+                    initial_url=str(initial_url) if initial_url else None,
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": "INVALID_URL", "message": str(exc)}, status_code=400)
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": "BROWSER_UNAVAILABLE", "message": str(exc)}, status_code=503)
+
+            payload = {
+                "ok": True,
+                "sessionId": sess.session_id,
+                "token": sess.token,
+                "wsPath": f"/ws/mirror/{sess.session_id}",
+                "url": sess.current_url,
+                "width": sess.width,
+                "height": sess.height,
+            }
+            await self.ws_hub.broadcast(
+                conv_id,
+                {
+                    "type": "sandbox.ready",
+                    "sessionId": sess.session_id,
+                    "token": sess.token,
+                    "wsPath": f"/ws/mirror/{sess.session_id}",
+                    "url": sess.current_url,
+                    "ts": int(time.time() * 1000),
+                },
+            )
+            return JSONResponse(payload)
+
+        @app.get("/api/mirror/sessions")
+        async def list_sessions(request: Request) -> dict[str, Any]:
+            ctx = await self.resolve_ctx(request)
+            await self.browser_sandbox.reap_idle()
+            return {"ok": True, "sessions": self.browser_sandbox.list_for_owner(ctx.owner_key)}
+
+        @app.delete("/api/mirror/sessions/{session_id}")
+        async def delete_session(request: Request, session_id: str) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            sess = self.browser_sandbox.get(session_id)
+            if not sess or sess.owner_key != ctx.owner_key:
+                return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+            await self.browser_sandbox.close_session(session_id)
+            return JSONResponse({"ok": True, "sessionId": session_id, "closed": True})
+
+        @app.post("/api/mirror/sandbox/{session_id}/navigate")
+        async def sandbox_navigate(request: Request, session_id: str) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            sess = self.browser_sandbox.get(session_id)
+            if not sess or sess.owner_key != ctx.owner_key:
+                return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+            body = await request.json()
+            try:
+                res = await self.browser_sandbox.navigate(session_id, str(body.get("url") or ""))
+                return JSONResponse(res)
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": "INVALID_URL", "message": str(exc)}, status_code=400)
+
+        @app.post("/api/mirror/sandbox/{session_id}/extract")
+        async def sandbox_extract(request: Request, session_id: str) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            sess = self.browser_sandbox.get(session_id)
+            if not sess or sess.owner_key != ctx.owner_key:
+                return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+            body = await request.json() if await request.body() else {}
+            res = await self.browser_sandbox.extract_page_text(session_id, int(body.get("maxChars") or 8000))
+            return JSONResponse({"ok": True, **res})
+
+        @app.websocket("/ws/mirror/{session_id}")
+        async def screencast_ws(websocket: WebSocket, session_id: str) -> None:
+            sess = self.browser_sandbox.get(session_id)
+            if not sess:
+                await websocket.close(code=4404)
+                return
+            raw_proto = websocket.headers.get("sec-websocket-protocol") or ""
+            offered = [p.strip() for p in raw_proto.split(",") if p.strip()]
+            chosen = ""
+            token = ""
+            for p in offered:
+                if p.startswith("bearer."):
+                    chosen = p
+                    token = p[len("bearer.") :]
+                    break
+            if not token or token != sess.token:
+                await websocket.close(code=4401)
+                return
+
+            await websocket.accept(subprotocol=chosen)
+            sess.viewers.add(websocket)
+            try:
+                await websocket.send_json(
+                    {
+                        "type": "hello",
+                        "channel": "sandbox.screencast",
+                        "sessionId": session_id,
+                        "width": sess.width,
+                        "height": sess.height,
+                        "url": sess.current_url,
+                    }
+                )
+                if sess.last_frame:
+                    await websocket.send_bytes(sess.last_frame)
+                while True:
+                    msg = await websocket.receive_json()
+                    if isinstance(msg, dict):
+                        if msg.get("type") == "ping":
+                            await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+                        else:
+                            await self.browser_sandbox.handle_viewer_input(session_id, msg)
+            except WebSocketDisconnect:
+                pass
+            except Exception:
+                pass
+            finally:
+                sess.viewers.discard(websocket)
 
         @app.get("/api/mirror/sandbox/pending")
         async def list_pending_sandbox(request: Request) -> dict[str, Any]:
             ctx = await self.resolve_ctx(request)
-            items = [r for r in self._pending_sandbox.values() if r.get("conversationId") == ctx.conversation_id]
+            items = [
+                {k: v for k, v in r.items() if k != "future"}
+                for r in self._pending_sandbox.values()
+                if r.get("ownerKey") == ctx.owner_key and r.get("conversationId") == ctx.conversation_id
+            ]
             return {"ok": True, "requests": items}
 
         @app.post("/api/mirror/sandbox/{request_id}/approve")
-        async def approve_sandbox(request_id: str) -> dict[str, Any]:
+        async def approve_sandbox(request: Request, request_id: str) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            entry = self._pending_sandbox.get(request_id)
+            if entry and entry.get("ownerKey") != ctx.owner_key:
+                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
             self._pending_sandbox.pop(request_id, None)
-            return {"ok": True, "requestId": request_id, "status": "approved"}
+            if entry and isinstance(entry.get("future"), asyncio.Future) and not entry["future"].done():
+                entry["future"].set_result(True)
+            return JSONResponse({"ok": True, "requestId": request_id, "status": "approved"})
 
         @app.post("/api/mirror/sandbox/{request_id}/deny")
-        async def deny_sandbox(request_id: str) -> dict[str, Any]:
+        async def deny_sandbox(request: Request, request_id: str) -> JSONResponse:
+            ctx = await self.resolve_ctx(request)
+            entry = self._pending_sandbox.get(request_id)
+            if entry and entry.get("ownerKey") != ctx.owner_key:
+                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
             self._pending_sandbox.pop(request_id, None)
-            return {"ok": True, "requestId": request_id, "status": "denied"}
+            if entry and isinstance(entry.get("future"), asyncio.Future) and not entry["future"].done():
+                entry["future"].set_result(False)
+            return JSONResponse({"ok": True, "requestId": request_id, "status": "denied"})
 
         @app.get("/api/mirror/approval-scopes")
         async def get_approval_scopes(request: Request) -> dict[str, Any]:

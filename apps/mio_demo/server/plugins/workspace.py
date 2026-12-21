@@ -2,16 +2,36 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import secrets
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from packages.l1_dsh_engine.engine import sanitize_segment
 from packages.l2_agent_kernel.plugins import KernelPlugin, TenantContext
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB hard cap
+
+
+def _hash_password(password: str, salt: bytes | None = None) -> tuple[str, str]:
+    s = salt or secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=s, n=16384, r=8, p=1, dklen=32)
+    return s.hex(), dk.hex()
+
+
+def _verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
+    try:
+        _, dk_hex = _hash_password(password, bytes.fromhex(salt_hex))
+        return hmac.compare_digest(dk_hex, expected_hex)
+    except Exception:
+        return False
 
 
 class WorkspacePlugin(KernelPlugin):
@@ -248,14 +268,36 @@ class WorkspacePlugin(KernelPlugin):
             return {"ok": True, "totals": {"tasks": u.get("tasks", 0), "totalTokens": u.get("totalTokens", 0)}, "daily": daily_list}
 
         @app.post("/api/mirror/uploads")
-        async def upload_file(request: Request) -> dict[str, Any]:
+        async def upload_file(request: Request) -> JSONResponse:
             ctx = await kernel.resolve_ctx(request)
             body = await request.json()
+            raw_name = str(body.get("filename") or "upload.txt").strip()
+            safe_name = sanitize_segment(Path(raw_name).name, "upload.txt")
+            content_b64 = str(body.get("contentBase64") or "")
+            content_text = body.get("content")
+            raw_bytes = b""
+            if content_b64:
+                try:
+                    raw_bytes = base64.b64decode(content_b64, validate=True)
+                except Exception:
+                    return JSONResponse({"ok": False, "error": "INVALID_BASE64"}, status_code=400)
+            elif isinstance(content_text, str):
+                raw_bytes = content_text.encode("utf-8")
+            if len(raw_bytes) > MAX_UPLOAD_BYTES:
+                return JSONResponse(
+                    {"ok": False, "error": "FILE_TOO_LARGE", "message": "檔案大小不可超過 5 MB"},
+                    status_code=413,
+                )
+
             uid = f"up-{secrets.token_hex(5)}"
+            up_dir = kernel.data_dir / "uploads" / sanitize_segment(ctx.owner_key, "anon")
+            up_dir.mkdir(parents=True, exist_ok=True)
+            if raw_bytes:
+                (up_dir / f"{uid}-{safe_name}").write_bytes(raw_bytes)
             items = kernel.storage.get("uploads", ctx.owner_key, [])
-            items.insert(0, {"id": uid, "filename": body.get("filename"), "ts": int(time.time() * 1000)})
+            items.insert(0, {"id": uid, "filename": safe_name, "bytes": len(raw_bytes), "ts": int(time.time() * 1000)})
             kernel.storage.set("uploads", ctx.owner_key, items[:50])
-            return {"ok": True, "id": uid, "uploadId": uid}
+            return JSONResponse({"ok": True, "id": uid, "uploadId": uid, "filename": safe_name, "bytes": len(raw_bytes)})
 
         @app.post("/api/mirror/compaction")
         async def compact_conv() -> dict[str, Any]:
@@ -280,19 +322,29 @@ class WorkspacePlugin(KernelPlugin):
             body = await request.json()
             uid = str(body.get("userId") or "").strip()
             pw = str(body.get("password") or "")
-            if not uid or not pw:
-                return JSONResponse({"ok": False, "error": "INVALID_INPUT", "message": "請輸入帳號與密碼"}, status_code=400)
-            pw_hash = hashlib.sha256(f"{uid}:{pw}".encode("utf-8")).hexdigest()
-            kernel.storage.set("accounts", uid, {"userId": uid, "pwHash": pw_hash})
-            return JSONResponse({"ok": True, "token": secrets.token_urlsafe(24)})
+            tenant_id = (request.headers.get("x-tenant-id") or "default").strip() or "default"
+            if not uid or len(pw) < 6:
+                return JSONResponse(
+                    {"ok": False, "error": "INVALID_INPUT", "message": "請輸入帳號與至少 6 碼密碼"},
+                    status_code=400,
+                )
+            if kernel.storage.get("accounts", uid):
+                return JSONResponse({"ok": False, "error": "USER_EXISTS", "message": "帳號已存在"}, status_code=409)
+            salt_hex, pw_hash = _hash_password(pw)
+            kernel.storage.set("accounts", uid, {"userId": uid, "salt": salt_hex, "pwHash": pw_hash, "algo": "scrypt"})
+            token = secrets.token_urlsafe(32)
+            kernel.storage.set("auth_sessions", token, {"userId": uid, "tenantId": tenant_id, "createdAt": int(time.time() * 1000)})
+            return JSONResponse({"ok": True, "userId": uid, "token": token})
 
         @app.post("/api/auth/login")
         async def auth_login(request: Request) -> JSONResponse:
             body = await request.json()
             uid = str(body.get("userId") or "").strip()
             pw = str(body.get("password") or "")
+            tenant_id = (request.headers.get("x-tenant-id") or "default").strip() or "default"
             acc = kernel.storage.get("accounts", uid)
-            pw_hash = hashlib.sha256(f"{uid}:{pw}".encode("utf-8")).hexdigest()
-            if not acc or acc.get("pwHash") != pw_hash:
+            if not acc or not _verify_password(pw, str(acc.get("salt") or ""), str(acc.get("pwHash") or "")):
                 return JSONResponse({"ok": False, "error": "INVALID_CREDENTIALS", "message": "帳號或密碼錯誤"}, status_code=401)
-            return JSONResponse({"ok": True, "token": secrets.token_urlsafe(24)})
+            token = secrets.token_urlsafe(32)
+            kernel.storage.set("auth_sessions", token, {"userId": uid, "tenantId": tenant_id, "createdAt": int(time.time() * 1000)})
+            return JSONResponse({"ok": True, "userId": uid, "token": token})

@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import time
+from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -26,11 +27,31 @@ from packages.l2_agent_kernel.plugins import KernelPlugin, TenantContext
 
 
 class SecretBox:
-    """AES-256-GCM helper for encrypting user MCP headers at rest."""
+    """AES-256-GCM helper for encrypting user MCP headers at rest.
 
-    def __init__(self, secret_seed: str | None = None):
-        raw = (secret_seed or os.environ.get("MIO_MCP_SECRET_KEY") or "mio-dev-local-mcp-key").encode("utf-8")
-        self._key = hashlib.sha256(raw).digest()
+    Never uses a hardcoded fallback secret: reads `MIO_MCP_SECRET_KEY` from env,
+    or auto-generates and persists a mode-0600 32-byte random master key under
+    `key_file_dir/.mcp_master.key`.
+    """
+
+    def __init__(self, secret_seed: str | None = None, key_file_dir: Path | None = None):
+        env_seed = (secret_seed or os.environ.get("MIO_MCP_SECRET_KEY") or "").strip()
+        if env_seed:
+            self._key = hashlib.sha256(env_seed.encode("utf-8")).digest()
+        else:
+            kdir = Path(key_file_dir or (Path.cwd() / ".data-py")).resolve()
+            kdir.mkdir(parents=True, exist_ok=True)
+            kfile = kdir / ".mcp_master.key"
+            if kfile.is_file():
+                raw_key = kfile.read_bytes()
+                self._key = raw_key if len(raw_key) == 32 else hashlib.sha256(raw_key).digest()
+            else:
+                self._key = os.urandom(32)
+                fd = os.open(str(kfile), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, self._key)
+                finally:
+                    os.close(fd)
         self._aead = AESGCM(self._key)
 
     def encrypt_dict(self, data: dict[str, str]) -> str:
@@ -66,8 +87,15 @@ class UserMcpPlugin(KernelPlugin):
     name = "l3-user-mcp"
 
     def __init__(self, secret_seed: str | None = None):
-        self._box = SecretBox(secret_seed)
+        self._secret_seed = secret_seed
+        self._box: SecretBox | None = None
         self._kernel: Any = None
+
+    def _get_box(self) -> SecretBox:
+        if self._box is None:
+            kdir = self._kernel.data_dir if self._kernel else None
+            self._box = SecretBox(self._secret_seed, key_file_dir=kdir)
+        return self._box
 
     async def resolve_mcp_servers(self, ctx: TenantContext) -> list[McpServerSpec]:
         if not self._kernel:
@@ -77,7 +105,7 @@ class UserMcpPlugin(KernelPlugin):
         for rec in records:
             if not rec.get("enabled", True):
                 continue
-            headers = self._box.decrypt_dict(rec.get("encryptedHeaders", ""))
+            headers = self._get_box().decrypt_dict(rec.get("encryptedHeaders", ""))
             specs.append(
                 McpServerSpec(
                     id=str(rec.get("id") or "usr"),
@@ -102,7 +130,7 @@ class UserMcpPlugin(KernelPlugin):
             user_records: list[dict[str, Any]] = kernel.storage.get("user_mcps", ctx.owner_key, [])
             safe_user = []
             for r in user_records:
-                decrypted = self._box.decrypt_dict(r.get("encryptedHeaders", ""))
+                decrypted = self._get_box().decrypt_dict(r.get("encryptedHeaders", ""))
                 safe_user.append(
                     {
                         "id": r["id"],
@@ -150,7 +178,7 @@ class UserMcpPlugin(KernelPlugin):
                     "name": name,
                     "url": url,
                     "transport": "sse" if transport == "sse" else "http",
-                    "encryptedHeaders": self._box.encrypt_dict(clean_headers),
+                    "encryptedHeaders": self._get_box().encrypt_dict(clean_headers),
                     "enabled": True,
                     "updatedAt": int(time.time() * 1000),
                 }

@@ -975,7 +975,7 @@ function isBlockedHostname(hostname) {
   return false;
 }
 
-function isBlockedIPv4(address) {
+function isBlockedIPv4(address, { allowFakeIp = false } = {}) {
   const parts = String(address).split('.').map((p) => Number(p));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
   const [a, b, c] = parts;
@@ -989,7 +989,7 @@ function isBlockedIPv4(address) {
   if (a === 192 && b === 0 && c === 2) return true;           // TEST-NET-1
   if (a === 192 && b === 168) return true;                    // RFC1918
   if (a === 192 && b === 88 && c === 99) return true;         // 6to4 relay anycast
-  if (a === 198 && (b === 18 || b === 19)) return true;       // benchmarking
+  if (a === 198 && (b === 18 || b === 19)) return !allowFakeIp; // TUN/Clash Fake-IP allowed for resolved public domains only
   if (a === 198 && b === 51 && c === 100) return true;        // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true;         // TEST-NET-3
   if (a === 168 && b === 63 && c === 129 && parts[3] === 16) return true; // Azure wire server
@@ -1158,7 +1158,11 @@ export async function validateNavigationUrl(input) {
   // when EVERY address is private/loopback/metadata (classic SSRF).
   const safe = addresses
     .map((entry) => (typeof entry === 'string' ? entry : entry?.address))
-    .filter((address) => address && !isBlockedIp(address));
+    .filter((address) => {
+      if (!address) return false;
+      if (net.isIP(address) === 4) return !isBlockedIPv4(address, { allowFakeIp: true });
+      return !isBlockedIp(address);
+    });
   if (safe.length === 0) {
     throw new UrlValidationError('域名解析结果全部指向回环、私网、链路本地或云元数据地址，已拦截', { blocked: true });
   }

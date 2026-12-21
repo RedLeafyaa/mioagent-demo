@@ -172,6 +172,34 @@ async def test_live_token_streaming() -> None:
                 assert deltas >= 2, f"Expected true incremental streaming deltas >= 2, got {deltas}. Events: {events_seen}"
                 assert saw_snapshot and saw_done
                 print(f"PASS: test_live_token_streaming (received {deltas} real-time chat.delta chunks before final snapshot!)")
+
+                # 5. Live Browser Sandbox + Real CDP Binary JPEG Screencast
+                acq = (
+                    await client.post(
+                        f"{base}/api/mirror/sandbox/acquire",
+                        headers=hdrs,
+                        json={"initialUrl": "https://example.com", "conversationId": "conv-stream-1"},
+                    )
+                ).json()
+                assert acq.get("ok") and acq.get("sessionId") and acq.get("token"), acq
+                sid = acq["sessionId"]
+                sbx_ws_url = f"ws://127.0.0.1:{port}{acq['wsPath']}"
+                got_jpeg = False
+                async with websockets.connect(sbx_ws_url, subprotocols=[f"bearer.{acq['token']}"]) as sws:
+                    s_hello = json.loads(await asyncio.wait_for(sws.recv(), timeout=10.0))
+                    assert s_hello["type"] == "hello" and s_hello["channel"] == "sandbox.screencast"
+                    # Trigger a slight navigation/scroll or wait for first CDP screencast frame
+                    for _ in range(5):
+                        frame = await asyncio.wait_for(sws.recv(), timeout=10.0)
+                        if isinstance(frame, (bytes, bytearray)) and len(frame) > 16 and frame[16:18] == b"\xff\xd8":
+                            got_jpeg = True
+                            break
+                assert got_jpeg, "Expected real 16-byte header + JPEG screencast frame from Chrome CDP"
+                ext = (await client.post(f"{base}/api/mirror/sandbox/{sid}/extract", headers=hdrs)).json()
+                assert ext.get("ok") and "Example Domain" in (ext.get("title") or ext.get("text") or ""), ext
+                closed = (await client.delete(f"{base}/api/mirror/sessions/{sid}", headers=hdrs)).json()
+                assert closed.get("ok") and closed.get("closed")
+                print("PASS: test_live_browser_sandbox_screencast (16-byte header + live JPEG frame + extract + clean close)")
         finally:
             proc.terminate()
             try:
@@ -180,9 +208,56 @@ async def test_live_token_streaming() -> None:
                 proc.kill()
 
 
+def test_security_and_curl_mcp() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = Path(tmp) / "sec"
+        app_l3, _ = build_app("l3", data_dir=data_dir)
+        client = TestClient(app_l3)
+
+        # Register account with scrypt & verify anti-spoofing isolation
+        reg = client.post("/api/auth/register", json={"userId": "bob", "password": "StrongPassword123"})
+        assert reg.status_code == 200, reg.text
+        bob_tok = reg.json()["token"]
+        acc_disk = (data_dir / "accounts.json").read_text(encoding="utf-8")
+        assert '"algo": "scrypt"' in acc_disk and "StrongPassword123" not in acc_disk
+
+        # Authenticated Bob adds a private goal
+        g_add = client.post("/api/mirror/goals", headers={"X-Session-Token": bob_tok}, json={"title": "Bob Secret Goal"})
+        assert g_add.status_code == 200
+
+        # Attacker spoofing X-User-Id: bob WITHOUT token must NOT see Bob's goal
+        spoof = client.get("/api/mirror/goals", headers={"X-User-Id": "bob"}).json()
+        assert all(g.get("title") != "Bob Secret Goal" for g in spoof.get("goals", [])), "Header spoofing must be blocked!"
+
+        # Authenticated Bob DOES see his goal
+        legit = client.get("/api/mirror/goals", headers={"X-Session-Token": bob_tok}).json()
+        assert any(g.get("title") == "Bob Secret Goal" for g in legit.get("goals", []))
+
+        # Backend runtime toggle for L2 sys__curl MCP
+        cfg1 = client.get("/api/mirror/system/config").json()
+        assert cfg1["curlMcpEnabled"] is True
+        cfg2 = client.post("/api/mirror/system/config", json={"curlMcpEnabled": False}).json()
+        assert cfg2["curlMcpEnabled"] is False
+        conns = client.get("/api/mirror/connectors").json()["connectors"]
+        curl_entry = next(c for c in conns if c["id"] == "curl")
+        assert curl_entry["enabled"] is False
+
+    # Direct JSON-RPC stdio test of L2 sys__curl empty-sandbox MCP
+    from packages.l2_agent_kernel.mcp_curl_server import fetch_public_url
+
+    ok_pub = fetch_public_url("https://example.com")
+    assert ok_pub["ok"] and "Example Domain" in ok_pub["content"] and "UNTRUSTED_WEB_CONTENT" in ok_pub["content"]
+    blk_ssrf = fetch_public_url("http://127.0.0.1:8790/secret")
+    assert not blk_ssrf["ok"] and blk_ssrf["error"] == "URL_BLOCKED"
+    blk_file = fetch_public_url("file:///etc/passwd")
+    assert not blk_file["ok"] and blk_file["error"] == "URL_BLOCKED"
+    print("PASS: test_security_and_curl_mcp (scrypt, anti-spoofing, sys__curl 2-layer defense & toggle verified)")
+
+
 if __name__ == "__main__":
     test_cascading_layers()
     test_thinking_capability_matrix()
     test_two_tier_mcp_security()
+    test_security_and_curl_mcp()
     asyncio.run(test_live_token_streaming())
     print("ALL_4LAYER_TESTS_PASSED")

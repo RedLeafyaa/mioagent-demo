@@ -23,22 +23,26 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def build_app(layer: str, data_dir: Path | None = None):
+def build_app(layer: str, data_dir: Path | None = None, curl_mcp_enabled: bool | None = None):
     layer = layer.lower().strip()
     if layer == "l2":
         from packages.l2_agent_kernel.kernel import AgentKernel
 
-        kernel = AgentKernel(repo_root=REPO_ROOT, data_dir=data_dir)
+        kernel = AgentKernel(repo_root=REPO_ROOT, data_dir=data_dir, curl_mcp_enabled=curl_mcp_enabled)
         return kernel.boot(), "L2 -> L1 (Pure Headless Core)"
     if layer == "l3":
         from apps.mio_demo.server.app import create_mio_demo_app
 
-        app, _ = create_mio_demo_app(repo_root=REPO_ROOT, data_dir=data_dir, serve_web=False)
+        app, _ = create_mio_demo_app(
+            repo_root=REPO_ROOT, data_dir=data_dir, serve_web=False, curl_mcp_enabled=curl_mcp_enabled
+        )
         return app, "L3 -> L2 -> L1 (Demo Backend API-only)"
     if layer == "l4":
         from apps.mio_demo.server.app import create_mio_demo_app
 
-        app, _ = create_mio_demo_app(repo_root=REPO_ROOT, data_dir=data_dir, serve_web=True)
+        app, _ = create_mio_demo_app(
+            repo_root=REPO_ROOT, data_dir=data_dir, serve_web=True, curl_mcp_enabled=curl_mcp_enabled
+        )
         return app, "L4 -> L3 -> L2 -> L1 (Full Stack)"
     raise ValueError(f"Unsupported layer: {layer} (expected l2, l3, or l4)")
 
@@ -49,10 +53,16 @@ def main() -> None:
     parser.add_argument("--host", default=os.environ.get("MIRROR_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MIRROR_PORT", "8791")))
     parser.add_argument("--data-dir", default=os.environ.get("MIRROR_DATA_DIR", ""))
+    parser.add_argument(
+        "--disable-curl-mcp",
+        action="store_true",
+        help="Disable built-in L2 sys__curl MCP (useful when testing Browser Sandbox)",
+    )
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir) if args.data_dir else None
-    app, desc = build_app(args.layer, data_dir=data_dir)
+    curl_flag = False if args.disable_curl_mcp else None
+    app, desc = build_app(args.layer, data_dir=data_dir, curl_mcp_enabled=curl_flag)
     print(f"[boot] {desc} listening on http://{args.host}:{args.port}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
