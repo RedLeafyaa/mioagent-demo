@@ -596,3 +596,14 @@ set -a; . config/model.env; set +a
 - `dsh-standalone/README.md`：独立 DSH 安装、bridge HTTP API、Sentinel 与配置详解。
 - `dsh-standalone/tests/cases.json`：三个案例的双模式断言与诚实性约束。
 - `archive/README.md`：归档内容说明（v97 `userbrowser/` 浏览器控制侧边栏原型已于 v101 归档至 `archive/userbrowser/`；浏览器控制侧边栏不做，原型保留研究价值，未接入内核）。
+
+---
+
+## 10. 公网演示域名（agentdemo.mioai.cloud，2026-12-21）
+
+- Cloudflare Tunnel `ainame-eval`（`a26f9c3e-669c-4d40-9bbe-349f8bb82ec1`）新增 ingress：
+  `agentdemo.mioai.cloud → http://127.0.0.1:8790`，DNS CNAME 由 `cloudflared tunnel route dns` 创建。
+- 隧道配置在仓外：`~/.cloudflared/config.yml`（已备份 `config.yml.bak-*`），日志 `~/.cloudflared/tunnel.log`。
+- 一键启动（网关 + 隧道）：`scripts/start-public-demo.sh`。
+- 已验证：Windows 侧 `https://agentdemo.mioai.cloud/api/mirror/health` → **200**，首页 HTML 正常。
+- ⚠️ 安全：当前为 demo 配置（登录门默认关闭、开放注册、TCP 仍信 `X-User-Id`）。**对公网暴露后任何人可冒用账号、消耗模型额度、读写数据**。正式对外前应启用 `MIRROR_REQUIRE_LOGIN=1` + 预置账号密码（`scripts/set-password.mjs`）+ `MIRROR_ALLOW_OPEN_REGISTER=0`（+ `MIRROR_ADMIN_TOKEN`），或在 Cloudflare 侧加 Access 策略；详见 `docs/SECURITY.md`。
