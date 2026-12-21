@@ -1,73 +1,18 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="v3-editorial" data-appearance="day">
+<html lang="zh-Hant">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'"
     />
     <title>MioAgent</title>
-    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-    <!-- v73-assets: one bundled stylesheet instead of 51 <link> requests.
-         Source order lives in web/css/all.manifest.json; rebuild with
-         `node scripts/bundle-web.mjs` (or run it with --watch). If the bundle
-         is stale, the gateway serves the sources concatenated in that order. -->
-    <link rel="stylesheet" href="./css/all.css" />
-    <link rel="stylesheet" href="./css/v74-shell.css" />
-    <link rel="stylesheet" href="./css/v74-timeline.css" />
-    <link rel="stylesheet" href="./css/v74-connectors.css" />
-    <link rel="stylesheet" href="./css/v79-script-sandbox.css" />
-    <link rel="stylesheet" href="./css/v85-search.css" />
-    <link rel="stylesheet" href="./css/v88-trace.css" />
-    <link rel="stylesheet" href="./css/v99-docs.css" />
-    <link rel="stylesheet" href="./css/v103-subagent.css" />
-    <link rel="stylesheet" href="./css/v103-soul.css" />
-    <link rel="stylesheet" href="./css/v104-editorial-theme.css" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./css/editorial.css" />
   </head>
   <body>
-    <noscript>
-      <div class="noscript-note">MioAgent 需要启用 JavaScript 才能连接真实浏览器工作阶段。</div>
-    </noscript>
-
-    <div id="workspace" class="workspace">
-      <nav id="desktop-rail" class="desktop-rail" aria-label="桌面导览"></nav>
-
-      <main id="app" class="app-frame" aria-label="MioAgent">
-        <div id="header-slot" class="app-header-slot"></div>
-
-        <div id="view-root" class="view-root">
-          <section id="chat-view" class="view view-chat" aria-label="主要对话">
-            <div id="chat-scroll" class="chat-scroll">
-              <div id="chat-inner" class="chat-inner">
-                <div id="welcome-slot"></div>
-                <div id="stream-slot"></div>
-                <div id="browser-slot" class="chat-browser-host"></div>
-              </div>
-            </div>
-            <div id="composer-slot" class="composer-slot"></div>
-          </section>
-        </div>
-
-        <div id="activity-slot" class="sheet-slot"></div>
-
-        <div id="drawer-slot" class="drawer-slot"></div>
-        <div id="sheet-slot" class="sheet-slot"></div>
-        <div id="dialog-slot"></div>
-
-        <div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
-          <img class="boot-screen__avatar" src="./assets/mio-avatar.svg" alt="" aria-hidden="true" />
-          <div class="boot-screen__name">MioAgent</div>
-          <div class="boot-screen__text">正在准备你的个人智能体…</div>
-        </div>
-      </main>
-
-      <aside id="desktop-activity" class="desktop-activity-panel" aria-label="活动与任务"></aside>
-    </div>
-
-    <div id="toast-region" class="toast-region" role="region" aria-label="通知"></div>
-
-    <script type="module" src="./js/app.js"></script>
+    <div id="app" class="app"></div>
+    <script type="module" src="./js/editorial-app.js"></script>
   </body>
 </html>
