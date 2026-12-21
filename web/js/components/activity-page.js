@@ -5,6 +5,13 @@
 import { el, clear, svgIcon, formatClock } from '../utils/dom.js';
 import { t } from '../i18n.js';
 import { createTaskTracePanel } from './task-trace.js';
+import { createIdentityPanel } from './identity-page.js';
+import {
+  createTaskDetailDialog,
+  subscribeSubagentEvents,
+  subagentEventMatches,
+} from './task-detail.js';
+const SUBAGENT_REFRESH_MS = 300;
 
 const SEGMENTS = [
   { id: 'tasks', icon: 'list', labelKey: 'activity.tab.tasks' },
@@ -100,6 +107,7 @@ function entriesFor(state, segment) {
         icon: 'zap',
         id: `task:${task.taskId}`,
         taskId: task.taskId,
+        task,
         title: task.title || t('activity.realTask'),
         body: taskStatusLabel(taskDisplayStatus(task)),
         ts: task.createdAt || Date.now(),
@@ -286,16 +294,141 @@ export function createActivityPage(ctx, options = {}) {
   );
   const root = el('section', { class: 'view', 'aria-label': t('activity.title') }, scroll);
 
+  // v103 — the 「身份」 (permissions) tab now hosts the Muse-style identity
+  // summary + 人设 (SOUL.md) card instead of generic permission rows. It owns
+  // its own async load; the runtime rows are kept inside the panel.
+  const identityPanel = createIdentityPanel(ctx, { idPrefix });
+
   let lastKey = '';
   let lastName = '';
   let lastStatus = '';
   // v88-ui-trace: one open inline trace panel per activity-page instance.
   let openTraceTaskId = '';
   let tracePanel = null;
+  // v103 — task detail dialog + realtime trace refresh subscription.
+  let detailDialog = null;
+  let detailTaskId = '';
+  let traceUnsubscribe = null;
+  let traceRefreshTimer = null;
 
   function destroyTracePanel() {
+    if (traceRefreshTimer) {
+      clearTimeout(traceRefreshTimer);
+      traceRefreshTimer = null;
+    }
+    if (typeof traceUnsubscribe === 'function') {
+      try {
+        traceUnsubscribe();
+      } catch {
+        /* ignore */
+      }
+      traceUnsubscribe = null;
+    }
     if (tracePanel && typeof tracePanel.destroy === 'function') tracePanel.destroy();
     tracePanel = null;
+  }
+
+  function taskById(taskId) {
+    const id = String(taskId || '');
+    if (!id) return null;
+    try {
+      const state = ctx.store.getState();
+      const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+      const task = tasks.find((item) => item && String(item.taskId) === id) || null;
+      if (!task) return null;
+      if (typeof task.finalText === 'string' && task.finalText.trim()) return task;
+      // state.tasks only keeps a small server summary; the agent answer bubble
+      // for this task carries the final text that the detail summary shows.
+      const messages = Array.isArray(state.messages) ? state.messages : [];
+      const answer = [...messages].reverse().find((message) => (
+        message && message.role === 'agent' && String(message.taskId || '') === id
+        && typeof message.text === 'string' && message.text.trim()
+      ));
+      return answer ? { ...task, finalText: answer.text } : task;
+    } catch {
+      return null;
+    }
+  }
+
+  function tracePanelDetached() {
+    // A shell rebuild (locale switch) removes the activity DOM without calling
+    // this page's destroy (attachDocsTab wraps it). Stop the inline trace
+    // realtime subscription as soon as the panel is no longer in the document.
+    return Boolean(root && root.isConnected === false);
+  }
+
+  function dropDetachedTrace() {
+    destroyTracePanel();
+    openTraceTaskId = '';
+  }
+
+  function scheduleTraceRefresh() {
+    if (traceRefreshTimer) return;
+    traceRefreshTimer = setTimeout(() => {
+      traceRefreshTimer = null;
+      if (tracePanelDetached()) {
+        dropDetachedTrace();
+        return;
+      }
+      if (!tracePanel || typeof tracePanel.refresh !== 'function') return;
+      void tracePanel.refresh();
+    }, SUBAGENT_REFRESH_MS);
+  }
+
+  function watchTraceEvents(taskId) {
+    if (typeof traceUnsubscribe === 'function') traceUnsubscribe();
+    traceUnsubscribe = subscribeSubagentEvents((event) => {
+      if (tracePanelDetached()) {
+        dropDetachedTrace();
+        return;
+      }
+      if (!openTraceTaskId || openTraceTaskId !== String(taskId || '')) return;
+      const task = taskById(taskId);
+      const target = {
+        taskId,
+        conversationId: task ? task.conversationId : '',
+      };
+      if (!subagentEventMatches(event, target)) return;
+      scheduleTraceRefresh();
+    });
+  }
+
+  function closeDetail() {
+    if (!detailDialog) {
+      detailTaskId = '';
+      return;
+    }
+    const dialog = detailDialog;
+    detailDialog = null;
+    detailTaskId = '';
+    try {
+      dialog.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function openDetail(taskId, title) {
+    const id = String(taskId || '');
+    if (!id) return;
+    if (detailDialog && detailTaskId === id) {
+      detailDialog.close();
+      return;
+    }
+    closeDetail();
+    const task = taskById(id);
+    detailTaskId = id;
+    detailDialog = createTaskDetailDialog(ctx.api, {
+      taskId: id,
+      task: task || { taskId: id, title: title || '' },
+      title: title || '',
+      conversationId: task ? task.conversationId : '',
+      onClose: () => {
+        detailDialog = null;
+        detailTaskId = '';
+      },
+    });
+    void detailDialog.open();
   }
 
   function focusNode(node) {
@@ -344,7 +477,12 @@ export function createActivityPage(ctx, options = {}) {
     tracePanel = createTaskTracePanel(ctx.api, {
       taskId: id,
       onClose: closeTrace,
+      onOpenDetail: () => {
+        const task = taskById(id);
+        openDetail(id, task && task.title ? task.title : '');
+      },
     });
+    watchTraceEvents(id);
     lastKey = '';
     update(ctx.store.getState());
     void tracePanel.load();
@@ -361,6 +499,7 @@ export function createActivityPage(ctx, options = {}) {
 
   function setSegment(id) {
     if (!SEGMENTS.some((item) => item.id === id)) return;
+    closeDetail();
     if (openTraceTaskId || tracePanel) {
       destroyTracePanel();
       openTraceTaskId = '';
@@ -406,6 +545,18 @@ export function createActivityPage(ctx, options = {}) {
             },
             svgIcon('activity', 12),
             el('span', { text: expanded ? t('trace.hide') : t('trace.open') }),
+          ),
+          el(
+            'button',
+            {
+              class: 'activity-card__detail-btn',
+              type: 'button',
+              dataset: { taskId: entry.taskId, title: entry.title },
+              attrs: { 'aria-label': t('taskDetail.openAria', { title: entry.title }) },
+              on: { click: () => openDetail(entry.taskId, entry.title) },
+            },
+            svgIcon('expand', 12),
+            el('span', { text: t('taskDetail.open') }),
           ),
         ),
       );
@@ -455,6 +606,20 @@ export function createActivityPage(ctx, options = {}) {
     if (status !== lastStatus) {
       statusNode.textContent = status;
       lastStatus = status;
+    }
+
+    // v103: keep the identity panel's load/refresh state in sync with the
+    // active segment before the generic entries path (which is skipped below).
+    const permissionsActive = activeSegment === 'permissions';
+    identityPanel.update(state, permissionsActive);
+    if (permissionsActive) {
+      const panelKey = 'permissions|identity-panel';
+      if (panelKey !== lastKey) {
+        lastKey = panelKey;
+        clear(content);
+        content.append(identityPanel.el);
+      }
+      return;
     }
 
     const entries = entriesFor(state, activeSegment);

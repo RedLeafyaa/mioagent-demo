@@ -3,12 +3,19 @@
    Zero-build ES module. Safe DOM only: el()/textContent, never innerHTML.
    ========================================================================== */
 
-import { el, svgIcon } from '../utils/dom.js';
+import { el, clear, svgIcon } from '../utils/dom.js';
 import { t } from '../i18n.js';
+import {
+  createSoulCard,
+  identityOf,
+  MAX_SOUL,
+  formatSavedAt,
+  toneLabel,
+  languageLabel,
+} from './soul-editor.js';
 
 const VIEW_ID = 'identity';
 const MAX_NAME = 60;
-const MAX_SOUL = 4000;
 
 const TONE_OPTIONS = [
   { value: 'default', labelKey: 'identity.tone.default' },
@@ -52,22 +59,6 @@ function errorText(error) {
 
 function charCount(value) {
   return [...String(value || '')].length;
-}
-
-/** Accept {identity}, {data:{identity}} or a bare identity record. */
-function identityOf(payload) {
-  if (!payload || typeof payload !== 'object') return {};
-  if (payload.identity && typeof payload.identity === 'object') return payload.identity;
-  if (
-    payload.data && typeof payload.data === 'object'
-    && payload.data.identity && typeof payload.data.identity === 'object'
-  ) {
-    return payload.data.identity;
-  }
-  if ('name' in payload || 'soul' in payload || 'tone' in payload || 'language' in payload) {
-    return payload;
-  }
-  return {};
 }
 
 function optionsOf(list) {
@@ -125,14 +116,14 @@ export function createIdentityPage(ctx) {
   });
   const nameCount = el('span', { class: 'v37e-counter', text: `0 / ${MAX_NAME}` });
 
-  const soulInput = el('textarea', {
-    class: 'v37e-soul',
-    maxlength: MAX_SOUL,
-    rows: 9,
-    placeholder: '例如：\n- 回答先给结论，再给理由；\n- 不确定时直说，不编造；\n- 语气轻松，不用敬语。',
-    attrs: { 'aria-label': t('identity.persona'), spellcheck: 'false' },
+  // v103: the persona field is now the Muse-style card; editing happens in the
+  // SOUL.md markdown editor, which saves directly through PUT identity {soul}.
+  let soulValue = '';
+  const soulCard = createSoulCard(ctx, {
+    onSaved: (saved) => {
+      if (saved && typeof saved.soul === 'string') soulValue = saved.soul;
+    },
   });
-  const soulCount = el('span', { class: 'v37e-counter', text: `0 / ${MAX_SOUL}` });
 
   const toneSelect = el('select', { attrs: { 'aria-label': t('identity.tone') } }, optionsOf(TONE_OPTIONS));
   const languageSelect = el('select', { attrs: { 'aria-label': t('identity.language') } }, optionsOf(LANGUAGE_OPTIONS));
@@ -169,9 +160,8 @@ export function createIdentityPage(ctx) {
     el('div', { class: 'sheet-field v37e-field' },
       el('div', { class: 'v37e-field__head' },
         el('label', { text: t('identity.persona') }),
-        soulCount,
       ),
-      soulInput,
+      soulCard.el,
       el('div', { class: 'v37e-hint', text: t('identity.personaHint') }),
     ),
     el('div', { class: 'v35-form__row' },
@@ -267,14 +257,14 @@ export function createIdentityPage(ctx) {
 
   function updateCounters() {
     nameCount.textContent = `${charCount(nameInput.value)} / ${MAX_NAME}`;
-    soulCount.textContent = `${charCount(soulInput.value)} / ${MAX_SOUL}`;
   }
 
   function applyIdentity(record, force) {
     if (!record || typeof record !== 'object') return;
     if (dirty && !force) return;
     nameInput.value = typeof record.name === 'string' ? record.name : '';
-    soulInput.value = typeof record.soul === 'string' ? record.soul : '';
+    soulValue = typeof record.soul === 'string' ? record.soul : '';
+    soulCard.setIdentity(record);
     toneSelect.value = TONE_OPTIONS.some((item) => item.value === record.tone) ? record.tone : 'default';
     languageSelect.value = LANGUAGE_OPTIONS.some((item) => item.value === record.language)
       ? record.language
@@ -305,7 +295,7 @@ export function createIdentityPage(ctx) {
   async function save() {
     const payload = {
       name: String(nameInput.value || '').trim(),
-      soul: String(soulInput.value || ''),
+      soul: String(soulValue || ''),
       tone: String(toneSelect.value || 'default'),
       language: String(languageSelect.value || 'auto'),
     };
@@ -316,7 +306,6 @@ export function createIdentityPage(ctx) {
     }
     if (charCount(payload.soul) > MAX_SOUL) {
       notify(ctx, t('identity.personaMax', { max: MAX_SOUL }), 'warn');
-      try { soulInput.focus(); } catch { /* ignore */ }
       return;
     }
     saveBtn.disabled = true;
@@ -459,12 +448,10 @@ export function createIdentityPage(ctx) {
   });
   resetBtn.addEventListener('click', () => { void reset(); });
 
-  for (const input of [nameInput, soulInput]) {
-    input.addEventListener('input', () => {
-      dirty = true;
-      updateCounters();
-    });
-  }
+  nameInput.addEventListener('input', () => {
+    dirty = true;
+    updateCounters();
+  });
   for (const select of [toneSelect, languageSelect]) {
     select.addEventListener('change', () => { dirty = true; });
   }
@@ -513,4 +500,196 @@ export function createIdentityPage(ctx) {
   }
 
   return { el: root, update };
+}
+
+/* ==========================================================================
+   v103 — right-panel 「身份」 tab content: identity summary + persona card.
+   The old permissions tab only listed browser-control / runtime rows; this
+   panel keeps those rows as a quiet runtime section below the Muse-style
+   identity summary and 人设 card. Memory is intentionally NOT shown here.
+   ========================================================================== */
+export function createIdentityPanel(ctx, panelOptions = {}) {
+  let record = {};
+  let loading = false;
+  let loadState = 'idle'; // idle | loading | loaded | error
+  let loadError = '';
+  let loadSeq = 0;
+  let wasActive = false;
+
+  const avatar = el('img', {
+    class: 'identity-panel__avatar',
+    src: './assets/mio-avatar.svg',
+    alt: '',
+    attrs: { 'aria-hidden': 'true', draggable: 'false' },
+  });
+  const nameNode = el('div', { class: 'identity-panel__name' });
+  const metaNode = el('div', { class: 'identity-panel__meta' });
+  const timeNode = el('div', { class: 'identity-panel__time' });
+  const summary = el(
+    'header',
+    {
+      class: 'identity-panel__summary',
+      attrs: { 'aria-label': t('identity.card.summaryAria') },
+    },
+    avatar,
+    el('div', { class: 'identity-panel__who' }, nameNode, metaNode, timeNode),
+  );
+
+  const statusNode = el('div', {
+    class: 'identity-panel__status',
+    attrs: { role: 'status', 'aria-live': 'polite' },
+  });
+  const errorTextNode = el('span', { class: 'identity-panel__error-text' });
+  const retryBtn = el(
+    'button',
+    {
+      class: 'btn btn--secondary identity-panel__retry',
+      type: 'button',
+      attrs: { 'aria-label': t('soul.retry'), title: t('soul.retry') },
+      on: { click: () => { void load(true); } },
+    },
+    svgIcon('refresh', 14),
+    el('span', { text: t('soul.retry') }),
+  );
+  const errorBox = el(
+    'div',
+    { class: 'identity-panel__error', hidden: true },
+    errorTextNode,
+    retryBtn,
+  );
+
+  const soulCard = createSoulCard(ctx, {
+    onSaved: (saved) => {
+      applyRecord(saved);
+    },
+  });
+
+  const runtimeOwner = el('div', { class: 'identity-panel__runtime-row' });
+  const runtimeHealth = el('div', { class: 'identity-panel__runtime-row' });
+  const runtime = el(
+    'section',
+    {
+      class: 'identity-panel__runtime',
+      attrs: { 'aria-label': t('identity.card.runtimeTitle') },
+    },
+    el('div', { class: 'identity-panel__section-title', text: t('identity.card.runtimeTitle') }),
+    runtimeOwner,
+    runtimeHealth,
+  );
+
+  const root = el(
+    'section',
+    {
+      class: 'identity-panel',
+      attrs: { 'aria-label': t('identity.card.title') },
+    },
+    summary,
+    statusNode,
+    errorBox,
+    soulCard.el,
+    runtime,
+  );
+
+  function applyRecord(value) {
+    record = identityOf(value);
+    nameNode.textContent = record.name
+      ? String(record.name)
+      : t('identity.card.defaultName');
+    metaNode.textContent = `${toneLabel(record.tone)} · ${languageLabel(record.language)}`;
+    const stamp = formatSavedAt(record.updatedAt);
+    timeNode.textContent = stamp ? t('soul.savedAt', { time: stamp }) : t('soul.notSavedYet');
+    timeNode.classList.toggle('is-empty', !stamp);
+    soulCard.setIdentity(record);
+  }
+
+  function renderStatus() {
+    if (loading) {
+      statusNode.hidden = false;
+      statusNode.textContent = t('soul.loading');
+    } else {
+      statusNode.hidden = true;
+      statusNode.textContent = '';
+    }
+    if (!loading && loadState === 'error') {
+      errorBox.hidden = false;
+      errorTextNode.textContent = t('soul.loadFailed', { detail: loadError });
+    } else {
+      errorBox.hidden = true;
+      errorTextNode.textContent = '';
+    }
+  }
+
+  async function load(force = false) {
+    if (loading) return;
+    if (!force && loadState === 'loaded') return;
+    const api = ctx && ctx.api ? ctx.api : null;
+    const getFn = api && typeof api.getIdentity === 'function' ? api.getIdentity : null;
+    loadSeq += 1;
+    const seq = loadSeq;
+    loading = true;
+    loadState = 'loading';
+    renderStatus();
+    try {
+      if (!getFn) throw new Error(t('common.apiNotReady', { name: 'getIdentity' }));
+      const result = await getFn.call(api);
+      if (seq !== loadSeq) return;
+      const next = identityOf(result);
+      applyRecord(Object.keys(next).length ? next : {});
+      loadState = 'loaded';
+      loading = false;
+      renderStatus();
+    } catch (error) {
+      if (seq !== loadSeq) return;
+      loading = false;
+      loadState = 'error';
+      loadError = errorText(error);
+      renderStatus();
+    }
+  }
+
+  function renderRuntime(state) {
+    const current = state && typeof state === 'object' ? state : {};
+    clear(runtimeOwner);
+    runtimeOwner.append(
+      el('span', { class: 'identity-panel__runtime-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('lock', 14)),
+      el('span', { class: 'identity-panel__runtime-label', text: t('activity.browserControl') }),
+      el('span', {
+        class: 'identity-panel__runtime-value',
+        text: current.owner === 'human' ? t('activity.browserHuman') : t('activity.browserAgent'),
+      }),
+    );
+    clear(runtimeHealth);
+    const health = current.health;
+    runtimeHealth.append(
+      el('span', { class: 'identity-panel__runtime-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('monitor', 14)),
+      el('span', { class: 'identity-panel__runtime-label', text: t('activity.runtime') }),
+      el('span', {
+        class: 'identity-panel__runtime-value',
+        text: health
+          ? `${health.mode} · browserAvailable=${Boolean(health.browserAvailable)} · Docker=${Boolean(health.dockerAvailable)} · DSH=${Boolean(health.dshReady)}`
+          : t('activity.healthUnknown'),
+      }),
+    );
+  }
+
+  function update(state, active) {
+    renderRuntime(state);
+    if (active && !wasActive) {
+      wasActive = true;
+      void load(true);
+    } else if (!active) {
+      wasActive = false;
+    }
+  }
+
+  applyRecord({});
+  renderRuntime(null);
+
+  return {
+    el: root,
+    update,
+    refresh: () => load(true),
+    getIdentity: () => ({ ...record }),
+    soulCard,
+  };
 }

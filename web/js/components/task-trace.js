@@ -81,7 +81,7 @@ function asObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
-function finiteNumber(value, fallback = 0) {
+export function finiteNumber(value, fallback = 0) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
   if (typeof value === 'string' && value.trim() !== '') {
     const parsed = Number(value);
@@ -90,7 +90,7 @@ function finiteNumber(value, fallback = 0) {
   return fallback;
 }
 
-function timeMs(value) {
+export function timeMs(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim()) {
     const parsed = Date.parse(value);
@@ -99,13 +99,13 @@ function timeMs(value) {
   return NaN;
 }
 
-function clampText(value, max) {
+export function clampText(value, max) {
   const text = String(value == null ? '' : value).trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
 }
 
-function attrText(value) {
+export function attrText(value) {
   if (value === true) return t('trace.yes');
   if (value === false) return t('trace.no');
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
@@ -127,7 +127,7 @@ export function formatTraceDuration(ms) {
   return t('trace.duration.s', { n: text });
 }
 
-function durationMsOf(span) {
+export function durationMsOf(span) {
   const direct = finiteNumber(span.durationMs, NaN);
   if (Number.isFinite(direct)) return direct;
   const start = timeMs(span.startedAt);
@@ -136,28 +136,28 @@ function durationMsOf(span) {
   return NaN;
 }
 
-function statusKeyOf(value) {
+export function statusKeyOf(value) {
   const key = String(value == null ? '' : value).trim().toLowerCase();
   return STATUS_KEYS[key] ? key : 'unknown';
 }
 
-function statusLabel(value) {
+export function statusLabel(value) {
   const key = statusKeyOf(value);
   return STATUS_KEYS[key] ? t(STATUS_KEYS[key]) : t('trace.unknown');
 }
 
-function kindLabel(kind) {
+export function kindLabel(kind) {
   const key = String(kind == null ? '' : kind).trim().toLowerCase();
   if (!key) return '';
   return KIND_KEYS[key] ? t(KIND_KEYS[key]) : clampText(key, 24);
 }
 
-function categoryLabel(category) {
+export function categoryLabel(category) {
   const key = String(category == null ? '' : category).trim().toLowerCase();
   return t(CATEGORY_KEYS[key] || CATEGORY_KEYS.unknown);
 }
 
-function traceSpans(trace, limit = MAX_SPANS) {
+export function traceSpans(trace, limit = MAX_SPANS) {
   const raw = Array.isArray(trace.spans) ? trace.spans : [];
   const out = [];
   for (let index = 0; index < raw.length && out.length < limit; index += 1) {
@@ -196,7 +196,7 @@ function spanSummary(trace) {
   };
 }
 
-function sortSpans(entries) {
+export function sortSpans(entries) {
   return entries
     .map(({ span, index }) => ({ span, index, start: timeMs(span.startedAt) }))
     .sort((a, b) => {
@@ -205,6 +205,219 @@ function sortSpans(entries) {
       if (aTime !== bTime) return aTime - bTime;
       return a.index - b.index;
     });
+}
+
+function firstText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function firstPositiveInt(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue;
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) return Math.trunc(n);
+  }
+  return 0;
+}
+
+/**
+ * v103 — defensive adapter for subagent metadata on a trace span.
+ *
+ * Contract (SUBAGENT-TRACE.md): subagent spans carry `span.subagent =
+ * {id, name, description, index}` and names like `subagent.start` /
+ * `subagent.tool_call` / `subagent.tool_result` / `subagent.finish`. Main-flow
+ * `subagent` tool-call spans have attrs.subagentName/description/promptPreview
+ * but MUST stay in the main list, so flat attrs.subagentName alone never
+ * classifies a span as a subagent step. Returns null for main-flow spans.
+ */
+export function subagentMetaOf(span) {
+  const source = asObject(span);
+  if (!source) return null;
+  const attrs = asObject(source.attrs) || {};
+  const nested = asObject(source.subagent);
+  const nestedString = typeof source.subagent === 'string' ? source.subagent.trim() : '';
+  const attrsNested = asObject(attrs.subagent);
+  const attrsNestedString = typeof attrs.subagent === 'string' ? attrs.subagent.trim() : '';
+  const spanName = String(source.name || '');
+  const looksLikeSubagentSpan = /^subagent[._]/i.test(spanName);
+  // The backend links main-flow `subagent`/`subagent_fork` tool_call and
+  // tool_result spans to the child via attrs.subagentId (and attrs.subagentName
+  // / description / promptPreview). Those spans MUST stay in the main list, so
+  // only an explicit nested `subagent` reference or a `subagent.*` span name
+  // classifies a span as a subagent step; flat attrs are read as metadata only
+  // after that classification.
+  const explicit = Boolean(nested || nestedString || attrsNested || attrsNestedString);
+  if (!explicit && !looksLikeSubagentSpan) return null;
+  const id = firstText(
+    nested && nested.id, nested && nested.subagentId,
+    attrsNested && attrsNested.id, attrsNested && attrsNested.subagentId,
+    nestedString, attrsNestedString,
+    source.subagentId, attrs.subagentId,
+  );
+  const name = firstText(
+    nested && nested.name, nested && nested.subagentName,
+    attrsNested && attrsNested.name, attrsNested && attrsNested.subagentName,
+    source.subagentName, attrs.subagentName,
+  );
+  const description = firstText(
+    nested && nested.description, nested && nested.desc,
+    attrsNested && attrsNested.description, attrsNested && attrsNested.desc,
+    source.subagentDescription, attrs.subagentDescription,
+    looksLikeSubagentSpan || explicit ? attrs.description : '',
+  );
+  const index = firstPositiveInt(
+    nested && nested.index, nested && nested.subagentIndex,
+    attrsNested && attrsNested.index, attrsNested && attrsNested.subagentIndex,
+    source.subagentIndex, attrs.subagentIndex,
+  );
+  return { id, name, description, index };
+}
+
+/**
+ * v103 — split trace spans into the main flow timeline and per-subagent
+ * groups. Pure and defensive: works with the SUBAGENT-TRACE.md contract and
+ * older traces (no subagent fields) alike. Groups are ordered by their
+ * 1-based index (missing indexes are filled in first-appearance order).
+ *
+ * @param {object|null} trace
+ * @param {{limit?:number}} [options]
+ * @returns {{main:Array<{span:object,index:number}>, groups:Array<{id:string,index:number,name:string,description:string,spans:Array<{span:object,index:number}>}>, truncated:boolean}}
+ */
+export function groupTraceBySubagent(trace, options = {}) {
+  const source = asObject(trace) || {};
+  const opts = asObject(options) || {};
+  const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0
+    ? Math.trunc(Number(opts.limit))
+    : MAX_SPANS;
+  const entries = traceSpans(source, limit);
+  const totalRaw = Array.isArray(source.spans) ? source.spans.length : 0;
+  const ownMeta = new Map();
+  const metaBySpanId = new Map();
+  const nameOnly = new Set();
+  for (const entry of entries) {
+    const meta = subagentMetaOf(entry.span);
+    if (!meta) continue;
+    if (!meta.id && !meta.name && !meta.index && !meta.description) {
+      // Name looks like `subagent.*` but the span carries no group metadata:
+      // let it inherit from its parent first, and only fall back to an
+      // anonymous group when no ancestor identifies the subagent.
+      nameOnly.add(entry);
+      continue;
+    }
+    ownMeta.set(entry, meta);
+    const spanId = String(entry.span.spanId || '');
+    if (spanId && !metaBySpanId.has(spanId)) metaBySpanId.set(spanId, meta);
+  }
+  // Inherit through parentSpanId so a child span of a marked subagent span
+  // (e.g. an inner tool span without its own `subagent` field) still lands in
+  // the right group. Several passes handle unordered parent/child spans.
+  for (let pass = 0; pass < 8; pass += 1) {
+    let changed = false;
+    for (const entry of entries) {
+      if (ownMeta.has(entry)) continue;
+      let parentId = String(entry.span.parentSpanId || '');
+      const seen = new Set();
+      while (parentId && !seen.has(parentId)) {
+        seen.add(parentId);
+        const parentMeta = metaBySpanId.get(parentId);
+        if (parentMeta) {
+          ownMeta.set(entry, parentMeta);
+          const spanId = String(entry.span.spanId || '');
+          if (spanId && !metaBySpanId.has(spanId)) metaBySpanId.set(spanId, parentMeta);
+          changed = true;
+          break;
+        }
+        const parentEntry = entries.find((item) => String(item.span.spanId || '') === parentId);
+        parentId = parentEntry ? String(parentEntry.span.parentSpanId || '') : '';
+      }
+    }
+    if (!changed) break;
+  }
+  // Remaining name-only subagent spans form one anonymous group.
+  for (const entry of nameOnly) {
+    if (!ownMeta.has(entry)) ownMeta.set(entry, { id: '', name: '', description: '', index: 0 });
+  }
+
+  const main = [];
+  const groups = [];
+  const byKey = new Map();
+  for (const entry of entries) {
+    const meta = ownMeta.get(entry);
+    if (!meta) {
+      main.push(entry);
+      continue;
+    }
+    const key = meta.id ? `id:${meta.id}` : meta.index ? `idx:${meta.index}` : 'unknown';
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        id: meta.id || '',
+        indexHint: meta.index || 0,
+        name: meta.name || '',
+        description: meta.description || '',
+        spans: [],
+        order: groups.length,
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    } else {
+      if (!group.name && meta.name) group.name = meta.name;
+      if (!group.description && meta.description) group.description = meta.description;
+      if (!group.indexHint && meta.index) group.indexHint = meta.index;
+    }
+    group.spans.push(entry);
+  }
+
+  // Optional trace-level metadata (defensive: backend may expose a
+  // `subagents: [{id,name,description,index}]` directory instead of / in
+  // addition to per-span meta).
+  const directory = Array.isArray(source.subagents) ? source.subagents : [];
+  for (const raw of directory) {
+    const item = asObject(raw);
+    if (!item) continue;
+    const id = firstText(item.id, item.subagentId);
+    const index = firstPositiveInt(item.index, item.subagentIndex);
+    const match = groups.find((group) => (id && group.id === id) || (index && group.indexHint === index));
+    if (!match) continue;
+    if (!match.name) match.name = firstText(item.name, item.subagentName);
+    if (!match.description) match.description = firstText(item.description, item.desc);
+    if (!match.indexHint && index) match.indexHint = index;
+  }
+
+  // Assign indexes: explicit (1-based) indexes win; groups without one get
+  // the smallest unused positive index in first-appearance order. Duplicate
+  // explicit indexes fall back to the same free-slot rule.
+  const byFirstSeen = groups.slice().sort((a, b) => a.order - b.order);
+  const used = new Set();
+  for (const group of byFirstSeen) {
+    if (group.indexHint > 0 && !used.has(group.indexHint)) {
+      group.index = group.indexHint;
+      used.add(group.indexHint);
+    } else {
+      group.index = 0;
+    }
+  }
+  let nextIndex = 1;
+  for (const group of byFirstSeen) {
+    if (group.index > 0) continue;
+    while (used.has(nextIndex)) nextIndex += 1;
+    group.index = nextIndex;
+    used.add(nextIndex);
+  }
+  groups.sort((a, b) => a.index - b.index || a.order - b.order);
+  for (const group of groups) {
+    if (!group.id) group.id = `subagent-${group.index}`;
+    group.spans = sortSpans(group.spans);
+    delete group.key;
+    delete group.indexHint;
+    delete group.order;
+  }
+  return { main: sortSpans(main), groups, truncated: limit < totalRaw };
 }
 
 function spanDepths(entries) {
@@ -242,7 +455,23 @@ function closeButton(onClose) {
   );
 }
 
-function headNode({ taskId, status, subtitle, onClose }) {
+function detailButton(onOpenDetail) {
+  if (typeof onOpenDetail !== 'function') return null;
+  const label = t('taskDetail.open');
+  return el(
+    'button',
+    {
+      class: 'task-trace__detail',
+      type: 'button',
+      attrs: { 'aria-label': label, title: label },
+      on: { click: () => onOpenDetail() },
+    },
+    svgIcon('expand', 12),
+    el('span', { text: label }),
+  );
+}
+
+function headNode({ taskId, status, subtitle, onClose, onOpenDetail }) {
   const titleWrap = el(
     'div',
     { class: 'task-trace__head-main' },
@@ -265,7 +494,7 @@ function headNode({ taskId, status, subtitle, onClose }) {
       subtitle ? el('div', { class: 'task-trace__subtitle', text: subtitle, attrs: { title: subtitle } }) : null,
     ),
   );
-  return el('header', { class: 'task-trace__head' }, titleWrap, closeButton(onClose));
+  return el('header', { class: 'task-trace__head' }, titleWrap, detailButton(onOpenDetail), closeButton(onClose));
 }
 
 function metricNode(key, label, value, title) {
@@ -644,12 +873,13 @@ export function renderTaskTrace(trace, options = {}) {
       status,
       subtitle: subtitleParts.join(' · '),
       onClose: opts.onClose,
+      onOpenDetail: typeof opts.onOpenDetail === 'function' ? () => opts.onOpenDetail(taskId) : null,
     }),
     body,
   );
 }
 
-function unwrapTrace(result) {
+export function unwrapTrace(result) {
   const obj = asObject(result);
   if (!obj) return null;
   if (obj.ok === false) return null;
@@ -666,7 +896,7 @@ function unwrapTrace(result) {
   return null;
 }
 
-function errorDetail(error) {
+export function errorDetail(error) {
   if (error && typeof error === 'object') {
     const message = typeof error.message === 'string' && error.message ? error.message : '';
     const code = typeof error.code === 'string' && error.code && !message.includes(error.code) ? error.code : '';
@@ -724,7 +954,11 @@ export function createTaskTracePanel(api, options = {}) {
     };
     clear(host);
     if (phase === 'ready' && trace) {
-      host.append(renderTaskTrace(trace, { taskId, onClose: opts.onClose }));
+      host.append(renderTaskTrace(trace, {
+        taskId,
+        onClose: opts.onClose,
+        onOpenDetail: opts.onOpenDetail,
+      }));
       restoreCloseFocus();
       return;
     }
@@ -820,12 +1054,31 @@ export function createTaskTracePanel(api, options = {}) {
     void load();
   }
 
+  // v103 — silent refresh used by realtime subagent events: while the panel
+  // is already showing a trace, refetch and swap the rendered timeline
+  // without flashing the loading state. A failure keeps the current view.
+  async function refresh() {
+    if (phase !== 'ready' || !trace) return;
+    if (!api || typeof api.getTaskTrace !== 'function') return;
+    const my = ++seq;
+    try {
+      const result = await api.getTaskTrace(taskId);
+      if (my !== seq) return;
+      const doc = unwrapTrace(result);
+      if (!doc) return;
+      trace = doc;
+      render();
+    } catch {
+      /* keep the previous trace on a transient refresh failure */
+    }
+  }
+
   function destroy() {
     seq += 1;
   }
 
   render();
-  return { el: host, load, retry, destroy };
+  return { el: host, load, retry, refresh, destroy };
 }
 
 export default createTaskTracePanel;

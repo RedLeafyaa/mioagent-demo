@@ -181,6 +181,154 @@ function reasonKind(reason) {
   return null;
 }
 
+/* --------------------------------------------------------------------------
+   v103-subagent-trace: subagent JSON lines produced by subagent-trace.js.
+   Shape (plugin -> gateway):
+     { type:'subagent', phase:'started'|'event'|'finished', parentSessionId,
+       childSessionId, subagentName?, description?, promptPreview?,
+       event?: { type:'text'|'thinking'|'tool_call'|'tool_result'|'status'|'meta', ... },
+       status?, stopReason?, finalTextPreview? }
+   Normalized shape (gateway WS -> frontend, one object per line):
+     { type:'subagent', phase, subagentId, subagentName?, description?,
+       eventType?, tool?, callId?, status?, text?, ... , taskId?, ts }
+   -------------------------------------------------------------------------- */
+const SUBAGENT_LIMITS = Object.freeze({
+  name: 120,
+  description: 200,
+  preview: 1000,
+  text: 4000,
+  thinking: 300,
+  prompt: 300,
+  finalText: 400,
+  keys: 20,
+});
+
+/**
+ * Normalize one plugin `{type:'subagent'}` line. Returns null for lines that
+ * carry no user-visible step (blank text/thinking, missing child id).
+ * @param {object} raw plugin line (already parsed from JSON)
+ * @param {object} [ctx] { taskId? }
+ * @returns {object|null}
+ */
+export function normalizeSubagentEvent(raw, ctx = {}) {
+  if (!raw || typeof raw !== 'object' || raw.type !== 'subagent') return null;
+  const phaseRaw = cleanString(raw.phase, 20);
+  const phase = phaseRaw === 'started' || phaseRaw === 'finished' ? phaseRaw : 'event';
+  const subagentId = cleanString(raw.childSessionId || raw.subagentId, 200);
+  if (!subagentId) return null;
+  const ts = nowTs();
+  const taskId = cleanString(ctx.taskId || raw.taskId, 200) || undefined;
+  const event = {
+    type: 'subagent',
+    phase,
+    subagentId,
+    ts,
+    ...(taskId ? { taskId } : {}),
+  };
+  const parentSessionId = cleanString(raw.parentSessionId, 200);
+  if (parentSessionId) event.parentSessionId = parentSessionId;
+  const subagentName = cleanString(raw.subagentName || raw.name, SUBAGENT_LIMITS.name);
+  if (subagentName) event.subagentName = subagentName;
+  const description = cleanString(raw.description, SUBAGENT_LIMITS.description);
+  if (description) event.description = description;
+
+  if (phase === 'started') {
+    if (raw.promptPreview) event.promptPreview = cleanString(raw.promptPreview, SUBAGENT_LIMITS.prompt);
+    if (raw.origin) event.origin = cleanString(raw.origin, 20);
+    if (Number.isSafeInteger(raw.delegationDepth)) event.delegationDepth = raw.delegationDepth;
+    if (raw.provider) event.provider = cleanString(raw.provider, 80);
+    return event;
+  }
+
+  if (phase === 'finished') {
+    const stopReason = cleanString(raw.stopReason, 40) || undefined;
+    const rawStatus = cleanString(raw.status, 20);
+    const status = rawStatus === 'ok' || rawStatus === 'error' || rawStatus === 'cancelled'
+      ? rawStatus
+      : (stopReason === 'completed' ? 'ok' : stopReason === 'aborted' ? 'cancelled' : 'error');
+    event.status = status;
+    if (stopReason) event.stopReason = stopReason;
+    if (raw.finalTextPreview) event.finalTextPreview = cleanString(raw.finalTextPreview, SUBAGENT_LIMITS.finalText);
+    return event;
+  }
+
+  // phase === 'event': unwrap the mapped session event.
+  const inner = raw.event && typeof raw.event === 'object' ? raw.event : raw;
+  const eventType = cleanString(inner.type, 40);
+  if (!eventType) return null;
+  event.eventType = eventType;
+
+  switch (eventType) {
+    case 'meta': {
+      if (raw.promptPreview) event.promptPreview = cleanString(raw.promptPreview, SUBAGENT_LIMITS.prompt);
+      if (raw.provider) event.provider = cleanString(raw.provider, 80);
+      if (raw.mode) event.mode = cleanString(raw.mode, 32);
+      return event;
+    }
+    case 'text': {
+      const text = cleanString(inner.text, SUBAGENT_LIMITS.text);
+      if (!text) return null;
+      event.text = text;
+      return event;
+    }
+    case 'thinking': {
+      const text = cleanString(inner.text, SUBAGENT_LIMITS.thinking);
+      if (!text) return null;
+      event.text = text;
+      event.thinking = true;
+      if (inner.truncated === true) event.truncated = true;
+      return event;
+    }
+    case 'tool_call': {
+      event.tool = cleanString(inner.tool, SUBAGENT_LIMITS.name) || 'tool';
+      const callId = cleanString(inner.callId, 200);
+      if (callId) event.callId = callId;
+      event.inputPreview = preview(inner.input, SUBAGENT_LIMITS.preview);
+      if (inner.input && typeof inner.input === 'object' && !Array.isArray(inner.input)) {
+        event.inputKeys = Object.keys(inner.input).slice(0, SUBAGENT_LIMITS.keys)
+          .map((key) => cleanString(key, 40));
+      } else {
+        event.inputKeys = [];
+      }
+      return event;
+    }
+    case 'tool_result': {
+      const callId = cleanString(inner.callId, 200);
+      if (callId) event.callId = callId;
+      const failed = inner.status === 'error' || inner.status === 'failed' || Boolean(inner.error);
+      event.status = failed ? 'error' : 'done';
+      const body = inner.error !== undefined && inner.error !== null ? inner.error : inner.result;
+      event.resultPreview = preview(body, SUBAGENT_LIMITS.preview);
+      if (inner.error && typeof inner.error === 'object') {
+        const err = {};
+        const name = cleanString(inner.error.name, 80);
+        const code = cleanString(inner.error.code, 80);
+        const reason = cleanString(inner.error.reason, 300);
+        if (name) err.name = name;
+        if (code) err.code = code;
+        if (reason) err.reason = reason;
+        if (Object.keys(err).length) event.error = err;
+        if (code) event.errorCode = code;
+      } else if (typeof inner.error === 'string' && inner.error.trim()) {
+        const match = /^([A-Za-z][A-Za-z0-9_.:-]{1,80})/.exec(inner.error.trim());
+        if (match && /^[A-Z0-9_.:-]+$/.test(match[1])) event.errorCode = match[1];
+      }
+      return event;
+    }
+    case 'status': {
+      const statusPhase = cleanString(inner.phase, 40);
+      if (statusPhase) event.eventPhase = statusPhase;
+      if (Number.isFinite(Number(inner.turn))) event.turn = Number(inner.turn);
+      if (Number.isFinite(Number(inner.step))) event.step = Number(inner.step);
+      const kind = reasonKind(inner.reason);
+      if (kind) event.reason = cleanString(kind, 60);
+      return event;
+    }
+    default:
+      return event;
+  }
+}
+
 /**
  * Normalize one raw DSH event into exactly one (or zero) gateway WS events.
  *
@@ -307,6 +455,10 @@ export function normalizeEvent(event, ctx = {}) {
     case 'session':
       // Session identity is metadata; no WS payload needed.
       return null;
+
+    case 'subagent':
+      // v103-subagent-trace: subagent child-session lines from subagent-trace.js.
+      return normalizeSubagentEvent(event, { ...ctx, taskId: taskId || ctx.taskId });
 
     default:
       // Unknown future event: surface as debug log, truncated.

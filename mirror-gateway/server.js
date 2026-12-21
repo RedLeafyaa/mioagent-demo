@@ -3637,6 +3637,67 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
   const receiptCalls = new Map();
   const collectReceiptEvent = (raw) => {
     if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return;
+    // v103-subagent-trace: attribute tool steps performed by subagents to the
+    // parent receipt (prefixed call ids keep child calls from colliding with
+    // the main agent's callId space).
+    if (raw.type === 'subagent') {
+      if (raw.phase !== 'event' || !raw.event || typeof raw.event !== 'object') return;
+      const childId = typeof raw.childSessionId === 'string' ? raw.childSessionId : '';
+      const inner = raw.event;
+      if (!childId) return;
+      const attribution = {
+        subagentId: receiptClip(childId, 120),
+        ...(typeof raw.subagentName === 'string' && raw.subagentName ? { subagentName: receiptClip(raw.subagentName, 120) } : {}),
+      };
+      const keyFor = (callId) => `sub:${childId}:${callId}`;
+      if (inner.type === 'tool_call') {
+        const callId = typeof inner.callId === 'string' ? inner.callId.trim() : '';
+        if (!callId) return;
+        if (receiptCalls.size >= RECEIPT_PENDING_CALLS_MAX) {
+          const oldest = receiptCalls.keys().next().value;
+          if (oldest !== undefined) receiptCalls.delete(oldest);
+        }
+        receiptCalls.set(keyFor(callId), {
+          tool: receiptClip(inner.tool, 64) || 'tool',
+          input: inner.input,
+        });
+        return;
+      }
+      if (inner.type !== 'tool_result') return;
+      const callId = typeof inner.callId === 'string' ? inner.callId.trim() : '';
+      const pending = callId ? receiptCalls.get(keyFor(callId)) : null;
+      if (callId) receiptCalls.delete(keyFor(callId));
+      const failed = inner.status === 'error' || inner.status === 'failed' || Boolean(inner.error);
+      const tool = pending?.tool || 'tool';
+      const body = inner.error !== undefined && inner.error !== null ? inner.error : inner.result;
+      const detail = receiptClipDetail(receiptResultText(body), RECEIPT_STEP_DETAIL_MAX);
+      const inputExcerpt = receiptClip(pending?.input, RECEIPT_STEP_INPUT_MAX);
+      if (receiptSteps.length < RECEIPT_MAX_STEPS) {
+        receiptSteps.push({
+          tool,
+          status: failed ? 'error' : 'ok',
+          ...attribution,
+          ...(inputExcerpt ? { inputExcerpt } : {}),
+          ...(detail ? { detail } : {}),
+        });
+      }
+      if (failed) return;
+      const candidates = receiptSourceCandidates({
+        tool,
+        input: pending?.input,
+        result: inner.result,
+        error: inner.error,
+        failed,
+      });
+      for (const candidate of candidates) {
+        if (!candidate || !candidate.url) continue;
+        if (receiptSourceUrls.has(candidate.url)) continue;
+        if (receiptSources.length >= RECEIPT_MAX_SOURCES) break;
+        receiptSourceUrls.add(candidate.url);
+        receiptSources.push(candidate);
+      }
+      return;
+    }
     if (raw.type === 'tool_call') {
       const callId = typeof raw.callId === 'string' ? raw.callId.trim() : '';
       if (!callId) return;
@@ -3752,6 +3813,31 @@ async function runTaskInBackground({ task, ctx, core, browserSessionId }) {
       logger.warn('[tenant] normalizeQuestionEvent failed', error?.message || String(error));
     }
     if (!event || typeof event !== 'object') return;
+    // v103-subagent-trace: subagent child-session lines (from subagent-trace.js)
+    // get their own spans + realtime control-WS broadcast. They never touch the
+    // main messageIndex / tool counters / recordAgentEvent path.
+    if (event.type === 'subagent') {
+      try {
+        observability.recordSubagentEvent(task.taskId, event);
+      } catch (error) {
+        logger.warn('[observability] subagent event failed', { taskId: task.taskId, error: errorText(error) });
+      }
+      const subagentWire = {
+        ...event,
+        taskId: task.taskId,
+        conversationId: ctx.conversationId,
+        ...(browserSessionId ? { sessionId: browserSessionId } : {}),
+      };
+      broadcastTaskEvent(subagentWire);
+      try {
+        tenantRegistry._appendToRecord(task, {
+          type: 'event',
+          eventType: 'subagent',
+          phase: event.phase || null,
+        });
+      } catch { /* diagnostics only */ }
+      return;
+    }
     if (event.type === 'chat.message') {
       messageIndex += 1;
       // v80-hashid: per-agent-message group trace id (parent = task, linked

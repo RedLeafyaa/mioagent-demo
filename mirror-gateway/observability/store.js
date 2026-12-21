@@ -176,6 +176,44 @@ function normalizeConversation(value) {
   return typeof value === 'string' ? value.slice(0, 200) : '';
 }
 
+// v103-subagent-trace: every span produced by a subagent carries a
+// `subagent` reference `{ id, name, description, index, label }`. Main-task
+// spans have no such field. `index` is the 1-based first-seen order; `label`
+// is the zero-padded display form ("01", "02", ...).
+function subagentLabel(index) {
+  const n = Number.isFinite(Number(index)) && Number(index) >= 1 ? Math.floor(Number(index)) : 1;
+  return String(n).padStart(2, '0');
+}
+
+function sanitizeSubagentRef(raw) {
+  if (!isObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 200) : '';
+  if (!id) return null;
+  const rawIndex = Number(raw.index);
+  const index = Number.isFinite(rawIndex) && rawIndex >= 1 ? Math.min(Math.floor(rawIndex), 9999) : 1;
+  return {
+    id,
+    name: cleanText(typeof raw.name === 'string' ? raw.name : '', 120),
+    description: cleanText(typeof raw.description === 'string' ? raw.description : '', 200),
+    index,
+    label: subagentLabel(index),
+  };
+}
+
+/** Parse a tool input that may be an object or a JSON string. */
+function parseRawToolInput(value) {
+  if (isObject(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      return isObject(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
 function sanitizeAttrValue(value, depth = 0) {
   if (value === undefined || value === null) return undefined;
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
@@ -240,7 +278,7 @@ function normalizeTokens(raw) {
 
 function cloneSpan(span) {
   if (!span || typeof span !== 'object') return null;
-  return {
+  const out = {
     spanId: span.spanId,
     traceId: span.traceId || '',
     parentSpanId: span.parentSpanId || null,
@@ -254,6 +292,10 @@ function cloneSpan(span) {
     // older versions (or tampered on disk) cannot bypass redaction.
     attrs: sanitizeAttrs(span.attrs || {}),
   };
+  // v103-subagent-trace: subagent attribution is re-validated on every read.
+  const subagent = sanitizeSubagentRef(span.subagent);
+  if (subagent) out.subagent = subagent;
+  return out;
 }
 
 function normalizeStatus(value, fallback = 'ok') {
@@ -443,6 +485,10 @@ export class ObservabilityStore {
     this._indexLoaded = false;
     // taskId -> Map<callId, {tool, startedAtMs}>
     this.pendingTools = new Map();
+    // v103-subagent-trace: taskId -> Map<`${subagentId}\u0000${callId}`, {tool, subagentId, callId, startedAtMs}>
+    this.pendingSubagentTools = new Map();
+    // v103-subagent-trace: taskId -> { nextIndex, byId: Map<subagentId, ref> }
+    this.subagentState = new Map();
     // requestId -> {taskId, spanId}
     this.pendingApprovals = new Map();
     this.pendingAcquires = new Map();
@@ -608,6 +654,9 @@ export class ObservabilityStore {
       status,
       attrs: sanitizeAttrs(spec.attrs || {}),
     };
+    // v103-subagent-trace: only subagent spans carry this field.
+    const subagent = sanitizeSubagentRef(spec.subagent);
+    if (subagent) span.subagent = subagent;
     trace.spans.push(span);
     trace.updatedAt = iso(endedMs !== null ? endedMs : startedMs);
     if (trace.status !== 'running' && !trace._finishing) this._persistTrace(trace, { touch: true });
@@ -855,16 +904,28 @@ export class ObservabilityStore {
         trace._autoCallSeq = (trace._autoCallSeq || 0) + 1;
         callId = `auto-${trace._autoCallSeq}`;
       }
-      const inputKeys = isObject(raw.input)
-        ? Object.keys(raw.input).slice(0, 20).map((key) => safeStr(key, 40))
-        : [];
+      const inputObj = parseRawToolInput(raw.input);
+      const inputKeys = Object.keys(inputObj).slice(0, 20).map((key) => safeStr(key, 40));
+      const attrs = { tool, callId, inputKeys };
+      // v103-subagent-trace: the main-flow delegation tool call carries the
+      // child's display label / prompt preview (bounded + redacted by
+      // sanitizeAttrs). `subagentId` is attached later when the child's
+      // started/meta event reveals the matching description.
+      if (tool === 'subagent' || tool === 'subagent_fork') {
+        const description = cleanText(typeof inputObj.description === 'string' ? inputObj.description : '', 200);
+        const childName = cleanText(typeof inputObj.name === 'string' ? inputObj.name : '', 80);
+        const promptPreview = cleanText(typeof inputObj.prompt === 'string' ? inputObj.prompt : '', 200);
+        if (description) attrs.description = description;
+        if (childName) attrs.subagentName = childName;
+        if (promptPreview) attrs.promptPreview = promptPreview;
+      }
       const callSpan = this._appendSpan(trace, {
         name: 'tool_call',
         kind: 'tool',
         startedAtMs: atMs,
         endedAtMs: atMs,
         status: 'ok',
-        attrs: { tool, callId, inputKeys },
+        attrs,
       });
       let map = this.pendingTools.get(taskId);
       if (!map) {
@@ -902,13 +963,317 @@ export class ObservabilityStore {
       const startedMs = pending ? pending.startedAtMs : atMs;
       const failed = Boolean(raw.error) || raw.status === 'failed' || raw.status === 'error';
       const errorCode = failed ? this._extractErrorCode(raw) : null;
+      // v103-subagent-trace: keep the result span attributed when its call
+      // span was already linked to a subagent.
+      let linkedSubagentId = '';
+      let linkedSubagentName = '';
+      for (const span of trace.spans) {
+        if (!span || span.name !== 'tool_call' || !isObject(span.attrs)) continue;
+        if (span.attrs.callId !== callId || !span.attrs.subagentId) continue;
+        linkedSubagentId = span.attrs.subagentId;
+        linkedSubagentName = span.attrs.subagentName || '';
+        break;
+      }
       return this._appendSpan(trace, {
         name: 'tool_result',
         kind: 'tool',
         startedAtMs: startedMs,
         endedAtMs: atMs,
         status: failed ? 'error' : 'ok',
-        attrs: { tool, callId, ...(errorCode ? { errorCode } : {}) },
+        attrs: {
+          tool,
+          callId,
+          ...(linkedSubagentId ? { subagentId: linkedSubagentId } : {}),
+          ...(linkedSubagentName ? { subagentName: linkedSubagentName } : {}),
+          ...(errorCode ? { errorCode } : {}),
+        },
+      });
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // v103-subagent-trace: per-subagent spans + attribution
+  // -------------------------------------------------------------------------
+
+  _subagentState(trace) {
+    let state = this.subagentState.get(trace.taskId);
+    if (!state) {
+      state = { nextIndex: 1, byId: new Map() };
+      for (const span of trace.spans) {
+        const ref = sanitizeSubagentRef(span && span.subagent);
+        if (!ref) continue;
+        state.byId.set(ref.id, ref);
+        state.nextIndex = Math.max(state.nextIndex, ref.index + 1);
+      }
+      this.subagentState.set(trace.taskId, state);
+    }
+    return state;
+  }
+
+  /** Upsert one subagent ref (assigning 01, 02, ... in first-seen order). */
+  _upsertSubagentRef(trace, event) {
+    const id = safeStr(event.subagentId, 200).trim();
+    if (!id) return null;
+    const state = this._subagentState(trace);
+    const incomingName = cleanText(typeof event.subagentName === 'string' ? event.subagentName : '', 120);
+    const incomingDesc = cleanText(typeof event.description === 'string' ? event.description : '', 200);
+    let ref = state.byId.get(id);
+    let changed = false;
+    if (!ref) {
+      ref = {
+        id,
+        name: incomingName,
+        description: incomingDesc,
+        index: state.nextIndex,
+        label: subagentLabel(state.nextIndex),
+      };
+      state.nextIndex += 1;
+      state.byId.set(id, ref);
+      changed = true;
+    } else {
+      if (incomingName && ref.name !== incomingName) { ref.name = incomingName; changed = true; }
+      if (incomingDesc && ref.description !== incomingDesc) { ref.description = incomingDesc; changed = true; }
+    }
+    if (changed) {
+      // Backfill metadata on spans emitted before the label arrived.
+      for (const span of trace.spans) {
+        if (!span || !span.subagent || span.subagent.id !== id) continue;
+        span.subagent = { ...ref };
+        if (isObject(span.attrs)) {
+          if (ref.name) span.attrs.subagentName = cleanText(ref.name, 120);
+          if (ref.description) span.attrs.description = cleanText(ref.description, 200);
+        }
+      }
+    }
+    return ref;
+  }
+
+  /** Attach subagentId to the main-flow `subagent` tool_call span(s) matching label. */
+  _linkSubagentToolCall(trace, ref) {
+    if (!trace || !ref || !ref.description) return;
+    const want = ref.description;
+    for (let i = trace.spans.length - 1; i >= 0; i -= 1) {
+      const span = trace.spans[i];
+      if (!span || span.name !== 'tool_call' || !isObject(span.attrs)) continue;
+      const tool = span.attrs.tool;
+      if (tool !== 'subagent' && tool !== 'subagent_fork') continue;
+      if (span.attrs.subagentId) continue;
+      const desc = typeof span.attrs.description === 'string' ? span.attrs.description : '';
+      if (!desc) continue;
+      if (!(desc === want || desc.startsWith(want) || want.startsWith(desc))) continue;
+      span.attrs.subagentId = cleanText(ref.id, 200);
+      if (ref.name) span.attrs.subagentName = cleanText(ref.name, 120);
+      if (span.attrs.callId) {
+        for (const sibling of trace.spans) {
+          if (!sibling || sibling.name !== 'tool_result' || !isObject(sibling.attrs)) continue;
+          if (sibling.attrs.callId === span.attrs.callId && !sibling.attrs.subagentId) {
+            sibling.attrs.subagentId = cleanText(ref.id, 200);
+            if (ref.name) sibling.attrs.subagentName = cleanText(ref.name, 120);
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  _closePendingSubagentTools(trace, ref, atMs, event) {
+    const map = this.pendingSubagentTools.get(trace.taskId);
+    if (!map) return;
+    for (const [key, entry] of [...map]) {
+      if (!entry || entry.subagentId !== ref.id) continue;
+      map.delete(key);
+      this._appendSpan(trace, {
+        name: 'subagent.tool_result',
+        kind: 'tool',
+        startedAtMs: entry.startedAtMs,
+        endedAtMs: atMs,
+        status: event && event.status === 'cancelled' ? 'cancelled' : 'error',
+        subagent: { ...ref },
+        attrs: {
+          subagentId: ref.id,
+          subagentName: ref.name || null,
+          description: ref.description || null,
+          tool: entry.tool,
+          callId: entry.callId,
+          errorCode: 'TOOL_RESULT_MISSING',
+        },
+      });
+    }
+    if (map.size === 0) this.pendingSubagentTools.delete(trace.taskId);
+  }
+
+  /**
+   * v103-subagent-trace: ingest one normalized subagent event (from
+   * agent-core/event-stream.js normalizeEvent) and turn it into
+   * `subagent.start` / `subagent.message` / `subagent.tool_call` /
+   * `subagent.tool_result` / `subagent.finish` spans on the parent task trace.
+   * Each span carries `subagent: { id, name, description, index, label }`.
+   * `eventType:'meta'` and `thinking` only update metadata / are ignored.
+   */
+  recordSubagentEvent(taskId, event) {
+    if (!event || typeof event !== 'object' || event.type !== 'subagent') return null;
+    const trace = this._getTrace(taskId);
+    if (!trace) return null;
+    const ref = this._upsertSubagentRef(trace, event);
+    if (!ref) return null;
+    const atMs = toMs(event.ts, this.now());
+    const subagent = { ...ref };
+    const commonAttrs = {
+      subagentId: ref.id,
+      subagentName: ref.name || null,
+      description: ref.description || null,
+    };
+
+    if (event.phase === 'started') {
+      this._linkSubagentToolCall(trace, ref);
+      const existing = trace.spans.find((span) => span && span.name === 'subagent.start'
+        && span.subagent && span.subagent.id === ref.id);
+      if (existing) {
+        if (isObject(existing.attrs)) {
+          if (ref.name) existing.attrs.subagentName = cleanText(ref.name, 120);
+          if (ref.description) existing.attrs.description = cleanText(ref.description, 200);
+          if (event.promptPreview) existing.attrs.promptPreview = cleanText(event.promptPreview, 200);
+        }
+        return existing;
+      }
+      return this._appendSpan(trace, {
+        name: 'subagent.start',
+        kind: 'subagent',
+        startedAtMs: atMs,
+        endedAtMs: atMs,
+        status: 'ok',
+        subagent,
+        attrs: {
+          ...commonAttrs,
+          promptPreview: event.promptPreview ? cleanText(event.promptPreview, 200) : null,
+          parentSessionId: safeStr(event.parentSessionId, 200) || null,
+          origin: safeStr(event.origin, 20) || null,
+          ...(event.delegationDepth !== undefined ? { delegationDepth: finiteInt(event.delegationDepth) } : {}),
+          ...(event.provider ? { provider: safeStr(event.provider, 80) } : {}),
+        },
+      });
+    }
+
+    if (event.phase === 'finished') {
+      this._linkSubagentToolCall(trace, ref);
+      this._closePendingSubagentTools(trace, ref, atMs, event);
+      return this._appendSpan(trace, {
+        name: 'subagent.finish',
+        kind: 'subagent',
+        startedAtMs: atMs,
+        endedAtMs: atMs,
+        status: event.status === 'cancelled' ? 'cancelled' : event.status === 'error' ? 'error' : 'ok',
+        subagent,
+        attrs: {
+          ...commonAttrs,
+          stopReason: safeStr(event.stopReason, 40) || null,
+          status: safeStr(event.status, 20) || null,
+          ...(event.finalTextPreview ? { finalTextPreview: cleanText(event.finalTextPreview, 200) } : {}),
+          ...(event.errorCode ? { errorCode: cleanCode(event.errorCode) } : {}),
+        },
+      });
+    }
+
+    const eventType = safeStr(event.eventType, 40) || '';
+    if (eventType === 'meta') {
+      this._linkSubagentToolCall(trace, ref);
+      return null;
+    }
+    if (eventType === 'text') {
+      const text = typeof event.text === 'string' ? event.text : '';
+      if (!text.trim()) return null;
+      const messageIndex = trace.spans.filter((span) => span && span.name === 'subagent.message'
+        && span.subagent && span.subagent.id === ref.id).length + 1;
+      return this._appendSpan(trace, {
+        name: 'subagent.message',
+        kind: 'llm_turn',
+        startedAtMs: atMs,
+        endedAtMs: atMs,
+        status: 'ok',
+        subagent,
+        attrs: { ...commonAttrs, messageIndex, textLength: text.length },
+      });
+    }
+    if (eventType === 'thinking' || eventType === 'status') return null;
+    if (eventType === 'tool_call') {
+      const tool = safeStr(event.tool, 120).trim() || 'tool';
+      let callId = safeStr(event.callId, 200).trim();
+      if (!callId) {
+        trace._autoCallSeq = (trace._autoCallSeq || 0) + 1;
+        callId = `sub-${ref.id.slice(0, 40)}-${trace._autoCallSeq}`;
+      }
+      const inputKeys = Array.isArray(event.inputKeys)
+        ? event.inputKeys.slice(0, 20).map((key) => safeStr(key, 40))
+        : [];
+      const callSpan = this._appendSpan(trace, {
+        name: 'subagent.tool_call',
+        kind: 'tool',
+        startedAtMs: atMs,
+        endedAtMs: atMs,
+        status: 'ok',
+        subagent,
+        attrs: {
+          ...commonAttrs,
+          tool,
+          callId,
+          inputKeys,
+          ...(event.inputPreview ? { inputPreview: cleanText(event.inputPreview, 300) } : {}),
+        },
+      });
+      let map = this.pendingSubagentTools.get(taskId);
+      if (!map) {
+        map = new Map();
+        this.pendingSubagentTools.set(taskId, map);
+      }
+      if (map.size >= 400) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(`${ref.id}\x00${callId}`, { tool, subagentId: ref.id, callId, startedAtMs: atMs });
+      return callSpan;
+    }
+    if (eventType === 'tool_result') {
+      let callId = safeStr(event.callId, 200).trim();
+      let pending = null;
+      const map = this.pendingSubagentTools.get(taskId);
+      if (map) {
+        if (callId && map.has(`${ref.id}\x00${callId}`)) {
+          pending = map.get(`${ref.id}\x00${callId}`);
+          map.delete(`${ref.id}\x00${callId}`);
+        } else if (!callId) {
+          for (const [key, value] of map) {
+            if (value && value.subagentId === ref.id) {
+              pending = value;
+              callId = value.callId;
+              map.delete(key);
+              break;
+            }
+          }
+        }
+        if (map.size === 0) this.pendingSubagentTools.delete(taskId);
+      }
+      const tool = (pending && pending.tool) || safeStr(event.tool, 120).trim() || 'tool';
+      if (!callId) {
+        trace._autoCallSeq = (trace._autoCallSeq || 0) + 1;
+        callId = `sub-${ref.id.slice(0, 40)}-${trace._autoCallSeq}`;
+      }
+      const failed = event.status === 'error' || event.status === 'failed' || Boolean(event.errorCode);
+      const errorCode = failed ? (cleanCode(event.errorCode || 'TOOL_ERROR') || 'TOOL_ERROR') : null;
+      return this._appendSpan(trace, {
+        name: 'subagent.tool_result',
+        kind: 'tool',
+        startedAtMs: pending ? pending.startedAtMs : atMs,
+        endedAtMs: atMs,
+        status: failed ? 'error' : 'ok',
+        subagent,
+        attrs: {
+          ...commonAttrs,
+          tool,
+          callId,
+          ...(errorCode ? { errorCode } : {}),
+          ...(event.resultPreview ? { resultPreview: cleanText(event.resultPreview, 300) } : {}),
+        },
       });
     }
     return null;
@@ -1372,6 +1737,9 @@ export class ObservabilityStore {
         }
         this.pendingTools.delete(taskId);
       }
+      // v103-subagent-trace: drop per-task subagent correlation state.
+      this.pendingSubagentTools.delete(taskId);
+      this.subagentState.delete(taskId);
       // Close approvals / acquires still waiting for this task.
       for (const [requestId, pending] of [...this.pendingApprovals]) {
         if (!pending || pending.taskId !== taskId) continue;

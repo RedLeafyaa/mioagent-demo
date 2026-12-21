@@ -63,6 +63,13 @@ const MCP_DOCS_ENV = 'MIRROR_DOCS_MCP';
 const SUBAGENT_POLICY_TEMPLATE = path.join(__dirname, 'subagent-policy.patch.yml');
 const SUBAGENT_GUARD_TOKEN = '@@MIRROR_SUBAGENT_GUARD@@';
 const SUBAGENT_GUARD_FILE = path.join(__dirname, 'subagent-guard.js');
+// v103-subagent-trace: always-on observer plugin that mirrors subagent
+// Session events to stdout as JSON lines. MIRROR_SUBAGENT_TRACE=off removes
+// only this insert row; the depth guard keeps applying.
+const SUBAGENT_TRACE_TOKEN = '@@MIRROR_SUBAGENT_TRACE@@';
+const SUBAGENT_TRACE_FILE = path.join(__dirname, 'subagent-trace.js');
+const SUBAGENT_TRACE_ENV = 'MIRROR_SUBAGENT_TRACE';
+const SUBAGENT_TRACE_ROW_ID = 'muse-subagent-trace';
 // v101-fs-policy: enable DSH's built-in fs-observation-policy in an always-on
 // patch layer (dsh-base ships the row disabled: true). Built-in write/edit/
 // apply_patch then require a prior read and reject a stale version with
@@ -1448,16 +1455,46 @@ function rewriteMcpEnvInPatchText(text, env) {
   return { text: changed ? out : text, changed };
 }
 
+/** Remove the `muse-subagent-trace` insert row (id + its indented properties). */
+function stripSubagentTraceRow(text) {
+  const lines = String(text).split(/\r?\n/);
+  const out = [];
+  let skipping = false;
+  let skipIndent = 0;
+  for (const line of lines) {
+    if (!skipping) {
+      const match = /^(\s*)-\s+id:\s*['"]?muse-subagent-trace['"]?\s*$/.exec(line);
+      if (match) {
+        skipping = true;
+        skipIndent = match[1].length;
+        continue;
+      }
+    } else {
+      const indent = /^(\s*)/.exec(line)[1].length;
+      if (line.trim() === '' || indent > skipIndent) continue;
+      skipping = false;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 /**
- * Render the checked-in one-layer subagent policy template. The guard plugin
- * is loaded by absolute path (DSH's include importer converts it to a file
- * URL), so the rendered file can live in DSH_HOME/tmp or os.tmpdir().
+ * Render the checked-in one-layer subagent policy template. The guard and
+ * trace plugins are loaded by absolute path (DSH's include importer converts
+ * each to a file URL), so the rendered file can live in DSH_HOME/tmp or
+ * os.tmpdir().
  *
- * @param {{guardPath?:string, templatePath?:string}} [options]
+ * v103-subagent-trace: `includeTrace` defaults to true; false strips only the
+ * observer row (MIRROR_SUBAGENT_TRACE=off), never the depth guard.
+ *
+ * @param {{guardPath?:string, tracePath?:string, templatePath?:string, includeTrace?:boolean}} [options]
  * @returns {{ok:true,text:string}|{ok:false,error:string}}
  */
 export function renderSubagentPolicyPatch(options = {}) {
   const guardPath = options.guardPath || SUBAGENT_GUARD_FILE;
+  const tracePath = options.tracePath || SUBAGENT_TRACE_FILE;
+  const includeTrace = options.includeTrace !== false;
   const templatePath = options.templatePath || SUBAGENT_POLICY_TEMPLATE;
   let template;
   try {
@@ -1465,13 +1502,25 @@ export function renderSubagentPolicyPatch(options = {}) {
   } catch {
     return { ok: false, error: 'SUBAGENT_PATCH_TEMPLATE_MISSING' };
   }
-  if (!template.includes(SUBAGENT_GUARD_TOKEN)) {
+  if (!template.includes(SUBAGENT_GUARD_TOKEN) || !template.includes(SUBAGENT_TRACE_TOKEN)) {
     return { ok: false, error: 'SUBAGENT_PATCH_TEMPLATE_INVALID' };
   }
   if (typeof guardPath !== 'string' || !guardPath.trim() || !existsSync(guardPath)) {
     return { ok: false, error: 'SUBAGENT_GUARD_MISSING' };
   }
-  const text = template.replaceAll(SUBAGENT_GUARD_TOKEN, JSON.stringify(guardPath));
+  let text = template.replaceAll(SUBAGENT_GUARD_TOKEN, JSON.stringify(guardPath));
+  if (includeTrace) {
+    if (typeof tracePath !== 'string' || !tracePath.trim() || !existsSync(tracePath)) {
+      return { ok: false, error: 'SUBAGENT_TRACE_MISSING' };
+    }
+    text = text.replaceAll(SUBAGENT_TRACE_TOKEN, JSON.stringify(tracePath));
+  } else {
+    text = stripSubagentTraceRow(text);
+    const body = text.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+    if (body.includes(SUBAGENT_TRACE_TOKEN)) {
+      return { ok: false, error: 'SUBAGENT_PATCH_TEMPLATE_INVALID' };
+    }
+  }
   return { ok: true, text };
 }
 
@@ -1557,7 +1606,8 @@ function writeDefaultMcpDocsPatch(env) {
  * the DSH child has exited.
  */
 function writeSubagentPolicyPatch() {
-  const rendered = renderSubagentPolicyPatch();
+  const includeTrace = parseEnvFlag(process.env[SUBAGENT_TRACE_ENV], true);
+  const rendered = renderSubagentPolicyPatch({ includeTrace });
   if (!rendered.ok) return rendered;
   const filename = `subagent-policy-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.yml`;
   let targetDir = DSH_TMP_DIR;

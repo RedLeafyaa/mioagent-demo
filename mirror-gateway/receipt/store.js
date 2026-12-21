@@ -518,6 +518,15 @@ function normalizeSteps(raw) {
     if (!tool) continue;
     const status = clipTrim(entry.status, RECEIPT_LIMITS.stepStatus) || 'done';
     const step = { tool, status };
+    // v103-subagent-trace: optional attribution for steps run by a subagent.
+    if (entry.subagentId !== undefined && entry.subagentId !== null) {
+      const subagentId = clipTrim(entry.subagentId, 120);
+      if (subagentId) step.subagentId = subagentId;
+    }
+    if (entry.subagentName !== undefined && entry.subagentName !== null) {
+      const subagentName = clipTrim(entry.subagentName, 120);
+      if (subagentName) step.subagentName = subagentName;
+    }
     if (entry.detail !== undefined && entry.detail !== null) {
       const detail = clipHeadTail(entry.detail, RECEIPT_LIMITS.stepDetail);
       if (detail) step.detail = detail;

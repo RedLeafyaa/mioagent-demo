@@ -31,6 +31,9 @@ import {
   releasePendingSandboxCards,
 } from './components/sandbox-card.js';
 import { createActivityPage } from './components/activity-page.js';
+// v103 — realtime subagent events from the control WS drive open task-detail
+// and inline task-trace views (debounced silent trace refresh).
+import { publishSubagentEvent, closeAllTaskDetailDialogs } from './components/task-detail.js';
 // v99 — sidebar Docs tab (5th activity segment) + body-level viewer/editor.
 import { attachDocsTab } from './components/docs-panel.js';
 import { destroyDocsViewer, isDocsViewerOpen } from './components/docs-viewer.js';
@@ -45,6 +48,8 @@ import { createIdeasPage } from './components/ideas-page.js';
 // v3.7 — usage / identity / inbox pages.
 import { createUsagePage } from './components/usage-page.js';
 import { createIdentityPage } from './components/identity-page.js';
+// v103 — persona (SOUL.md) overlay editor; closed on locale remount / user switch.
+import { closeSoulEditor, isSoulEditorOpen } from './components/soul-editor.js';
 import { createInboxPage } from './components/inbox-page.js';
 import { createSheet } from './components/sheet.js';
 import { createConfirmDialog } from './components/confirm-dialog.js';
@@ -1378,6 +1383,17 @@ function destroyShell() {
   // is rebuilt so no stale-locale overlay survives a language switch.
   try {
     destroyDocsViewer();
+  } catch {
+    /* ignore */
+  }
+  // v103: task detail dialogs are mounted on <body> too.
+  try {
+    closeAllTaskDetailDialogs();
+  } catch {
+    /* ignore */
+  }
+  try {
+    closeSoulEditor();
   } catch {
     /* ignore */
   }
@@ -3573,6 +3589,13 @@ function handleServerMessage(message) {
       if (code === 'TOKEN_EXPIRED' || code === 'UNAUTHORIZED') recoverAuth();
       break;
     }
+    case 'subagent': {
+      // v103 — subagent lifecycle/tool progress broadcast. Only views that
+      // currently show the matching task react (they refetch the trace);
+      // everything else is a no-op, so this never mutates chat state.
+      publishSubagentEvent(message);
+      break;
+    }
     case 'pong':
       break;
     default:
@@ -4605,6 +4628,8 @@ function switchUser(next) {
   }
   // v99: the docs viewer is scoped to the previous user's workspace.
   try { destroyDocsViewer(); } catch { /* ignore */ }
+  // v103: a persona draft belongs to the previous user; never save it to the new one.
+  try { closeSoulEditor(); } catch { /* ignore */ }
   rememberUser(previousId);
   flushConversationSave();
   resetConversationRuntime();
@@ -6749,6 +6774,8 @@ window.addEventListener('keydown', (event) => {
   // v99: the docs viewer (and its conflict/confirm dialogs) owns Escape while
   // open — don't let the global handler also collapse the right panel.
   if (isDocsViewerOpen()) return;
+  // v103: the persona editor (and its unsaved-close confirm) owns Escape.
+  if (isSoulEditorOpen()) return;
   const state = store.getState();
   if (state.ui.browserExpanded) updateUi({ browserExpanded: false });
   // v43: Esc collapses the full-page activity overlay.
