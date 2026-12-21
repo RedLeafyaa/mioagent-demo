@@ -193,9 +193,9 @@ class McpProjector:
         *,
         include_system: bool = True,
     ) -> tuple[Path | None, list[str]]:
-        """Build a temporary 0600 MCP patch YAML for a single L1 task run."""
+        """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for a single L1 DSH run."""
         warnings: list[str] = []
-        servers: dict[str, Any] = {}
+        insert_entries: list[dict[str, Any]] = []
 
         combined: list[McpServerSpec] = []
         if include_system:
@@ -217,24 +217,46 @@ class McpProjector:
             if spec.transport == "stdio":
                 if not spec.command:
                     continue
-                servers[key] = {
+                cfg: dict[str, Any] = {
+                    "serverName": key,
                     "transport": "stdio",
                     "command": spec.command,
                     "args": list(spec.args),
+                    "toolCallTimeoutMs": int(max(spec.timeout_sec, 30.0) * 1000),
+                    "startupTimeoutMs": 15000,
+                    "failOnStartupError": False,
                 }
+                if spec.id == "curl":
+                    cfg["env"] = {"MIO_EMPTY_SANDBOX_DIR": str(self.empty_sandbox_dir)}
+                insert_entries.append(
+                    {
+                        "id": key,
+                        "name": "@deepseek-ai/dsh-mcp-client",
+                        "config": cfg,
+                    }
+                )
             else:
-                entry: dict[str, Any] = {
+                cfg = {
+                    "serverName": key,
                     "transport": spec.transport,
                     "url": spec.url,
-                    "timeoutMs": int(spec.timeout_sec * 1000),
+                    "toolCallTimeoutMs": int(spec.timeout_sec * 1000),
+                    "startupTimeoutMs": 15000,
+                    "failOnStartupError": False,
                 }
                 if spec.headers:
-                    entry["headers"] = dict(spec.headers)
-                servers[key] = entry
+                    cfg["headers"] = dict(spec.headers)
+                insert_entries.append(
+                    {
+                        "id": key,
+                        "name": "@deepseek-ai/dsh-mcp-client",
+                        "config": cfg,
+                    }
+                )
 
-        if not servers:
+        if not insert_entries:
             return None, warnings
 
-        patch_doc = {"plugins": {"dsh-mcp-client": {"servers": servers}}}
+        patch_doc = [{"insert": insert_entries}]
         patch_path = self.engine.write_ephemeral_patch("mcp-proj", yaml.safe_dump(patch_doc, sort_keys=False))
         return patch_path, warnings

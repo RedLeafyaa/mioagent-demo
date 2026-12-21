@@ -192,14 +192,19 @@ class DshEngine:
         return patch_file
 
     def build_stream_bridge_patch(self) -> Path | None:
-        """Mount V109 assistant-stream-bridge.js so DSH emits live token deltas."""
+        """Mount V109 assistant-stream-bridge.js using DSH Cordis `- insert:` schema."""
         if not self.stream_bridge_js.is_file():
             return None
-        doc = {
-            "plugins": {
-                f"muse-assistant-stream:{self.stream_bridge_js.as_posix()}": {},
+        doc = [
+            {
+                "insert": [
+                    {
+                        "id": "muse-assistant-stream",
+                        "name": str(self.stream_bridge_js),
+                    }
+                ]
             }
-        }
+        ]
         return self.write_ephemeral_patch("stream-bridge", yaml.safe_dump(doc, sort_keys=False))
 
     def build_dsh_env(self, proxy_base_url: str | None = None, model_id: str | None = None) -> dict[str, str]:
