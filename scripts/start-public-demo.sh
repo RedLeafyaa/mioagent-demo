@@ -23,16 +23,10 @@ else
   echo "gateway started on :${PORT}"
 fi
 
-CF="${HOME}/.local/bin/cloudflared"
-if pgrep -f "cloudflared tunnel" >/dev/null 2>&1; then
-  echo "cloudflared tunnel already running"
-else
-  if [ ! -x "$CF" ]; then echo "cloudflared not found at $CF"; exit 1; fi
-  (setsid nohup "$CF" tunnel --config "${HOME}/.cloudflared/config.yml" run \
-    >> "${HOME}/.cloudflared/tunnel.log" 2>&1 < /dev/null &)
-  sleep 8
-  echo "cloudflared tunnel started"
-fi
-
+# NOTE: the Cloudflare tunnel for agentdemo.mioai.cloud runs on the WINDOWS
+# connector (scheduled task + /mnt/c/Users/<user>\.cloudflared\config.yml with
+# agentdemo.mioai.cloud -> 127.0.0.1:8790). Do NOT start a second connector
+# from WSL: two connectors of the same tunnel with different ingress sets
+# make requests randomly 404. This script therefore only ensures the gateway.
 curl -sS --max-time 8 -o /dev/null -w "local health: %{http_code}\n" "http://127.0.0.1:${PORT}/api/mirror/health" || true
-echo "public URL: https://agentdemo.mioai.cloud"
+echo "public URL: https://agentdemo.mioai.cloud (tunnel: Windows connector)"

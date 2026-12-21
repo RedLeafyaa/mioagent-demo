@@ -603,7 +603,10 @@ set -a; . config/model.env; set +a
 
 - Cloudflare Tunnel `ainame-eval`（`a26f9c3e-669c-4d40-9bbe-349f8bb82ec1`）新增 ingress：
   `agentdemo.mioai.cloud → http://127.0.0.1:8790`，DNS CNAME 由 `cloudflared tunnel route dns` 创建。
-- 隧道配置在仓外：`~/.cloudflared/config.yml`（已备份 `config.yml.bak-*`），日志 `~/.cloudflared/tunnel.log`。
-- 一键启动（网关 + 隧道）：`scripts/start-public-demo.sh`。
+- 隧道由 **Windows 侧连接器** 承担（计划任务 + `/mnt/c/Users/<user>\.cloudflared\start-tunnel.cmd`，
+  配置 `/mnt/c/Users/<user>\.cloudflared\config.yml`，已加 agentdemo 路由并备份 `config.yml.bak-*`）。
+  **不要在 WSL 再起第二个连接器**——同一 tunnel 上两个不同 ingress 的连接器会让请求随机 404（本次踩过）。
+  Windows 的 `127.0.0.1:8790` 通过 WSL 端口转发到达 WSL 里的网关。
+- 启动网关：`scripts/start-public-demo.sh`（只保证网关；隧道由 Windows 任务负责）。
 - 已验证：Windows 侧 `https://agentdemo.mioai.cloud/api/mirror/health` → **200**，首页 HTML 正常。
 - ⚠️ 安全：当前为 demo 配置（登录门默认关闭、开放注册、TCP 仍信 `X-User-Id`）。**对公网暴露后任何人可冒用账号、消耗模型额度、读写数据**。正式对外前应启用 `MIRROR_REQUIRE_LOGIN=1` + 预置账号密码（`scripts/set-password.mjs`）+ `MIRROR_ALLOW_OPEN_REGISTER=0`（+ `MIRROR_ADMIN_TOKEN`），或在 Cloudflare 侧加 Access 策略；详见 `docs/SECURITY.md`。
