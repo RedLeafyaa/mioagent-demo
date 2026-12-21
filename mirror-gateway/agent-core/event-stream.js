@@ -7,12 +7,20 @@
  * DSH --json event vocabulary (verified against @deepseek-ai/dsh-headless):
  *   session    { type, sessionId, cwd }
  *   status     { type, phase:'turn_start'|'step_start'|'step_end'|'turn_end', turn?, step?, reason?, usage? }
- *   thinking   { type, text }
+ *   thinking   { type, text }                       // committed reasoning snapshot, NOT a delta
  *   text       { type, text }                       // full committed-message snapshot, NOT a delta
  *   tool_call  { type, callId, tool, input }
  *   tool_result{ type, callId, status, result?, error? }
  *   final      { type, sessionId, reason, text }
  *   error      { type, message, code? }
+ *
+ * v109-stream live deltas (injected by assistant-stream-bridge.js, or by a
+ * future DSH runtime that streams reasoning to stderr):
+ *   text       { type, text, delta:true }           // one live token chunk
+ *   thinking   { type, text, delta:true }           // one live reasoning chunk
+ *   Deltas normalize to their own WS types (chat.delta / thinking.delta) so
+ *   the gateway's messageIndex advances only on committed snapshots; the UI
+ *   appends by the same derivable id and a later snapshot replaces the text.
  *
  * Every string / structured field is truncated and sanitized before it reaches WS.
  */
@@ -64,6 +72,22 @@ function preview(value, max = LIMITS.json) {
 
 function nowTs() {
   return new Date().toISOString();
+}
+
+// v109-stream: monotonic sequence for delta events. The frontend's short-window
+// deduper hashes the whole payload; a sequence keeps two identical token chunks
+// that land in the same millisecond from being folded into one.
+let deltaSeq = 0;
+
+/** Test helper: reset the delta sequence. */
+export function resetDeltaSequence() {
+  deltaSeq = 0;
+}
+
+/** v109: the one id rule shared by committed snapshots and their live deltas. */
+function streamMessageId(sessionId, taskId, ctx) {
+  const index = Number.isInteger(ctx.messageIndex) ? ctx.messageIndex : 0;
+  return `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`;
 }
 
 /* --------------------------------------------------------------------------
@@ -347,18 +371,37 @@ export function normalizeEvent(event, ctx = {}) {
     case 'text': {
       const text = cleanString(event.text, LIMITS.text);
       if (!text) return null;
-      // DSH emits full committed-message snapshots (no token deltas). UI keys by
-      // messageId and REPLACES the bubble text on repeat, never appends.
-      const index = Number.isInteger(ctx.messageIndex) ? ctx.messageIndex : 0;
+      // v61/v63: always include the taskId so an answer bubble from a later
+      // task never overwrites an earlier task's answer — even in auto mode
+      // where the task runs without a DSH sessionId.
+      const messageId = streamMessageId(sessionId, taskId, ctx);
+      // v109-stream: a live token chunk is its own WS type. It must NOT be a
+      // chat.message: the gateway increments messageIndex for every chat.message,
+      // which would give the following snapshot a different id and orphan the
+      // streamed bubble. chat.delta leaves the counter alone, so the committed
+      // snapshot reuses the exact id and replaces the partial text.
+      if (event.delta === true) {
+        deltaSeq += 1;
+        return {
+          type: 'chat.delta',
+          role: 'agent',
+          delta: text,
+          ts,
+          messageId,
+          stream: 'delta',
+          deltaSeq,
+          ...(taskId ? { taskId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        };
+      }
+      // DSH emits full committed-message snapshots. UI keys by messageId and
+      // REPLACES the bubble text on repeat, never appends.
       return {
         type: 'chat.message',
         role: 'agent',
         text,
         ts,
-        // v61/v63: always include the taskId so an answer bubble from a later
-        // task never overwrites an earlier task's answer — even in auto mode
-        // where the task runs without a DSH sessionId.
-        messageId: `${sessionId || 'ctl'}:${taskId || 'task'}:m${index}`,
+        messageId,
         stream: 'snapshot',
         ...(taskId ? { taskId } : {}),
         ...(sessionId ? { sessionId } : {}),
@@ -368,14 +411,39 @@ export function normalizeEvent(event, ctx = {}) {
     case 'thinking': {
       const text = cleanString(event.text, LIMITS.text);
       if (!text) return null;
+      // v109: live reasoning uses a stable block id supplied by the runner
+      // (the stderr parser or the stdout bridge). The committed snapshot
+      // carries the same id, so the UI appends deltas then replaces with it.
+      // Without a block id the snapshot/delta pair still shares the messageId
+      // rule via the current messageIndex.
+      const thoughtId = cleanString(event.thoughtId || event.messageId, 200)
+        || streamMessageId(sessionId, taskId, ctx);
+      if (event.delta === true) {
+        deltaSeq += 1;
+        return {
+          type: 'thinking.delta',
+          kind: 'thinking',
+          delta: text,
+          ts,
+          messageId: thoughtId,
+          thoughtId,
+          stream: 'delta',
+          deltaSeq,
+          ...(taskId ? { taskId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        };
+      }
       return {
         type: 'activity.log',
         level: 'debug',
         message: text,
+        stream: 'snapshot',
         ts,
         ...(taskId ? { taskId } : {}),
         ...(sessionId ? { sessionId } : {}),
-        meta: { source: 'dsh.thinking' },
+        // The app's dsh.thinking branch keys its thinking entry by meta.messageId,
+        // which is what lets the snapshot replace the streamed thought in place.
+        meta: { source: 'dsh.thinking', messageId: thoughtId },
       };
     }
 

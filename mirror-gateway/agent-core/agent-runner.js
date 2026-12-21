@@ -70,6 +70,13 @@ const SUBAGENT_TRACE_TOKEN = '@@MIRROR_SUBAGENT_TRACE@@';
 const SUBAGENT_TRACE_FILE = path.join(__dirname, 'subagent-trace.js');
 const SUBAGENT_TRACE_ENV = 'MIRROR_SUBAGENT_TRACE';
 const SUBAGENT_TRACE_ROW_ID = 'muse-subagent-trace';
+// v109-stream: always-on live assistant-stream bridge plugin. It mirrors the
+// root Agent's provider chunks to stdout as NDJSON because headless `--json`
+// only projects committed messages (and disables streamReasoning()).
+// MIRROR_STREAM_BRIDGE=off opts out; the run still works, just without deltas.
+const STREAM_BRIDGE_FILE = path.join(__dirname, 'assistant-stream-bridge.js');
+const STREAM_BRIDGE_ROW_ID = 'muse-assistant-stream';
+const STREAM_BRIDGE_ENV = 'MIRROR_STREAM_BRIDGE';
 // v101-fs-policy: enable DSH's built-in fs-observation-policy in an always-on
 // patch layer (dsh-base ships the row disabled: true). Built-in write/edit/
 // apply_patch then require a prior read and reject a stale version with
@@ -600,6 +607,144 @@ function writeRunTmpPatch(prefix, text) {
     return { ok: false, error: `PATCH_GENERATE_FAILED: ${e.message}` };
   }
   return { ok: true, path: file };
+}
+
+/**
+ * v109-stream: parse DSH headless's provider-reasoning projection from stderr.
+ *
+ * DSH 0.3.0-rc.4 `streamReasoning()` writes the exact marker line
+ * `dsh: reasoning:\n` and then the raw reasoning chunks; when the block ends it
+ * appends a newline if needed. That projection is only installed when
+ * `--json` is absent, so the gateway's normal `--json` path uses the stdout
+ * assistant-stream bridge instead. This parser keeps the documented stderr
+ * format usable (older runtimes, plain-mode probes, future changes) and is
+ * deliberately strict:
+ *   - only the exact marker line opens a block;
+ *   - any other `dsh: ...` line is a diagnostic and is not streamed;
+ *   - ordinary stderr lines outside a block are ignored;
+ *   - output is streamed as text arrives, holding only a short marker prefix.
+ *
+ * @param {{ onDelta?: (chunk: {text: string, thoughtId: string}) => void }} options
+ * @returns {{ push(chunk: string): void, end(): void, readonly reasoning: boolean }}
+ */
+export function createReasoningStderrParser({ onDelta } = {}) {
+  const HEADER = 'dsh: reasoning:';
+  let inReasoning = false;
+  let lineStart = true;
+  let prefix = '';
+  let blockSeq = 0;
+  let currentId = '';
+  let out = '';
+
+  const flush = () => {
+    if (!out) return;
+    const text = out;
+    out = '';
+    if (typeof onDelta === 'function') {
+      try { onDelta({ text, thoughtId: currentId }); } catch { /* ignore */ }
+    }
+  };
+  const startBlock = () => {
+    flush();
+    blockSeq += 1;
+    currentId = `stderr-r${blockSeq}`;
+    inReasoning = true;
+    lineStart = true;
+    prefix = '';
+  };
+  const stopBlock = () => {
+    flush();
+    inReasoning = false;
+    lineStart = true;
+    prefix = '';
+    currentId = '';
+  };
+
+  const push = (chunk) => {
+    if (typeof chunk !== 'string' || !chunk) return;
+    for (let i = 0; i < chunk.length; i += 1) {
+      const c = chunk[i];
+      if (!inReasoning) {
+        if (c === '\n') {
+          if (prefix.replace(/\r$/, '') === HEADER) startBlock();
+          prefix = '';
+        } else {
+          prefix += c;
+          // A header line is short; anything longer cannot be the marker.
+          if (prefix.length > HEADER.length + 2) prefix = '';
+        }
+        continue;
+      }
+      if (lineStart) {
+        prefix += c;
+        if (c !== '\n') {
+          if (HEADER.startsWith(prefix)) continue; // still a possible marker
+          if (prefix.startsWith('dsh: ')) {
+            stopBlock(); // diagnostic line ended the reasoning block
+            continue;
+          }
+          out += prefix;
+          prefix = '';
+          lineStart = false;
+          continue;
+        }
+        const line = prefix.slice(0, -1).replace(/\r$/, '');
+        if (line === HEADER) {
+          startBlock(); // a new reasoning block (flush the old id first)
+        } else if (line.startsWith('dsh: ')) {
+          stopBlock(); // diagnostic, never reasoning text
+        } else {
+          out += `${line}\n`;
+          lineStart = true;
+          prefix = '';
+        }
+        continue;
+      }
+      if (c === '\n') {
+        out += '\n';
+        lineStart = true;
+        prefix = '';
+      } else {
+        out += c;
+      }
+    }
+    flush();
+  };
+
+  const end = () => {
+    if (!inReasoning) {
+      prefix = '';
+      return;
+    }
+    if (lineStart && prefix
+      && !prefix.startsWith('dsh:') && !HEADER.startsWith(prefix)) {
+      out += prefix;
+    }
+    prefix = '';
+    stopBlock();
+  };
+
+  return { push, end, get reasoning() { return inReasoning; } };
+}
+
+/**
+ * Render the per-run overlay that loads the assistant-stream bridge plugin.
+ * Returns `{ok:true, path:null, text:null}` when the plugin file is absent so
+ * a stripped checkout keeps working without live deltas.
+ */
+function writeAssistantStreamPatch() {
+  if (!existsSync(STREAM_BRIDGE_FILE)) return { ok: true, path: null, text: null };
+  const text = [
+    '# v109-stream: mirror the root Agent\'s live assistant-stream chunks to stdout',
+    '- insert:',
+    `    - id: ${STREAM_BRIDGE_ROW_ID}`,
+    `      name: ${JSON.stringify(STREAM_BRIDGE_FILE)}`,
+    '',
+  ].join('\n');
+  const written = writeRunTmpPatch('assistant-stream', text);
+  return written.ok
+    ? { ok: true, path: written.path, text }
+    : { ok: false, path: null, text: null, error: written.error };
 }
 
 /**
@@ -2019,6 +2164,13 @@ export async function runAgentTask(opts = {}) {
     try { rmSync(fsObservationPatchPath, { force: true }); } catch { /* best effort */ }
     fsObservationPatchPath = null;
   };
+  // v109-stream: per-run patch that loads the live assistant-stream bridge.
+  let streamBridgePatchPath = null;
+  const cleanupStreamBridgePatch = () => {
+    if (!streamBridgePatchPath) return;
+    try { rmSync(streamBridgePatchPath, { force: true }); } catch { /* best effort */ }
+    streamBridgePatchPath = null;
+  };
   const patchArgs = [];
   const cleanupBeforeSpawn = () => {
     cleanupModelPatch();
@@ -2027,6 +2179,7 @@ export async function runAgentTask(opts = {}) {
     cleanupConnectorPatchCopy();
     cleanupDocsPatch();
     cleanupFsObservationPatch();
+    cleanupStreamBridgePatch();
     cleanupVeil();
   };
   if (typeof resolvedPatchPath === 'string' && resolvedPatchPath) {
@@ -2090,6 +2243,18 @@ export async function runAgentTask(opts = {}) {
     }
     fsObservationPatchPath = builtFs.path;
     patchArgs.push('--patch', fsObservationPatchPath);
+  }
+  // v109-stream: always layer the live assistant-stream bridge. Headless
+  // `--json` only emits committed assistant/message snapshots, so this plugin
+  // is what turns provider text/reasoning chunks into live stdout NDJSON
+  // deltas. It is inserted before the policy patch (which must stay last) and
+  // is non-fatal: a missing plugin file only loses live streaming.
+  if (parseEnvFlag(process.env[STREAM_BRIDGE_ENV], true)) {
+    const builtStream = writeAssistantStreamPatch();
+    if (builtStream.ok && builtStream.path) {
+      streamBridgePatchPath = builtStream.path;
+      patchArgs.push('--patch', streamBridgePatchPath);
+    }
   }
   // v79: the one-layer subagent policy is always layered last. It must not
   // depend on the MCP browser patch (which callers can disable) or on a
@@ -2173,7 +2338,7 @@ export async function runAgentTask(opts = {}) {
         // the mount namespace. Overlays outside DSH_HOME/tmp (notably the
         // gateway-generated connector patch under .data) are copied to a
         // per-run file in DSH_HOME/tmp, so .data itself stays fully hidden.
-        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath, docsPatchPath, fsObservationPatchPath]
+        const originalPatches = [resolvedPatchPath, modelProxyPatchPath, modelPatchPath, policyPatchPath, resolvedConnectorPatchPath, docsPatchPath, fsObservationPatchPath, streamBridgePatchPath]
           .filter((value) => typeof value === 'string' && value);
         const patchMap = new Map();
         for (const original of originalPatches) {
@@ -2387,12 +2552,156 @@ export async function runAgentTask(opts = {}) {
       pauseRun();
     }
 
+    // v109-stream: live delta pipeline. Deltas are transient UI events: they
+    // are forwarded to onEvent() (coalesced for at most one short timer tick)
+    // but never appended to `events` or finalText, so a long answer cannot
+    // fill MAX_EVENTS and hide the final/error events, and the committed
+    // snapshot stays the authoritative text.
+    const deltaState = {
+      kind: '',
+      thoughtId: '',
+      parts: [],
+      size: 0,
+      timer: null,
+      bridgeReasoningActive: false,
+      reasoningBlocks: new Map(), // thoughtId -> accumulated delta text
+      lastReasoningId: '',
+    };
+    const rememberReasoning = (id, text) => {
+      if (!id || !text) return;
+      const next = `${deltaState.reasoningBlocks.get(id) || ''}${text}`;
+      deltaState.reasoningBlocks.delete(id);
+      deltaState.reasoningBlocks.set(id, next.slice(0, 200_000));
+      while (deltaState.reasoningBlocks.size > 64) {
+        const oldest = deltaState.reasoningBlocks.keys().next().value;
+        if (oldest === undefined) break;
+        deltaState.reasoningBlocks.delete(oldest);
+      }
+    };
+    const matchReasoningId = (text) => {
+      if (typeof text !== 'string' || !text) return '';
+      let best = '';
+      let bestLen = -1;
+      for (const [id, block] of deltaState.reasoningBlocks) {
+        if (!block) continue;
+        const matches = block === text || block.startsWith(text) || text.startsWith(block);
+        if (matches && block.length >= bestLen) {
+          best = id;
+          bestLen = block.length;
+        }
+      }
+      if (!best) return '';
+      // A committed snapshot consumes the block; a later stray delta must not
+      // be able to rewrite it under the same id.
+      deltaState.reasoningBlocks.delete(best);
+      return best;
+    };
+    const flushPendingDeltas = () => {
+      if (deltaState.timer) {
+        clearTimeout(deltaState.timer);
+        deltaState.timer = null;
+      }
+      if (!deltaState.kind || !deltaState.parts.length) {
+        deltaState.kind = '';
+        deltaState.thoughtId = '';
+        deltaState.parts = [];
+        deltaState.size = 0;
+        return;
+      }
+      const kind = deltaState.kind;
+      const thoughtId = deltaState.thoughtId;
+      const text = deltaState.parts.join('');
+      deltaState.kind = '';
+      deltaState.thoughtId = '';
+      deltaState.parts = [];
+      deltaState.size = 0;
+      if (!text) return;
+      const event = {
+        type: kind,
+        text,
+        delta: true,
+        ...(thoughtId ? { thoughtId } : {}),
+        sessionId,
+      };
+      if (typeof onEvent === 'function') {
+        try { onEvent(event); } catch { /* broken consumer must not kill the run */ }
+      }
+    };
+    const queueDelta = (kind, text, thoughtId = '') => {
+      if (!text) return;
+      if (deltaState.kind && (deltaState.kind !== kind || deltaState.thoughtId !== thoughtId)) {
+        flushPendingDeltas();
+      }
+      if (!deltaState.kind) {
+        deltaState.kind = kind;
+        deltaState.thoughtId = thoughtId;
+      }
+      deltaState.parts.push(text);
+      deltaState.size += text.length;
+      if (deltaState.size >= 2048) {
+        flushPendingDeltas();
+        return;
+      }
+      if (!deltaState.timer) {
+        deltaState.timer = setTimeout(() => {
+          deltaState.timer = null;
+          flushPendingDeltas();
+        }, 40);
+        if (typeof deltaState.timer.unref === 'function') deltaState.timer.unref();
+      }
+    };
+    // stderr reasoning is only present when DSH is NOT run with --json; when a
+    // future runtime emits it anyway, prefer the stdout bridge (already active)
+    // and ignore the duplicate channel. Ordinary stderr logs never become text.
+    const reasoningParser = createReasoningStderrParser({
+      onDelta: ({ text, thoughtId }) => {
+        if (!text || deltaState.bridgeReasoningActive) return;
+        if (thoughtId) deltaState.lastReasoningId = thoughtId;
+        rememberReasoning(thoughtId, text);
+        queueDelta('thinking', text, thoughtId);
+      },
+    });
+
     const ingest = (event) => {
       if (!event || typeof event !== 'object') return;
       if ((event.type === 'session' || event.type === 'final') && event.sessionId) {
         sessionId = event.sessionId;
       }
       const enriched = { ...event, sessionId: event.sessionId || sessionId };
+
+      // v109-stream: the assistant-stream bridge writes {type,text,delta:true}
+      // lines to stdout. Forward them without touching the durable capture.
+      if (enriched.delta === true && (enriched.type === 'text' || enriched.type === 'thinking')) {
+        const text = typeof enriched.text === 'string' ? enriched.text : '';
+        if (!text) return;
+        if (enriched.type === 'thinking') {
+          deltaState.bridgeReasoningActive = true;
+          const block = Number(enriched.block);
+          const thoughtId = Number.isFinite(block) && block > 0
+            ? `bridge-r${block}`
+            : (deltaState.lastReasoningId || 'bridge-r1');
+          deltaState.lastReasoningId = thoughtId;
+          rememberReasoning(thoughtId, text);
+          queueDelta('thinking', text, thoughtId);
+        } else {
+          queueDelta('text', text, '');
+        }
+        return;
+      }
+
+      // A committed/snapshot event is ordered after every delta that preceded
+      // it, so flush the coalesced tail before forwarding it.
+      flushPendingDeltas();
+
+      // Pair the committed reasoning snapshot with the block that produced its
+      // streamed deltas (prefix match tolerates DSH's 8 KiB snapshot cap), so
+      // the snapshot replaces the live thought instead of duplicating it.
+      if (enriched.type === 'thinking' && typeof enriched.text === 'string') {
+        const matched = matchReasoningId(enriched.text);
+        if (matched) enriched.thoughtId = matched;
+        else if (deltaState.lastReasoningId) enriched.thoughtId = deltaState.lastReasoningId;
+      }
+
       if (events.length < MAX_EVENTS) events.push(enriched);
       if (enriched.type === 'text' && typeof enriched.text === 'string') {
         finalText += enriched.text;
@@ -2423,6 +2732,9 @@ export async function runAgentTask(opts = {}) {
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
       if (stderr.length < MAX_STDERR_CHARS) stderr = (stderr + chunk).slice(0, MAX_STDERR_CHARS);
+      // v109-stream: stream the reasoning projection when a runtime emits it
+      // (plain mode / future versions); never let parsing break the run.
+      try { reasoningParser.push(chunk); } catch { /* ignore parser failure */ }
     });
     child.on('error', (e) => {
       stderr = (stderr + `\nspawn error: ${e.message}`).slice(0, MAX_STDERR_CHARS);
@@ -2442,6 +2754,11 @@ export async function runAgentTask(opts = {}) {
       if (signal) signal.removeEventListener('abort', onAbort);
       if (settled) return;
       settled = true;
+      // v109-stream: drain the reasoning parser and the coalesced delta tail
+      // before the final snapshot/tail is ingested, so the UI always receives
+      // deltas first and the committed snapshot last.
+      try { reasoningParser.end(); } catch { /* ignore parser failure */ }
+      flushPendingDeltas();
 
       if (buffer.trim()) {
         try { ingest(JSON.parse(buffer)); } catch { /* ignore malformed tail */ }
@@ -2515,6 +2832,7 @@ export async function runAgentTask(opts = {}) {
     cleanupDocsPatch();
     cleanupFsObservationPatch();
     cleanupPolicyPatch();
+    cleanupStreamBridgePatch();
     cleanupConnectorPatchCopy();
     cleanupDeliveryState();
     for (const copy of sandboxPatchCopies) {

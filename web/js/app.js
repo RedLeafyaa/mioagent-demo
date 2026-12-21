@@ -3357,6 +3357,29 @@ function handleServerMessage(message) {
       });
       break;
     }
+    case 'chat.delta': {
+      // v109-stream: live token append. The gateway keeps chat.delta out of the
+      // messageIndex counter, so this messageId is the one the committed
+      // snapshot (chat.message) later reuses and replaces.
+      const delta = sanitizeText(message.delta, 12000);
+      if (!delta) break;
+      const msgTaskId = sanitizeId(message.taskId) || sanitizeId(state.activeTaskId);
+      clearPendingUser(msgTaskId);
+      applyAgentMessage({
+        messageId: message.messageId || message.id,
+        text: '',
+        delta,
+        stream: 'delta',
+        ts: message.ts,
+        taskId: message.taskId,
+        groupId: message.groupId,
+      });
+      // v60: a streaming chunk counts as liveness for its task run too.
+      if (msgTaskId) {
+        store.setState((current) => touchRun(current, msgTaskId, {}, Date.now()));
+      }
+      break;
+    }
     case 'chat.message': {
       const role = sanitizeRole(message.role);
       const text = sanitizeText(message.text, 12000).trim();
