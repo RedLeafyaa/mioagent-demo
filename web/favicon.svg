@@ -1,19 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="mioFavBg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2D9DFF" />
-      <stop offset="0.55" stop-color="#3E86FF" />
-      <stop offset="1" stop-color="#6D4AFF" />
-    </linearGradient>
-    <radialGradient id="mioFavGloss" cx="0.24" cy="0.14" r="0.95">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38" />
-      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.08" />
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0" />
-    </radialGradient>
-  </defs>
-  <path d="M21.3 0H42.7C54.4 0 64 9.6 64 21.3V42.7C64 54.4 54.4 64 42.7 64H21.3C9.6 64 0 54.4 0 42.7V21.3C0 9.6 9.6 0 21.3 0Z" fill="url(#mioFavBg)" />
-  <path d="M21.3 0H42.7C54.4 0 64 9.6 64 21.3V42.7C64 54.4 54.4 64 42.7 64H21.3C9.6 64 0 54.4 0 42.7V21.3C0 9.6 9.6 0 21.3 0Z" fill="url(#mioFavGloss)" />
-  <path d="M22.4 1.33H41.6C53 1.33 62.67 11 62.67 22.4V41.6C62.67 53 53 62.67 41.6 62.67H22.4C11 62.67 1.33 53 1.33 41.6V22.4C1.33 11 11 1.33 22.4 1.33Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.3" stroke-width="0.85" />
-  <path d="M18.7 42.7V22.4L32 35.7L45.3 22.4V42.7" fill="none" stroke="#FFFFFF" stroke-width="6.9" stroke-linecap="round" stroke-linejoin="round" />
-  <path d="M51.2 9.6Q51.2 13 56 14.4Q51.2 15.8 51.2 19.2Q51.2 15.8 46.4 14.4Q51.2 13 51.2 9.6Z" fill="#FFFFFF" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#2A2521" />
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="none" stroke="#E4DCD1" stroke-opacity="0.18" stroke-width="1" />
+  <path d="M18 43V22L32 35L46 22V43" fill="none" stroke="#F6F1E9" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M49 11Q49 14 53 15.2Q49 16.4 49 19.4Q49 16.4 45 15.2Q49 14 49 11Z" fill="#D4C7B7" />
 </svg>

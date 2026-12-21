@@ -60,6 +60,13 @@ export function createWelcomeView(ctx) {
     } else {
       for (const item of state.cases.slice(0, 3)) {
         const title = item.displayTitle || item.title;
+        const iconName = /电|影|票|movie|film|ticket|复仇者/i.test(`${title} ${item.icon || ''}`)
+          ? 'film'
+          : /餐|吃|饭|food|dining|restaurant/i.test(`${title} ${item.icon || ''}`)
+            ? 'utensils'
+            : /酒|店|房|hotel|marriott|stay/i.test(`${title} ${item.icon || ''}`)
+              ? 'building'
+              : 'compass';
         const chip = el(
           'button',
           {
@@ -69,7 +76,7 @@ export function createWelcomeView(ctx) {
             attrs: { title: item.note || title },
             on: { click: () => ctx.actions.fillCase(item.id) },
           },
-          el('span', { text: item.icon, attrs: { 'aria-hidden': 'true' } }),
+          svgIcon(iconName, 15),
           el('span', { text: title }),
         );
         chips.append(chip);

@@ -5,8 +5,28 @@
    v76 — status/label text resolves through ../i18n.js.
    ========================================================================== */
 
-import { el, svgIcon } from '../utils/dom.js';
+import { el, svgIcon, clear } from '../utils/dom.js';
 import { t } from '../i18n.js';
+
+const APPEARANCE_KEY = 'mio_v3_appearance';
+function readAppearance() {
+  try {
+    return localStorage.getItem(APPEARANCE_KEY) === 'night' ? 'night' : 'day';
+  } catch {
+    return 'day';
+  }
+}
+function applyAppearance(mode) {
+  const next = mode === 'night' ? 'night' : 'day';
+  document.documentElement.dataset.appearance = next;
+  try {
+    localStorage.setItem(APPEARANCE_KEY, next);
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
+applyAppearance(readAppearance());
 
 const PHASE = {
   idle: { labelKey: 'header.idle', variant: 'idle' },
@@ -228,13 +248,36 @@ export function createMuseHeader(ctx) {
   const desktopStatusText = el('span', { text: t('header.idle') });
   desktopStatus.append(desktopStatusDot, desktopStatusText);
 
+  const themeBtn = el('button', {
+    class: 'chat-pill chat-pill--theme',
+    type: 'button',
+    dataset: { test: 'toggle-theme' },
+    on: {
+      click: () => {
+        const next = document.documentElement.dataset.appearance === 'night' ? 'day' : 'night';
+        applyAppearance(next);
+        syncThemeBtn();
+      },
+    },
+  });
+  function syncThemeBtn() {
+    const isNight = document.documentElement.dataset.appearance === 'night';
+    const label = isNight ? '纸感' : '暮色';
+    const title = isNight ? '切换为温润纸感（日间）' : '切换为柔暮书斋（夜间）';
+    clear(themeBtn);
+    themeBtn.append(svgIcon(isNight ? 'sun' : 'moon', 15), el('span', { text: label }));
+    themeBtn.setAttribute('aria-label', title);
+    themeBtn.setAttribute('title', title);
+  }
+  syncThemeBtn();
+
   const inner = el(
     'div',
     { class: 'muse-header__inner' },
     el('div', { class: 'desktop-chat-actions desktop-chat-actions--left' }, titlePill),
     statusBtn,
     desktopStatus,
-    el('div', { class: 'desktop-chat-actions' }, searchPill, activityPill, newPill),
+    el('div', { class: 'desktop-chat-actions' }, themeBtn, searchPill, activityPill, newPill),
     menuBtn,
     moreBtn,
   );

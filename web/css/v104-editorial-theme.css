@@ -1,0 +1,408 @@
+/* ==========================================================================
+   v104-editorial-theme.css — Official V3 Warm Editorial (Day) × Softened Nocturne (Night)
+   Full production theme layer loaded last over web/css/ so 100% of real features,
+   streaming, browser viewport, approvals, trace, docs, subagents & pages stay intact.
+   ========================================================================== */
+
+:root,
+html[data-appearance="day"] {
+  color-scheme: light;
+  --canvas: #faf7f2;
+  --canvas-warm: #faf7f2;
+  --nav-bg: #f3eee6;
+  --surface: #ffffff;
+  --surface-2: #f6f2eb;
+  --surface-3: #ebe4d8;
+  --ink: #241e1a;
+  --ink-2: #4a4038;
+  --muted: #7d7166;
+  --muted-2: #9c9084;
+  --line: #e6dfd3;
+  --line-soft: #eee8dd;
+
+  /* Single warm editorial accent (terracotta) replacing legacy cold blue */
+  --blue: #c85a32;
+  --blue-strong: #af4924;
+  --blue-bright: #d46d47;
+  --blue-soft: #f9ece6;
+  --blue-line: #edc6b7;
+  --user-bubble: #efe8dc;
+  --muse-bubble: #f6f2eb;
+
+  --green: #2c7a5b;
+  --green-soft: #e8f3ee;
+  --amber: #a86420;
+  --amber-soft: #f9efe2;
+  --amber-line: #e8cfa9;
+  --red: #b83d36;
+  --red-soft: #faeae8;
+  --red-line: #eabdb9;
+  --violet: #6f5e53;
+  --violet-soft: #f1ece7;
+  --violet-line: #dbd0c6;
+
+  --glass-bg: rgba(250, 247, 242, 0.86);
+  --glass-bg-strong: rgba(255, 255, 255, 0.94);
+  --glass-border: #e6dfd3;
+  --shadow-xs: 0 1px 2px rgba(36, 30, 26, 0.04);
+  --shadow-sm: 0 2px 8px rgba(36, 30, 26, 0.05);
+  --shadow-md: 0 8px 26px -14px rgba(36, 30, 26, 0.14);
+  --shadow-lg: 0 22px 54px -24px rgba(36, 30, 26, 0.22);
+  --shadow-blue: 0 6px 18px -10px rgba(200, 90, 50, 0.45);
+  --font-serif: Georgia, "Noto Serif SC", "Songti SC", "STSong", serif;
+}
+
+/* Softened Nocturne Study (弱化柔和版暮色书斋) */
+html[data-appearance="night"] {
+  color-scheme: dark;
+  --canvas: #231f1c;
+  --canvas-warm: #231f1c;
+  --nav-bg: #2a2521;
+  --surface: #302a25;
+  --surface-2: #28231f;
+  --surface-3: #3a332d;
+  --ink: #e4dcd1;
+  --ink-2: #c2b8aa;
+  --muted: #948a7d;
+  --muted-2: #766d62;
+  --line: rgba(227, 219, 208, 0.1);
+  --line-soft: rgba(227, 219, 208, 0.06);
+
+  /* Desaturated warm clay accent for calm night reading */
+  --blue: #c48462;
+  --blue-strong: #b37453;
+  --blue-bright: #cf9677;
+  --blue-soft: rgba(196, 132, 98, 0.14);
+  --blue-line: rgba(196, 132, 98, 0.3);
+  --user-bubble: #37302a;
+  --muse-bubble: #2a2521;
+
+  --green: #6ca389;
+  --green-soft: rgba(108, 163, 137, 0.15);
+  --amber: #c99254;
+  --amber-soft: rgba(201, 146, 84, 0.14);
+  --amber-line: rgba(201, 146, 84, 0.32);
+  --red: #cf6b6b;
+  --red-soft: rgba(207, 107, 107, 0.14);
+  --red-line: rgba(207, 107, 107, 0.32);
+  --violet: #a89888;
+  --violet-soft: rgba(168, 152, 136, 0.14);
+  --violet-line: rgba(168, 152, 136, 0.28);
+
+  --glass-bg: rgba(35, 31, 28, 0.88);
+  --glass-bg-strong: rgba(48, 42, 37, 0.96);
+  --glass-border: rgba(227, 219, 208, 0.12);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.22);
+  --shadow-md: 0 10px 30px -14px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 24px 58px -22px rgba(0, 0, 0, 0.48);
+  --shadow-blue: 0 6px 18px -10px rgba(196, 132, 98, 0.35);
+}
+
+/* Smooth appearance transitions */
+html,
+body,
+.workspace,
+.desktop-rail,
+.desktop-activity-panel,
+.app-frame,
+.muse-header,
+.composer,
+.sheet,
+.drawer,
+.palette {
+  transition: background-color 220ms ease, color 220ms ease, border-color 220ms ease;
+}
+
+body {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+/* Editorial serif headings */
+.rail-brand__name,
+.welcome__bubble,
+.page-header__title,
+.sheet__title,
+.activity-top__title,
+.boot-screen__name {
+  font-family: var(--font-serif);
+  letter-spacing: -0.01em;
+}
+
+/* --------------------------------------------------------------------------
+   1. Fix Sidebar Collapse Button & Monochrome Icon Harmony
+   -------------------------------------------------------------------------- */
+.rail-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+}
+
+.rail-brand__avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex: 0 0 auto;
+  box-shadow: none;
+}
+
+.rail-collapse {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.rail-collapse:hover {
+  background: var(--surface-3);
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+.rail-collapse svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+/* Collapsed desktop rail: clean centered single column with zero clipping */
+@media (min-width: 1024px) {
+  .workspace.rail-collapsed {
+    --rail-w: 60px;
+  }
+
+  .workspace.rail-collapsed .desktop-rail-inner {
+    padding: 12px 8px;
+    align-items: center;
+  }
+
+  .workspace.rail-collapsed .rail-brand {
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: auto;
+    padding: 2px 0 8px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .workspace.rail-collapsed .rail-brand__avatar {
+    width: 28px;
+    height: 28px;
+    margin: 0 auto;
+  }
+
+  .workspace.rail-collapsed .rail-brand__name {
+    display: none;
+  }
+
+  .workspace.rail-collapsed .rail-collapse {
+    width: 34px;
+    height: 30px;
+    margin: 0 auto;
+    border-color: var(--line);
+    background: var(--surface-2);
+    color: var(--ink-2);
+  }
+
+  .workspace.rail-collapsed .rail-collapse:hover {
+    background: var(--surface-3);
+    color: var(--ink);
+  }
+
+  .workspace.rail-collapsed .rail-group {
+    width: 100%;
+    align-items: center;
+  }
+
+  .workspace.rail-collapsed .rail-item {
+    width: 38px;
+    height: 36px;
+    padding: 0;
+    margin: 0 auto;
+    justify-content: center;
+    align-items: center;
+  }
+
+  .workspace.rail-collapsed .rail-item__icon {
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+  }
+
+  .workspace.rail-collapsed .rail-avatar img {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+  }
+}
+
+/* Monochrome editorial icons everywhere (sidebar, header, right panel, welcome) */
+.desktop-rail .rail-item__icon,
+.desktop-activity-panel .activity-seg__btn svg,
+.welcome__chip svg,
+.chat-pill svg,
+.round-btn svg {
+  color: currentColor;
+}
+
+.desktop-rail .rail-item[aria-current="page"] {
+  background: var(--surface);
+  color: var(--blue);
+  border-color: var(--line);
+  box-shadow: var(--shadow-xs);
+}
+
+.chat-pill--theme {
+  border-color: var(--blue-line) !important;
+  background: var(--blue-soft) !important;
+  color: var(--blue) !important;
+}
+
+.chat-pill--theme:hover {
+  filter: brightness(0.96);
+}
+
+/* --------------------------------------------------------------------------
+   2. Surface Harmonization (Day & Night)
+   -------------------------------------------------------------------------- */
+.desktop-rail {
+  background: var(--nav-bg);
+  border-right-color: var(--line);
+}
+
+.app-frame,
+.view,
+.view-chat,
+.chat-scroll {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.muse-header {
+  background: var(--glass-bg);
+  border-bottom-color: var(--line);
+}
+
+.chat-pill,
+.round-btn,
+.desktop-status,
+.welcome__chip,
+.composer,
+.activity-card,
+.page-card,
+.card,
+.notice,
+.sheet,
+.drawer,
+.palette,
+.browser-card,
+.docs-viewer {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.desktop-activity-panel {
+  background: var(--nav-bg);
+  border-left-color: var(--line);
+}
+
+.activity-seg__btn[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--blue);
+  border-color: var(--line);
+}
+
+.composer textarea,
+input,
+textarea,
+select {
+  color: var(--ink);
+  background-color: transparent;
+}
+
+html[data-appearance="night"] input,
+html[data-appearance="night"] textarea,
+html[data-appearance="night"] select {
+  color: var(--ink);
+}
+
+html[data-appearance="night"] .composer textarea::placeholder,
+html[data-appearance="night"] input::placeholder,
+html[data-appearance="night"] textarea::placeholder {
+  color: var(--muted);
+}
+
+html[data-appearance="night"] .msg--user .msg__bubble,
+html[data-appearance="night"] .chat-bubble--user {
+  background: var(--user-bubble);
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+html[data-appearance="night"] .msg--assistant .msg__bubble,
+html[data-appearance="night"] .chat-bubble--agent {
+  background: var(--muse-bubble);
+  color: var(--ink);
+}
+
+html[data-appearance="night"] .welcome__bubble {
+  background: transparent;
+  color: var(--ink);
+}
+
+html[data-appearance="night"] .welcome__chip:hover {
+  border-color: var(--blue);
+  background: var(--surface-3);
+}
+
+html[data-appearance="night"] .boot-screen {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+/* Welcome chips crisp monochrome alignment */
+.welcome__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.welcome__chip svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.welcome__chip:hover svg {
+  color: var(--blue);
+}
+
+/* Gentle send button contrast in both day & night */
+.composer__send,
+.send-btn {
+  background: var(--blue);
+  color: #ffffff;
+}
+
+html[data-appearance="night"] .composer__send,
+html[data-appearance="night"] .send-btn {
+  color: #1e1a17;
+}
