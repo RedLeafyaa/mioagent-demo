@@ -126,6 +126,7 @@ class McpProjector:
         ).resolve()
         self.empty_sandbox_dir.mkdir(parents=True, exist_ok=True)
         self._curl_mcp_script = Path(__file__).resolve().parent / "mcp_curl_server.py"
+        self._py_browser_mcp_script = Path(__file__).resolve().parent / "mcp_browser_server.py"
 
         self._system_mcps: list[McpServerSpec] = []
         if self._curl_mcp_script.is_file():
@@ -140,7 +141,18 @@ class McpProjector:
                     enabled=self._curl_mcp_enabled,
                 )
             )
-        if self.engine.mcp_browser_server.is_file():
+        if self._py_browser_mcp_script.is_file():
+            self._system_mcps.append(
+                McpServerSpec(
+                    id="browser",
+                    name="System Browser Sandbox (Python Live CDP)",
+                    scope="system",
+                    transport="stdio",
+                    command=sys.executable,
+                    args=[str(self._py_browser_mcp_script)],
+                )
+            )
+        elif self.engine.mcp_browser_server.is_file():
             self._system_mcps.append(
                 McpServerSpec(
                     id="browser",
@@ -192,6 +204,7 @@ class McpProjector:
         l3_mcps: list[McpServerSpec] | None = None,
         *,
         include_system: bool = True,
+        runtime_env: dict[str, str] | None = None,
     ) -> tuple[Path | None, list[str]]:
         """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for a single L1 DSH run."""
         warnings: list[str] = []
@@ -228,6 +241,8 @@ class McpProjector:
                 }
                 if spec.id == "curl":
                     cfg["env"] = {"MIO_EMPTY_SANDBOX_DIR": str(self.empty_sandbox_dir)}
+                elif spec.id == "browser" and runtime_env:
+                    cfg["env"] = dict(runtime_env)
                 insert_entries.append(
                     {
                         "id": key,

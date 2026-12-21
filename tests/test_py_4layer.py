@@ -233,6 +233,22 @@ def test_security_and_curl_mcp() -> None:
         legit = client.get("/api/mirror/goals", headers={"X-Session-Token": bob_tok}).json()
         assert any(g.get("title") == "Bob Secret Goal" for g in legit.get("goals", []))
 
+        # Verify /api/auth/me + /api/auth/logout + IP-based accountless /api/auth/guest + DeepSeek-equivalent quota
+        me_bob = client.get("/api/auth/me", headers={"X-Session-Token": bob_tok}).json()
+        assert me_bob["authenticated"] is True and me_bob["mode"] == "account" and me_bob["quota"]["remainingPercent"] == 100
+        assert me_bob["quota"]["unlimited"] is True and me_bob["quota"]["baseline"] == "DeepSeek"
+
+        lo = client.post("/api/auth/logout", headers={"X-Session-Token": bob_tok}).json()
+        assert lo["ok"] and lo["revoked"] is True
+        me_after = client.get("/api/auth/me", headers={"X-Session-Token": bob_tok}).json()
+        assert me_after["authenticated"] is False
+
+        guest = client.post("/api/auth/guest", headers={"X-Forwarded-For": "203.0.113.42"}).json()
+        assert guest["ok"] and guest["mode"] == "guest" and guest["userId"].startswith("guest_")
+        assert guest["quota"]["remainingPercent"] == 100 and guest["quota"]["unlimited"] is True
+        me_guest = client.get("/api/auth/me", headers={"X-Session-Token": guest["token"]}).json()
+        assert me_guest["authenticated"] is True and me_guest["mode"] == "guest"
+
         # Backend runtime toggle for L2 sys__curl MCP
         cfg1 = client.get("/api/mirror/system/config").json()
         assert cfg1["curlMcpEnabled"] is True

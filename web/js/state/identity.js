@@ -68,7 +68,9 @@ export function createIdentity({
 
   function readSessionToken() {
     try {
-      return sessionStorageImpl ? sessionStorageImpl.getItem(SESSION_TOKEN_KEY) || '' : '';
+      const s = sessionStorageImpl ? sessionStorageImpl.getItem(SESSION_TOKEN_KEY) || '' : '';
+      if (s) return s;
+      return storageImpl ? storageImpl.getItem(SESSION_TOKEN_KEY) || '' : '';
     } catch {
       return '';
     }
@@ -76,9 +78,14 @@ export function createIdentity({
 
   function writeSessionToken(value) {
     try {
-      if (!sessionStorageImpl) return;
-      if (value) sessionStorageImpl.setItem(SESSION_TOKEN_KEY, value);
-      else sessionStorageImpl.removeItem(SESSION_TOKEN_KEY);
+      if (sessionStorageImpl) {
+        if (value) sessionStorageImpl.setItem(SESSION_TOKEN_KEY, value);
+        else sessionStorageImpl.removeItem(SESSION_TOKEN_KEY);
+      }
+      if (storageImpl) {
+        if (value) storageImpl.setItem(SESSION_TOKEN_KEY, value);
+        else storageImpl.removeItem(SESSION_TOKEN_KEY);
+      }
     } catch {
       /* ignore */
     }

@@ -15,6 +15,7 @@ import {
   renderWorkspacePage,
   renderInspectorContent,
   openSettingsModal,
+  openAuthGateModal,
   openCommandPalette,
 } from './editorial-pages.js';
 
@@ -1292,6 +1293,8 @@ function getPageCtx() {
       renderTopbar();
     },
     openSettings: () => openSettingsModal(getPageCtx()),
+    openAuthGate: () => openAuthGateModal(getPageCtx()),
+    refreshAuthState,
     openModal,
     closeModal,
     openBrowserManual,
@@ -2274,7 +2277,32 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+async function refreshAuthState(openGateIfUnauthed = false) {
+  try {
+    const tok = identity.getSessionToken();
+    const r = await fetch('/api/auth/me', {
+      headers: tok ? { 'X-Session-Token': tok } : {},
+    });
+    const data = await r.json();
+    if (data && data.ok && data.authenticated) {
+      state.auth = { authenticated: true, mode: data.mode, userId: data.userId, ipHash: data.ipHash };
+      if (data.quota) state.quota = data.quota;
+      if (data.userId && data.userId !== identity.getUserId()) identity.switchUser(data.userId);
+      renderSidebar();
+      return true;
+    }
+    state.auth = { authenticated: false, mode: 'none', userId: null };
+    if (openGateIfUnauthed) {
+      openAuthGateModal(getPageCtx());
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 applyTheme();
 renderAll();
 void bootRemoteMeta();
 void connectControlWs();
+void refreshAuthState(true);

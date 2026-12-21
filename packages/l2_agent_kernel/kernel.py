@@ -13,21 +13,31 @@ Zero HTML, zero CSS, zero UI cards. Exposes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
+import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from packages.l1_dsh_engine.engine import DshEngine
 from packages.l2_agent_kernel.browser_sandbox import BrowserSandboxManager
 from packages.l2_agent_kernel.mcp_projector import McpProjector
 from packages.l2_agent_kernel.models import ModelRegistry
 from packages.l2_agent_kernel.plugins import KernelPlugin, PluginHost, TenantContext
+from packages.l2_agent_kernel.quota import QuotaManager
 from packages.l2_agent_kernel.storage import JsonFileStorage, StorageAdapter
 from packages.l2_agent_kernel.streaming import run_streaming_task
+
+TOOL_INTENT_RE = re.compile(
+    r"(https?://|瀏覽器|打开网页|打開網頁|搜索|搜尋|查一下|查詢|查询|抓取|網頁|网页|MCP|curl|檔案|文件|附件|訂票|票價|餐廳|房態)",
+    re.IGNORECASE,
+)
 
 
 class ControlWsHub:
@@ -94,6 +104,7 @@ class AgentKernel:
         self.data_dir = Path(data_dir or (self.engine.root / ".data-py")).resolve()
         self.storage: StorageAdapter = storage or JsonFileStorage(self.data_dir)
         self.models = model_registry or ModelRegistry()
+        self.quota = QuotaManager(self.storage, self.models)
         self.projector = McpProjector(
             self.engine,
             curl_mcp_enabled=curl_mcp_enabled,
@@ -106,8 +117,29 @@ class AgentKernel:
         # task_id -> (asyncio.Task, cancel_event, owner_key)
         self._active_tasks: dict[str, tuple[asyncio.Task[Any], asyncio.Event, str]] = {}
         self._pending_sandbox: dict[str, dict[str, Any]] = {}
+        self._proxy_contexts: dict[str, dict[str, Any]] = {}
         self._l1_status: dict[str, Any] = {}
         self.app: FastAPI | None = None
+
+    def get_client_ip(self, request: Request) -> str:
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return (request.client.host if request.client else "127.0.0.1") or "127.0.0.1"
+
+    def issue_guest_session(self, ip: str, tenant_id: str = "default") -> dict[str, Any]:
+        ip_hash = hashlib.sha256(f"mio-guest-ip:{ip}".encode("utf-8")).hexdigest()[:12]
+        guest_uid = f"guest_{ip_hash}"
+        token = secrets.token_urlsafe(32)
+        sess = {
+            "userId": guest_uid,
+            "tenantId": tenant_id,
+            "mode": "guest",
+            "ipHash": ip_hash,
+            "createdAt": int(time.time() * 1000),
+        }
+        self.storage.set("auth_sessions", token, sess)
+        return {"token": token, **sess}
 
     def register_plugin(self, plugin: KernelPlugin) -> None:
         self.plugins.register(plugin)
@@ -267,13 +299,41 @@ class AgentKernel:
             ctx.conversation_id = conv_id
             model_id = body.get("model")
             thinking_req = body.get("thinking")
-            use_dsh = bool(body.get("useDsh", False))
+            raw_use_dsh = body.get("useDsh")
             task_id = f"task-{secrets.token_hex(6)}"
             cancel_ev = asyncio.Event()
 
             # Run L3 Plugin Hooks (before_prompt + resolve_mcp_servers)
             system_parts = await self.plugins.run_before_prompt(ctx, [])
             l3_mcps = await self.plugins.run_resolve_mcp_servers(ctx)
+
+            # Smart routing: honor explicit useDsh if given; otherwise engage L1 DSH
+            # automatically when user has custom MCPs or prompt requests web/tool actions.
+            if raw_use_dsh is None:
+                use_dsh = bool(
+                    self.engine.resolve_runtime().exists
+                    and (bool(l3_mcps) or bool(TOOL_INTENT_RE.search(prompt)))
+                )
+            else:
+                use_dsh = bool(raw_use_dsh)
+
+            # Prepare loopback ModelStreamProxy & browser MCP runtime env for DSH mode
+            listen_port = int(os.environ.get("MIRROR_PORT") or (request.url.port or 8791))
+            loopback_base = f"http://127.0.0.1:{listen_port}"
+            proxy_tok = secrets.token_urlsafe(16)
+            self._proxy_contexts[proxy_tok] = {
+                "model_id": model_id,
+                "thinking_req": thinking_req,
+                "owner_key": ctx.owner_key,
+            }
+            proxy_base_url = f"{loopback_base}/internal/llm/{proxy_tok}/v1"
+            runtime_env = {
+                "MIO_L2_LOOPBACK_URL": loopback_base,
+                "MUSE_TENANT_ID": ctx.tenant_id,
+                "MUSE_USER_ID": ctx.user_id,
+                "MUSE_CONVERSATION_ID": conv_id,
+                "MUSE_SESSION_TOKEN": ctx.session_token,
+            }
 
             async def emit(event: dict[str, Any]) -> None:
                 await self.ws_hub.broadcast(conv_id, event)
@@ -295,15 +355,52 @@ class AgentKernel:
                         emit=emit,
                         cancel_event=cancel_ev,
                         use_dsh=use_dsh,
+                        proxy_base_url=proxy_base_url,
+                        runtime_env=runtime_env,
                     )
+                    usage = result.get("usage") or {}
+                    raw_tokens = int(usage.get("total_tokens") or usage.get("totalTokens") or 0)
+                    eq_info = self.quota.record_usage(ctx.owner_key, model_id=result.get("model") or model_id, raw_tokens=raw_tokens)
+                    result["quotaDelta"] = eq_info
                     self._record_trace(ctx, task_id, prompt, result)
                     await self.plugins.emit_task_event(ctx, {"type": "task.completed", "taskId": task_id, "result": result})
                 finally:
                     self._active_tasks.pop(task_id, None)
+                    self._proxy_contexts.pop(proxy_tok, None)
 
             bg = asyncio.create_task(runner())
             self._active_tasks[task_id] = (bg, cancel_ev, ctx.owner_key)
-            return JSONResponse({"ok": True, "taskId": task_id, "conversationId": conv_id, "streaming": True})
+            return JSONResponse({"ok": True, "taskId": task_id, "conversationId": conv_id, "streaming": True, "useDsh": use_dsh})
+
+        @app.post("/internal/llm/{proxy_tok}/v1/chat/completions")
+        async def internal_llm_proxy(request: Request, proxy_tok: str) -> Any:
+            """Loopback-only ModelStreamProxy so DSH inherits L2's 4-mode thinking matrix."""
+            if self.get_client_ip(request) not in ("127.0.0.1", "::1", "localhost"):
+                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
+            pctx = self._proxy_contexts.get(proxy_tok)
+            if not pctx:
+                return JSONResponse({"ok": False, "error": "INVALID_PROXY_TOKEN"}, status_code=401)
+            body = await request.json()
+            model_id = pctx.get("model_id") or body.get("model")
+            adapted = self.models.apply_thinking_params(body, model_id, pctx.get("thinking_req"))
+            model_vars = self.engine.load_model_env()
+            base_url = (model_vars.get("DEEPSEEK_BASE_URL") or model_vars.get("OPENAI_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/")
+            api_key = model_vars.get("DEEPSEEK_API_KEY") or model_vars.get("OPENAI_API_KEY") or ""
+            upstream = f"{base_url}/chat/completions" if not base_url.endswith("/chat/completions") else base_url
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+            if adapted.get("stream"):
+                async def _stream_gen():
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+                        async with client.stream("POST", upstream, json=adapted, headers=headers) as resp:
+                            async for chunk in resp.aiter_bytes():
+                                yield chunk
+
+                return StreamingResponse(_stream_gen(), media_type="text/event-stream")
+
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+                resp = await client.post(upstream, json=adapted, headers=headers)
+                return JSONResponse(resp.json(), status_code=resp.status_code)
 
         @app.post("/api/mirror/agent/cancel")
         async def cancel_agent(request: Request) -> dict[str, Any]:

@@ -103,6 +103,8 @@ async def run_streaming_task(
     emit: EventCallback,
     cancel_event: asyncio.Event,
     use_dsh: bool = False,
+    proxy_base_url: str | None = None,
+    runtime_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a task with guaranteed real-time token & step streaming.
 
@@ -145,6 +147,8 @@ async def run_streaming_task(
             coalescer=coalescer,
             cancel_event=cancel_event,
             started=started,
+            proxy_base_url=proxy_base_url,
+            runtime_env=runtime_env,
         )
 
     # Direct Real-Time Token Streaming with Thinking Capability Adaptation
@@ -268,6 +272,8 @@ async def _run_via_dsh(
     coalescer: DeltaCoalescer,
     cancel_event: asyncio.Event,
     started: float,
+    proxy_base_url: str | None = None,
+    runtime_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Spawn L1 DSH with V109 stream bridge + ephemeral MCP patch; read NDJSON line-by-line."""
     rt = engine.resolve_runtime()
@@ -281,7 +287,11 @@ async def _run_via_dsh(
             ephemeral_files.append(bridge_patch)
             patch_args.extend(["--patch", str(bridge_patch)])
 
-        mcp_patch, warnings = projector.project_ephemeral_patch(l3_mcps, include_system=True)
+        mcp_patch, warnings = projector.project_ephemeral_patch(
+            l3_mcps,
+            include_system=True,
+            runtime_env=runtime_env,
+        )
         for w in warnings:
             await emit({"type": "activity.log", "level": "warn", "message": w, "ts": int(time.time() * 1000)})
         if mcp_patch:
@@ -293,7 +303,7 @@ async def _run_via_dsh(
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(ws_dir),
-            env=engine.build_dsh_env(model_id=model_id),
+            env=engine.build_dsh_env(proxy_base_url=proxy_base_url, model_id=model_id),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

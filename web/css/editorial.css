@@ -1812,6 +1812,78 @@ a {
 }
 
 /* Responsive */
+/* ==========================================================================
+   Auth Gate Modal & Claude-Style Circular Quota Ring
+   ========================================================================== */
+.auth-tabs {
+  display: flex;
+  gap: 8px;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  margin: 4px 0;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.auth-guest-btn {
+  width: 100%;
+  padding: 12px 14px;
+  border: 1.5px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--ink);
+  justify-content: flex-start;
+  text-align: left;
+  border-radius: 10px;
+}
+.auth-guest-btn:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+}
+.auth-guest-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--accent);
+}
+.auth-guest-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.quota-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.quota-ring-wrap {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.quota-ring-label {
+  position: absolute;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+}
+.quota-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
 @media (max-width: 960px) {
   .prompt-grid {
     grid-template-columns: 1fr;
