@@ -38,12 +38,26 @@ async function check(name, fn) {
 }
 
 const originalLookup = dns.lookup;
+const originalResolve4 = dns.resolve4;
+const originalResolve6 = dns.resolve6;
+// v105: production resolves via resolve4 first, resolve6 next, getaddrinfo
+// last. Route all simulated answers through resolve4 and keep resolve6 empty
+// so client behaviour (block private, defer DNS errors, etc.) is unchanged;
+// dns.lookup is also patched to simulate the fallback path for the error cases.
 async function withDns(lookupImpl, fn) {
+  dns.resolve4 = async (host) => {
+    const r = await lookupImpl(host, { all: true, verbatim: true });
+    if (Array.isArray(r)) return r.filter(x => x.family !== 6).map(x => x.address);
+    return [];
+  };
+  dns.resolve6 = async () => [];
   dns.lookup = lookupImpl;
   try {
     return await fn();
   } finally {
     dns.lookup = originalLookup;
+    dns.resolve4 = originalResolve4;
+    dns.resolve6 = originalResolve6;
   }
 }
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -258,7 +272,7 @@ await check('client: both public-DNS and DNS-failure paths return the URL (offli
     assert.equal(await validateNavigationUrl('https://example.com/a'), 'https://example.com/a');
     assert.equal(await validateNavigationUrl('https://example.com'), 'https://example.com/');
   });
-  assert.equal(calls, 4, 'all four validations used the mocked resolver');
+  assert.equal(calls, 6, 'all four validations used the mocked resolver (2 success x1 + 2 DNS-error x2 fallback)');
 });
 
 // ------------------------------------------------------------------- grader

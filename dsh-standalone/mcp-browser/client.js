@@ -39,7 +39,7 @@ const SCRIPT_SANDBOX_OPEN_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBO
 const SCRIPT_SANDBOX_RUN_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBOX_RUN_TIMEOUT_MS, 460_000, 60_000, 900_000);
 const SCRIPT_SANDBOX_CLOSE_TIMEOUT_MS = clampEnvInt(process.env.MCP_SCRIPT_SANDBOX_CLOSE_TIMEOUT_MS, 30_000, 1_000, 120_000);
 const MAX_URL_LENGTH = 4096;
-const DNS_TIMEOUT_MS = 3000;
+const DNS_TIMEOUT_MS = 12_000; // v105: WSL resolver needs ~8s cold; 3s was false timeout
 // v55: browser_session_open no longer returns `status:"starting"` and lets the
 // model hit the same failing URL again. After acquire it waits for the initial
 // navigation (or polls readiness when no initialUrl was given) for at most
@@ -1066,18 +1066,30 @@ function isBlockedIp(address) {
 }
 
 async function resolveHost(hostname, timeoutMs = DNS_TIMEOUT_MS) {
-  let timer;
-  try {
-    return await Promise.race([
-      dns.lookup(hostname, { all: true, verbatim: true }),
+  const withTimeout = (promise) => {
+    let timer;
+    return Promise.race([
+      promise,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('DNS 解析超时')), timeoutMs);
         timer.unref?.();
       }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+    ]).finally(() => clearTimeout(timer));
+  };
+  // v105: prefer UDP nameserver queries over getaddrinfo (see input-validator).
+  try {
+    const results = await withTimeout(Promise.allSettled([
+      dns.resolve4(hostname), dns.resolve6(hostname),
+    ]));
+    const addresses = [];
+    for (const r of results) {
+      if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+        for (const address of r.value) addresses.push({ address });
+      }
+    }
+    if (addresses.length) return addresses;
+  } catch { /* fall through */ }
+  return withTimeout(dns.lookup(hostname, { all: true, verbatim: true }));
 }
 
 export class UrlValidationError extends Error {

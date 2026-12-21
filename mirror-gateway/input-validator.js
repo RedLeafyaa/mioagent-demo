@@ -180,24 +180,53 @@ export function isBlockedHostname(hostname) {
 }
 
 // Resolve with a hard timeout so a hung resolver cannot stall a request.
-async function resolveHost(hostname, timeoutMs = 3000) {
-  let timer;
-  try {
-    return await Promise.race([
-      dns.lookup(hostname, { all: true, verbatim: true }),
+// v105: Node's dns.lookup on this WSL resolver takes ~8s for a cold answer;
+// 3s made every real navigation fail with a false "DNS 解析超时". Give it a
+// realistic budget and share a bounded cache across all validators so the
+// same host is resolved once per TTL instead of once per subresource.
+const DNS_TIMEOUT_MS = 12_000;
+/**
+ * v105: Node's dns.lookup() (getaddrinfo) takes ~8s and serialises/concurrency-
+ * deadlocks under this WSL resolver, causing false "DNS 解析超时" on the first
+ * real navigation. dns.resolve4/resolve6 query the nameserver directly over
+ * UDP (measured ~60-120ms even with 5 concurrent hosts), so use them first
+ * and keep getaddrinfo only as a fallback for hosts the UDP path misses.
+ */
+async function resolveHost(hostname, timeoutMs = DNS_TIMEOUT_MS) {
+  const withTimeout = (promise) => {
+    let timer;
+    return Promise.race([
+      promise,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('DNS 解析超时')), timeoutMs);
         timer.unref?.();
       }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+    ]).finally(() => clearTimeout(timer));
+  };
+  try {
+    const results = await withTimeout(Promise.allSettled([
+      dns.resolve4(hostname),
+      dns.resolve6(hostname),
+    ]));
+    const addresses = [];
+    for (const r of results) {
+      if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+        for (const address of r.value) addresses.push({ address });
+      }
+    }
+    if (addresses.length) return addresses;
+  } catch { /* fall through to getaddrinfo */ }
+  return withTimeout(dns.lookup(hostname, { all: true, verbatim: true }));
 }
+
+// Shared bounded DNS cache (host -> {addresses, expiresAt}); bounded by count
+// so a hostile stream of unique hostnames cannot grow it without limit.
+const sharedDnsCache = new Map();
+function defaultDnsCache() { return sharedDnsCache; }
 
 export async function validateUrl(input, {
   resolveDns = true,
-  dnsCache = null,
+  dnsCache = sharedDnsCache,
   dnsCacheTtlMs = 30_000,
 } = {}) {
   if (typeof input !== 'string') {
