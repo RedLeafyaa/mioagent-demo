@@ -704,29 +704,33 @@ function toast(text, isErr = false) {
   setTimeout(() => node.remove(), 3400);
 }
 
-function closeModal() {
+let modalBlocking = false;
+
+function closeModal(force = false) {
+  if (modalBlocking && !force) return;
+  modalBlocking = false;
   modalScrim.classList.add('hidden');
   modalScrim.textContent = '';
 }
 
-function openModal(title, bodyNode) {
+function openModal(title, bodyNode, opts = {}) {
+  modalBlocking = Boolean(opts && opts.blocking);
   modalScrim.textContent = '';
   modalScrim.classList.remove('hidden');
+  const headChildren = [h('div', { class: 'modal-title', text: title })];
+  if (!modalBlocking) {
+    headChildren.push(h('button', { class: 'icon-btn', onClick: () => closeModal(true), 'aria-label': t('close') }, icon('x', 16)));
+  }
   const card = h(
     'div',
     { class: 'modal-card', onClick: (e) => e.stopPropagation() },
-    h(
-      'div',
-      { class: 'modal-head' },
-      h('div', { class: 'modal-title', text: title }),
-      h('button', { class: 'icon-btn', onClick: closeModal, 'aria-label': t('close') }, icon('x', 16)),
-    ),
+    h('div', { class: 'modal-head' }, ...headChildren),
     h('div', { class: 'modal-body' }, bodyNode),
   );
   modalScrim.append(card);
 }
 
-modalScrim.addEventListener('click', closeModal);
+modalScrim.addEventListener('click', () => closeModal(false));
 
 /* ==========================================================================
    Control WebSocket & Live Browser MirrorSocket

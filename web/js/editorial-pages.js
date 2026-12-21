@@ -1489,7 +1489,7 @@ export function openAuthGateModal(ctx) {
         onIdentityChanged();
         if (refreshAuthState) void refreshAuthState();
         toast(activeTab === 'register' ? '註冊並登入成功' : '登入成功');
-        closeModal();
+        closeModal(true);
       } catch (err) {
         toast(String(err?.message || err), true);
       }
@@ -1510,7 +1510,7 @@ export function openAuthGateModal(ctx) {
         onIdentityChanged();
         if (refreshAuthState) void refreshAuthState();
         toast('已進入免帳號使用模式（依目前 IP 隔離）');
-        closeModal();
+        closeModal(true);
       } catch (err) {
         toast(String(err?.message || err), true);
       }
@@ -1574,6 +1574,7 @@ export function openAuthGateModal(ctx) {
           ),
         ),
       ),
+      { blocking: !(state.auth && state.auth.authenticated) },
     );
   };
 
@@ -1606,6 +1607,25 @@ export function openSettingsModal(ctx) {
     openAuthGateModal(ctx);
   };
 
+  const quotaRingSlot = h('div', { style: { display: 'flex' } }, buildQuotaRing(quota, 76));
+  const quotaBadgeEl = h('span', {
+    class: 'quota-badge',
+    text: quota.unlimited ? '不限量測試中' : `剩餘 ${quota.remainingPercent}%`,
+  });
+  const quotaStatEl = h('div', {
+    class: 'muted-note',
+    text: `已用等效 DeepSeek Token：${Number(quota.usedEquivalentTokens || 0).toLocaleString()}（原始 ${Number(quota.usedRawTokens || 0).toLocaleString()} · 共 ${quota.tasks || 0} 次任務）`,
+  });
+
+  const applyFreshQuota = (q) => {
+    if (!q) return;
+    state.quota = q;
+    quotaRingSlot.textContent = '';
+    quotaRingSlot.append(buildQuotaRing(q, 76));
+    quotaBadgeEl.textContent = q.unlimited ? '不限量測試中' : `剩餘 ${q.remainingPercent}%`;
+    quotaStatEl.textContent = `已用等效 DeepSeek Token：${Number(q.usedEquivalentTokens || 0).toLocaleString()}（原始 ${Number(q.usedRawTokens || 0).toLocaleString()} · 共 ${q.tasks || 0} 次任務）`;
+  };
+
   openModal(
     t('settingsTitle'),
     h(
@@ -1615,7 +1635,7 @@ export function openSettingsModal(ctx) {
       h(
         'div',
         { class: 'card quota-card' },
-        buildQuotaRing(quota, 76),
+        quotaRingSlot,
         h(
           'div',
           { style: { flex: '1', display: 'flex', flexDirection: 'column', gap: '4px' } },
@@ -1623,15 +1643,9 @@ export function openSettingsModal(ctx) {
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
             h('span', { class: 'list-row-title', text: '額度用量（DeepSeek 等效換算）' }),
-            h('span', {
-              class: 'quota-badge',
-              text: quota.unlimited ? '不限量測試中' : `剩餘 ${quota.remainingPercent}%`,
-            }),
+            quotaBadgeEl,
           ),
-          h('div', {
-            class: 'muted-note',
-            text: `已用等效 DeepSeek Token：${Number(quota.usedEquivalentTokens || 0).toLocaleString()}（原始 ${Number(quota.usedRawTokens || 0).toLocaleString()} · 共 ${quota.tasks || 0} 次任務）`,
-          }),
+          quotaStatEl,
           h('div', {
             class: 'muted-note',
             style: { fontSize: '12px' },
@@ -1786,7 +1800,24 @@ export function openSettingsModal(ctx) {
       ),
     ),
   );
-  if (refreshAuthState) void refreshAuthState();
+  // Fetch latest server quota immediately and update ring & counters in place
+  void (async () => {
+    try {
+      const tok = identity.getSessionToken();
+      const r = await fetch('/api/mirror/quota', {
+        headers: {
+          'X-Tenant-Id': identity.getTenantId(),
+          'X-User-Id': identity.getUserId(),
+          ...(tok ? { 'X-Session-Token': tok } : {}),
+        },
+      });
+      const d = await r.json();
+      if (d && d.ok && d.quota) applyFreshQuota(d.quota);
+    } catch {
+      /* ignore */
+    }
+    if (refreshAuthState) void refreshAuthState();
+  })();
 }
 
 /* ==========================================================================

@@ -122,10 +122,17 @@ class AgentKernel:
         self.app: FastAPI | None = None
 
     def get_client_ip(self, request: Request) -> str:
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            return xff.split(",")[0].strip()
-        return (request.client.host if request.client else "127.0.0.1") or "127.0.0.1"
+        peer = (request.client.host if request.client else "127.0.0.1") or "127.0.0.1"
+        trust_proxy = peer in ("127.0.0.1", "::1", "localhost") or (os.environ.get("MIO_TRUST_PROXY") or "").strip() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if trust_proxy:
+            xff = (request.headers.get("x-forwarded-for") or "").strip()
+            if xff:
+                return xff.split(",")[0].strip()
+        return peer
 
     def issue_guest_session(self, ip: str, tenant_id: str = "default") -> dict[str, Any]:
         ip_hash = hashlib.sha256(f"mio-guest-ip:{ip}".encode("utf-8")).hexdigest()[:12]
