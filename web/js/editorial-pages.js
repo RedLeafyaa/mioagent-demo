@@ -1457,22 +1457,22 @@ export function buildQuotaRing(quota, size = 76) {
    First-Visit Auth Gate Modal (Login / Register / Prominent 免帳號使用)
    ========================================================================== */
 export function openAuthGateModal(ctx) {
-  const { identity, state, toast, openModal, closeModal, onIdentityChanged, refreshAuthState } = ctx;
+  const { identity, state, t, toast, setLang, openModal, closeModal, onIdentityChanged, refreshAuthState } = ctx;
   let activeTab = 'login';
 
   const renderBody = () => {
-    const userIn = h('input', { class: 'input', placeholder: '輸入帳號名稱（例如 alice）', autocomplete: 'username' });
+    const userIn = h('input', { class: 'input', placeholder: t('authUserPlaceholder'), autocomplete: 'username' });
     const passIn = h('input', {
       class: 'input',
       type: 'password',
-      placeholder: activeTab === 'register' ? '設定密碼（至少 6 碼）' : '輸入密碼',
+      placeholder: activeTab === 'register' ? t('authPassRegisterPlaceholder') : t('authPassLoginPlaceholder'),
       autocomplete: activeTab === 'register' ? 'new-password' : 'current-password',
     });
 
     const doAuth = async () => {
       const uid = userIn.value.trim();
       const pw = passIn.value;
-      if (!uid || !pw) return toast('請輸入帳號與密碼', true);
+      if (!uid || !pw) return toast(t('authRequiredErr'), true);
       try {
         const endpoint = activeTab === 'register' ? '/api/auth/register' : '/api/auth/login';
         const r = await fetch(endpoint, {
@@ -1481,14 +1481,14 @@ export function openAuthGateModal(ctx) {
           body: JSON.stringify({ userId: uid, password: pw }),
         });
         const data = await r.json();
-        if (!r.ok || !data.ok) return toast(data.message || '驗證失敗', true);
+        if (!r.ok || !data.ok) return toast(data.message || t('authFailedErr'), true);
         if (uid !== identity.getUserId()) identity.switchUser(uid);
         identity.setSessionToken(data.token);
         state.auth = { authenticated: true, mode: 'account', userId: uid };
         if (data.quota) state.quota = data.quota;
         onIdentityChanged();
         if (refreshAuthState) void refreshAuthState();
-        toast(activeTab === 'register' ? '註冊並登入成功' : '登入成功');
+        toast(activeTab === 'register' ? t('registerSuccess') : t('loginSuccess'));
         closeModal(true);
       } catch (err) {
         toast(String(err?.message || err), true);
@@ -1502,28 +1502,48 @@ export function openAuthGateModal(ctx) {
           headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': identity.getTenantId() },
         });
         const data = await r.json();
-        if (!r.ok || !data.ok) return toast(data.message || '無法啟動免帳號模式', true);
+        if (!r.ok || !data.ok) return toast(data.message || t('authGuestFail'), true);
         if (data.userId && data.userId !== identity.getUserId()) identity.switchUser(data.userId);
         identity.setSessionToken(data.token);
         state.auth = { authenticated: true, mode: 'guest', userId: data.userId, ipHash: data.ipHash };
         if (data.quota) state.quota = data.quota;
         onIdentityChanged();
         if (refreshAuthState) void refreshAuthState();
-        toast('已進入免帳號使用模式（依目前 IP 隔離）');
+        toast(t('authGuestToast'));
         closeModal(true);
       } catch (err) {
         toast(String(err?.message || err), true);
       }
     };
 
+    const langRow = h(
+      'div',
+      { class: 'field-row', style: { justifyContent: 'flex-end', gap: '6px' } },
+      ...['zh-TW', 'zh-CN', 'en'].map((code) =>
+        h(
+          'button',
+          {
+            class: `btn btn-sm ${state.lang === code ? 'btn-primary' : ''}`,
+            'data-auth-lang': code,
+            onClick: () => {
+              if (setLang) setLang(code, false);
+              renderBody();
+            },
+          },
+          code === 'zh-TW' ? '繁體' : code === 'zh-CN' ? '简体' : 'EN',
+        ),
+      ),
+    );
+
     openModal(
-      '歡迎使用 MioAgent',
+      t('authWelcome'),
       h(
         'div',
         { class: 'list-stack auth-gate-box' },
+        langRow,
         h('div', {
           class: 'muted-note',
-          text: '多租戶隔離空間：登入帳號可跨裝置保存記憶、目標與專屬 MCP；或直接點選下方「免帳號使用」立即體驗。',
+          text: t('authSubtitle'),
         }),
         h(
           'div',
@@ -1537,7 +1557,7 @@ export function openAuthGateModal(ctx) {
                 renderBody();
               },
             },
-            '登入帳號',
+            t('authTabLogin'),
           ),
           h(
             'button',
@@ -1548,7 +1568,7 @@ export function openAuthGateModal(ctx) {
                 renderBody();
               },
             },
-            '註冊新帳號',
+            t('authTabRegister'),
           ),
         ),
         userIn,
@@ -1557,19 +1577,19 @@ export function openAuthGateModal(ctx) {
           'button',
           { class: 'btn btn-primary', style: { width: '100%', justifyContent: 'center' }, onClick: doAuth },
           icon('lock', 14),
-          activeTab === 'register' ? '建立帳號並登入' : '登入',
+          activeTab === 'register' ? t('authBtnRegister') : t('authBtnLogin'),
         ),
-        h('div', { class: 'auth-divider' }, h('span', { text: '或直接體驗' })),
+        h('div', { class: 'auth-divider' }, h('span', { text: t('authDivider') })),
         h(
           'button',
           { class: 'btn auth-guest-btn', onClick: doGuest },
           h(
             'div',
             { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px' } },
-            h('span', { class: 'auth-guest-title', text: '免帳號使用（立即開始）' }),
+            h('span', { class: 'auth-guest-title', text: t('authGuestTitle') }),
             h('span', {
               class: 'auth-guest-sub',
-              text: '以目前 IP 作為隔離憑證・目前不限量免費測試（DeepSeek 等效額度 100%）',
+              text: t('authGuestSub'),
             }),
           ),
         ),
@@ -1585,9 +1605,12 @@ export function openAuthGateModal(ctx) {
    Settings & Account Modal (Claude / DeepSeek Inspired + Quota Ring)
    ========================================================================== */
 export function openSettingsModal(ctx) {
-  const { api, identity, state, t, toast, setTheme, setLang, openModal, closeModal, clearLocalChats, onIdentityChanged, refreshAuthState } = ctx;
+  const { api, identity, state, t, toast, setTheme, setLang, openModal, closeModal, clearLocalChats, resetOnLogout, onIdentityChanged, refreshAuthState } = ctx;
   const auth = state.auth || { authenticated: false, mode: 'none', userId: identity.getUserId() };
   const quota = state.quota || { unlimited: true, remainingPercent: 100, usedEquivalentTokens: 0, usedRawTokens: 0, tasks: 0, baseline: 'DeepSeek' };
+
+  const formatQuotaStats = (q) =>
+    `${t('quotaUsedLabel')}: ${Number(q.usedEquivalentTokens || 0).toLocaleString()} (${t('quotaRawLabel')} ${Number(q.usedRawTokens || 0).toLocaleString()} · ${q.tasks || 0} ${t('quotaTasksUnit')})`;
 
   const doLogout = async () => {
     try {
@@ -1600,21 +1623,25 @@ export function openSettingsModal(ctx) {
       /* ignore */
     }
     identity.setSessionToken('');
-    state.auth = { authenticated: false, mode: 'none', userId: null };
-    onIdentityChanged();
-    toast('已退出登入');
-    closeModal();
+    if (resetOnLogout) {
+      resetOnLogout();
+    } else {
+      state.auth = { authenticated: false, mode: 'none', userId: null };
+      onIdentityChanged();
+    }
+    toast(t('logoutToast'));
+    closeModal(true);
     openAuthGateModal(ctx);
   };
 
   const quotaRingSlot = h('div', { style: { display: 'flex' } }, buildQuotaRing(quota, 76));
   const quotaBadgeEl = h('span', {
     class: 'quota-badge',
-    text: quota.unlimited ? '不限量測試中' : `剩餘 ${quota.remainingPercent}%`,
+    text: quota.unlimited ? t('quotaUnlimited') : `${t('quotaRemaining')} ${quota.remainingPercent}%`,
   });
   const quotaStatEl = h('div', {
     class: 'muted-note',
-    text: `已用等效 DeepSeek Token：${Number(quota.usedEquivalentTokens || 0).toLocaleString()}（原始 ${Number(quota.usedRawTokens || 0).toLocaleString()} · 共 ${quota.tasks || 0} 次任務）`,
+    text: formatQuotaStats(quota),
   });
 
   const applyFreshQuota = (q) => {
@@ -1622,8 +1649,8 @@ export function openSettingsModal(ctx) {
     state.quota = q;
     quotaRingSlot.textContent = '';
     quotaRingSlot.append(buildQuotaRing(q, 76));
-    quotaBadgeEl.textContent = q.unlimited ? '不限量測試中' : `剩餘 ${q.remainingPercent}%`;
-    quotaStatEl.textContent = `已用等效 DeepSeek Token：${Number(q.usedEquivalentTokens || 0).toLocaleString()}（原始 ${Number(q.usedRawTokens || 0).toLocaleString()} · 共 ${q.tasks || 0} 次任務）`;
+    quotaBadgeEl.textContent = q.unlimited ? t('quotaUnlimited') : `${t('quotaRemaining')} ${q.remainingPercent}%`;
+    quotaStatEl.textContent = formatQuotaStats(q);
   };
 
   openModal(
@@ -1642,14 +1669,14 @@ export function openSettingsModal(ctx) {
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-            h('span', { class: 'list-row-title', text: '額度用量（DeepSeek 等效換算）' }),
+            h('span', { class: 'list-row-title', text: t('quotaTitle') }),
             quotaBadgeEl,
           ),
           quotaStatEl,
           h('div', {
             class: 'muted-note',
             style: { fontSize: '12px' },
-            text: '額度以 DeepSeek 1.0× 為基準，各模型支援獨立換算倍率；目前測試期維持 100% 不限量。',
+            text: t('quotaDesc'),
           }),
         ),
       ),
@@ -1663,19 +1690,19 @@ export function openSettingsModal(ctx) {
           h(
             'div',
             { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
-            h('div', { class: 'list-row-title', text: auth.mode === 'account' ? `已登入帳號：${auth.userId || identity.getUserId()}` : `免帳號使用（IP 憑證）` }),
+            h('div', { class: 'list-row-title', text: auth.mode === 'account' ? `${t('accountLoggedIn')}: ${auth.userId || identity.getUserId()}` : t('accountGuestTitle') }),
             h('div', {
               class: 'muted-note',
               text: auth.mode === 'account'
-                ? '目前為正式帳號工作階段，所有記憶、目標與專屬 MCP 已獨立隔離。'
-                : `目前以 IP 憑證隔離（${auth.userId || identity.getUserId()}）；可隨時登入或註冊以跨裝置保存資料。`,
+                ? t('accountLoggedInDesc')
+                : `${t('accountGuestDesc')} (${auth.userId || identity.getUserId()})`,
             }),
           ),
           auth.mode === 'account'
             ? h(
                 'button',
                 { class: 'btn btn-danger btn-sm', onClick: doLogout },
-                '退出登入',
+                t('logoutBtn'),
               )
             : h(
                 'div',
@@ -1690,12 +1717,12 @@ export function openSettingsModal(ctx) {
                     },
                   },
                   icon('lock', 13),
-                  '登入 / 註冊',
+                  t('loginOrRegister'),
                 ),
                 h(
                   'button',
                   { class: 'btn btn-sm', onClick: doLogout },
-                  '切換身分',
+                  t('switchIdentity'),
                 ),
               ),
         ),

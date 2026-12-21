@@ -16,6 +16,7 @@ class TenantContext:
     user_id: str = "anon"
     conversation_id: str = "conv-default"
     session_token: str = ""
+    lang: str = ""
     roles: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 

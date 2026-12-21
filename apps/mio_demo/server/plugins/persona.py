@@ -6,6 +6,7 @@ Completely decoupled from L2 Kernel: injects SOUL & Memory into the prompt via
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from typing import Any
@@ -19,6 +20,23 @@ DEFAULT_IDENTITY = {
     "soul": "你是 MioAgent，專業、務實且誠實的個人智慧助理。請用清晰結構回答，絕不編造即時事實。",
 }
 
+DEFAULT_SOUL_EN = (
+    "You are MioAgent, a pragmatic, honest, and well-structured personal AI assistant. "
+    "Answer clearly and never fabricate live facts."
+)
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def _prefer_english(ctx: TenantContext) -> bool:
+    if ctx.lang == "en":
+        return True
+    prompt = str(ctx.extra.get("prompt") or "").strip()
+    if prompt and not _CJK_RE.search(prompt) and len(_ASCII_WORD_RE.findall(prompt)) >= 2:
+        return True
+    return False
+
 
 class PersonaPlugin(KernelPlugin):
     name = "l3-persona"
@@ -30,10 +48,30 @@ class PersonaPlugin(KernelPlugin):
         if not self._kernel:
             return prompt_parts
         parts = list(prompt_parts)
+        use_en = _prefer_english(ctx)
         ident = self._kernel.storage.get("identity", ctx.owner_key, DEFAULT_IDENTITY)
         soul = str(ident.get("soul") or ident.get("systemPrompt") or "").strip()
+        if use_en and (not soul or soul == DEFAULT_IDENTITY["soul"]):
+            soul = DEFAULT_SOUL_EN
         if soul:
-            parts.append(f"[SOUL / 人格設定]\n{soul}")
+            header = "[SOUL / Persona]" if use_en else "[SOUL / 人格設定]"
+            parts.append(f"{header}\n{soul}")
+
+        if use_en:
+            parts.append(
+                "[Language Policy]\n"
+                "Reply in natural English unless the user explicitly writes in or requests another language."
+            )
+        elif ctx.lang == "zh-CN":
+            parts.append(
+                "[语言偏好]\n"
+                "优先使用自然流畅的简体中文回复；若用户使用英文或其他语言提问，请匹配用户提问的语言。"
+            )
+        else:
+            parts.append(
+                "[語言偏好]\n"
+                "優先使用自然流暢的繁體中文回覆；若使用者以英文或其他語言提問，請匹配使用者的語言。"
+            )
 
         mem = self._kernel.storage.get("memory", ctx.owner_key, {"summary": "", "items": []})
         mem_lines: list[str] = []
@@ -44,7 +82,8 @@ class PersonaPlugin(KernelPlugin):
             if txt:
                 mem_lines.append(f"- {txt}")
         if mem_lines:
-            parts.append("[長期記憶]\n" + "\n".join(mem_lines))
+            mem_header = "[Long-Term Memory]" if use_en else "[長期記憶]"
+            parts.append(f"{mem_header}\n" + "\n".join(mem_lines))
         return parts
 
     def register_routes(self, app: FastAPI, kernel: Any) -> None:

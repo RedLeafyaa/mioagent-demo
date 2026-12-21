@@ -35,9 +35,25 @@ from packages.l2_agent_kernel.storage import JsonFileStorage, StorageAdapter
 from packages.l2_agent_kernel.streaming import run_streaming_task
 
 TOOL_INTENT_RE = re.compile(
-    r"(https?://|瀏覽器|打开网页|打開網頁|搜索|搜尋|查一下|查詢|查询|抓取|網頁|网页|MCP|curl|檔案|文件|附件|訂票|票價|餐廳|房態)",
+    r"(https?://|瀏覽器|打开网页|打開網頁|搜索|搜尋|查一下|查詢|查询|抓取|網頁|网页|MCP|curl|檔案|文件|附件|訂票|票價|餐廳|房態"
+    r"|\b(?:search|browse|fetch|scrape|website|webpage|price|ticket|tickets|flight|flights|hotel|hotels|restaurant|weather|news|url|file|upload|attachment|open\s+page|look\s+up)\b)",
     re.IGNORECASE,
 )
+
+
+def _normalize_lang(raw: str | None) -> str:
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    # Take primary tag if Accept-Language list
+    primary = s.split(",")[0].split(";")[0].strip()
+    if primary.startswith("en"):
+        return "en"
+    if primary in ("zh-cn", "zh-sg", "zh-hans") or "hans" in primary:
+        return "zh-CN"
+    if primary.startswith("zh"):
+        return "zh-TW"
+    return ""
 
 
 class ControlWsHub:
@@ -171,11 +187,13 @@ class AgentKernel:
             if claimed_user != "anon" and self.storage.get("accounts", claimed_user):
                 claimed_user = "anon"
 
+        raw_lang = (request.headers.get("x-accept-language") or request.headers.get("accept-language") or "").strip()
         ctx = TenantContext(
             tenant_id=tenant_id,
             user_id=claimed_user,
             conversation_id=conv_id,
             session_token=sess_tok,
+            lang=_normalize_lang(raw_lang),
         )
         return await self.plugins.run_resolve_identity(request, ctx)
 
@@ -299,11 +317,16 @@ class AgentKernel:
             ctx = await self.resolve_ctx(request)
             body = await request.json()
             prompt = str(body.get("prompt") or "").strip()
+            body_lang = _normalize_lang(body.get("lang"))
+            if body_lang:
+                ctx.lang = body_lang
             if not prompt:
-                return JSONResponse({"ok": False, "error": "EMPTY_PROMPT", "message": "Prompt 不能為空"}, status_code=400)
+                msg = "Prompt cannot be empty" if ctx.lang == "en" else "Prompt 不能為空"
+                return JSONResponse({"ok": False, "error": "EMPTY_PROMPT", "message": msg}, status_code=400)
 
             conv_id = str(body.get("conversationId") or ctx.conversation_id)
             ctx.conversation_id = conv_id
+            ctx.extra["prompt"] = prompt
             model_id = body.get("model")
             thinking_req = body.get("thinking")
             raw_use_dsh = body.get("useDsh")
@@ -340,6 +363,7 @@ class AgentKernel:
                 "MUSE_USER_ID": ctx.user_id,
                 "MUSE_CONVERSATION_ID": conv_id,
                 "MUSE_SESSION_TOKEN": ctx.session_token,
+                "MIO_LANG": ctx.lang or "zh-TW",
             }
 
             async def emit(event: dict[str, Any]) -> None:

@@ -277,6 +277,29 @@ class WorkspacePlugin(KernelPlugin):
                 "daily": daily_list,
             }
 
+        @app.get("/api/mirror/preferences")
+        async def get_preferences(request: Request) -> dict[str, Any]:
+            ctx = await kernel.resolve_ctx(request)
+            prefs = kernel.storage.get("preferences", ctx.owner_key, {})
+            return {"ok": True, "preferences": prefs if isinstance(prefs, dict) else {}}
+
+        @app.put("/api/mirror/preferences")
+        async def save_preferences(request: Request) -> dict[str, Any]:
+            ctx = await kernel.resolve_ctx(request)
+            body = await request.json()
+            cur = kernel.storage.get("preferences", ctx.owner_key, {})
+            if not isinstance(cur, dict):
+                cur = {}
+            lang = body.get("lang")
+            if lang in ("zh-TW", "zh-CN", "en"):
+                cur["lang"] = lang
+            theme = body.get("theme")
+            if theme in ("light", "dark"):
+                cur["theme"] = theme
+            cur["updatedAt"] = int(time.time() * 1000)
+            kernel.storage.set("preferences", ctx.owner_key, cur)
+            return {"ok": True, "preferences": cur}
+
         @app.get("/api/mirror/quota")
         async def get_quota(request: Request) -> dict[str, Any]:
             ctx = await kernel.resolve_ctx(request)
@@ -414,7 +437,8 @@ class WorkspacePlugin(KernelPlugin):
                 {"userId": uid, "tenantId": tenant_id, "mode": "account", "createdAt": int(time.time() * 1000)},
             )
             quota = kernel.quota.get_quota_status(f"{tenant_id}:{uid}", mode="account")
-            return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota})
+            prefs = kernel.storage.get("preferences", f"{tenant_id}:{uid}", None)
+            return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota, "preferences": prefs})
 
         @app.post("/api/auth/login")
         async def auth_login(request: Request) -> JSONResponse:
@@ -432,7 +456,8 @@ class WorkspacePlugin(KernelPlugin):
                 {"userId": uid, "tenantId": tenant_id, "mode": "account", "createdAt": int(time.time() * 1000)},
             )
             quota = kernel.quota.get_quota_status(f"{tenant_id}:{uid}", mode="account")
-            return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota})
+            prefs = kernel.storage.get("preferences", f"{tenant_id}:{uid}", None)
+            return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota, "preferences": prefs})
 
         @app.post("/api/auth/guest")
         async def auth_guest(request: Request) -> JSONResponse:
@@ -441,6 +466,7 @@ class WorkspacePlugin(KernelPlugin):
             ip = kernel.get_client_ip(request)
             sess = kernel.issue_guest_session(ip, tenant_id=tenant_id)
             quota = kernel.quota.get_quota_status(f"{tenant_id}:{sess['userId']}", mode="guest")
+            prefs = kernel.storage.get("preferences", f"{tenant_id}:{sess['userId']}", None)
             return JSONResponse(
                 {
                     "ok": True,
@@ -449,6 +475,7 @@ class WorkspacePlugin(KernelPlugin):
                     "ipHash": sess["ipHash"],
                     "token": sess["token"],
                     "quota": quota,
+                    "preferences": prefs,
                 }
             )
 
@@ -472,6 +499,7 @@ class WorkspacePlugin(KernelPlugin):
             tid = str(sess.get("tenantId") or "default")
             mode = str(sess.get("mode") or ("guest" if uid.startswith("guest_") else "account"))
             quota = kernel.quota.get_quota_status(f"{tid}:{uid}", mode=mode)
+            prefs = kernel.storage.get("preferences", f"{tid}:{uid}", None)
             return {
                 "ok": True,
                 "authenticated": True,
@@ -480,4 +508,5 @@ class WorkspacePlugin(KernelPlugin):
                 "tenantId": tid,
                 "ipHash": sess.get("ipHash"),
                 "quota": quota,
+                "preferences": prefs,
             }

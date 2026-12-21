@@ -217,6 +217,37 @@ const I18N = {
     compacted: '已完成上下文壓縮',
     uploaded: '已上傳附件',
     cancelled: '已中止目前任務',
+    authWelcome: '歡迎使用 MioAgent',
+    authSubtitle: '多租戶隔離空間：登入帳號可跨裝置保存記憶、目標與專屬 MCP；或直接點選下方「免帳號使用」立即體驗。',
+    authTabLogin: '登入帳號',
+    authTabRegister: '註冊新帳號',
+    authUserPlaceholder: '輸入帳號名稱（例如 alice）',
+    authPassLoginPlaceholder: '輸入密碼',
+    authPassRegisterPlaceholder: '設定密碼（至少 6 碼）',
+    authRequiredErr: '請輸入帳號與密碼',
+    authFailedErr: '驗證失敗',
+    authBtnLogin: '登入',
+    authBtnRegister: '建立帳號並登入',
+    authDivider: '或直接體驗',
+    authGuestTitle: '免帳號使用（立即開始）',
+    authGuestSub: '以目前 IP 作為隔離憑證・目前不限量免費測試（DeepSeek 等效額度 100%）',
+    authGuestFail: '無法啟動免帳號模式',
+    authGuestToast: '已進入免帳號使用模式（依目前 IP 隔離）',
+    quotaTitle: '額度用量（DeepSeek 等效換算）',
+    quotaUnlimited: '不限量測試中',
+    quotaRemaining: '剩餘',
+    quotaUsedLabel: '已用等效 DeepSeek Token',
+    quotaRawLabel: '原始',
+    quotaTasksUnit: '次任務',
+    quotaDesc: '額度以 DeepSeek 1.0× 為基準，各模型支援獨立換算倍率；目前測試期維持 100% 不限量。',
+    accountLoggedIn: '已登入帳號',
+    accountLoggedInDesc: '目前為正式帳號工作階段，所有記憶、目標與專屬 MCP 已獨立隔離。',
+    accountGuestTitle: '免帳號使用（IP 憑證）',
+    accountGuestDesc: '目前以 IP 憑證隔離；可隨時登入或註冊以跨裝置保存資料。',
+    logoutBtn: '退出登入',
+    logoutToast: '已退出登入',
+    loginOrRegister: '登入 / 註冊',
+    switchIdentity: '切換身分',
   },
   'zh-CN': {
     editionDay: '纸感日间',
@@ -407,6 +438,37 @@ const I18N = {
     compacted: '已完成上下文压缩',
     uploaded: '已上传附件',
     cancelled: '已中止当前任务',
+    authWelcome: '欢迎使用 MioAgent',
+    authSubtitle: '多租户隔离空间：登录账号可跨设备保存记忆、目标与专属 MCP；或直接点击下方“免账号使用”立即体验。',
+    authTabLogin: '登录账号',
+    authTabRegister: '注册新账号',
+    authUserPlaceholder: '输入账号名称（例如 alice）',
+    authPassLoginPlaceholder: '输入密码',
+    authPassRegisterPlaceholder: '设置密码（至少 6 位）',
+    authRequiredErr: '请输入账号和密码',
+    authFailedErr: '验证失败',
+    authBtnLogin: '登录',
+    authBtnRegister: '创建账号并登录',
+    authDivider: '或直接体验',
+    authGuestTitle: '免账号使用（立即开始）',
+    authGuestSub: '以当前 IP 作为隔离凭证・当前不限量免费测试（DeepSeek 等效额度 100%）',
+    authGuestFail: '无法启动免账号模式',
+    authGuestToast: '已进入免账号使用模式（按当前 IP 隔离）',
+    quotaTitle: '额度用量（DeepSeek 等效换算）',
+    quotaUnlimited: '不限量测试中',
+    quotaRemaining: '剩余',
+    quotaUsedLabel: '已用等效 DeepSeek Token',
+    quotaRawLabel: '原始',
+    quotaTasksUnit: '次任务',
+    quotaDesc: '额度以 DeepSeek 1.0× 为基准，各模型支持独立换算倍率；当前测试期保持 100% 不限量。',
+    accountLoggedIn: '已登录账号',
+    accountLoggedInDesc: '当前为正式账号会话，所有记忆、目标与专属 MCP 已独立隔离。',
+    accountGuestTitle: '免账号使用（IP 凭证）',
+    accountGuestDesc: '当前以 IP 凭证隔离；可随时登录或注册以跨设备保存数据。',
+    logoutBtn: '退出登录',
+    logoutToast: '已退出登录',
+    loginOrRegister: '登录 / 注册',
+    switchIdentity: '切换身份',
   },
   en: {
     editionDay: 'Warm Paper',
@@ -597,6 +659,37 @@ const I18N = {
     compacted: 'Conversation compacted',
     uploaded: 'File uploaded',
     cancelled: 'Task cancelled',
+    authWelcome: 'Welcome to MioAgent',
+    authSubtitle: 'Multi-tenant isolated workspace: sign in to sync memory, goals, and custom MCP across devices, or click below to continue without an account.',
+    authTabLogin: 'Sign In',
+    authTabRegister: 'Create Account',
+    authUserPlaceholder: 'Username (e.g. alice)',
+    authPassLoginPlaceholder: 'Password',
+    authPassRegisterPlaceholder: 'Set password (min 6 chars)',
+    authRequiredErr: 'Please enter username and password',
+    authFailedErr: 'Authentication failed',
+    authBtnLogin: 'Sign In',
+    authBtnRegister: 'Create Account & Sign In',
+    authDivider: 'or start immediately',
+    authGuestTitle: 'Continue Without Account',
+    authGuestSub: 'Isolated by client IP · Unlimited free testing (100% DeepSeek-equivalent quota)',
+    authGuestFail: 'Failed to start accountless session',
+    authGuestToast: 'Entered accountless mode (isolated by IP)',
+    quotaTitle: 'Usage Quota (DeepSeek-Equivalent)',
+    quotaUnlimited: 'Unlimited Testing',
+    quotaRemaining: 'Remaining',
+    quotaUsedLabel: 'Used DeepSeek-eq Tokens',
+    quotaRawLabel: 'Raw',
+    quotaTasksUnit: 'tasks',
+    quotaDesc: 'Measured against a DeepSeek 1.0× baseline with per-model multipliers; unlimited (100%) during testing.',
+    accountLoggedIn: 'Signed in as',
+    accountLoggedInDesc: 'Active account session with isolated memory, goals, and custom MCP connectors.',
+    accountGuestTitle: 'Accountless Mode (IP-Bound)',
+    accountGuestDesc: 'Isolated by your current IP; sign in or create an account anytime to sync across devices.',
+    logoutBtn: 'Sign Out',
+    logoutToast: 'Signed out',
+    loginOrRegister: 'Sign In / Register',
+    switchIdentity: 'Switch Identity',
   },
 };
 
@@ -633,9 +726,64 @@ function loadThreads() {
   return [{ id: identity.getConversationId(), title: '', messages: [], updatedAt: Date.now() }];
 }
 
+function normalizeLangTag(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('en')) return 'en';
+  if (s === 'zh-cn' || s === 'zh-sg' || s === 'zh-hans' || s.includes('hans')) return 'zh-CN';
+  if (s.startsWith('zh')) return 'zh-TW';
+  return '';
+}
+
+function detectInitialLanguage() {
+  // 1. Explicit URL parameter ?lang=en|zh-TW|zh-CN
+  try {
+    const urlLang = normalizeLangTag(new URLSearchParams(window.location.search).get('lang'));
+    if (urlLang && I18N[urlLang]) {
+      writeLS(LANG_KEY, urlLang);
+      return urlLang;
+    }
+  } catch { /* ignore */ }
+
+  // 2. Saved localStorage preference
+  const saved = readLS(LANG_KEY, '');
+  if (saved && I18N[saved]) return saved;
+
+  // 3. Browser Accept-Language / navigator.languages priority list
+  try {
+    const langs = Array.isArray(navigator.languages) && navigator.languages.length
+      ? navigator.languages
+      : [navigator.language || navigator.userLanguage || ''];
+    for (const candidate of langs) {
+      const matched = normalizeLangTag(candidate);
+      if (matched && I18N[matched]) {
+        writeLS(LANG_KEY, matched);
+        return matched;
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 4. Timezone heuristic fallback
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    if (tz === 'Asia/Taipei' || tz === 'Asia/Hong_Kong' || tz === 'Asia/Macau') {
+      writeLS(LANG_KEY, 'zh-TW');
+      return 'zh-TW';
+    }
+    if (tz === 'Asia/Shanghai' || tz === 'Asia/Chongqing' || tz === 'Asia/Harbin' || tz === 'Asia/Urumqi') {
+      writeLS(LANG_KEY, 'zh-CN');
+      return 'zh-CN';
+    }
+  } catch { /* ignore */ }
+
+  // 5. International fallback
+  writeLS(LANG_KEY, 'en');
+  return 'en';
+}
+
 const state = {
   theme: readLS(THEME_KEY, 'light') === 'dark' ? 'dark' : 'light',
-  lang: I18N[readLS(LANG_KEY, 'zh-TW')] ? readLS(LANG_KEY, 'zh-TW') : 'zh-TW',
+  lang: detectInitialLanguage(),
   sidebarCollapsed: readLS(SIDEBAR_KEY, '0') === '1',
   view: 'chat',
   inspectorOpen: false,
@@ -1060,6 +1208,7 @@ async function sendPrompt(rawText) {
       conversationId: identity.getConversationId(),
       model: state.selectedModel || undefined,
       thinking: thinkingPayload,
+      lang: state.lang,
       planMode: state.planMode ? 'draft' : undefined,
       attachments: state.attachments.length ? state.attachments.map((a) => a.id || a.path || a.name) : undefined,
     };
@@ -1200,14 +1349,31 @@ const NAV_WORKSPACE = () => [
   { id: 'memory', label: t('navMemory'), icon: 'memory' },
 ];
 
+function persistPreferencesToBackend(partial) {
+  if (!state.auth || !state.auth.authenticated) return;
+  const tok = identity.getSessionToken();
+  fetch('/api/mirror/preferences', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Tenant-Id': identity.getTenantId(),
+      'X-User-Id': identity.getUserId(),
+      ...(tok ? { 'X-Session-Token': tok } : {}),
+    },
+    body: JSON.stringify(partial),
+  }).catch(() => { /* ignore */ });
+}
+
 function applyTheme() {
   document.documentElement.dataset.theme = state.theme;
+  document.documentElement.lang = state.lang;
   writeLS(THEME_KEY, state.theme);
 }
 
-function setTheme(next) {
+function setTheme(next, syncRemote = true) {
   state.theme = next === 'dark' ? 'dark' : 'light';
   applyTheme();
+  if (syncRemote) persistPreferencesToBackend({ theme: state.theme });
   renderAll();
 }
 
@@ -1215,10 +1381,12 @@ function toggleTheme() {
   setTheme(state.theme === 'dark' ? 'light' : 'dark');
 }
 
-function setLang(next) {
+function setLang(next, syncRemote = true) {
   if (!I18N[next]) return;
   state.lang = next;
+  document.documentElement.lang = next;
   writeLS(LANG_KEY, next);
+  if (syncRemote) persistPreferencesToBackend({ lang: next });
   renderAll();
 }
 
@@ -1308,6 +1476,31 @@ function getPageCtx() {
     clearLocalChats: () => {
       state.threads = [];
       newChat();
+    },
+    resetOnLogout: () => {
+      closeControlWs();
+      detachMirrorSocket();
+      state.browserSession = null;
+      browserCanvasEl = null;
+      state.auth = { authenticated: false, mode: 'none', userId: null };
+      state.quota = null;
+      state.unreadInbox = 0;
+      state.inspectorOpen = false;
+      state.running = false;
+      state.phase = '';
+      state.activeTaskId = '';
+      state.thinkingText = '';
+      state.steps = [];
+      state.pendingSandbox = [];
+      state.pendingApprovals = [];
+      state.pendingPlans = [];
+      state.pendingQuestion = null;
+      const freshId = identity.newConversation();
+      state.threads = [{ id: freshId, title: '', messages: [], updatedAt: Date.now() }];
+      state.activeThreadId = freshId;
+      saveThreads();
+      state.view = 'chat';
+      renderAll();
     },
     onIdentityChanged: () => {
       void connectControlWs();
@@ -2281,6 +2474,27 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+function applyBackendPreferences(prefs) {
+  if (!prefs || typeof prefs !== 'object') return;
+  let urlHasLang = false;
+  try {
+    urlHasLang = Boolean(new URLSearchParams(window.location.search).get('lang'));
+  } catch { /* ignore */ }
+  let changed = false;
+  if (!urlHasLang && prefs.lang && I18N[prefs.lang] && prefs.lang !== state.lang) {
+    state.lang = prefs.lang;
+    document.documentElement.lang = prefs.lang;
+    writeLS(LANG_KEY, prefs.lang);
+    changed = true;
+  }
+  if ((prefs.theme === 'light' || prefs.theme === 'dark') && prefs.theme !== state.theme) {
+    state.theme = prefs.theme;
+    applyTheme();
+    changed = true;
+  }
+  if (changed) renderAll();
+}
+
 async function refreshAuthState(openGateIfUnauthed = false) {
   try {
     const tok = identity.getSessionToken();
@@ -2292,6 +2506,7 @@ async function refreshAuthState(openGateIfUnauthed = false) {
       state.auth = { authenticated: true, mode: data.mode, userId: data.userId, ipHash: data.ipHash };
       if (data.quota) state.quota = data.quota;
       if (data.userId && data.userId !== identity.getUserId()) identity.switchUser(data.userId);
+      if (data.preferences) applyBackendPreferences(data.preferences);
       renderSidebar();
       return true;
     }

@@ -108,20 +108,39 @@ async def run_e2e() -> None:
                     await call("Page.reload", {"ignoreCache": True})
                     await asyncio.sleep(1.5)
 
-                    # FLOW 1: First-visit Auth Gate Modal appears automatically AND blocks Escape bypass
+                    # FLOW 1: First-visit auto-detection (Chrome default en-US -> EN), default light theme, Escape blocked
                     await eval_js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); 'esc'")
                     await asyncio.sleep(0.2)
                     f1 = await eval_js("""JSON.stringify({
+                        theme: document.documentElement.dataset.theme,
+                        htmlLang: document.documentElement.lang,
                         hasAuthGate: !!document.querySelector('.auth-gate-box'),
                         hasGuestBtn: !!document.querySelector('.auth-guest-btn'),
                         hasCloseX: !!document.querySelector('.modal-head .icon-btn'),
                         guestText: (document.querySelector('.auth-guest-title')?.textContent || '').trim(),
                         modalTitle: (document.querySelector('.modal-title, .modal-head')?.textContent || '').trim()
                     })""")
-                    print("FLOW 1 (Blocking Auth Gate after Escape):", f1)
+                    print("FLOW 1 (Auto-detect EN + Default Light + Blocking Gate):", f1)
+                    assert f1["theme"] == "light", f"Default theme should be light: {f1}"
+                    assert f1["htmlLang"] == "en", f"Fresh en-US Chrome should auto-detect en: {f1}"
                     assert f1["hasAuthGate"] and f1["hasGuestBtn"] and not f1["hasCloseX"], f"Auth gate bypassable: {f1}"
+                    assert "Welcome to MioAgent" in f1["modalTitle"] and "Continue Without Account" in f1["guestText"], f1
 
-                    # FLOW 2: Click 免帳號使用 -> modal closes -> reload -> stays authenticated (NO popup!)
+                    # FLOW 1b: Inline language switcher inside Auth Gate (EN -> zh-TW -> EN)
+                    await eval_js("document.querySelector('[data-auth-lang=\"zh-TW\"]').click(); 'zh'")
+                    await asyncio.sleep(0.2)
+                    f1_zh = await eval_js("""JSON.stringify({
+                        htmlLang: document.documentElement.lang,
+                        modalTitle: (document.querySelector('.modal-title')?.textContent || '').trim(),
+                        guestText: (document.querySelector('.auth-guest-title')?.textContent || '').trim()
+                    })""")
+                    print("FLOW 1b (Auth Gate Inline Switch -> zh-TW):", f1_zh)
+                    assert f1_zh["htmlLang"] == "zh-TW" and "歡迎使用 MioAgent" in f1_zh["modalTitle"] and "免帳號使用" in f1_zh["guestText"], f1_zh
+
+                    await eval_js("document.querySelector('[data-auth-lang=\"en\"]').click(); 'en'")
+                    await asyncio.sleep(0.2)
+
+                    # FLOW 2: Click Continue Without Account -> modal closes -> reload -> stays authenticated (NO popup!)
                     await eval_js("document.querySelector('.auth-guest-btn').click(); 'clicked'")
                     await asyncio.sleep(1.0)
                     f2a = await eval_js("""JSON.stringify({
@@ -140,7 +159,7 @@ async def run_e2e() -> None:
                     print("FLOW 2b (After Reload as Guest):", f2b)
                     assert not f2b["gateReopened"] and f2b["accountName"].startswith("guest_"), f2b
 
-                    # FLOW 3: Open Settings -> verify Claude-style Circular Quota Ring (100%)
+                    # FLOW 3: Open Settings -> verify English Claude-style Circular Quota Ring (100%)
                     await eval_js("document.querySelector('.account-btn').click(); 'opened'")
                     await asyncio.sleep(0.8)
                     f3 = await eval_js("""JSON.stringify({
@@ -149,20 +168,20 @@ async def run_e2e() -> None:
                         badgeText: (document.querySelector('.quota-badge')?.textContent || '').trim(),
                         bodyText: (document.querySelector('.modal-body')?.textContent || '').slice(0, 260)
                     })""")
-                    print("FLOW 3 (Settings + Quota Ring):", f3)
-                    assert f3["hasQuotaRing"] and f3["ringLabel"] == "100%", f3
+                    print("FLOW 3 (Settings + Quota Ring EN):", f3)
+                    assert f3["hasQuotaRing"] and f3["ringLabel"] == "100%" and "Unlimited Testing" in f3["badgeText"], f3
 
-                    # FLOW 4: Upgrade to Account (Register 'alice') -> Reload -> Verify logged in -> Logout
+                    # FLOW 4: Upgrade to Account (Register 'alice') -> Switch to Goals view -> Save prefs (dark + zh-TW) -> Logout
                     await eval_js("""(() => {
                         const btns = Array.from(document.querySelectorAll('.modal-body button'));
-                        const b = btns.find(x => (x.textContent || '').includes('登入 / 註冊'));
+                        const b = btns.find(x => (x.textContent || '').includes('Sign In / Register'));
                         if (b) b.click();
                         return !!b;
                     })()""")
                     await asyncio.sleep(0.5)
                     await eval_js("""(() => {
                         const btns = Array.from(document.querySelectorAll('.auth-tabs button'));
-                        const regTab = btns.find(x => (x.textContent || '').includes('註冊'));
+                        const regTab = btns.find(x => (x.textContent || '').includes('Create Account'));
                         if (regTab) regTab.click();
                         return !!regTab;
                     })()""")
@@ -183,8 +202,31 @@ async def run_e2e() -> None:
                     print("FLOW 4a (After Register alice):", f4a)
                     assert not f4a["gateOpen"] and f4a["accountName"] == "alice", f4a
 
-                    # Open Settings as alice -> verify 退出登入 button -> click it -> verify Auth Gate returns
+                    # Navigate to Goals view (non-chat) to test logout view reset!
+                    await eval_js("""(() => {
+                        const navs = Array.from(document.querySelectorAll('.nav-item'));
+                        const g = navs.find(x => (x.textContent || '').includes('Goals'));
+                        if (g) g.click();
+                        return !!g;
+                    })()""")
+                    await asyncio.sleep(0.5)
+
+                    # Open Settings as alice -> set Dark theme & zh-TW (syncs to backend preferences) -> Click 退出登入
                     await eval_js("document.querySelector('.account-btn').click(); 'opened'")
+                    await asyncio.sleep(0.5)
+                    await eval_js("""(() => {
+                        const btns = Array.from(document.querySelectorAll('.modal-body button'));
+                        const dk = btns.find(x => (x.textContent || '').includes('Nocturne'));
+                        if (dk) dk.click();
+                        return !!dk;
+                    })()""")
+                    await asyncio.sleep(0.4)
+                    await eval_js("""(() => {
+                        const btns = Array.from(document.querySelectorAll('.modal-body button'));
+                        const tw = btns.find(x => (x.textContent || '').trim() === '繁體中文');
+                        if (tw) tw.click();
+                        return !!tw;
+                    })()""")
                     await asyncio.sleep(0.6)
                     f4b = await eval_js("""(() => {
                         const btns = Array.from(document.querySelectorAll('.modal-body button'));
@@ -195,12 +237,23 @@ async def run_e2e() -> None:
                     await asyncio.sleep(0.8)
                     f4c = await eval_js("""JSON.stringify({
                         hadLogoutBtn: """ + ("true" if f4b else "false") + """,
-                        gateReturnedAfterLogout: !!document.querySelector('.auth-gate-box')
+                        gateReturnedAfterLogout: !!document.querySelector('.auth-gate-box'),
+                        topbarTitleAfterLogout: (document.querySelector('.topbar-title')?.textContent || '').trim(),
+                        msgRowsAfterLogout: document.querySelectorAll('.msg-row').length
                     })""")
-                    print("FLOW 4b (After Logout):", f4c)
+                    print("FLOW 4b (After Logout from Goals):", f4c)
                     assert f4c["hadLogoutBtn"] and f4c["gateReturnedAfterLogout"], f4c
+                    assert f4c["topbarTitleAfterLogout"] == "對話" and f4c["msgRowsAfterLogout"] == 0, f"Logout did not reset view cleanly: {f4c}"
 
-                    # FLOW 5: Login back as alice -> Send real chat -> Verify streaming answer renders & quota updates
+                    # FLOW 4c: Simulate fresh device (clear localStorage lang/theme) -> Login as alice -> Backend restores dark + zh-TW!
+                    await eval_js("localStorage.removeItem('mio.editorial.lang.v1'); localStorage.removeItem('mio.editorial.theme.v1'); 'cleared'")
+                    await call("Page.reload", {"ignoreCache": True})
+                    await asyncio.sleep(1.2)
+                    # Before login, fresh device detects en + light
+                    pre_login = await eval_js("JSON.stringify({ lang: document.documentElement.lang, theme: document.documentElement.dataset.theme })")
+                    print("FLOW 4c-pre (Fresh device before login):", pre_login)
+                    assert pre_login["lang"] == "en" and pre_login["theme"] == "light", pre_login
+
                     await eval_js("""(() => {
                         const ins = document.querySelectorAll('.auth-gate-box input');
                         ins[0].value = 'alice';
@@ -209,10 +262,35 @@ async def run_e2e() -> None:
                         if (submit) submit.click();
                         return !!submit;
                     })()""")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.2)
+                    post_login = await eval_js("JSON.stringify({ lang: document.documentElement.lang, theme: document.documentElement.dataset.theme })")
+                    print("FLOW 4c-post (After login alice -> backend prefs synced):", post_login)
+                    assert post_login["lang"] == "zh-TW" and post_login["theme"] == "dark", f"Backend prefs not restored: {post_login}"
+
+                    # Switch to English & Light for FLOW 5 (English end-to-end streaming chat!)
+                    await eval_js("document.querySelector('.account-btn').click(); 'opened'")
+                    await asyncio.sleep(0.4)
+                    await eval_js("""(() => {
+                        const btns = Array.from(document.querySelectorAll('.modal-body button'));
+                        const en = btns.find(x => (x.textContent || '').trim() === 'English');
+                        if (en) en.click();
+                        return !!en;
+                    })()""")
+                    await asyncio.sleep(0.4)
+                    await eval_js("""(() => {
+                        const btns = Array.from(document.querySelectorAll('.modal-body button'));
+                        const lt = btns.find(x => (x.textContent || '').includes('Warm Paper'));
+                        if (lt) lt.click();
+                        return !!lt;
+                    })()""")
+                    await asyncio.sleep(0.3)
+                    await eval_js("document.querySelector('.modal-head .icon-btn')?.click(); 'closed'")
+                    await asyncio.sleep(0.3)
+
+                    # FLOW 5: Send real English chat -> Verify natural English streaming reply renders
                     await eval_js("""(() => {
                         const ta = document.querySelector('textarea');
-                        ta.value = '請用一句繁體中文說你好';
+                        ta.value = 'Reply with one short English sentence greeting me.';
                         ta.dispatchEvent(new Event('input', { bubbles: true }));
                         const sendBtn = document.querySelector('.btn-send');
                         if (sendBtn) sendBtn.click();
@@ -221,20 +299,23 @@ async def run_e2e() -> None:
                     await asyncio.sleep(7.0)
                     f5 = await eval_js("""JSON.stringify({
                         msgRows: document.querySelectorAll('.msg-row').length,
-                        bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 60))
+                        bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
                     })""")
-                    print("FLOW 5 (Live UI Chat as alice):", f5)
+                    print("FLOW 5 (Live English UI Chat as alice):", f5)
                     assert f5["msgRows"] >= 2 and any(len(b) > 2 for b in f5["bubbles"][1:]), f"Chat did not stream reply: {f5}"
+                    # Verify assistant replied in English (ASCII letters present)
+                    reply_txt = f5["bubbles"][-1]
+                    assert any(c.isascii() and c.isalpha() for c in reply_txt), f"Expected English reply: {reply_txt}"
 
-                    # FLOW 6: Open Settings after real chat -> verify quota records task & equivalent tokens while ring stays 100%
+                    # FLOW 6: Open Settings after real chat -> verify English quota records 1 tasks while ring stays 100%
                     await eval_js("document.querySelector('.account-btn').click(); 'opened'")
                     await asyncio.sleep(0.8)
                     f6 = await eval_js("""JSON.stringify({
                         ringLabel: (document.querySelector('.quota-ring-label')?.textContent || '').trim(),
                         quotaText: (document.querySelector('.quota-card')?.textContent || '').trim()
                     })""")
-                    print("FLOW 6 (Quota Ring after real chat):", f6)
-                    assert f6["ringLabel"] == "100%" and "共 1 次任務" in f6["quotaText"], f6
+                    print("FLOW 6 (Quota Ring after real English chat):", f6)
+                    assert f6["ringLabel"] == "100%" and "1 tasks" in f6["quotaText"], f6
 
                     print("HTTP_4XX_5XX:", len(http_errors), http_errors)
                     print("JS_ERRORS:", len(js_errors), js_errors[:5])
