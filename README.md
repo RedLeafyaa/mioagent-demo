@@ -603,8 +603,8 @@ set -a; . config/model.env; set +a
 
 - Cloudflare Tunnel `ainame-eval`（`a26f9c3e-669c-4d40-9bbe-349f8bb82ec1`）新增 ingress：
   `agentdemo.mioai.cloud → http://127.0.0.1:8790`，DNS CNAME 由 `cloudflared tunnel route dns` 创建。
-- 隧道由 **Windows 侧连接器** 承担（计划任务 + `/mnt/c/Users/<user>\.cloudflared\start-tunnel.cmd`，
-  配置 `/mnt/c/Users/<user>\.cloudflared\config.yml`，已加 agentdemo 路由并备份 `config.yml.bak-*`）。
+- 隧道由 **Windows 侧连接器** 承担（计划任务 + `C:\Users\<user>\.cloudflared\start-tunnel.cmd`，
+  配置 `C:\Users\<user>\.cloudflared\config.yml`，已加 agentdemo 路由并备份 `config.yml.bak-*`）。
   **不要在 WSL 再起第二个连接器**——同一 tunnel 上两个不同 ingress 的连接器会让请求随机 404（本次踩过）。
   Windows 的 `127.0.0.1:8790` 通过 WSL 端口转发到达 WSL 里的网关。
 - 启动网关：`scripts/start-public-demo.sh`（只保证网关；隧道由 Windows 任务负责）。
