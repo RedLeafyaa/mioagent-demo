@@ -70,6 +70,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.data-py/
 
 # ---- 测试截图产物（保留报告 md，不保留截图）----
 海报/

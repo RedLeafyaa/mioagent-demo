@@ -643,6 +643,8 @@ const state = {
   activeThreadId: '',
   models: [],
   selectedModel: '',
+  thinkingEnabled: false,
+  thinkingEffort: 'medium',
   planMode: false,
   attachments: [],
   health: null,
@@ -1043,10 +1045,16 @@ async function sendPrompt(rawText) {
   updateComposerButton();
 
   try {
+    const activeModel = state.models.find((m) => (typeof m === 'string' ? m : m.id) === state.selectedModel);
+    const cap = activeModel && typeof activeModel === 'object' ? activeModel.thinkingCapability : null;
+    let thinkingPayload;
+    if (cap && cap.mode === 'toggleable') thinkingPayload = { enabled: state.thinkingEnabled };
+    else if (cap && cap.mode === 'effort') thinkingPayload = { effort: state.thinkingEffort };
     const body = {
       prompt,
       conversationId: identity.getConversationId(),
       model: state.selectedModel || undefined,
+      thinking: thinkingPayload,
       planMode: state.planMode ? 'draft' : undefined,
       attachments: state.attachments.length ? state.attachments.map((a) => a.id || a.path || a.name) : undefined,
     };
@@ -2008,7 +2016,50 @@ function renderMainView() {
     modelSelectEl.append(h('option', { value: id, text: label }));
   }
   if (state.selectedModel) modelSelectEl.value = state.selectedModel;
-  modelSelectEl.addEventListener('change', () => { state.selectedModel = modelSelectEl.value; });
+
+  const thinkingCtrlWrap = h('span', { class: 'field-row', style: { gap: '4px' } });
+  const renderThinkingCtrl = () => {
+    thinkingCtrlWrap.textContent = '';
+    const m = state.models.find((x) => (typeof x === 'string' ? x : x.id) === state.selectedModel);
+    const cap = m && typeof m === 'object' ? m.thinkingCapability : null;
+    if (!cap || cap.mode === 'none') return;
+    if (cap.mode === 'always_on') {
+      thinkingCtrlWrap.append(h('span', { class: 'tag', text: state.lang === 'en' ? 'Thinking Only' : '僅思考' }));
+    } else if (cap.mode === 'toggleable') {
+      const btn = h(
+        'button',
+        {
+          class: `tool-pill ${state.thinkingEnabled ? 'active' : ''}`,
+          onClick: () => {
+            state.thinkingEnabled = !state.thinkingEnabled;
+            renderThinkingCtrl();
+          },
+        },
+        icon('memory', 13),
+        state.lang === 'en' ? (state.thinkingEnabled ? 'Thinking: On' : 'Thinking: Off') : (state.thinkingEnabled ? '深度思考: 開' : '深度思考: 關'),
+      );
+      thinkingCtrlWrap.append(btn);
+    } else if (cap.mode === 'effort') {
+      const sel = h('select', { class: 'model-select', style: { maxWidth: '110px' }, 'aria-label': 'Thinking effort' });
+      for (const lv of cap.levels || ['low', 'medium', 'high']) {
+        sel.append(h('option', { value: lv, text: lv }));
+      }
+      sel.value = state.thinkingEffort || cap.defaultEffort || 'medium';
+      sel.addEventListener('change', () => { state.thinkingEffort = sel.value; });
+      thinkingCtrlWrap.append(sel);
+    }
+  };
+  modelSelectEl.addEventListener('change', () => {
+    state.selectedModel = modelSelectEl.value;
+    const m = state.models.find((x) => (typeof x === 'string' ? x : x.id) === state.selectedModel);
+    const cap = m && typeof m === 'object' ? m.thinkingCapability : null;
+    if (cap) {
+      if (typeof cap.defaultEnabled === 'boolean') state.thinkingEnabled = cap.defaultEnabled;
+      if (cap.defaultEffort) state.thinkingEffort = cap.defaultEffort;
+    }
+    renderThinkingCtrl();
+  });
+  renderThinkingCtrl();
 
   sendBtnEl = h('button', {
     class: 'btn-send',
@@ -2058,7 +2109,7 @@ function renderMainView() {
             t('compactBtn'),
           ),
         ),
-        h('div', { class: 'composer-right' }, modelSelectEl, sendBtnEl),
+        h('div', { class: 'composer-right' }, thinkingCtrlWrap, modelSelectEl, sendBtnEl),
       ),
     ),
   );
