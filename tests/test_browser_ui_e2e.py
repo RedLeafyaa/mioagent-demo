@@ -301,18 +301,14 @@ async def run_e2e() -> None:
                         return !!sendBtn;
                     })()""")
                     f5 = {"msgRows": 0, "bubbles": []}
-                    for _ in range(24):
+                    for _ in range(60):
                         await asyncio.sleep(0.5)
                         f5 = await eval_js("""JSON.stringify({
                             msgRows: document.querySelectorAll('.msg-row').length,
+                            busy: !!document.querySelector('.status-pill.busy'),
                             bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
                         })""")
-                        if f5["msgRows"] >= 2 and any(len(b) > 8 for b in f5["bubbles"][1:]):
-                            await asyncio.sleep(0.8)
-                            f5 = await eval_js("""JSON.stringify({
-                                msgRows: document.querySelectorAll('.msg-row').length,
-                                bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
-                            })""")
+                        if f5["msgRows"] >= 2 and not f5["busy"] and any(len(b) > 8 for b in f5["bubbles"][1:]):
                             break
                     print("FLOW 5 (Live English UI Chat as alice):", f5)
                     assert f5["msgRows"] >= 2 and any(len(b) > 2 for b in f5["bubbles"][1:]), f"Chat did not stream reply: {f5}"

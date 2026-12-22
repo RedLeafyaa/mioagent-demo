@@ -97,6 +97,7 @@ async def run_streaming_task(
     task_id: str,
     prompt: str,
     system_parts: list[str],
+    history: list[dict[str, Any]] | None = None,
     model_id: str | None,
     thinking_req: dict[str, Any] | None,
     l3_mcps: list[McpServerSpec],
@@ -141,6 +142,7 @@ async def run_streaming_task(
             message_id=message_id,
             prompt=prompt,
             system_parts=system_parts,
+            history=history,
             model_id=model_id,
             l3_mcps=l3_mcps,
             emit=emit,
@@ -160,6 +162,11 @@ async def run_streaming_task(
     messages: list[dict[str, Any]] = []
     if system_parts:
         messages.append({"role": "system", "content": "\n\n".join(p for p in system_parts if p.strip())})
+    for h in (history or []):
+        role = h.get("role")
+        content = str(h.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": prompt})
 
     if not api_key:
@@ -266,6 +273,7 @@ async def _run_via_dsh(
     message_id: str,
     prompt: str,
     system_parts: list[str],
+    history: list[dict[str, Any]] | None = None,
     model_id: str | None,
     l3_mcps: list[McpServerSpec],
     emit: EventCallback,
@@ -298,7 +306,19 @@ async def _run_via_dsh(
             ephemeral_files.append(mcp_patch)
             patch_args.extend(["--patch", str(mcp_patch)])
 
-        full_prompt = "\n\n".join([*system_parts, prompt]) if system_parts else prompt
+        prompt_sections: list[str] = list(system_parts) if system_parts else []
+        if history:
+            hist_lines: list[str] = []
+            for h in history:
+                role = h.get("role")
+                content = str(h.get("content") or "").strip()
+                if role in ("user", "assistant") and content:
+                    tag = "User" if role == "user" else "Assistant"
+                    hist_lines.append(f"{tag}: {content}")
+            if hist_lines:
+                prompt_sections.append("[Recent Conversation]\n" + "\n".join(hist_lines))
+        prompt_sections.append(f"[Current User Request]\n{prompt}" if prompt_sections else prompt)
+        full_prompt = "\n\n".join(prompt_sections)
         cmd = [rt.bin_path, *patch_args, "--profile", "headless", "--json", "--add-dir", str(ws_dir), "-"]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -314,6 +334,9 @@ async def _run_via_dsh(
         proc.stdin.close()
 
         final_text = ""
+        got_final = False
+        final_error: str | None = None
+        dsh_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         while True:
             if cancel_event.is_set():
                 proc.terminate()
@@ -333,7 +356,13 @@ async def _run_via_dsh(
                 continue
 
             etype = ev.get("type")
-            if etype == "text" and ev.get("delta") is True:
+            if etype == "status":
+                u = ev.get("usage")
+                if isinstance(u, dict):
+                    dsh_usage["prompt_tokens"] += int(u.get("inputTokens") or u.get("prompt_tokens") or 0)
+                    dsh_usage["completion_tokens"] += int(u.get("outputTokens") or u.get("completion_tokens") or 0)
+                    dsh_usage["total_tokens"] += int(u.get("totalTokens") or u.get("total_tokens") or 0)
+            elif etype == "text" and ev.get("delta") is True:
                 await coalescer.push_text(str(ev.get("text") or ""))
             elif etype == "thinking" and ev.get("delta") is True:
                 await coalescer.push_thinking(str(ev.get("text") or ""))
@@ -378,7 +407,12 @@ async def _run_via_dsh(
                     }
                 )
             elif etype == "final":
+                got_final = True
                 await coalescer.flush()
+                reason = ev.get("reason")
+                if isinstance(reason, dict) and reason.get("kind") == "error":
+                    err_obj = reason.get("error")
+                    final_error = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "DSH_ERROR")
                 if ev.get("text"):
                     final_text = str(ev["text"])
                     await emit(
@@ -392,10 +426,19 @@ async def _run_via_dsh(
                             "ts": int(time.time() * 1000),
                         }
                     )
+                break
 
-        await proc.wait()
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0 if got_final else 10.0)
+            except asyncio.TimeoutError:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
         await coalescer.flush()
-        ok = proc.returncode == 0
+        ok = (not final_error) and (got_final or proc.returncode == 0)
         await emit(
             {
                 "type": "agent.phase",
@@ -405,7 +448,13 @@ async def _run_via_dsh(
                 "ts": int(time.time() * 1000),
             }
         )
-        return {"ok": ok, "finalText": final_text, "durationMs": int((time.monotonic() - started) * 1000)}
+        return {
+            "ok": ok,
+            "finalText": final_text,
+            "error": final_error,
+            "usage": dsh_usage if dsh_usage["total_tokens"] > 0 else {},
+            "durationMs": int((time.monotonic() - started) * 1000),
+        }
     finally:
         for p in ephemeral_files:
             try:

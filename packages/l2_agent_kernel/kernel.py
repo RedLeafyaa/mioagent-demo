@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -337,15 +338,18 @@ class AgentKernel:
             system_parts = await self.plugins.run_before_prompt(ctx, [])
             l3_mcps = await self.plugins.run_resolve_mcp_servers(ctx)
 
-            # Smart routing: honor explicit useDsh if given; otherwise engage L1 DSH
-            # automatically when user has custom MCPs or prompt requests web/tool actions.
+            # Unified DSH-first routing: use L1 DSH by default whenever installed so
+            # tools, memory, and streaming stay under one consistent engine.
+            # Callers may still pass useDsh=False for direct SSE fallback.
             if raw_use_dsh is None:
-                use_dsh = bool(
-                    self.engine.resolve_runtime().exists
-                    and (bool(l3_mcps) or bool(TOOL_INTENT_RE.search(prompt)))
-                )
+                use_dsh = bool(self.engine.resolve_runtime().exists)
             else:
                 use_dsh = bool(raw_use_dsh)
+
+            # Load unified multi-turn conversation history for this owner + conversation
+            conv_key = f"{ctx.owner_key}:{conv_id}"
+            history_items = self.storage.get("conversations", conv_key, [])
+            recent_history = history_items[-16:] if isinstance(history_items, list) else []
 
             # Prepare loopback ModelStreamProxy & browser MCP runtime env for DSH mode
             listen_port = int(os.environ.get("MIRROR_PORT") or (request.url.port or 8791))
@@ -355,6 +359,7 @@ class AgentKernel:
                 "model_id": model_id,
                 "thinking_req": thinking_req,
                 "owner_key": ctx.owner_key,
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             }
             proxy_base_url = f"{loopback_base}/internal/llm/{proxy_tok}/v1"
             runtime_env = {
@@ -380,6 +385,7 @@ class AgentKernel:
                         task_id=task_id,
                         prompt=prompt,
                         system_parts=system_parts,
+                        history=recent_history,
                         model_id=model_id,
                         thinking_req=thinking_req,
                         l3_mcps=l3_mcps,
@@ -389,10 +395,21 @@ class AgentKernel:
                         proxy_base_url=proxy_base_url,
                         runtime_env=runtime_env,
                     )
-                    usage = result.get("usage") or {}
+                    pctx_now = self._proxy_contexts.get(proxy_tok) or {}
+                    usage = result.get("usage") or pctx_now.get("usage") or {}
+                    result["usage"] = usage
                     raw_tokens = int(usage.get("total_tokens") or usage.get("totalTokens") or 0)
                     eq_info = self.quota.record_usage(ctx.owner_key, model_id=result.get("model") or model_id, raw_tokens=raw_tokens)
                     result["quotaDelta"] = eq_info
+                    final_reply = str(result.get("finalText") or "").strip()
+                    if result.get("ok") and final_reply:
+                        cur_hist = self.storage.get("conversations", conv_key, [])
+                        if not isinstance(cur_hist, list):
+                            cur_hist = []
+                        now_ms = int(time.time() * 1000)
+                        cur_hist.append({"role": "user", "content": prompt, "ts": now_ms})
+                        cur_hist.append({"role": "assistant", "content": final_reply, "ts": now_ms})
+                        self.storage.set("conversations", conv_key, cur_hist[-40:])
                     self._record_trace(ctx, task_id, prompt, result)
                     await self.plugins.emit_task_event(ctx, {"type": "task.completed", "taskId": task_id, "result": result})
                 finally:
@@ -421,17 +438,48 @@ class AgentKernel:
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
             if adapted.get("stream"):
+                adapted.setdefault("stream_options", {"include_usage": True})
+
                 async def _stream_gen():
+                    buf = ""
                     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
                         async with client.stream("POST", upstream, json=adapted, headers=headers) as resp:
                             async for chunk in resp.aiter_bytes():
                                 yield chunk
+                                try:
+                                    buf += chunk.decode("utf-8", errors="ignore")
+                                    while "\n" in buf:
+                                        line, buf = buf.split("\n", 1)
+                                        line = line.strip()
+                                        if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
+                                            obj = json.loads(line[5:].strip())
+                                            u = obj.get("usage")
+                                            if isinstance(u, dict) and (u.get("total_tokens") or u.get("prompt_tokens")):
+                                                acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+                                                acc["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                                                acc["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                                                acc["total_tokens"] += int(u.get("total_tokens") or 0)
+                                except Exception:
+                                    pass
 
                 return StreamingResponse(_stream_gen(), media_type="text/event-stream")
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
                 resp = await client.post(upstream, json=adapted, headers=headers)
-                return JSONResponse(resp.json(), status_code=resp.status_code)
+                data = resp.json()
+                u = data.get("usage") if isinstance(data, dict) else None
+                if isinstance(u, dict) and (u.get("total_tokens") or u.get("prompt_tokens")):
+                    acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+                    acc["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                    acc["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                    acc["total_tokens"] += int(u.get("total_tokens") or 0)
+                return JSONResponse(data, status_code=resp.status_code)
+
+        @app.get("/api/mirror/conversations/{conv_id}/history")
+        async def get_conversation_history(request: Request, conv_id: str) -> dict[str, Any]:
+            ctx = await self.resolve_ctx(request)
+            items = self.storage.get("conversations", f"{ctx.owner_key}:{conv_id}", [])
+            return {"ok": True, "conversationId": conv_id, "messages": items if isinstance(items, list) else []}
 
         @app.post("/api/mirror/agent/cancel")
         async def cancel_agent(request: Request) -> dict[str, Any]:
