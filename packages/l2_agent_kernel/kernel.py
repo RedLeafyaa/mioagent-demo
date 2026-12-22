@@ -31,7 +31,6 @@ from packages.l2_agent_kernel.browser_sandbox import BrowserSandboxManager
 from packages.l2_agent_kernel.mcp_projector import McpProjector
 from packages.l2_agent_kernel.models import ModelRegistry
 from packages.l2_agent_kernel.plugins import KernelPlugin, PluginHost, TenantContext
-from packages.l2_agent_kernel.quota import QuotaManager
 from packages.l2_agent_kernel.storage import JsonFileStorage, StorageAdapter
 from packages.l2_agent_kernel.streaming import run_streaming_task
 
@@ -121,7 +120,6 @@ class AgentKernel:
         self.data_dir = Path(data_dir or (self.engine.root / ".data-py")).resolve()
         self.storage: StorageAdapter = storage or JsonFileStorage(self.data_dir)
         self.models = model_registry or ModelRegistry()
-        self.quota = QuotaManager(self.storage, self.models)
         self.projector = McpProjector(
             self.engine,
             curl_mcp_enabled=curl_mcp_enabled,
@@ -399,8 +397,7 @@ class AgentKernel:
                     usage = result.get("usage") or pctx_now.get("usage") or {}
                     result["usage"] = usage
                     raw_tokens = int(usage.get("total_tokens") or usage.get("totalTokens") or 0)
-                    eq_info = self.quota.record_usage(ctx.owner_key, model_id=result.get("model") or model_id, raw_tokens=raw_tokens)
-                    result["quotaDelta"] = eq_info
+                    resolved_model = result.get("model") or model_id
                     final_reply = str(result.get("finalText") or "").strip()
                     if result.get("ok") and final_reply:
                         cur_hist = self.storage.get("conversations", conv_key, [])
@@ -411,7 +408,18 @@ class AgentKernel:
                         cur_hist.append({"role": "assistant", "content": final_reply, "ts": now_ms})
                         self.storage.set("conversations", conv_key, cur_hist[-40:])
                     self._record_trace(ctx, task_id, prompt, result)
-                    await self.plugins.emit_task_event(ctx, {"type": "task.completed", "taskId": task_id, "result": result})
+                    # L2 is billing-agnostic: emit neutral raw token telemetry upward to L3 plugins.
+                    await self.plugins.emit_task_event(
+                        ctx,
+                        {
+                            "type": "task.completed",
+                            "taskId": task_id,
+                            "model": resolved_model,
+                            "usage": usage,
+                            "rawTokens": raw_tokens,
+                            "result": result,
+                        },
+                    )
                 finally:
                     self._active_tasks.pop(task_id, None)
                     self._proxy_contexts.pop(proxy_tok, None)

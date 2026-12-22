@@ -43,7 +43,7 @@ class KernelPlugin:
         return []
 
     async def on_task_event(self, ctx: TenantContext, event: dict[str, Any]) -> None:
-        """Hook 4: Observe task events (e.g. meter usage, log inbox, extract memory)."""
+        """Hook 4: Observe neutral L2 task events (e.g. L3 billing/MongoDB metering, inbox, memory)."""
         return None
 
     def register_routes(self, app: FastAPI, kernel: Any) -> None:

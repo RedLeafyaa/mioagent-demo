@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from apps.mio_demo.server.plugins.billing import BillingPlugin
 from apps.mio_demo.server.plugins.persona import PersonaPlugin
 from apps.mio_demo.server.plugins.user_mcp import UserMcpPlugin
 from apps.mio_demo.server.plugins.workspace import WorkspacePlugin
@@ -38,9 +39,11 @@ def create_mio_demo_app(
 ) -> tuple[FastAPI, AgentKernel]:
     """Build L3 (+ L2 + L1) and optionally attach L4 static frontend."""
     kernel = AgentKernel(repo_root=repo_root, data_dir=data_dir, curl_mcp_enabled=curl_mcp_enabled)
+    billing = BillingPlugin()
     kernel.register_plugin(PersonaPlugin())
     kernel.register_plugin(UserMcpPlugin())
-    kernel.register_plugin(WorkspacePlugin())
+    kernel.register_plugin(billing)
+    kernel.register_plugin(WorkspacePlugin(billing=billing))
 
     app = FastAPI(title="MioAgent Demo (L3 + L2 + L1)", version="2.1.0-py")
     raw_origins = (os.environ.get("MIO_CORS_ORIGINS") or "").strip()

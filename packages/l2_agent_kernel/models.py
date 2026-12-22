@@ -50,7 +50,6 @@ class ModelSpec:
     thinking: ThinkingCapability
     upstream_model: str = ""
     vision: bool = False
-    deepseek_multiplier: float = 1.0  # Equivalent DeepSeek token conversion ratio (1.0x baseline)
     tags: tuple[str, ...] = field(default_factory=tuple)
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -60,7 +59,6 @@ class ModelSpec:
             "label": self.label,
             "provider": self.provider,
             "vision": self.vision,
-            "deepseekMultiplier": self.deepseek_multiplier,
             "thinkingCapability": self.thinking.to_dict(),
             "tags": list(self.tags),
         }

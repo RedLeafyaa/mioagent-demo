@@ -37,11 +37,17 @@ def _verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
 class WorkspacePlugin(KernelPlugin):
     name = "l3-workspace"
 
-    def __init__(self) -> None:
+    def __init__(self, *, billing: Any = None) -> None:
         self._kernel: Any = None
+        self._billing = billing
+
+    def _get_quota(self, owner_key: str, *, mode: str = "guest") -> dict[str, Any] | None:
+        if self._billing is None:
+            return None
+        return self._billing.get_quota_status(owner_key, mode=mode)
 
     async def on_task_event(self, ctx: TenantContext, event: dict[str, Any]) -> None:
-        # Usage & DeepSeek-equivalent token accounting is now recorded centrally by L2 QuotaManager.
+        # Customer billing & quota accounting is handled by L3 BillingPlugin.
         return
 
     def register_routes(self, app: FastAPI, kernel: Any) -> None:
@@ -258,25 +264,6 @@ class WorkspacePlugin(KernelPlugin):
             ctx = await kernel.resolve_ctx(request)
             return {"ok": True, "docs": kernel.storage.get("docs", ctx.owner_key, [])}
 
-        @app.get("/api/mirror/usage")
-        async def get_usage(request: Request) -> dict[str, Any]:
-            ctx = await kernel.resolve_ctx(request)
-            u = kernel.storage.get("usage", ctx.owner_key, {"tasks": 0, "totalTokens": 0, "equivalentTokens": 0, "daily": {}})
-            daily_list = sorted(u.get("daily", {}).values(), key=lambda x: x.get("date", ""), reverse=True)
-            sess = kernel.storage.get("auth_sessions", ctx.session_token) if ctx.session_token else None
-            mode = (sess or {}).get("mode", "guest" if ctx.user_id.startswith("guest_") else "account")
-            quota = kernel.quota.get_quota_status(ctx.owner_key, mode=mode)
-            return {
-                "ok": True,
-                "totals": {
-                    "tasks": u.get("tasks", 0),
-                    "totalTokens": u.get("totalTokens", 0),
-                    "equivalentTokens": u.get("equivalentTokens", u.get("totalTokens", 0)),
-                },
-                "quota": quota,
-                "daily": daily_list,
-            }
-
         @app.get("/api/mirror/preferences")
         async def get_preferences(request: Request) -> dict[str, Any]:
             ctx = await kernel.resolve_ctx(request)
@@ -299,13 +286,6 @@ class WorkspacePlugin(KernelPlugin):
             cur["updatedAt"] = int(time.time() * 1000)
             kernel.storage.set("preferences", ctx.owner_key, cur)
             return {"ok": True, "preferences": cur}
-
-        @app.get("/api/mirror/quota")
-        async def get_quota(request: Request) -> dict[str, Any]:
-            ctx = await kernel.resolve_ctx(request)
-            sess = kernel.storage.get("auth_sessions", ctx.session_token) if ctx.session_token else None
-            mode = (sess or {}).get("mode", "guest" if ctx.user_id.startswith("guest_") else "account")
-            return {"ok": True, "quota": kernel.quota.get_quota_status(ctx.owner_key, mode=mode)}
 
         @app.post("/api/mirror/uploads")
         async def upload_file(request: Request) -> JSONResponse:
@@ -436,7 +416,7 @@ class WorkspacePlugin(KernelPlugin):
                 token,
                 {"userId": uid, "tenantId": tenant_id, "mode": "account", "createdAt": int(time.time() * 1000)},
             )
-            quota = kernel.quota.get_quota_status(f"{tenant_id}:{uid}", mode="account")
+            quota = self._get_quota(f"{tenant_id}:{uid}", mode="account")
             prefs = kernel.storage.get("preferences", f"{tenant_id}:{uid}", None)
             return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota, "preferences": prefs})
 
@@ -455,7 +435,7 @@ class WorkspacePlugin(KernelPlugin):
                 token,
                 {"userId": uid, "tenantId": tenant_id, "mode": "account", "createdAt": int(time.time() * 1000)},
             )
-            quota = kernel.quota.get_quota_status(f"{tenant_id}:{uid}", mode="account")
+            quota = self._get_quota(f"{tenant_id}:{uid}", mode="account")
             prefs = kernel.storage.get("preferences", f"{tenant_id}:{uid}", None)
             return JSONResponse({"ok": True, "userId": uid, "mode": "account", "token": token, "quota": quota, "preferences": prefs})
 
@@ -465,7 +445,7 @@ class WorkspacePlugin(KernelPlugin):
             tenant_id = (request.headers.get("x-tenant-id") or "default").strip() or "default"
             ip = kernel.get_client_ip(request)
             sess = kernel.issue_guest_session(ip, tenant_id=tenant_id)
-            quota = kernel.quota.get_quota_status(f"{tenant_id}:{sess['userId']}", mode="guest")
+            quota = self._get_quota(f"{tenant_id}:{sess['userId']}", mode="guest")
             prefs = kernel.storage.get("preferences", f"{tenant_id}:{sess['userId']}", None)
             return JSONResponse(
                 {
@@ -498,7 +478,7 @@ class WorkspacePlugin(KernelPlugin):
             uid = str(sess["userId"])
             tid = str(sess.get("tenantId") or "default")
             mode = str(sess.get("mode") or ("guest" if uid.startswith("guest_") else "account"))
-            quota = kernel.quota.get_quota_status(f"{tid}:{uid}", mode=mode)
+            quota = self._get_quota(f"{tid}:{uid}", mode=mode)
             prefs = kernel.storage.get("preferences", f"{tid}:{uid}", None)
             return {
                 "ok": True,
