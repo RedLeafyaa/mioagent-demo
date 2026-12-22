@@ -11,7 +11,7 @@ A modular **4-Layer Python AI Agent Runtime & Multi-Tenant Workbench** featuring
 | **L3 — Demo Shell** | `apps/mio_demo/server/` | Pluggable business shell (`PersonaPlugin`, `UserMcpPlugin`, `WorkspacePlugin`): bilingual SOUL & memory injection, auth/guest sessions, preferences sync, goals, schedules, library, uploads, and usage metrics. |
 | **L4 — Editorial UI** | `web/` | Warm Paper (Light) × Softened Nocturne (Dark) web workbench with automatic browser-language detection, trilingual Auth Gate, Claude-style circular quota ring, live browser takeover canvas, and command palette (`⌘K`). |
 
-See [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) and [`docs/SECURITY.md`](docs/SECURITY.md) for interface contracts and security design.
+See [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) for layer boundaries and interface contracts.
 
 ## Quick Start
 
