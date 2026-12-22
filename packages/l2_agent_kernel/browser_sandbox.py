@@ -39,7 +39,7 @@ from fastapi import WebSocket
 from packages.l2_agent_kernel.mcp_projector import validate_user_mcp_url
 
 DEFAULT_CHROME_CANDIDATES = (
-    "/home/aoi/chrome-install/opt/google/chrome/chrome",
+    str(Path.home() / "chrome-install" / "opt" / "google" / "chrome" / "chrome"),
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",

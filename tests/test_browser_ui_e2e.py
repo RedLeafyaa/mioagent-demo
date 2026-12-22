@@ -14,7 +14,11 @@ import httpx
 import websockets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CHROME_BIN = Path("/home/aoi/chrome-install/opt/google/chrome/chrome")
+sys.path.insert(0, str(REPO_ROOT))
+from packages.l2_agent_kernel.browser_sandbox import find_chrome_binary
+
+_FOUND_CHROME = find_chrome_binary()
+CHROME_BIN = Path(_FOUND_CHROME) if _FOUND_CHROME else Path("/usr/bin/google-chrome")
 
 
 async def run_e2e() -> None:
@@ -296,11 +300,20 @@ async def run_e2e() -> None:
                         if (sendBtn) sendBtn.click();
                         return !!sendBtn;
                     })()""")
-                    await asyncio.sleep(7.0)
-                    f5 = await eval_js("""JSON.stringify({
-                        msgRows: document.querySelectorAll('.msg-row').length,
-                        bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
-                    })""")
+                    f5 = {"msgRows": 0, "bubbles": []}
+                    for _ in range(24):
+                        await asyncio.sleep(0.5)
+                        f5 = await eval_js("""JSON.stringify({
+                            msgRows: document.querySelectorAll('.msg-row').length,
+                            bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
+                        })""")
+                        if f5["msgRows"] >= 2 and any(len(b) > 8 for b in f5["bubbles"][1:]):
+                            await asyncio.sleep(0.8)
+                            f5 = await eval_js("""JSON.stringify({
+                                msgRows: document.querySelectorAll('.msg-row').length,
+                                bubbles: Array.from(document.querySelectorAll('.msg-bubble')).map(b => (b.textContent || '').trim().slice(0, 120))
+                            })""")
+                            break
                     print("FLOW 5 (Live English UI Chat as alice):", f5)
                     assert f5["msgRows"] >= 2 and any(len(b) > 2 for b in f5["bubbles"][1:]), f"Chat did not stream reply: {f5}"
                     # Verify assistant replied in English (ASCII letters present)

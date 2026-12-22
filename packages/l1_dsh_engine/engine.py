@@ -62,8 +62,9 @@ class DshEngine:
             self.env.get("MIRROR_WORKSPACES_ROOT") or (self.root / ".agent-workspaces")
         ).resolve()
         self.node_bin = self.env.get("MIRROR_NODE_BIN") or shutil.which("node") or "node"
-        self.stream_bridge_js = self.root / "mirror-gateway" / "agent-core" / "assistant-stream-bridge.js"
-        self.subagent_guard_js = self.root / "mirror-gateway" / "agent-core" / "subagent-guard.js"
+        bridges_dir = Path(__file__).resolve().parent / "bridges"
+        self.stream_bridge_js = bridges_dir / "assistant-stream-bridge.js"
+        self.subagent_guard_js = bridges_dir / "subagent-guard.js"
         self.mcp_browser_server = Path(
             self.env.get("MIRROR_MCP_BROWSER_SERVER")
             or (self.dsh_standalone / "mcp-browser" / "server.js")

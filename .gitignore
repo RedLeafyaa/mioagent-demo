@@ -71,6 +71,8 @@ __pycache__/
 .venv/
 venv/
 .data-py/
+.mcp_master.key
+old/
 
 # ---- 测试截图产物（保留报告 md，不保留截图）----
 海报/
