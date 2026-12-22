@@ -65,11 +65,6 @@ class DshEngine:
         bridges_dir = Path(__file__).resolve().parent / "bridges"
         self.stream_bridge_js = bridges_dir / "assistant-stream-bridge.js"
         self.daemon_bridge_js = bridges_dir / "dsh-daemon-bridge.js"
-        self.subagent_guard_js = bridges_dir / "subagent-guard.js"
-        self.mcp_browser_server = Path(
-            self.env.get("MIRROR_MCP_BROWSER_SERVER")
-            or (self.dsh_standalone / "mcp-browser" / "server.js")
-        ).resolve()
         self.mcp_docs_server = Path(
             self.env.get("MIRROR_MCP_DOCS_SERVER")
             or (self.dsh_standalone / "mcp-docs" / "server.js")

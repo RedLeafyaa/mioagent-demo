@@ -13,35 +13,27 @@ Zero HTML, zero CSS, zero UI cards. Exposes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
-import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from packages.l1_dsh_engine.daemon import DshDaemonClient
 from packages.l1_dsh_engine.engine import DshEngine
 from packages.l2_agent_kernel.browser_sandbox import BrowserSandboxManager
+from packages.l2_agent_kernel.llm_proxy import mount_llm_proxy_routes
 from packages.l2_agent_kernel.mcp_projector import McpProjector
 from packages.l2_agent_kernel.models import ModelRegistry
 from packages.l2_agent_kernel.plugins import KernelPlugin, PluginHost, TenantContext
 from packages.l2_agent_kernel.storage import JsonFileStorage, StorageAdapter
 from packages.l2_agent_kernel.streaming import run_streaming_task
-
-_MIO_PT_RE = re.compile(r"<!--mio-pt:([A-Za-z0-9_-]+)-->\n?")
-
-TOOL_INTENT_RE = re.compile(
-    r"(https?://|瀏覽器|打开网页|打開網頁|搜索|搜尋|查一下|查詢|查询|抓取|網頁|网页|MCP|curl|檔案|文件|附件|訂票|票價|餐廳|房態"
-    r"|\b(?:search|browse|fetch|scrape|website|webpage|price|ticket|tickets|flight|flights|hotel|hotels|restaurant|weather|news|url|file|upload|attachment|open\s+page|look\s+up)\b)",
-    re.IGNORECASE,
-)
 
 
 def _normalize_lang(raw: str | None) -> str:
@@ -240,16 +232,20 @@ class AgentKernel:
         self._mount_core_routes(fastapi_app)
         self.plugins.mount_all_routes(fastapi_app, self)
 
-        @fastapi_app.on_event("startup")
-        async def _on_startup() -> None:
-            flag = (os.environ.get("MIO_PREWARM_DAEMON") or "1").strip().lower()
-            if flag not in ("0", "false", "no", "off") and os.environ.get("MIRROR_PORT"):
-                self._daemon_warmup_task = asyncio.create_task(self.prewarm_daemon())
+        prev_lifespan = fastapi_app.router.lifespan_context
 
-        @fastapi_app.on_event("shutdown")
-        async def _on_shutdown() -> None:
-            await self.stop()
+        @contextlib.asynccontextmanager
+        async def _kernel_lifespan(app_instance: FastAPI):
+            async with prev_lifespan(app_instance):
+                flag = (os.environ.get("MIO_PREWARM_DAEMON") or "1").strip().lower()
+                if flag not in ("0", "false", "no", "off") and os.environ.get("MIRROR_PORT"):
+                    self._daemon_warmup_task = asyncio.create_task(self.prewarm_daemon())
+                try:
+                    yield
+                finally:
+                    await self.stop()
 
+        fastapi_app.router.lifespan_context = _kernel_lifespan
         return fastapi_app
 
     async def stop(self) -> None:
@@ -279,6 +275,11 @@ class AgentKernel:
         self.storage.set("traces", ctx.owner_key, traces[:100])
 
     def _mount_core_routes(self, app: FastAPI) -> None:
+        self._mount_system_routes(app)
+        self._mount_control_and_task_routes(app)
+        mount_llm_proxy_routes(app, self)
+
+    def _mount_system_routes(self, app: FastAPI) -> None:
         @app.get("/api/mirror/health")
         async def health() -> dict[str, Any]:
             rt = self.engine.resolve_runtime()
@@ -333,6 +334,7 @@ class AgentKernel:
         async def list_models() -> dict[str, Any]:
             return {"ok": True, "models": self.models.list_public()}
 
+    def _mount_control_and_task_routes(self, app: FastAPI) -> None:
         @app.post("/api/mirror/sandbox/control")
         async def create_sandbox_control(request: Request) -> dict[str, Any]:
             ctx = await self.resolve_ctx(request)
@@ -498,204 +500,6 @@ class AgentKernel:
             bg = asyncio.create_task(runner())
             self._active_tasks[task_id] = (bg, cancel_ev, ctx.owner_key)
             return JSONResponse({"ok": True, "taskId": task_id, "conversationId": conv_id, "streaming": True, "useDsh": use_dsh})
-
-        @app.post("/internal/llm/{proxy_tok}/v1/chat/completions")
-        async def internal_llm_proxy(request: Request, proxy_tok: str) -> Any:
-            """Loopback-only ModelStreamProxy so DSH inherits L2's 4-mode thinking matrix."""
-            peer = (request.client.host if request.client else "") or ""
-            if (
-                peer not in ("127.0.0.1", "::1", "localhost")
-                or request.headers.get("x-forwarded-for")
-                or request.headers.get("x-real-ip")
-            ):
-                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
-            body = await request.json()
-            resolved_tok = proxy_tok
-            if proxy_tok == self._daemon_proxy_secret:
-                resolved_tok = ""
-                msgs = body.get("messages")
-                if isinstance(msgs, list):
-                    for m in msgs:
-                        if not isinstance(m, dict):
-                            continue
-                        content = m.get("content")
-                        if isinstance(content, str):
-                            match = _MIO_PT_RE.search(content)
-                            if match:
-                                if not resolved_tok:
-                                    resolved_tok = match.group(1)
-                                m["content"] = _MIO_PT_RE.sub("", content)
-                        elif isinstance(content, list):
-                            for part in content:
-                                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                                    match = _MIO_PT_RE.search(part["text"])
-                                    if match:
-                                        if not resolved_tok:
-                                            resolved_tok = match.group(1)
-                                        part["text"] = _MIO_PT_RE.sub("", part["text"])
-            pctx = self._proxy_contexts.get(resolved_tok)
-            if not pctx:
-                return JSONResponse({"ok": False, "error": "INVALID_PROXY_TOKEN"}, status_code=401)
-            model_id = pctx.get("model_id") or body.get("model")
-            adapted = self.models.apply_thinking_params(body, model_id, pctx.get("thinking_req"))
-            model_vars = self.engine.load_model_env()
-            base_url = (model_vars.get("DEEPSEEK_BASE_URL") or model_vars.get("OPENAI_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/")
-            api_key = model_vars.get("DEEPSEEK_API_KEY") or model_vars.get("OPENAI_API_KEY") or ""
-            upstream = f"{base_url}/chat/completions" if not base_url.endswith("/chat/completions") else base_url
-            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-            if adapted.get("stream"):
-                adapted.setdefault("stream_options", {"include_usage": True})
-
-                async def _stream_gen():
-                    buf = ""
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-                        async with client.stream("POST", upstream, json=adapted, headers=headers) as resp:
-                            async for chunk in resp.aiter_bytes():
-                                yield chunk
-                                try:
-                                    buf += chunk.decode("utf-8", errors="ignore")
-                                    while "\n" in buf:
-                                        line, buf = buf.split("\n", 1)
-                                        line = line.strip()
-                                        if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
-                                            obj = json.loads(line[5:].strip())
-                                            u = obj.get("usage")
-                                            if isinstance(u, dict) and (u.get("total_tokens") or u.get("prompt_tokens")):
-                                                acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-                                                acc["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                                                acc["completion_tokens"] += int(u.get("completion_tokens") or 0)
-                                                acc["total_tokens"] += int(u.get("total_tokens") or 0)
-                                except Exception:
-                                    pass
-
-                return StreamingResponse(_stream_gen(), media_type="text/event-stream")
-
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-                resp = await client.post(upstream, json=adapted, headers=headers)
-                data = resp.json()
-                u = data.get("usage") if isinstance(data, dict) else None
-                if isinstance(u, dict) and (u.get("total_tokens") or u.get("prompt_tokens")):
-                    acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-                    acc["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                    acc["completion_tokens"] += int(u.get("completion_tokens") or 0)
-                    acc["total_tokens"] += int(u.get("total_tokens") or 0)
-                return JSONResponse(data, status_code=resp.status_code)
-
-        @app.post("/internal/llm/{proxy_tok}/v1/messages")
-        async def internal_anthropic_messages_proxy(request: Request, proxy_tok: str) -> Any:
-            """Loopback-only Anthropic Messages API proxy for DSH `llm-deepseek`."""
-            peer = (request.client.host if request.client else "") or ""
-            if (
-                peer not in ("127.0.0.1", "::1", "localhost")
-                or request.headers.get("x-forwarded-for")
-                or request.headers.get("x-real-ip")
-            ):
-                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
-            body = await request.json()
-            resolved_tok = proxy_tok
-            if proxy_tok == self._daemon_proxy_secret:
-                resolved_tok = ""
-                msgs = body.get("messages")
-                if isinstance(msgs, list):
-                    for m in msgs:
-                        if not isinstance(m, dict):
-                            continue
-                        content = m.get("content")
-                        if isinstance(content, str):
-                            match = _MIO_PT_RE.search(content)
-                            if match:
-                                if not resolved_tok:
-                                    resolved_tok = match.group(1)
-                                m["content"] = _MIO_PT_RE.sub("", content)
-                        elif isinstance(content, list):
-                            for part in content:
-                                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                                    match = _MIO_PT_RE.search(part["text"])
-                                    if match:
-                                        if not resolved_tok:
-                                            resolved_tok = match.group(1)
-                                        part["text"] = _MIO_PT_RE.sub("", part["text"])
-            pctx = self._proxy_contexts.get(resolved_tok)
-            if not pctx:
-                return JSONResponse({"ok": False, "error": "INVALID_PROXY_TOKEN"}, status_code=401)
-
-            model_id = pctx.get("model_id") or body.get("model")
-            spec = self.models.get(model_id)
-            adapted = dict(body)
-            if model_id:
-                adapted["model"] = spec.upstream_model or spec.id
-
-            treq = pctx.get("thinking_req")
-            if isinstance(treq, dict) and spec.thinking.mode == "toggleable":
-                if treq.get("enabled") is False:
-                    adapted["thinking"] = {"type": "disabled"}
-                elif treq.get("enabled") is True and "thinking" not in adapted:
-                    adapted["thinking"] = {"type": "enabled", "budget_tokens": 4096}
-            elif spec.thinking.mode == "none":
-                adapted.pop("thinking", None)
-
-            model_vars = self.engine.load_model_env()
-            base_url = (
-                model_vars.get("DEEPSEEK_BASE_URL")
-                or model_vars.get("OPENAI_BASE_URL")
-                or "https://api.deepseek.com/anthropic/v1"
-            ).rstrip("/")
-            api_key = model_vars.get("DEEPSEEK_API_KEY") or model_vars.get("OPENAI_API_KEY") or ""
-            upstream = f"{base_url}/messages" if not base_url.endswith("/messages") else base_url
-
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-            if api_key:
-                headers["x-api-key"] = api_key
-                headers["Authorization"] = f"Bearer {api_key}"
-            for passthrough in ("anthropic-version", "anthropic-beta", "user-agent"):
-                val = request.headers.get(passthrough)
-                if val:
-                    headers[passthrough] = val
-
-            if adapted.get("stream"):
-                async def _anthropic_stream_gen():
-                    buf = ""
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-                        async with client.stream("POST", upstream, json=adapted, headers=headers) as resp:
-                            async for chunk in resp.aiter_bytes():
-                                yield chunk
-                                try:
-                                    buf += chunk.decode("utf-8", errors="ignore")
-                                    while "\n" in buf:
-                                        line, buf = buf.split("\n", 1)
-                                        line = line.strip()
-                                        if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
-                                            obj = json.loads(line[5:].strip())
-                                            u = None
-                                            if isinstance(obj.get("usage"), dict):
-                                                u = obj["usage"]
-                                            elif isinstance(obj.get("message"), dict) and isinstance(obj["message"].get("usage"), dict):
-                                                u = obj["message"]["usage"]
-                                            if u:
-                                                acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-                                                inp = int(u.get("input_tokens") or 0)
-                                                out = int(u.get("output_tokens") or 0)
-                                                if inp:
-                                                    acc["prompt_tokens"] += inp
-                                                if out:
-                                                    acc["completion_tokens"] += out
-                                                acc["total_tokens"] = acc["prompt_tokens"] + acc["completion_tokens"]
-                                except Exception:
-                                    pass
-
-                return StreamingResponse(_anthropic_stream_gen(), media_type="text/event-stream")
-
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-                resp = await client.post(upstream, json=adapted, headers=headers)
-                data = resp.json()
-                u = data.get("usage") if isinstance(data, dict) else None
-                if isinstance(u, dict):
-                    acc = pctx.setdefault("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-                    acc["prompt_tokens"] += int(u.get("input_tokens") or 0)
-                    acc["completion_tokens"] += int(u.get("output_tokens") or 0)
-                    acc["total_tokens"] = acc["prompt_tokens"] + acc["completion_tokens"]
-                return JSONResponse(data, status_code=resp.status_code)
 
         @app.get("/api/mirror/conversations/{conv_id}/history")
         async def get_conversation_history(request: Request, conv_id: str) -> dict[str, Any]:

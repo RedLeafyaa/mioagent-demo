@@ -152,17 +152,6 @@ class McpProjector:
                     args=[str(self._py_browser_mcp_script)],
                 )
             )
-        elif self.engine.mcp_browser_server.is_file():
-            self._system_mcps.append(
-                McpServerSpec(
-                    id="browser",
-                    name="System Browser Sandbox",
-                    scope="system",
-                    transport="stdio",
-                    command=self.engine.node_bin,
-                    args=[str(self.engine.mcp_browser_server)],
-                )
-            )
         if self.engine.mcp_docs_server.is_file():
             self._system_mcps.append(
                 McpServerSpec(
