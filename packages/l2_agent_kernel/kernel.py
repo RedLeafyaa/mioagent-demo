@@ -57,40 +57,47 @@ def _normalize_lang(raw: str | None) -> str:
 
 
 class ControlWsHub:
-    """Manages per-conversation Control WebSocket connections & short-lived tokens."""
+    """Manages per-(owner_key, conv_id) Control WebSocket connections & short-lived tokens."""
 
     def __init__(self) -> None:
-        self._tokens: dict[str, tuple[str, float]] = {}  # token -> (conv_id, expires_at)
-        self._sockets: dict[str, set[WebSocket]] = {}
+        self._tokens: dict[str, tuple[str, str, float]] = {}  # token -> (owner_key, conv_id, expires_at)
+        self._sockets: dict[str, set[WebSocket]] = {}  # channel_key (owner_key:conv_id) -> sockets
 
-    def issue_token(self, conv_id: str, ttl_sec: float = 300.0) -> str:
+    @staticmethod
+    def channel_key(owner_key: str, conv_id: str) -> str:
+        return f"{owner_key}:{conv_id}"
+
+    def issue_token(self, owner_key: str, conv_id: str, ttl_sec: float = 300.0) -> str:
         tok = secrets.token_urlsafe(24)
-        self._tokens[tok] = (conv_id, time.time() + ttl_sec)
+        self._tokens[tok] = (owner_key, conv_id, time.time() + ttl_sec)
         # prune expired
         now = time.time()
-        for k in [k for k, (_, exp) in self._tokens.items() if exp < now]:
+        for k in [k for k, (_, _, exp) in self._tokens.items() if exp < now]:
             self._tokens.pop(k, None)
         return tok
 
-    def verify_token(self, token: str, conv_id: str) -> bool:
+    def verify_token(self, token: str, conv_id: str) -> str | None:
+        """Verify token for conv_id and return bound channel_key, or None if invalid."""
         entry = self._tokens.get(token)
         if not entry:
-            return False
-        bound_conv, exp = entry
-        return bound_conv == conv_id and exp >= time.time()
+            return None
+        owner_key, bound_conv, exp = entry
+        if bound_conv != conv_id or exp < time.time():
+            return None
+        return self.channel_key(owner_key, conv_id)
 
-    def attach(self, conv_id: str, ws: WebSocket) -> None:
-        self._sockets.setdefault(conv_id, set()).add(ws)
+    def attach(self, channel_key: str, ws: WebSocket) -> None:
+        self._sockets.setdefault(channel_key, set()).add(ws)
 
-    def detach(self, conv_id: str, ws: WebSocket) -> None:
-        bucket = self._sockets.get(conv_id)
+    def detach(self, channel_key: str, ws: WebSocket) -> None:
+        bucket = self._sockets.get(channel_key)
         if bucket:
             bucket.discard(ws)
             if not bucket:
-                self._sockets.pop(conv_id, None)
+                self._sockets.pop(channel_key, None)
 
-    async def broadcast(self, conv_id: str, event: dict[str, Any]) -> None:
-        bucket = list(self._sockets.get(conv_id, ()))
+    async def broadcast(self, channel_key: str, event: dict[str, Any]) -> None:
+        bucket = list(self._sockets.get(channel_key, ()))
         if not bucket:
             return
         dead: list[WebSocket] = []
@@ -100,7 +107,7 @@ class ControlWsHub:
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self.detach(conv_id, ws)
+            self.detach(channel_key, ws)
 
 
 class AgentKernel:
@@ -175,15 +182,22 @@ class AgentKernel:
         claimed_user = (request.headers.get("x-user-id") or "anon").strip() or "anon"
         conv_id = (request.headers.get("x-conversation-id") or "conv-default").strip() or "conv-default"
 
-        # If a valid server-issued session token is provided, trust ONLY the token's identity
+        # If a valid server-issued session token is provided, trust ONLY the token's identity.
+        # If an invalid/expired token is sent, NEVER fall back to trusting X-User-Id.
+        authenticated = False
         if sess_tok:
             sess = self.storage.get("auth_sessions", sess_tok)
             if isinstance(sess, dict) and sess.get("userId"):
                 tenant_id = str(sess.get("tenantId") or tenant_id)
                 claimed_user = str(sess["userId"])
-        else:
-            # Prevent unauthenticated header spoofing against registered accounts
-            if claimed_user != "anon" and self.storage.get("accounts", claimed_user):
+                authenticated = True
+            else:
+                sess_tok = ""
+                claimed_user = "anon"
+
+        if not authenticated and claimed_user != "anon":
+            # Prevent unauthenticated header spoofing against registered accounts AND IP-bound guests
+            if claimed_user.startswith("guest_") or self.storage.get("accounts", claimed_user):
                 claimed_user = "anon"
 
         raw_lang = (request.headers.get("x-accept-language") or request.headers.get("accept-language") or "").strip()
@@ -255,15 +269,27 @@ class AgentKernel:
             }
 
         @app.post("/api/mirror/system/config")
-        async def update_system_config(request: Request) -> dict[str, Any]:
+        async def update_system_config(request: Request) -> JSONResponse:
+            peer = (request.client.host if request.client else "") or ""
+            is_direct_loopback = (
+                peer in ("127.0.0.1", "::1", "localhost", "testclient")
+                and not request.headers.get("x-forwarded-for")
+                and not request.headers.get("x-real-ip")
+            )
+            admin_secret = (os.environ.get("MIO_ADMIN_TOKEN") or "").strip()
+            has_admin_token = bool(admin_secret and request.headers.get("x-admin-token") == admin_secret)
+            if not (is_direct_loopback or has_admin_token):
+                return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
             body = await request.json()
             if "curlMcpEnabled" in body:
                 self.projector.set_curl_mcp_enabled(bool(body["curlMcpEnabled"]))
-            return {
-                "ok": True,
-                "curlMcpEnabled": self.projector.curl_mcp_enabled,
-                "browserAvailable": self.browser_sandbox.is_available(),
-            }
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "curlMcpEnabled": self.projector.curl_mcp_enabled,
+                    "browserAvailable": self.browser_sandbox.is_available(),
+                }
+            )
 
         @app.get("/api/mirror/models")
         async def list_models() -> dict[str, Any]:
@@ -272,7 +298,7 @@ class AgentKernel:
         @app.post("/api/mirror/sandbox/control")
         async def create_sandbox_control(request: Request) -> dict[str, Any]:
             ctx = await self.resolve_ctx(request)
-            token = self.ws_hub.issue_token(ctx.conversation_id)
+            token = self.ws_hub.issue_token(ctx.owner_key, ctx.conversation_id)
             return {
                 "ok": True,
                 "token": token,
@@ -292,12 +318,13 @@ class AgentKernel:
                     chosen = p
                     token = p[len("bearer.") :]
                     break
-            if not token or not self.ws_hub.verify_token(token, conv_id):
+            channel_key = self.ws_hub.verify_token(token, conv_id) if token else None
+            if not channel_key:
                 await websocket.close(code=4401)
                 return
 
             await websocket.accept(subprotocol=chosen)
-            self.ws_hub.attach(conv_id, websocket)
+            self.ws_hub.attach(channel_key, websocket)
             try:
                 await websocket.send_json({"type": "hello", "channel": "sandbox.control", "conversationId": conv_id})
                 while True:
@@ -309,7 +336,7 @@ class AgentKernel:
             except Exception:
                 pass
             finally:
-                self.ws_hub.detach(conv_id, websocket)
+                self.ws_hub.detach(channel_key, websocket)
 
         @app.post("/api/mirror/tasks")
         async def create_task(request: Request) -> JSONResponse:
@@ -369,8 +396,10 @@ class AgentKernel:
                 "MIO_LANG": ctx.lang or "zh-TW",
             }
 
+            ws_channel = self.ws_hub.channel_key(ctx.owner_key, conv_id)
+
             async def emit(event: dict[str, Any]) -> None:
-                await self.ws_hub.broadcast(conv_id, event)
+                await self.ws_hub.broadcast(ws_channel, event)
                 await self.plugins.emit_task_event(ctx, event)
 
             async def runner() -> None:
@@ -431,7 +460,12 @@ class AgentKernel:
         @app.post("/internal/llm/{proxy_tok}/v1/chat/completions")
         async def internal_llm_proxy(request: Request, proxy_tok: str) -> Any:
             """Loopback-only ModelStreamProxy so DSH inherits L2's 4-mode thinking matrix."""
-            if self.get_client_ip(request) not in ("127.0.0.1", "::1", "localhost"):
+            peer = (request.client.host if request.client else "") or ""
+            if (
+                peer not in ("127.0.0.1", "::1", "localhost")
+                or request.headers.get("x-forwarded-for")
+                or request.headers.get("x-real-ip")
+            ):
                 return JSONResponse({"ok": False, "error": "FORBIDDEN"}, status_code=403)
             pctx = self._proxy_contexts.get(proxy_tok)
             if not pctx:
@@ -535,7 +569,7 @@ class AgentKernel:
                 "height": sess.height,
             }
             await self.ws_hub.broadcast(
-                conv_id,
+                self.ws_hub.channel_key(ctx.owner_key, conv_id),
                 {
                     "type": "sandbox.ready",
                     "sessionId": sess.session_id,
