@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 720" width="1160" height="720" role="img" aria-label="MioAgent End-to-End Request and Streaming Flow">
+  <defs>
+    <style>
+      .font { font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+      .title { font-size: 22px; font-weight: 700; fill: #1F2421; }
+      .subtitle { font-size: 13px; font-weight: 400; fill: #5A625E; }
+      .step-num { font-size: 11px; font-weight: 700; fill: #FFFFFF; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #1F2421; }
+      .card-line { font-size: 11.5px; font-weight: 400; fill: #4E5652; }
+      .stage-tag { font-size: 12px; font-weight: 700; fill: #3B5998; }
+      .edge-label { font-size: 11px; font-weight: 600; fill: #6B726E; }
+      .footer { font-size: 11.5px; font-weight: 500; fill: #5A625E; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#8C8578"/>
+    </marker>
+    <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#3B5998"/>
+    </marker>
+    <filter id="shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#1F2421" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="8" y="8" width="1144" height="704" rx="16" fill="#FAF8F4" stroke="#E4DDD0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="40" y="46" class="font title">MioAgent · End-to-End Request, DSH Tooling &amp; Streaming Flow</text>
+  <text x="40" y="68" class="font subtitle">从访问鉴权与语言适配、多轮记忆装配、默认 DSH 工具调度，到逐 Token 流式推送与额度落盘的完整闭环</text>
+
+  <!-- ==================== ROW 1: Entry & Preparation ==================== -->
+  <g filter="url(#shadow)">
+    <!-- Step 1 -->
+    <rect x="40" y="96" width="244" height="122" rx="10" fill="#FFFFFF" stroke="#E7C2B2" stroke-width="1.3"/>
+    <rect x="54" y="108" width="56" height="20" rx="5" fill="#C85A32"/>
+    <text x="82" y="122" text-anchor="middle" class="font step-num">STEP 1</text>
+    <text x="118" y="123" class="font card-title">访问与鉴权门禁</text>
+    <text x="54" y="146" class="font card-line">• 5 级自动语言检测 (繁/简/EN)</text>
+    <text x="54" y="165" class="font card-line">• 登录/注册 (scrypt) 或「免账号使用」</text>
+    <text x="54" y="184" class="font card-line">• 绑定 IP Hash 或正式 Session Token</text>
+    <text x="54" y="203" class="font card-line">• 自动同步云端语言与日/夜主题</text>
+
+    <!-- Step 2 -->
+    <rect x="318" y="96" width="244" height="122" rx="10" fill="#FFFFFF" stroke="#C4CEE8" stroke-width="1.3"/>
+    <rect x="332" y="108" width="56" height="20" rx="5" fill="#3B5998"/>
+    <text x="360" y="122" text-anchor="middle" class="font step-num">STEP 2</text>
+    <text x="396" y="123" class="font card-title">任务提交与隔离解析</text>
+    <text x="332" y="146" class="font card-line">• POST /api/mirror/tasks</text>
+    <text x="332" y="165" class="font card-line">• 携带 Token、模型、思考参数与 lang</text>
+    <text x="332" y="184" class="font card-line">• 服务端校验 Token，阻断 Header 伪造</text>
+    <text x="332" y="203" class="font card-line">• 锁定租户键 owner_key (tenant:user)</text>
+
+    <!-- Step 3 -->
+    <rect x="596" y="96" width="244" height="122" rx="10" fill="#FFFFFF" stroke="#BBD8CA" stroke-width="1.3"/>
+    <rect x="610" y="108" width="56" height="20" rx="5" fill="#2F6F5E"/>
+    <text x="638" y="122" text-anchor="middle" class="font step-num">STEP 3</text>
+    <text x="674" y="123" class="font card-title">记忆与多轮上下文</text>
+    <text x="610" y="146" class="font card-line">• PersonaPlugin 注入双语 SOUL</text>
+    <text x="610" y="165" class="font card-line">• 注入用户长期记忆摘要与条目</text>
+    <text x="610" y="184" class="font card-line">• 读取 conversations 最近 16 轮历史</text>
+    <text x="610" y="203" class="font card-line">• 自动对齐英文 / 繁简中文回复策略</text>
+
+    <!-- Step 4 -->
+    <rect x="874" y="96" width="246" height="122" rx="10" fill="#FFFFFF" stroke="#C4CEE8" stroke-width="1.3"/>
+    <rect x="888" y="108" width="56" height="20" rx="5" fill="#3B5998"/>
+    <text x="916" y="122" text-anchor="middle" class="font step-num">STEP 4</text>
+    <text x="952" y="123" class="font card-title">双层 MCP 临时投影</text>
+    <text x="888" y="146" class="font card-line">• 挂载内建 sys__curl (空沙箱免审批)</text>
+    <text x="888" y="165" class="font card-line">• 挂载原生 Python 浏览器沙箱 MCP</text>
+    <text x="888" y="184" class="font card-line">• AES-256-GCM 解密用户 HTTPS MCP</text>
+    <text x="888" y="203" class="font card-line">• 写入 0600 临时 --patch YAML</text>
+  </g>
+
+  <!-- Arrows Row 1 -->
+  <line x1="284" y1="157" x2="316" y2="157" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+  <line x1="562" y1="157" x2="594" y2="157" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+  <line x1="840" y1="157" x2="872" y2="157" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+
+  <!-- Connector Row 1 -> Row 2 -->
+  <path d="M 997 218 L 997 244 L 210 244 L 210 264" fill="none" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="580" y="238" text-anchor="middle" class="font edge-label">默认进入 L1 DSH 统一执行引擎 (useDsh=True；无 DSH 时自动回退 L2 直连 SSE)</text>
+
+  <!-- ==================== ROW 2: Core DSH Execution Stage ==================== -->
+  <rect x="40" y="266" width="1080" height="178" rx="12" fill="#F3F5FB" stroke="#C4CEE8" stroke-width="1.3"/>
+  <text x="58" y="290" class="font stage-tag">CORE EXECUTION LOOP · DSH + Loopback Proxy + Sandboxed MCP</text>
+
+  <g filter="url(#shadow)">
+    <!-- Step 5 -->
+    <rect x="58" y="304" width="312" height="124" rx="10" fill="#FFFFFF" stroke="#E2D2B2" stroke-width="1.3"/>
+    <rect x="72" y="316" width="56" height="20" rx="5" fill="#9A6B20"/>
+    <text x="100" y="330" text-anchor="middle" class="font step-num">STEP 5</text>
+    <text x="136" y="331" class="font card-title">L1 DSH 子进程编排</text>
+    <text x="72" y="354" class="font card-line">• 启动 dsh --profile headless --json</text>
+    <text x="72" y="373" class="font card-line">• 挂载 assistant-stream-bridge.js 逐字桥接</text>
+    <text x="72" y="392" class="font card-line">• 在 .agent-workspaces/&lt;tenant&gt; 隔离运行</text>
+    <text x="72" y="411" class="font card-line">• 实时输出 NDJSON delta / step / final</text>
+
+    <!-- Step 6 -->
+    <rect x="424" y="304" width="312" height="124" rx="10" fill="#FFFFFF" stroke="#C4CEE8" stroke-width="1.3"/>
+    <rect x="438" y="316" width="56" height="20" rx="5" fill="#3B5998"/>
+    <text x="466" y="330" text-anchor="middle" class="font step-num">STEP 6</text>
+    <text x="502" y="331" class="font card-title">Loopback ModelStreamProxy</text>
+    <text x="438" y="354" class="font card-line">• /internal/llm/{proxy_tok}/v1 仅限本机</text>
+    <text x="438" y="373" class="font card-line">• 注入 4 模式思考矩阵 (开/关/强度/仅思考)</text>
+    <text x="438" y="392" class="font card-line">• 零缓冲透传上游 OpenAI 兼容 SSE 流</text>
+    <text x="438" y="411" class="font card-line">• 旁路捕获真实 prompt/completion tokens</text>
+
+    <!-- Step 7 -->
+    <rect x="790" y="304" width="312" height="124" rx="10" fill="#FFFFFF" stroke="#BBD8CA" stroke-width="1.3"/>
+    <rect x="804" y="316" width="56" height="20" rx="5" fill="#2F6F5E"/>
+    <text x="832" y="330" text-anchor="middle" class="font step-num">STEP 7</text>
+    <text x="868" y="331" class="font card-title">沙箱工具按需执行</text>
+    <text x="804" y="354" class="font card-line">• sys__curl：常驻空沙箱，逐跳 SSRF 校验</text>
+    <text x="804" y="373" class="font card-line">• BrowserSandbox：CDP JPEG 推流+接管</text>
+    <text x="804" y="392" class="font card-line">• 用户 HTTPS MCP：隔离凭证，禁 stdio</text>
+    <text x="804" y="411" class="font card-line">• 后端可一键关闭 sys__curl 测浏览器</text>
+  </g>
+
+  <!-- Bidirectional arrows inside Row 2 -->
+  <line x1="372" y1="366" x2="422" y2="366" stroke="#3B5998" stroke-width="1.7" marker-start="url(#arr-accent)" marker-end="url(#arr-accent)"/>
+  <text x="397" y="356" text-anchor="middle" class="font edge-label">LLM</text>
+
+  <line x1="738" y1="366" x2="788" y2="366" stroke="#3B5998" stroke-width="1.7" marker-start="url(#arr-accent)" marker-end="url(#arr-accent)"/>
+  <text x="763" y="356" text-anchor="middle" class="font edge-label">MCP</text>
+
+  <!-- Connector Row 2 -> Row 3 -->
+  <path d="M 210 444 L 210 486" fill="none" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+  <text x="224" y="472" class="font edge-label">NDJSON 逐行读取 · 绝不等待任务结束才输出</text>
+
+  <!-- ==================== ROW 3: Streaming, Persistence & Cleanup ==================== -->
+  <g filter="url(#shadow)">
+    <!-- Step 8 -->
+    <rect x="40" y="490" width="336" height="142" rx="10" fill="#FFFFFF" stroke="#E7C2B2" stroke-width="1.3"/>
+    <rect x="54" y="502" width="56" height="20" rx="5" fill="#C85A32"/>
+    <text x="82" y="516" text-anchor="middle" class="font step-num">STEP 8</text>
+    <text x="118" y="517" class="font card-title">真流式推送至前端</text>
+    <text x="54" y="542" class="font card-line">• DeltaCoalescer (35ms 聚合防抖动)</text>
+    <text x="54" y="562" class="font card-line">• 实时推送 thinking.delta / chat.delta</text>
+    <text x="54" y="582" class="font card-line">• 工具调用实时推送 task.step 状态卡</text>
+    <text x="54" y="602" class="font card-line">• 收到 final 立即发送快照并优雅回收 DSH</text>
+    <text x="54" y="622" class="font card-line">• 支持用户随时点击中止 (cancel_event)</text>
+
+    <!-- Step 9 -->
+    <rect x="412" y="490" width="336" height="142" rx="10" fill="#FFFFFF" stroke="#BBD8CA" stroke-width="1.3"/>
+    <rect x="426" y="502" width="56" height="20" rx="5" fill="#2F6F5E"/>
+    <text x="454" y="516" text-anchor="middle" class="font step-num">STEP 9</text>
+    <text x="490" y="517" class="font card-title">记忆联动与额度记账</text>
+    <text x="426" y="542" class="font card-line">• 本轮问答写回 conversations (留最近 40 条)</text>
+    <text x="426" y="562" class="font card-line">• 下一轮 DSH 自动继承完整短期上下文</text>
+    <text x="426" y="582" class="font card-line">• QuotaManager 按模型倍率折算 DeepSeek</text>
+    <text x="426" y="602" class="font card-line">  等效 Token 并实时更新设置页 100% 圆盘</text>
+    <text x="426" y="622" class="font card-line">• 写入任务追踪 traces 供右侧检视器查看</text>
+
+    <!-- Step 10 -->
+    <rect x="784" y="490" width="336" height="142" rx="10" fill="#FFFFFF" stroke="#C4CEE8" stroke-width="1.3"/>
+    <rect x="798" y="502" width="64" height="20" rx="5" fill="#3B5998"/>
+    <text x="830" y="516" text-anchor="middle" class="font step-num">STEP 10</text>
+    <text x="870" y="517" class="font card-title">资源清理与安全登出</text>
+    <text x="798" y="542" class="font card-line">• 任务结束自动删除 0600 临时 MCP patch</text>
+    <text x="798" y="562" class="font card-line">• 销毁单次 loopback proxy_tok 上下文</text>
+    <text x="798" y="582" class="font card-line">• 关闭浏览器沙箱后进程回落至单进程 ~50 MB</text>
+    <text x="798" y="602" class="font card-line">• 退出登录触发 resetOnLogout：清空状态、</text>
+    <text x="798" y="622" class="font card-line">  重置回对话页并重新弹出锁定版 Auth Gate</text>
+  </g>
+
+  <!-- Arrows Row 3 -->
+  <line x1="376" y1="561" x2="410" y2="561" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+  <line x1="748" y1="561" x2="782" y2="561" stroke="#8C8578" stroke-width="1.7" marker-end="url(#arr)"/>
+
+  <!-- Footer -->
+  <rect x="40" y="654" width="1080" height="38" rx="8" fill="#F2EDE4" stroke="#E4DDD0"/>
+  <text x="580" y="677" text-anchor="middle" class="font footer">统一引擎 (DSH Default)  ·  全链路真流式 (DeltaCoalescer)  ·  短期+长期双层记忆联动  ·  租户/沙箱/凭证三重隔离</text>
+</svg>

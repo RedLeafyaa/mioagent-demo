@@ -4,12 +4,18 @@ A modular **4-Layer Python AI Agent Runtime & Multi-Tenant Workbench** featuring
 
 ## Architecture (L1–L4)
 
+![MioAgent 4-Layer Architecture](docs/architecture.svg)
+
 | Layer | Directory | Responsibility |
 | :--- | :--- | :--- |
 | **L1 — DSH Engine** | `packages/l1_dsh_engine/` | Encapsulates the upgradable DeepSeek Harness (DSH) CLI runtime, environment loading, and isolated task execution. |
 | **L2 — Agent Kernel** | `packages/l2_agent_kernel/` | Portable, UI-free multi-tenant FastAPI kernel: token streaming, 4-mode thinking matrix (`always_on`, `toggleable`, `effort`, `none`), two-tier MCP projector (AES-256-GCM encrypted user HTTP/HTTPS MCP + built-in `sys__curl`), native Python CDP screencast browser sandbox, and DeepSeek-equivalent token quota engine. |
 | **L3 — Demo Shell** | `apps/mio_demo/server/` | Pluggable business shell (`PersonaPlugin`, `UserMcpPlugin`, `WorkspacePlugin`): bilingual SOUL & memory injection, auth/guest sessions, preferences sync, goals, schedules, library, uploads, and usage metrics. |
 | **L4 — Editorial UI** | `web/` | Warm Paper (Light) × Softened Nocturne (Dark) web workbench with automatic browser-language detection, trilingual Auth Gate, Claude-style circular quota ring, live browser takeover canvas, and command palette (`⌘K`). |
+
+### Request & Memory Linkage Flow
+
+![MioAgent Request & Memory Flow](docs/request-flow.svg)
 
 See [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) for layer boundaries and interface contracts.
 
