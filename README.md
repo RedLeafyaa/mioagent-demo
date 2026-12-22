@@ -9,8 +9,8 @@ A modular **4-Layer Python AI Agent Runtime & Multi-Tenant Workbench** featuring
 | Layer | Directory | Responsibility |
 | :--- | :--- | :--- |
 | **L1 — DSH Engine** | `packages/l1_dsh_engine/` | Encapsulates the upgradable DeepSeek Harness (DSH) CLI runtime, environment loading, and isolated task execution. |
-| **L2 — Agent Kernel** | `packages/l2_agent_kernel/` | Portable, UI-free multi-tenant FastAPI kernel: token streaming, 4-mode thinking matrix (`always_on`, `toggleable`, `effort`, `none`), two-tier MCP projector (AES-256-GCM encrypted user HTTP/HTTPS MCP + built-in `sys__curl`), native Python CDP screencast browser sandbox, and DeepSeek-equivalent token quota engine. |
-| **L3 — Demo Shell** | `apps/mio_demo/server/` | Pluggable business shell (`PersonaPlugin`, `UserMcpPlugin`, `WorkspacePlugin`): bilingual SOUL & memory injection, auth/guest sessions, preferences sync, goals, schedules, library, uploads, and usage metrics. |
+| **L2 — Agent Kernel** | `packages/l2_agent_kernel/` | Portable, UI-free, billing-agnostic multi-tenant FastAPI kernel: token streaming, 4-mode thinking matrix (`always_on`, `toggleable`, `effort`, `none`), two-tier MCP projector (AES-256-GCM encrypted user HTTP/HTTPS MCP + built-in `sys__curl`), native Python CDP screencast browser sandbox, unified multi-turn `conversations` memory, and raw token usage telemetry. |
+| **L3 — Demo Shell** | `apps/mio_demo/server/` | Pluggable customer-facing business shell (`PersonaPlugin`, `UserMcpPlugin`, `WorkspacePlugin`, billing/quota): bilingual SOUL & memory injection, auth/guest sessions, DeepSeek-equivalent billing/quota persistence (local storage in Demo or MongoDB in host apps), preferences sync, goals, schedules, library, and uploads. |
 | **L4 — Editorial UI** | `web/` | Warm Paper (Light) × Softened Nocturne (Dark) web workbench with automatic browser-language detection, trilingual Auth Gate, Claude-style circular quota ring, live browser takeover canvas, and command palette (`⌘K`). |
 
 ### Request & Memory Linkage Flow
