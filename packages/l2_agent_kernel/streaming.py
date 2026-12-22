@@ -14,14 +14,21 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from packages.l1_dsh_engine.daemon import DshDaemonClient
 from packages.l1_dsh_engine.engine import DshEngine
 from packages.l2_agent_kernel.mcp_projector import McpProjector, McpServerSpec
 from packages.l2_agent_kernel.models import ModelRegistry, stream_openai_compatible_chat
 from packages.l2_agent_kernel.plugins import TenantContext
+
+BROWSER_MCP_INTENT_RE = re.compile(
+    r"(browser_session_open|browser_navigate|browser_extract_page|浏览器沙箱|瀏覽器沙箱|打开浏览器|打開瀏覽器|live\s+browser|visual\s+browser)",
+    re.IGNORECASE,
+)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -105,6 +112,9 @@ async def run_streaming_task(
     cancel_event: asyncio.Event,
     use_dsh: bool = False,
     proxy_base_url: str | None = None,
+    proxy_tok: str | None = None,
+    daemon: DshDaemonClient | None = None,
+    daemon_proxy_base_url: str | None = None,
     runtime_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a task with guaranteed real-time token & step streaming.
@@ -150,6 +160,9 @@ async def run_streaming_task(
             cancel_event=cancel_event,
             started=started,
             proxy_base_url=proxy_base_url,
+            proxy_tok=proxy_tok,
+            daemon=daemon,
+            daemon_proxy_base_url=daemon_proxy_base_url,
             runtime_env=runtime_env,
         )
 
@@ -264,6 +277,121 @@ async def run_streaming_task(
         return {"ok": False, "error": str(exc), "durationMs": int((time.monotonic() - started) * 1000)}
 
 
+async def _consume_dsh_event(
+    ev: dict[str, Any],
+    *,
+    task_id: str,
+    message_id: str,
+    emit: EventCallback,
+    coalescer: DeltaCoalescer,
+    state: dict[str, Any],
+) -> bool:
+    """Process one DSH NDJSON event (shared by warm daemon and one-shot fallback).
+
+    Returns True when a terminal `final` event is processed.
+    """
+    etype = ev.get("type")
+    if etype == "status":
+        u = ev.get("usage")
+        if isinstance(u, dict):
+            dsh_usage = state["usage"]
+            dsh_usage["prompt_tokens"] += int(u.get("inputTokens") or u.get("prompt_tokens") or 0)
+            dsh_usage["completion_tokens"] += int(u.get("outputTokens") or u.get("completion_tokens") or 0)
+            dsh_usage["total_tokens"] += int(u.get("totalTokens") or u.get("total_tokens") or 0)
+    elif etype == "text" and ev.get("delta") is True:
+        await coalescer.push_text(str(ev.get("text") or ""))
+    elif etype == "thinking" and ev.get("delta") is True:
+        await coalescer.push_thinking(str(ev.get("text") or ""))
+    elif etype == "text":
+        await coalescer.flush()
+        state["final_text"] = str(ev.get("text") or "")
+        await emit(
+            {
+                "type": "chat.message",
+                "role": "agent",
+                "taskId": task_id,
+                "messageId": message_id,
+                "text": state["final_text"],
+                "stream": "snapshot",
+                "ts": int(time.time() * 1000),
+            }
+        )
+    elif etype == "tool_call":
+        await coalescer.flush()
+        await emit(
+            {
+                "type": "task.step",
+                "taskId": task_id,
+                "stepId": ev.get("callId") or f"step-{int(time.time()*1000)}",
+                "title": str(ev.get("tool") or "tool"),
+                "status": "running",
+                "detail": json.dumps(ev.get("input") or {}, ensure_ascii=False)[:1000],
+                "ts": int(time.time() * 1000),
+            }
+        )
+    elif etype == "tool_result":
+        await coalescer.flush()
+        await emit(
+            {
+                "type": "task.step",
+                "taskId": task_id,
+                "stepId": ev.get("callId") or f"step-{int(time.time()*1000)}",
+                "title": "tool result",
+                "status": "error" if ev.get("error") else "done",
+                "detail": str(ev.get("error") or ev.get("result") or "")[:1000],
+                "ts": int(time.time() * 1000),
+            }
+        )
+    elif etype == "final":
+        state["got_final"] = True
+        await coalescer.flush()
+        reason = ev.get("reason")
+        if isinstance(reason, dict):
+            kind = reason.get("kind")
+            if kind == "cancelled":
+                state["cancelled"] = True
+            elif kind == "error":
+                err_obj = reason.get("error")
+                state["final_error"] = str(
+                    err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "DSH_ERROR"
+                )
+        if ev.get("text"):
+            state["final_text"] = str(ev["text"])
+            await emit(
+                {
+                    "type": "chat.message",
+                    "role": "agent",
+                    "taskId": task_id,
+                    "messageId": message_id,
+                    "text": state["final_text"],
+                    "stream": "snapshot",
+                    "ts": int(time.time() * 1000),
+                }
+            )
+        return True
+    return False
+
+
+def _build_dsh_prompt(
+    prompt: str,
+    system_parts: list[str],
+    history: list[dict[str, Any]] | None,
+) -> str:
+    prompt_sections: list[str] = list(system_parts) if system_parts else []
+    if history:
+        hist_lines: list[str] = []
+        for h in history:
+            role = h.get("role")
+            content = str(h.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                tag = "User" if role == "user" else "Assistant"
+                hist_lines.append(f"{tag}: {content}")
+        if hist_lines:
+            prompt_sections.append("[Recent Conversation]\n" + "\n".join(hist_lines))
+    prompt_sections.append(f"[Current User Request]\n{prompt}" if prompt_sections else prompt)
+    return "\n\n".join(prompt_sections)
+
+
 async def _run_via_dsh(
     *,
     engine: DshEngine,
@@ -281,16 +409,104 @@ async def _run_via_dsh(
     cancel_event: asyncio.Event,
     started: float,
     proxy_base_url: str | None = None,
+    proxy_tok: str | None = None,
+    daemon: DshDaemonClient | None = None,
+    daemon_proxy_base_url: str | None = None,
     runtime_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Spawn L1 DSH with V109 stream bridge + ephemeral MCP patch; read NDJSON line-by-line."""
-    rt = engine.resolve_runtime()
+    """Run L1 DSH via persistent warm daemon when eligible, else isolated one-shot DSH."""
     ws_dir = engine.ensure_workspace(ctx.tenant_id, ctx.user_id, ctx.conversation_id)
+    full_prompt = _build_dsh_prompt(prompt, system_parts, history)
+
+    has_enabled_l3_mcps = any(m.enabled for m in (l3_mcps or []))
+    needs_tenant_browser = bool(BROWSER_MCP_INTENT_RE.search(prompt or ""))
+    can_use_daemon = (
+        daemon is not None
+        and bool(daemon_proxy_base_url)
+        and bool(proxy_tok)
+        and not has_enabled_l3_mcps
+        and not needs_tenant_browser
+    )
+
+    if can_use_daemon and daemon is not None and daemon_proxy_base_url and proxy_tok:
+        ready = await daemon.ensure_started(
+            proxy_base_url=daemon_proxy_base_url,
+            mcp_patch_factory=lambda: projector.project_ephemeral_patch(
+                [],
+                include_system=True,
+                include_browser=False,
+            ),
+            curl_enabled=projector.curl_mcp_enabled,
+        )
+        if ready:
+            tagged_prompt = f"<!--mio-pt:{proxy_tok}-->\n{full_prompt}"
+            state: dict[str, Any] = {
+                "final_text": "",
+                "got_final": False,
+                "final_error": None,
+                "cancelled": False,
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+            async for ev in daemon.run_task_stream(
+                task_id=task_id,
+                cwd=str(ws_dir),
+                prompt=tagged_prompt,
+                cancel_event=cancel_event,
+            ):
+                done = await _consume_dsh_event(
+                    ev,
+                    task_id=task_id,
+                    message_id=message_id,
+                    emit=emit,
+                    coalescer=coalescer,
+                    state=state,
+                )
+                if done:
+                    break
+
+            await coalescer.flush()
+            if state["cancelled"] or cancel_event.is_set():
+                await emit(
+                    {
+                        "type": "agent.phase",
+                        "taskId": task_id,
+                        "phase": "cancelled",
+                        "final": True,
+                        "ts": int(time.time() * 1000),
+                    }
+                )
+                return {
+                    "ok": False,
+                    "error": "CANCELLED",
+                    "usage": state["usage"] if state["usage"]["total_tokens"] > 0 else {},
+                    "durationMs": int((time.monotonic() - started) * 1000),
+                }
+
+            ok = (not state["final_error"]) and state["got_final"]
+            await emit(
+                {
+                    "type": "agent.phase",
+                    "taskId": task_id,
+                    "phase": "done" if ok else "error",
+                    "final": True,
+                    "ts": int(time.time() * 1000),
+                }
+            )
+            return {
+                "ok": ok,
+                "finalText": state["final_text"],
+                "error": state["final_error"],
+                "usage": state["usage"] if state["usage"]["total_tokens"] > 0 else {},
+                "durationMs": int((time.monotonic() - started) * 1000),
+            }
+
+    # Isolated per-tenant one-shot DSH fallback (custom L3 MCPs, tenant browser MCP, or daemon unavailable)
+    rt = engine.resolve_runtime()
     ephemeral_files: list[Path] = []
     patch_args: list[str] = []
 
     try:
-        bridge_patch = engine.build_stream_bridge_patch()
+        bridge_patch = engine.build_stream_bridge_patch(proxy_base_url=proxy_base_url)
         if bridge_patch:
             ephemeral_files.append(bridge_patch)
             patch_args.extend(["--patch", str(bridge_patch)])
@@ -306,19 +522,6 @@ async def _run_via_dsh(
             ephemeral_files.append(mcp_patch)
             patch_args.extend(["--patch", str(mcp_patch)])
 
-        prompt_sections: list[str] = list(system_parts) if system_parts else []
-        if history:
-            hist_lines: list[str] = []
-            for h in history:
-                role = h.get("role")
-                content = str(h.get("content") or "").strip()
-                if role in ("user", "assistant") and content:
-                    tag = "User" if role == "user" else "Assistant"
-                    hist_lines.append(f"{tag}: {content}")
-            if hist_lines:
-                prompt_sections.append("[Recent Conversation]\n" + "\n".join(hist_lines))
-        prompt_sections.append(f"[Current User Request]\n{prompt}" if prompt_sections else prompt)
-        full_prompt = "\n\n".join(prompt_sections)
         cmd = [rt.bin_path, *patch_args, "--profile", "headless", "--json", "--add-dir", str(ws_dir), "-"]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -333,10 +536,13 @@ async def _run_via_dsh(
         await proc.stdin.drain()
         proc.stdin.close()
 
-        final_text = ""
-        got_final = False
-        final_error: str | None = None
-        dsh_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        state = {
+            "final_text": "",
+            "got_final": False,
+            "final_error": None,
+            "cancelled": False,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
         while True:
             if cancel_event.is_set():
                 proc.terminate()
@@ -354,83 +560,20 @@ async def _run_via_dsh(
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
-
-            etype = ev.get("type")
-            if etype == "status":
-                u = ev.get("usage")
-                if isinstance(u, dict):
-                    dsh_usage["prompt_tokens"] += int(u.get("inputTokens") or u.get("prompt_tokens") or 0)
-                    dsh_usage["completion_tokens"] += int(u.get("outputTokens") or u.get("completion_tokens") or 0)
-                    dsh_usage["total_tokens"] += int(u.get("totalTokens") or u.get("total_tokens") or 0)
-            elif etype == "text" and ev.get("delta") is True:
-                await coalescer.push_text(str(ev.get("text") or ""))
-            elif etype == "thinking" and ev.get("delta") is True:
-                await coalescer.push_thinking(str(ev.get("text") or ""))
-            elif etype == "text":
-                await coalescer.flush()
-                final_text = str(ev.get("text") or "")
-                await emit(
-                    {
-                        "type": "chat.message",
-                        "role": "agent",
-                        "taskId": task_id,
-                        "messageId": message_id,
-                        "text": final_text,
-                        "stream": "snapshot",
-                        "ts": int(time.time() * 1000),
-                    }
-                )
-            elif etype == "tool_call":
-                await coalescer.flush()
-                await emit(
-                    {
-                        "type": "task.step",
-                        "taskId": task_id,
-                        "stepId": ev.get("callId") or f"step-{int(time.time()*1000)}",
-                        "title": str(ev.get("tool") or "tool"),
-                        "status": "running",
-                        "detail": json.dumps(ev.get("input") or {}, ensure_ascii=False)[:1000],
-                        "ts": int(time.time() * 1000),
-                    }
-                )
-            elif etype == "tool_result":
-                await coalescer.flush()
-                await emit(
-                    {
-                        "type": "task.step",
-                        "taskId": task_id,
-                        "stepId": ev.get("callId") or f"step-{int(time.time()*1000)}",
-                        "title": "tool result",
-                        "status": "error" if ev.get("error") else "done",
-                        "detail": str(ev.get("error") or ev.get("result") or "")[:1000],
-                        "ts": int(time.time() * 1000),
-                    }
-                )
-            elif etype == "final":
-                got_final = True
-                await coalescer.flush()
-                reason = ev.get("reason")
-                if isinstance(reason, dict) and reason.get("kind") == "error":
-                    err_obj = reason.get("error")
-                    final_error = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "DSH_ERROR")
-                if ev.get("text"):
-                    final_text = str(ev["text"])
-                    await emit(
-                        {
-                            "type": "chat.message",
-                            "role": "agent",
-                            "taskId": task_id,
-                            "messageId": message_id,
-                            "text": final_text,
-                            "stream": "snapshot",
-                            "ts": int(time.time() * 1000),
-                        }
-                    )
+            done = await _consume_dsh_event(
+                ev,
+                task_id=task_id,
+                message_id=message_id,
+                emit=emit,
+                coalescer=coalescer,
+                state=state,
+            )
+            if done:
                 break
 
         if proc.returncode is None:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=1.0 if got_final else 10.0)
+                await asyncio.wait_for(proc.wait(), timeout=1.0 if state["got_final"] else 10.0)
             except asyncio.TimeoutError:
                 proc.terminate()
                 try:
@@ -438,7 +581,7 @@ async def _run_via_dsh(
                 except asyncio.TimeoutError:
                     proc.kill()
         await coalescer.flush()
-        ok = (not final_error) and (got_final or proc.returncode == 0)
+        ok = (not state["final_error"]) and (state["got_final"] or proc.returncode == 0)
         await emit(
             {
                 "type": "agent.phase",
@@ -450,9 +593,9 @@ async def _run_via_dsh(
         )
         return {
             "ok": ok,
-            "finalText": final_text,
-            "error": final_error,
-            "usage": dsh_usage if dsh_usage["total_tokens"] > 0 else {},
+            "finalText": state["final_text"],
+            "error": state["final_error"],
+            "usage": state["usage"] if state["usage"]["total_tokens"] > 0 else {},
             "durationMs": int((time.monotonic() - started) * 1000),
         }
     finally:

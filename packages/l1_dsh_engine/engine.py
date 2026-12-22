@@ -64,6 +64,7 @@ class DshEngine:
         self.node_bin = self.env.get("MIRROR_NODE_BIN") or shutil.which("node") or "node"
         bridges_dir = Path(__file__).resolve().parent / "bridges"
         self.stream_bridge_js = bridges_dir / "assistant-stream-bridge.js"
+        self.daemon_bridge_js = bridges_dir / "dsh-daemon-bridge.js"
         self.subagent_guard_js = bridges_dir / "subagent-guard.js"
         self.mcp_browser_server = Path(
             self.env.get("MIRROR_MCP_BROWSER_SERVER")
@@ -89,6 +90,7 @@ class DshEngine:
             "version": rt.version,
             "source": rt.source,
             "streamBridgeAvailable": self.stream_bridge_js.is_file(),
+            "daemonBridgeAvailable": self.daemon_bridge_js.is_file(),
             "warnings": rt.warnings,
         }
 
@@ -192,21 +194,47 @@ class DshEngine:
             pass
         return patch_file
 
-    def build_stream_bridge_patch(self) -> Path | None:
-        """Mount V109 assistant-stream-bridge.js using DSH Cordis `- insert:` schema."""
-        if not self.stream_bridge_js.is_file():
+    def build_stream_bridge_patch(self, proxy_base_url: str | None = None) -> Path | None:
+        """Mount V109 assistant-stream-bridge.js, disable wasted title LLM call, and bind L2 proxy."""
+        doc: list[dict[str, Any]] = [
+            {"id": "session-title-llm", "disabled": True},
+        ]
+        if proxy_base_url:
+            doc.append({"id": "llm-deepseek", "config": {"baseURL": proxy_base_url}})
+        if self.stream_bridge_js.is_file():
+            doc.append(
+                {
+                    "insert": [
+                        {
+                            "id": "muse-assistant-stream",
+                            "name": str(self.stream_bridge_js),
+                        }
+                    ]
+                }
+            )
+        return self.write_ephemeral_patch("stream-bridge", yaml.safe_dump(doc, sort_keys=False))
+
+    def build_daemon_patch(self, proxy_base_url: str | None = None) -> Path | None:
+        """Mount persistent dsh-daemon-bridge.js, disable headless-runner & title LLM, and bind L2 proxy."""
+        if not self.daemon_bridge_js.is_file():
             return None
-        doc = [
+        doc: list[dict[str, Any]] = [
+            {"id": "headless-runner", "disabled": True},
+            {"id": "session-title-llm", "disabled": True},
+        ]
+        if proxy_base_url:
+            doc.append({"id": "llm-deepseek", "config": {"baseURL": proxy_base_url}})
+        doc.append(
             {
                 "insert": [
                     {
-                        "id": "muse-assistant-stream",
-                        "name": str(self.stream_bridge_js),
+                        "id": "muse-dsh-daemon",
+                        "name": str(self.daemon_bridge_js),
                     }
                 ]
             }
-        ]
-        return self.write_ephemeral_patch("stream-bridge", yaml.safe_dump(doc, sort_keys=False))
+        )
+        return self.write_ephemeral_patch("dsh-daemon", yaml.safe_dump(doc, sort_keys=False))
 
     def build_dsh_env(self, proxy_base_url: str | None = None, model_id: str | None = None) -> dict[str, str]:
         """Build isolated subprocess env for DSH (routes LLM calls via L2 ModelStreamProxy)."""

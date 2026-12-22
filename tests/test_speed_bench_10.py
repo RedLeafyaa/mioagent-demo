@@ -134,6 +134,10 @@ async def main():
             await asyncio.sleep(0.1)
 
         base = f"http://127.0.0.1:{port}"
+        warm_t0 = time.monotonic()
+        warmed = await kernel.prewarm_daemon(port)
+        warm_sec = round(time.monotonic() - warm_t0, 2)
+        print(f"DSH_DAEMON_PREWARM: ready={warmed} warmup={warm_sec}s", flush=True)
         wall_t0 = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=40.0) as hc:

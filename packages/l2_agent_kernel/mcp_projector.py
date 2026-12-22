@@ -204,15 +204,20 @@ class McpProjector:
         l3_mcps: list[McpServerSpec] | None = None,
         *,
         include_system: bool = True,
+        include_browser: bool = True,
         runtime_env: dict[str, str] | None = None,
     ) -> tuple[Path | None, list[str]]:
-        """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for a single L1 DSH run."""
+        """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for an L1 DSH run."""
         warnings: list[str] = []
         insert_entries: list[dict[str, Any]] = []
 
         combined: list[McpServerSpec] = []
         if include_system:
-            combined.extend(m for m in self._system_mcps if m.enabled)
+            combined.extend(
+                m
+                for m in self._system_mcps
+                if m.enabled and (include_browser or m.id != "browser")
+            )
         if l3_mcps:
             combined.extend(m for m in l3_mcps if m.enabled)
 
