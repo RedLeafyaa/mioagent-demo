@@ -1,0 +1,6 @@
+{
+  "name": "@mioagent/l3-enterprise",
+  "version": "4.0.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "mioagent",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "workspaces": [
+    "packages/shared-protocol",
+    "packages/adapters-local",
+    "packages/adapters-cloud",
+    "packages/l1-dsh-pool",
+    "packages/l3-enterprise",
+    "packages/l2-kernel",
+    "services/mcp-gateway",
+    "services/sandbox-script",
+    "services/sandbox-browser",
+    "examples/restaurant-booking"
+  ],
+  "scripts": {
+    "start:slim": "MIO_PROFILE=slim node packages/l2-kernel/src/boot.ts",
+    "start:core": "MIO_PROFILE=core node packages/l2-kernel/src/boot.ts",
+    "start:enterprise": "MIO_PROFILE=enterprise node packages/l2-kernel/src/boot.ts",
+    "start:mcp-gateway": "node services/mcp-gateway/src/server.ts",
+    "start:sandbox-script": "node services/sandbox-script/src/server.ts",
+    "start:sandbox-browser": "node services/sandbox-browser/src/server.ts",
+    "start:restaurant-mcp": "node examples/restaurant-booking/src/booking-mcp-server.ts",
+    "test:v4": "node --test tests/v4/test_v4_e2e.ts"
+  }
+}
