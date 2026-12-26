@@ -62,6 +62,7 @@ def main() -> None:
 
     data_dir = Path(args.data_dir) if args.data_dir else None
     curl_flag = False if args.disable_curl_mcp else None
+    os.environ["MIRROR_PORT"] = str(args.port)
     app, desc = build_app(args.layer, data_dir=data_dir, curl_mcp_enabled=curl_flag)
     print(f"[boot] {desc} listening on http://{args.host}:{args.port}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

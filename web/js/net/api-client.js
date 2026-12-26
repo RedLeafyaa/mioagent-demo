@@ -25,8 +25,8 @@ function fallbackMessage(status, code) {
   if (status === 400) return '请求参数无效（400）。';
   if (status === 429) return '请求过于频繁，请稍后再试（429）。';
   if (status === 503) return '服务暂时不可用（503）。';
-  if (status >= 500) return `网关内部错误（${status}）。`;
-  return code ? `请求失败（${code}）。` : `请求失败（${status}）。`;
+  if (status >= 500) return '服务暂时开小差了，请稍后重试。';
+  return '请求失败，请稍后重试。';
 }
 
 async function readResponsePayload(response) {
@@ -193,15 +193,15 @@ export function createApiClient({
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: controller.signal,
-          credentials: 'omit',
+          credentials: 'same-origin',
           cache: 'no-store',
         });
       } catch (error) {
         if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
-          throw new ApiError('请求超时，网关没有及时响应。', { code: 'TIMEOUT', cause: error });
+          throw new ApiError('请求超时，请稍后重试。', { code: 'TIMEOUT', cause: error });
         }
         throw new ApiError(
-          '无法连接网关。请确认 mirror-gateway 已在本机启动（默认 http://127.0.0.1:8790）。',
+          '网络连接失败，请稍后重试。',
           { code: 'NETWORK_ERROR', cause: error },
         );
       }
@@ -214,7 +214,7 @@ export function createApiClient({
 
       if (payload === null) {
         if (text) {
-          throw new ApiError('网关返回了无法解析的 JSON 响应。', {
+          throw new ApiError('服务响应异常，请稍后重试。', {
             status: response.status,
             code: 'INVALID_RESPONSE',
           });
@@ -258,7 +258,7 @@ export function createApiClient({
     },
 
     createSession(body) {
-      return request('/api/mirror/sessions', { method: 'POST', body });
+      return request('/api/mirror/sessions', { method: 'POST', body, timeoutMs: 45000 });
     },
 
     renewToken(sessionId, token) {
@@ -270,6 +270,7 @@ export function createApiClient({
         method: 'POST',
         token,
         body: { url },
+        timeoutMs: 45000,
       });
     },
 
@@ -292,6 +293,7 @@ export function createApiClient({
         method: 'POST',
         token,
         body: { url: url || 'about:blank' },
+        timeoutMs: 45000,
       });
     },
 
@@ -302,6 +304,10 @@ export function createApiClient({
       });
     },
 
+    closeSession(sessionId, token) {
+      return this.destroySession(sessionId, token);
+    },
+
     destroySession(sessionId, token) {
       return request(sessionPath(sessionId), { method: 'DELETE', token });
     },
@@ -310,6 +316,26 @@ export function createApiClient({
       const body = { owner };
       if (note) body.note = note;
       return request(sessionPath(sessionId, '/control'), { method: 'POST', token, body });
+    },
+
+    navAction(sessionId, action, token) {
+      return request(sessionPath(sessionId, '/nav'), {
+        method: 'POST',
+        token,
+        body: { action },
+      });
+    },
+
+    getSessionState(sessionId, token) {
+      return request(sessionPath(sessionId, '/state'), { token });
+    },
+
+    sendInput(sessionId, payload, token) {
+      return request(sessionPath(sessionId, '/input'), {
+        method: 'POST',
+        token,
+        body: payload,
+      });
     },
 
     decideApproval(approvalId, body) {
@@ -417,14 +443,22 @@ export function createApiClient({
     },
 
     addConnector(body) {
-      return request('/api/mirror/connectors', { method: 'POST', body });
+      return request('/api/mirror/connectors', { method: 'POST', body, timeoutMs: 35000 });
+    },
+
+    updateConnector(id, body) {
+      return request(`/api/mirror/connectors/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+    },
+
+    probeConnector(id) {
+      return request(`/api/mirror/connectors/${encodeURIComponent(id)}/probe`, { method: 'POST', timeoutMs: 35000 });
     },
 
     removeConnector(id) {
       return request(`/api/mirror/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
 
-    // v3.5 — personal memory (tenant + user scoped)
+    // v3.5 — personal memory (tenant + user scoped, structured brief/full + non-vector RAG)
     getMemory() {
       return request('/api/mirror/memory');
     },
@@ -433,21 +467,54 @@ export function createApiClient({
       return request('/api/mirror/memory', { method: 'PUT', body });
     },
 
-    addMemoryItem(text) {
-      return request('/api/mirror/memory/items', { method: 'POST', body: { text } });
+    addMemoryItem(payload) {
+      const body = typeof payload === 'string' ? { text: payload } : (payload || {});
+      return request('/api/mirror/memory/items', { method: 'POST', body });
+    },
+
+    updateMemoryItem(id, body) {
+      return request(`/api/mirror/memory/items/${encodeURIComponent(id)}`, { method: 'PUT', body });
+    },
+
+    searchMemory(q, limit = 8) {
+      return request('/api/mirror/memory/search', { method: 'POST', body: { q: String(q || ''), limit } });
     },
 
     deleteMemoryItem(id) {
       return request(`/api/mirror/memory/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
 
-    // v3.5 — skills
+    // v3.5 — shared public skills
     listSkills() {
       return request('/api/mirror/skills');
     },
 
+    previewSkillUrl(url) {
+      return request('/api/mirror/skills/preview-url', { method: 'POST', body: { url }, timeoutMs: 25000 });
+    },
+
     addSkill(body) {
-      return request('/api/mirror/skills', { method: 'POST', body });
+      return request('/api/mirror/skills', { method: 'POST', body, timeoutMs: 25000 });
+    },
+
+    toggleSkill(id, enabled) {
+      return request(`/api/mirror/skills/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: { enabled: Boolean(enabled) } });
+    },
+
+    updateSkill(id, body) {
+      return request(`/api/mirror/skills/${encodeURIComponent(id)}`, { method: 'PUT', body });
+    },
+
+    checkSkillUpdate(id, { apply = false } = {}) {
+      return request(`/api/mirror/skills/${encodeURIComponent(id)}/check-update`, {
+        method: 'POST',
+        body: { apply: Boolean(apply) },
+        timeoutMs: 25000,
+      });
+    },
+
+    checkAllSkillUpdates() {
+      return request('/api/mirror/skills/check-updates', { method: 'POST', body: {}, timeoutMs: 35000 });
     },
 
     removeSkill(id) {
@@ -463,6 +530,14 @@ export function createApiClient({
       return request('/api/mirror/scheduled', { method: 'POST', body });
     },
 
+    updateScheduled(id, body) {
+      return request(`/api/mirror/scheduled/${encodeURIComponent(id)}`, { method: 'PUT', body });
+    },
+
+    unbindScheduledConversation(conversationId) {
+      return request('/api/mirror/scheduled/unbind-conversation', { method: 'POST', body: { conversationId } });
+    },
+
     removeScheduled(id) {
       return request(`/api/mirror/scheduled/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
@@ -472,6 +547,21 @@ export function createApiClient({
         method: 'POST',
         body: { enabled },
       });
+    },
+
+    runScheduled(id) {
+      return request(`/api/mirror/scheduled/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+
+    getPreferences() {
+      return request('/api/mirror/preferences');
+    },
+
+    savePreferences(body) {
+      return request('/api/mirror/preferences', { method: 'PUT', body });
     },
 
     // v3.5 — library
@@ -508,8 +598,79 @@ export function createApiClient({
     // reached through request() if the library page later shows index stats.
 
     // v3.5 — uploads, models, share
-    uploadFile(body) {
-      return request('/api/mirror/uploads', { method: 'POST', body });
+    async uploadFile(body) {
+      let payload = body && typeof body === 'object' ? { ...body } : {};
+      const fileObj = payload.file;
+      if (fileObj && typeof Blob !== 'undefined' && fileObj instanceof Blob) {
+        const filename = payload.filename || fileObj.name || `upload-${Date.now()}`;
+        const ext = String(filename).split('.').pop()?.toLowerCase() || '';
+        const extMimeMap = {
+          png: 'image/png',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          webp: 'image/webp',
+          gif: 'image/gif',
+          pdf: 'application/pdf',
+          txt: 'text/plain',
+          md: 'text/markdown',
+          csv: 'text/csv',
+          json: 'application/json',
+        };
+        const contentType = payload.contentType || fileObj.type || extMimeMap[ext] || 'application/octet-stream';
+        const buf = await fileObj.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        const contentBase64 = btoa(binary);
+        delete payload.file;
+        payload = {
+          ...payload,
+          filename,
+          contentType,
+          contentBase64,
+        };
+      }
+      return request('/api/mirror/uploads', { method: 'POST', body: payload });
+    },
+
+    getConversationActivity(conversationId) {
+      return request(`/api/mirror/conversations/${encodeURIComponent(String(conversationId || ''))}/activity`);
+    },
+
+    setBrowserQuality(sessionId, quality, token = '') {
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      return request(`/api/mirror/sessions/${encodeURIComponent(sessionId)}/quality`, {
+        method: 'POST',
+        headers,
+        body: { quality },
+      });
+    },
+
+    setBrowserStreamSettings(sessionId, settings, token = '') {
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      return request(`/api/mirror/sessions/${encodeURIComponent(sessionId)}/stream-settings`, {
+        method: 'POST',
+        headers,
+        body: settings || {},
+      });
+    },
+
+    getBrowserStreamDefaults() {
+      return request('/api/mirror/stream-defaults');
+    },
+
+    updateBrowserStreamDefaults(defaults) {
+      return request('/api/mirror/stream-defaults', {
+        method: 'POST',
+        body: defaults || {},
+      });
+    },
+
+    proposeMemoryWrite(body) {
+      return request('/api/mirror/memory/propose', { method: 'POST', body });
     },
 
     getModels() {
@@ -597,8 +758,9 @@ export function createApiClient({
     // own 5-minute timeout instead of the 15s JSON timeout (large files).
     // Returns { url:'', filename, size } in a browser so artifact-strip's
     // window.open(url) is a no-op; returns the blob URL string without a DOM.
-    async downloadArtifact(relPath) {
-      const downloadPath = `/api/mirror/artifacts/download?path=${encodeURIComponent(String(relPath || ''))}`;
+    async downloadArtifact(idOrPath) {
+      const enc = encodeURIComponent(String(idOrPath || ''));
+      const downloadPath = `/api/mirror/artifacts/download?id=${enc}&path=${enc}`;
       const headers = { Accept: '*/*' };
       if (identity && typeof identity.headers === 'function') {
         for (const [key, value] of Object.entries(identity.headers())) {
@@ -615,7 +777,7 @@ export function createApiClient({
           method: 'GET',
           headers,
           signal: controller.signal,
-          credentials: 'omit',
+          credentials: 'same-origin',
           cache: 'no-store',
         });
       } catch (error) {
@@ -666,10 +828,111 @@ export function createApiClient({
       return objectUrl || blob;
     },
 
-    removeArtifact(relPath) {
-      return request(`/api/mirror/artifacts?path=${encodeURIComponent(String(relPath || ''))}`, {
+    removeArtifact(idOrPath) {
+      return request(`/api/mirror/artifacts/${encodeURIComponent(String(idOrPath || ''))}`, {
         method: 'DELETE',
       });
+    },
+
+    // Two-tier per-user File Manager (Permanent Vault + 24h Temp Space)
+    listFiles({ scope = 'vault', path = '', recursive = false } = {}) {
+      const qs = new URLSearchParams();
+      qs.set('scope', String(scope || 'vault'));
+      if (path) qs.set('path', String(path));
+      if (recursive) qs.set('recursive', '1');
+      return request(`/api/mirror/files?${qs.toString()}`);
+    },
+
+    mkdirFile(scope, path) {
+      return request('/api/mirror/files/mkdir', { method: 'POST', body: { scope, path } });
+    },
+
+    async uploadUserFile({ scope = 'vault', folder = '', file, filename, content, contentType } = {}) {
+      const payload = { scope, folder };
+      if (file && typeof Blob !== 'undefined' && file instanceof Blob) {
+        const fname = filename || file.name || `upload-${Date.now()}`;
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        payload.filename = fname;
+        payload.contentType = contentType || file.type || 'application/octet-stream';
+        payload.contentBase64 = btoa(binary);
+      } else {
+        payload.filename = filename || 'note.txt';
+        payload.content = content ?? '';
+        if (contentType) payload.contentType = contentType;
+      }
+      return request('/api/mirror/files/upload', { method: 'POST', body: payload, timeoutMs: 120000 });
+    },
+
+    readUserFile(body) {
+      return request('/api/mirror/files/read', { method: 'POST', body });
+    },
+
+    searchUserFiles(query, { scope = 'all', searchContent = true, limit = 25 } = {}) {
+      return request('/api/mirror/files/search', {
+        method: 'POST',
+        body: { query: String(query || ''), scope, searchContent, limit },
+      });
+    },
+
+    renameUserFile(scope, path, newPath) {
+      return request('/api/mirror/files/rename', { method: 'POST', body: { scope, path, newPath } });
+    },
+
+    promoteTempToVault(tempPath, { vaultFolder = '', newName = '' } = {}) {
+      return request('/api/mirror/files/promote', {
+        method: 'POST',
+        body: { tempPath, vaultFolder, newName },
+      });
+    },
+
+    deleteUserFile(scope, path) {
+      const qs = new URLSearchParams({ scope: String(scope || 'vault'), path: String(path || '') });
+      return request(`/api/mirror/files?${qs.toString()}`, { method: 'DELETE' });
+    },
+
+    async downloadUserFile(scope, relPath) {
+      const qs = new URLSearchParams({ scope: String(scope || 'vault'), path: String(relPath || '') });
+      const downloadPath = `/api/mirror/files/download?${qs.toString()}`;
+      const headers = { Accept: '*/*' };
+      if (identity && typeof identity.headers === 'function') {
+        for (const [key, value] of Object.entries(identity.headers())) {
+          if (key && value) headers[key] = String(value);
+        }
+      }
+      const response = await fetchImpl(`${baseUrl}${downloadPath}`, {
+        method: 'GET',
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        const { text, payload } = await readResponsePayload(response);
+        errorFromResponse(response, { text, payload });
+      }
+      const blob = await response.blob();
+      const filename =
+        filenameFromContentDisposition(response.headers?.get?.('content-disposition')) ||
+        basenameOfPath(relPath) ||
+        'file';
+      const objectUrl = typeof URL !== 'undefined' && URL.createObjectURL ? URL.createObjectURL(blob) : '';
+      if (typeof document !== 'undefined' && document.body && objectUrl) {
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        anchor.rel = 'noopener';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        try { anchor.click(); } finally { anchor.remove(); }
+        setTimeout(() => { try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ } }, 60_000);
+        return { url: '', filename, size: blob.size };
+      }
+      return objectUrl || blob;
     },
 
     // v99 — sidebar documents (COEDIT-DESIGN §5.1). All calls go through
@@ -686,6 +949,10 @@ export function createApiClient({
       return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}`);
     },
 
+    createDoc(body) {
+      return request('/api/mirror/docs', { method: 'POST', body });
+    },
+
     saveDoc(docId, payload = {}) {
       const body = { baseRevision: payload.baseRevision, content: payload.content };
       if (payload.clientEditId) body.clientEditId = String(payload.clientEditId);
@@ -693,6 +960,12 @@ export function createApiClient({
       return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}`, {
         method: 'PUT',
         body,
+      });
+    },
+
+    deleteDoc(docId) {
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}`, {
+        method: 'DELETE',
       });
     },
 
@@ -756,15 +1029,15 @@ export function createApiClient({
           method: 'GET',
           headers,
           signal: controller.signal,
-          credentials: 'omit',
+          credentials: 'same-origin',
           cache: 'no-store',
         });
       } catch (error) {
         if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
-          throw new ApiError('读取文档超时，网关没有及时响应。', { code: 'TIMEOUT', cause: error });
+          throw new ApiError('文档加载超时，请稍后重试。', { code: 'TIMEOUT', cause: error });
         }
         throw new ApiError(
-          '无法连接网关。请确认 mirror-gateway 已在本机启动（默认 http://127.0.0.1:8790）。',
+          '网络连接失败，请稍后重试。',
           { code: 'NETWORK_ERROR', cause: error },
         );
       } finally {
@@ -917,6 +1190,41 @@ export function createApiClient({
     getGrade(taskId) {
       return request(`/api/mirror/grader/tasks/${encodeURIComponent(String(taskId ?? ''))}`);
     },
+
+    listPersonas() {
+      return request('/api/mirror/personas');
+    },
+
+    createPersona(body) {
+      return request('/api/mirror/personas', { method: 'POST', body });
+    },
+
+    updatePersona(id, body) {
+      return request(`/api/mirror/personas/${encodeURIComponent(id)}`, { method: 'PUT', body });
+    },
+
+    deletePersona(id) {
+      return request(`/api/mirror/personas/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    setActivePersona(personaId) {
+      return request('/api/mirror/personas/active', { method: 'PUT', body: { personaId } });
+    },
+
+    listApprovals() {
+      return request('/api/mirror/approvals');
+    },
+
+    resolveApproval(id, decision) {
+      return request(`/api/mirror/approvals/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: { decision },
+      });
+    },
+
+    previewLink(url) {
+      return request('/api/links/preview', { method: 'POST', body: { url } });
+    },
   };
   bootSandboxUi(apiMethods);
   return apiMethods;
@@ -938,11 +1246,8 @@ function bootSandboxUi(api) {
 
 /** Human-friendly, honest description of an ApiError. */
 export function describeApiError(error) {
-  if (!error) return '未知错误';
-  const message = typeof error.message === 'string' && error.message ? error.message : '请求失败';
-  const code = typeof error.code === 'string' && error.code ? error.code : '';
-  if (code && !message.includes(code)) return `${message}（${code}）`;
-  return message;
+  if (!error) return '操作失败，请稍后重试';
+  return typeof error.message === 'string' && error.message ? error.message : '请求失败，请稍后重试';
 }
 
 /** Build display metadata for the activity drawer. */

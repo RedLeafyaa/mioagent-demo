@@ -38,6 +38,14 @@ class DshDaemonClient:
         self._ephemeral_files: list[Path] = []
         self._task_queues: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
         self._stderr_tail: list[str] = []
+        self._wakeup_callback: Any = None
+        self._extra_env: dict[str, str] = {}
+
+    def set_wakeup_callback(self, cb: Any) -> None:
+        self._wakeup_callback = cb
+
+    def set_extra_env(self, env: dict[str, str]) -> None:
+        self._extra_env = {str(k): str(v) for k, v in (env or {}).items() if v is not None}
 
     @property
     def is_running(self) -> bool:
@@ -99,7 +107,7 @@ class DshDaemonClient:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(ws_root),
-                    env=self.engine.build_dsh_env(proxy_base_url=proxy_base_url),
+                    env={**self.engine.build_dsh_env(proxy_base_url=proxy_base_url), **self._extra_env},
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -168,6 +176,13 @@ class DshDaemonClient:
                 tid = ev.get("taskId")
                 if isinstance(tid, str) and tid in self._task_queues:
                     await self._task_queues[tid].put(ev)
+                elif ev.get("wakeup") is True and callable(self._wakeup_callback):
+                    try:
+                        res = self._wakeup_callback(ev)
+                        if asyncio.iscoroutine(res):
+                            asyncio.create_task(res)
+                    except Exception:
+                        pass
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -224,6 +239,11 @@ class DshDaemonClient:
         cwd: str,
         prompt: str,
         cancel_event: asyncio.Event,
+        conversation_key: str | None = None,
+        owner_key: str | None = None,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Submit a task to the warm daemon and yield NDJSON events in real time."""
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -237,14 +257,23 @@ class DshDaemonClient:
 
         try:
             cancel_watcher = asyncio.create_task(_watch_cancel())
-            await self._send_cmd(
-                {
-                    "op": "run",
-                    "taskId": task_id,
-                    "cwd": cwd,
-                    "prompt": prompt,
-                }
-            )
+            run_payload: dict[str, Any] = {
+                "op": "run",
+                "taskId": task_id,
+                "cwd": cwd,
+                "prompt": prompt,
+            }
+            if conversation_key:
+                run_payload["conversationKey"] = conversation_key
+            if owner_key:
+                run_payload["ownerKey"] = owner_key
+            if tenant_id:
+                run_payload["tenantId"] = tenant_id
+            if user_id:
+                run_payload["userId"] = user_id
+            if conversation_id:
+                run_payload["conversationId"] = conversation_id
+            await self._send_cmd(run_payload)
             while True:
                 ev = await queue.get()
                 if ev is None:

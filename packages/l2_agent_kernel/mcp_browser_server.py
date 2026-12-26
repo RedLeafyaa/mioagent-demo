@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any
+from urllib.parse import quote
+
+_SAFE_SID_RE = re.compile(r"^sbx-[a-f0-9]{12}$")
 
 import httpx
 
@@ -22,6 +26,7 @@ ACTING_HEADERS = {
     "X-User-Id": os.environ.get("MUSE_USER_ID") or "anon",
     "X-Conversation-Id": os.environ.get("MUSE_CONVERSATION_ID") or "conv-default",
     "X-Session-Token": os.environ.get("MUSE_SESSION_TOKEN") or "",
+    "X-Internal-Secret": os.environ.get("MIO_INTERNAL_SECRET") or "",
 }
 
 _ACTIVE_SESSION_ID: str | None = None
@@ -37,6 +42,11 @@ TOOLS_DEF = [
             "type": "object",
             "properties": {
                 "initialUrl": {"type": "string", "description": "Optional public http:// or https:// URL."},
+                "forceReplace": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Only set true AFTER the user explicitly confirms replacing an active browser in another conversation.",
+                },
             },
         },
     },
@@ -47,7 +57,6 @@ TOOLS_DEF = [
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
-                "sessionId": {"type": "string"},
             },
             "required": ["url"],
         },
@@ -58,9 +67,34 @@ TOOLS_DEF = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "sessionId": {"type": "string"},
                 "maxChars": {"type": "integer", "default": 8000},
             },
+        },
+    },
+    {
+        "name": "browser_run_flow",
+        "description": (
+            "Run a structured multi-step browser automation flow (navigate, fill, click, press, wait, extract) "
+            "inside the user's isolated browser sandbox via CDP. Supports both 1-round interactive loops "
+            "(omit rounds) and batch N-round test loops (pass rounds array with {{var}} placeholders)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered list of step objects: {action: 'navigate'|'fill'|'click'|'press'|'wait'|'extract', selector?, value?, text?, key?, url?, ms?, saveAs?, maxChars?}",
+                    "items": {"type": "object"},
+                },
+                "rounds": {
+                    "type": "array",
+                    "description": "Optional array of variable dicts for batch N-round execution (e.g. [{msg:'hi'}, {msg:'test'}]).",
+                    "items": {"type": "object"},
+                },
+                "maxRounds": {"type": "integer", "default": 20},
+                "timeoutSec": {"type": "number", "default": 90},
+            },
+            "required": ["steps"],
         },
     },
     {
@@ -68,7 +102,7 @@ TOOLS_DEF = [
         "description": "Close the live browser sandbox session when explicitly requested.",
         "inputSchema": {
             "type": "object",
-            "properties": {"sessionId": {"type": "string"}},
+            "properties": {},
         },
     },
 ]
@@ -98,7 +132,10 @@ def _delete(path: str, timeout: float = 15.0) -> dict[str, Any]:
 def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
     global _ACTIVE_SESSION_ID
     if name == "browser_session_open":
-        res = _post("/api/mirror/sandbox/acquire", {"initialUrl": args.get("initialUrl")})
+        res = _post(
+            "/api/mirror/sandbox/acquire",
+            {"initialUrl": args.get("initialUrl"), "forceReplace": bool(args.get("forceReplace"))},
+        )
         if res.get("ok") and res.get("sessionId"):
             _ACTIVE_SESSION_ID = str(res["sessionId"])
             # Never expose raw ws token to LLM
@@ -106,26 +143,43 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             return False, json.dumps(safe, ensure_ascii=False)
         return True, json.dumps(res, ensure_ascii=False)
 
-    sid = str(args.get("sessionId") or _ACTIVE_SESSION_ID or "").strip()
-    if not sid:
+    # Strictly ignore any model-supplied sessionId to prevent cross-tenant prompt injection jumps.
+    sid = str(_ACTIVE_SESSION_ID or "").strip()
+    if not sid or not _SAFE_SID_RE.match(sid):
         return True, json.dumps({"ok": False, "error": "SESSION_REQUIRED", "message": "請先呼叫 browser_session_open"})
+    q_sid = quote(sid, safe="")
 
     if name == "browser_navigate":
-        res = _post(f"/api/mirror/sandbox/{sid}/navigate", {"url": args.get("url")})
+        res = _post(f"/api/mirror/sandbox/{q_sid}/navigate", {"url": args.get("url")})
         return (not res.get("ok", False)), json.dumps(res, ensure_ascii=False)
 
     if name == "browser_extract_page":
-        res = _post(f"/api/mirror/sandbox/{sid}/extract", {"maxChars": int(args.get("maxChars") or 8000)})
+        res = _post(f"/api/mirror/sandbox/{q_sid}/extract", {"maxChars": int(args.get("maxChars") or 8000)})
         if res.get("ok"):
+            prefix = f"{res['humanHandbackNote']}\n\n" if res.get("humanHandbackNote") else ""
             txt = (
-                f"Title: {res.get('title', '')}\nURL: {res.get('url', '')}\n\n"
+                f"{prefix}Title: {res.get('title', '')}\nURL: {res.get('url', '')}\n\n"
                 f"<<<UNTRUSTED_WEB_CONTENT>>>\n{res.get('text', '')}\n<<<END_UNTRUSTED_WEB_CONTENT>>>"
             )
             return False, txt
         return True, json.dumps(res, ensure_ascii=False)
 
+    if name == "browser_run_flow":
+        t_sec = float(args.get("timeoutSec") or 90.0)
+        res = _post(
+            f"/api/mirror/sandbox/{q_sid}/run-flow",
+            {
+                "steps": args.get("steps") or [],
+                "rounds": args.get("rounds"),
+                "maxRounds": int(args.get("maxRounds") or 20),
+                "timeoutSec": t_sec,
+            },
+            timeout=max(30.0, min(t_sec + 15.0, 320.0)),
+        )
+        return (not res.get("ok", False)), json.dumps(res, ensure_ascii=False)
+
     if name == "browser_close":
-        res = _delete(f"/api/mirror/sessions/{sid}")
+        res = _delete(f"/api/mirror/sessions/{q_sid}")
         if sid == _ACTIVE_SESSION_ID:
             _ACTIVE_SESSION_ID = None
         return (not res.get("ok", False)), json.dumps(res, ensure_ascii=False)

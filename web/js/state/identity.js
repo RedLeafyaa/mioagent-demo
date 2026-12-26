@@ -95,9 +95,22 @@ export function createIdentity({
     ? new URLSearchParams(locationImpl.search)
     : new URLSearchParams('');
 
-  userId = cleanId(params.get('user'), 'user') || read(USER_ID_KEY) || localId('user');
+  // Phase 1: Never trust or expose ?user= in URL; rely on HttpOnly cookie + localStorage fallback.
+  userId = read(USER_ID_KEY) || localId('user');
   tenantId = cleanId(params.get('tenant'), 'tenant') || read(TENANT_ID_KEY) || 'default';
   conversationId = cleanId(params.get('conversation'), 'conv') || read(CONVERSATION_ID_KEY) || localId('conv');
+
+  if (params.has('user')) {
+    try {
+      if (locationImpl && typeof locationImpl.href === 'string' && typeof window !== 'undefined' && window.history?.replaceState) {
+        const cleanUrl = new URL(locationImpl.href);
+        cleanUrl.searchParams.delete('user');
+        window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 
   write(USER_ID_KEY, userId);
   write(TENANT_ID_KEY, tenantId);
@@ -126,12 +139,14 @@ export function createIdentity({
     write(CONVERSATION_ID_KEY, conversationId);
     // A login token is bound to one (tenant, user): never carry it across a switch.
     setSessionToken('');
-    // Keep the URL in sync so the chosen identity is visible/shareable.
+    // Phase 1: Keep URL clean (never inject ?user= into browser address bar).
     try {
-      if (locationImpl && typeof locationImpl.href === 'string') {
+      if (locationImpl && typeof locationImpl.href === 'string' && typeof window !== 'undefined' && window.history?.replaceState) {
         const url = new URL(locationImpl.href);
-        url.searchParams.set('user', userId);
-        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        if (url.searchParams.has('user')) {
+          url.searchParams.delete('user');
+          window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        }
       }
     } catch {
       /* ignore */

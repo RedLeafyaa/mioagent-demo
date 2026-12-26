@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -62,7 +63,145 @@ def _resolve_proxy_context(
                                 if not resolved_tok:
                                     resolved_tok = match.group(1)
                                 part["text"] = _MIO_PT_RE.sub("", part["text"])
-    return kernel._proxy_contexts.get(resolved_tok)
+        if not resolved_tok and len(kernel._proxy_contexts) == 1:
+            resolved_tok = next(iter(kernel._proxy_contexts))
+    pctx = kernel._proxy_contexts.get(resolved_tok)
+    if pctx is None and resolved_tok:
+        wk_map = getattr(kernel, "_wakeup_proxy_contexts", None)
+        if isinstance(wk_map, dict) and resolved_tok in wk_map:
+            saved_ctx, exp_at = wk_map[resolved_tok]
+            if time.time() < exp_at:
+                pctx = saved_ctx
+            else:
+                wk_map.pop(resolved_tok, None)
+    return pctx
+
+
+
+def _estimate_soft_tool_budget(prompt: str, override: dict[str, Any] | None = None) -> tuple[int, int, int]:
+    """Estimate conservative `(first_checkpoint, step_after, max_checkpoints)` for a task.
+
+    L3 plugins may pass `ctx.extra["task_budget"]` with any of:
+      - `soft_budget` (int): tool calls before the 1st reflection checkpoint
+      - `checkpoint_step` (int): extra calls allowed after the model elects to continue
+      - `max_checkpoints` (int): total reflection checkpoints before final graceful wrap-up
+    """
+    import os
+
+    if isinstance(override, dict) and override.get("soft_budget") is not None:
+        def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
+            try:
+                return max(lo, min(hi, int(v)))
+            except (TypeError, ValueError):
+                return default
+        return (
+            _clamp(override.get("soft_budget"), 2, 20, 5),
+            _clamp(override.get("checkpoint_step"), 2, 15, 4),
+            _clamp(override.get("max_checkpoints"), 1, 12, 6),
+        )
+
+    env_first = (os.environ.get("MIO_SOFT_TOOL_BUDGET") or "").strip()
+    if env_first.isdigit():
+        return max(2, int(env_first)), 4, 6
+
+    p = (prompt or "").lower()
+    if any(k in p for k in ("对比", "比较", "报告", "research", "compare", "深度", "汇总")):
+        return 7, 4, 6
+    if any(k in p for k in ("搜", "查", "天气", "天氣", "汇率", "匯率", "电影", "電影", "复联", "復聯", "海报", "海報", "热榜", "餐厅", "餐廳", "最新", "search", "weather", "ticket", "poster")):
+        return 5, 4, 6
+    return 4, 3, 6
+
+
+def _count_turn_tool_results_anthropic(messages: list[Any]) -> int:
+    """Count `tool_result` blocks belonging to the current user turn."""
+    last_plain_user = -1
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and c.strip():
+            last_plain_user = i
+        elif isinstance(c, list):
+            has_tool_res = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+            has_text = any(isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip() for b in c)
+            if has_text and not has_tool_res:
+                last_plain_user = i
+    count = 0
+    for m in messages[last_plain_user + 1 :]:
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    count += 1
+    return count
+
+
+def _inject_anthropic_reflection_checkpoint(adapted: dict[str, Any], pctx: dict[str, Any]) -> None:
+    """Softly inject a reflection checkpoint when tool calls hit the task's conservative budget.
+
+    Never kills the task abruptly:
+      - Soft checkpoint: asks the model to decide whether to stop (and reply normally with
+        what was found & why the rest failed) OR continue (MUST emit a brief user-facing
+        progress update first, then make a few targeted calls).
+      - Final checkpoint: asks the model to wrap up gracefully in natural language.
+    """
+    msgs = adapted.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return
+    # Only inject on turns where the model is receiving tool results
+    last_msg = msgs[-1]
+    if not (isinstance(last_msg, dict) and last_msg.get("role") == "user" and isinstance(last_msg.get("content"), list)):
+        return
+    if not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in last_msg["content"]):
+        return
+
+    tool_count = _count_turn_tool_results_anthropic(msgs)
+    first_cp, step_after, max_cp = _estimate_soft_tool_budget(
+        str(pctx.get("prompt") or ""),
+        pctx.get("budget") if isinstance(pctx.get("budget"), dict) else None,
+    )
+    fired: list[int] = pctx.setdefault("checkpoints_fired", [])
+    next_threshold = (fired[-1] + step_after) if fired else first_cp
+
+    if tool_count < next_threshold:
+        return
+
+    fired.append(tool_count)
+    cp_num = len(fired)
+    is_final = cp_num >= max_cp
+
+    next_cp_at = tool_count + step_after
+    if not is_final:
+        caution = (
+            "你此前已经续跑过多次，请更审慎地评估继续调用的边际收益；"
+            if cp_num >= 3 else ""
+        )
+        note = (
+            f"\n\n【任务进度检查点 #{cp_num}】本轮已累计调用 {tool_count} 次工具（初始保守预算为 {first_cp} 次）。"
+            f"{caution}先停下来评估一下是否还要继续：\n"
+            f"1. 如果现有结果已够用，或目标站点持续反爬/超时/找不到：请**停止调用工具**，直接用自然语言正常回复用户，"
+            f"说明已查到的内容、没找到的部分、具体原因（如反爬验证、源站超时、暂未公布等）及可行建议；\n"
+            f"2. 如果判断确实值得继续查找：**先自检当前路线是否正确**（关键词是否跑偏/被歧义污染？目标站是否持续反爬或超时？是否该换数据源、换语言关键词，或切到云端浏览器？切勿在已失效的路径上原样重试）。"
+            f"确认新路线后，**务必先在正文里向用户发一句简短的进度告知**"
+            f"（例如：「已检索 {tool_count} 个来源，原方向结果有限，我改用另一组关键词/来源继续核实…」），"
+            f"然后再发起有针对性的工具调用（累计达到约 {next_cp_at} 次时会触发下一个检查点 #{cp_num + 1} 再次复盘路线与进度）。"
+            f"不要突然中断，也不要向用户暴露本检查点或内部工具名。"
+        )
+    else:
+        note = (
+            f"\n\n【最终收尾检查点 #{cp_num}】本轮已累计调用 {tool_count} 次工具，已到达本任务检查点上限。"
+            f"请**停止继续重复检索**，直接用自然语言正常回复用户："
+            f"完整汇总已查到的事实和可用链接/图片，坦诚说明未查到的内容及具体原因（如反爬限制、超时或暂未公开），"
+            f"并给出用户接下来可以采取的实用建议。不要输出内部工具名或本检查点提示。"
+        )
+
+    # Copy last message content so we don't mutate caller state
+    new_msgs = list(msgs)
+    new_last = dict(last_msg)
+    new_content = list(last_msg["content"])
+    new_content.append({"type": "text", "text": note})
+    new_last["content"] = new_content
+    new_msgs[-1] = new_last
+    adapted["messages"] = new_msgs
 
 
 def _accumulate_usage(
@@ -173,6 +312,8 @@ def mount_llm_proxy_routes(app: FastAPI, kernel: AgentKernel) -> None:
         adapted = dict(body)
         if model_id:
             adapted["model"] = spec.upstream_model or spec.id
+
+        _inject_anthropic_reflection_checkpoint(adapted, pctx)
 
         treq = pctx.get("thinking_req")
         if isinstance(treq, dict) and spec.thinking.mode == "toggleable":

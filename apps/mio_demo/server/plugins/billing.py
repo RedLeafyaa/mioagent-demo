@@ -61,6 +61,8 @@ class QuotaManager:
         }
         self.account_limit_eq: int | None = _parse_optional_limit("MIO_QUOTA_ACCOUNT_EQ_TOKENS")
         self.guest_limit_eq: int | None = _parse_optional_limit("MIO_QUOTA_GUEST_EQ_TOKENS")
+        self.hourly_limit_eq: int = _parse_optional_limit("MIO_QUOTA_HOURLY_EQ_TOKENS") or 200_000
+        self.daily_limit_eq: int = _parse_optional_limit("MIO_QUOTA_DAILY_EQ_TOKENS") or 1_000_000
 
     def get_multiplier(self, model_id: str | None) -> float:
         if not model_id:
@@ -78,11 +80,12 @@ class QuotaManager:
         mult = self.get_multiplier(model_id)
         eq_tokens = int(round(raw * mult))
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
 
         u = self.storage.get(
             "usage",
             owner_key,
-            {"tasks": 0, "totalTokens": 0, "equivalentTokens": 0, "daily": {}},
+            {"tasks": 0, "totalTokens": 0, "equivalentTokens": 0, "daily": {}, "hourly": {}},
         )
         u["tasks"] = int(u.get("tasks", 0)) + 1
         u["totalTokens"] = int(u.get("totalTokens", 0)) + raw
@@ -94,12 +97,32 @@ class QuotaManager:
         d["totalTokens"] = int(d.get("totalTokens", 0)) + raw
         d["equivalentTokens"] = int(d.get("equivalentTokens", 0)) + eq_tokens
         daily[day] = d
+
+        hourly = u.setdefault("hourly", {})
+        h_rec = hourly.get(hour, {"hour": hour, "tasks": 0, "totalTokens": 0, "equivalentTokens": 0})
+        h_rec["tasks"] = int(h_rec.get("tasks", 0)) + 1
+        h_rec["totalTokens"] = int(h_rec.get("totalTokens", 0)) + raw
+        h_rec["equivalentTokens"] = int(h_rec.get("equivalentTokens", 0)) + eq_tokens
+        hourly[hour] = h_rec
+        if len(hourly) > 48:
+            for old_k in sorted(hourly.keys())[:-48]:
+                hourly.pop(old_k, None)
         self.storage.set("usage", owner_key, u)
         return {
             "rawTokens": raw,
             "multiplier": mult,
             "equivalentTokens": eq_tokens,
         }
+
+    def check_quota_allowed(self, owner_key: str, *, mode: str = "guest") -> tuple[bool, str]:
+        st = self.get_quota_status(owner_key, mode=mode)
+        if not st.get("unlimited") and st.get("remainingEquivalentTokens") is not None and int(st["remainingEquivalentTokens"]) <= 0:
+            return False, "当前账号或试用配额已用尽，请稍后再试或升级额度。"
+        if int(st.get("hourlyUsedPercent") or 0) >= 100:
+            return False, "当前小时调用额度已达上限，请稍后再试。"
+        if int(st.get("dailyUsedPercent") or 0) >= 100:
+            return False, "今日调用额度已达上限，请明日再试。"
+        return True, ""
 
     def get_quota_status(self, owner_key: str, *, mode: str = "guest") -> dict[str, Any]:
         u = self.storage.get(
@@ -122,12 +145,28 @@ class QuotaManager:
             remaining_pct = max(0, 100 - used_pct)
             remaining_eq = max(0, limit_eq - used_eq)
 
+        now_utc = datetime.now(timezone.utc)
+        today_key = now_utc.strftime("%Y-%m-%d")
+        hour_key = now_utc.strftime("%Y-%m-%dT%H")
+        today_used = int((u.get("daily") or {}).get(today_key, {}).get("equivalentTokens", 0))
+        hour_used = int((u.get("hourly") or {}).get(hour_key, {}).get("equivalentTokens", 0))
+        daily_cap = limit_eq or self.daily_limit_eq
+        hourly_cap = min(self.hourly_limit_eq, daily_cap)
+        daily_used_pct = min(100, int(round((today_used / max(1, daily_cap)) * 100)))
+        hourly_used_pct = min(100, int(round((hour_used / max(1, hourly_cap)) * 100)))
+        near_limit = max(used_pct, daily_used_pct, hourly_used_pct) >= 90
+
         return {
             "baseline": "DeepSeek",
             "mode": mode,
             "unlimited": unlimited,
             "remainingPercent": remaining_pct,
             "usedPercent": used_pct,
+            "hourlyUsedPercent": hourly_used_pct,
+            "hourlyRemainingPercent": max(0, 100 - hourly_used_pct),
+            "dailyUsedPercent": daily_used_pct,
+            "dailyRemainingPercent": max(0, 100 - daily_used_pct),
+            "nearLimit": near_limit,
             "usedRawTokens": used_raw,
             "usedEquivalentTokens": used_eq,
             "limitEquivalentTokens": limit_eq,
@@ -158,6 +197,11 @@ class BillingPlugin(KernelPlugin):
         if self.quota is None:
             return None
         return self.quota.get_quota_status(owner_key, mode=mode)
+
+    def check_quota_allowed(self, owner_key: str, *, mode: str = "guest") -> tuple[bool, str]:
+        if self.quota is None:
+            return True, ""
+        return self.quota.check_quota_allowed(owner_key, mode=mode)
 
     async def on_task_event(self, ctx: TenantContext, event: dict[str, Any]) -> None:
         if self.quota is None or event.get("type") != "task.completed":

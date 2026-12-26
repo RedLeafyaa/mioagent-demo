@@ -65,6 +65,7 @@ class DshEngine:
         bridges_dir = Path(__file__).resolve().parent / "bridges"
         self.stream_bridge_js = bridges_dir / "assistant-stream-bridge.js"
         self.daemon_bridge_js = bridges_dir / "dsh-daemon-bridge.js"
+        self.sandbox_jobs_plugin_js = bridges_dir / "dsh-sandbox-jobs-plugin.js"
         self.mcp_docs_server = Path(
             self.env.get("MIRROR_MCP_DOCS_SERVER")
             or (self.dsh_standalone / "mcp-docs" / "server.js")
@@ -189,10 +190,29 @@ class DshEngine:
             pass
         return patch_file
 
+    def _host_tool_sandbox_overrides(self) -> list[dict[str, Any]]:
+        """Disable host shell/filesystem tools in multi-tenant sandbox mode unless explicitly opted in."""
+        allow_host = str(self.env.get("MIO_ALLOW_HOST_TOOLS") or os.environ.get("MIO_ALLOW_HOST_TOOLS") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if allow_host:
+            return []
+        return [
+            {"id": "tool-bash", "disabled": True},
+            {"id": "tool-pwsh", "disabled": True},
+            {"id": "tool-fs", "disabled": True},
+            {"id": "tool-fs-search", "disabled": True},
+            {"id": "tool-plugin-manager", "disabled": True},
+            {"id": "tool-web", "disabled": True},
+        ]
+
     def build_stream_bridge_patch(self, proxy_base_url: str | None = None) -> Path | None:
         """Mount V109 assistant-stream-bridge.js, disable wasted title LLM call, and bind L2 proxy."""
         doc: list[dict[str, Any]] = [
             {"id": "session-title-llm", "disabled": True},
+            *self._host_tool_sandbox_overrides(),
         ]
         if proxy_base_url:
             doc.append({"id": "llm-deepseek", "config": {"baseURL": proxy_base_url}})
@@ -216,24 +236,28 @@ class DshEngine:
         doc: list[dict[str, Any]] = [
             {"id": "headless-runner", "disabled": True},
             {"id": "session-title-llm", "disabled": True},
+            *self._host_tool_sandbox_overrides(),
         ]
         if proxy_base_url:
             doc.append({"id": "llm-deepseek", "config": {"baseURL": proxy_base_url}})
-        doc.append(
+        inserts: list[dict[str, Any]] = [
             {
-                "insert": [
-                    {
-                        "id": "muse-dsh-daemon",
-                        "name": str(self.daemon_bridge_js),
-                    }
-                ]
+                "id": "muse-dsh-daemon",
+                "name": str(self.daemon_bridge_js),
             }
-        )
+        ]
+        if self.sandbox_jobs_plugin_js.is_file():
+            inserts.append(
+                {
+                    "id": "muse-sandbox-jobs",
+                    "name": str(self.sandbox_jobs_plugin_js),
+                }
+            )
+        doc.append({"insert": inserts})
         return self.write_ephemeral_patch("dsh-daemon", yaml.safe_dump(doc, sort_keys=False))
 
     def build_dsh_env(self, proxy_base_url: str | None = None, model_id: str | None = None) -> dict[str, str]:
         """Build isolated subprocess env for DSH (routes LLM calls via L2 ModelStreamProxy)."""
-        model_vars = self.load_model_env()
         child_env = {
             "PATH": self.env.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(self.dsh_home),
@@ -241,14 +265,16 @@ class DshEngine:
             "DSH_TELEMETRY_MODE": "DISABLED",
             "npm_config_cache": str(self.dsh_standalone / ".npm-cache"),
         }
-        child_env.update(model_vars)
         if proxy_base_url:
             # Route DSH model calls through L2's local ModelStreamProxy so L2
-            # enforces Thinking Capability policies & real-time token streaming.
+            # enforces Thinking Capability policies & real-time token streaming
+            # without exposing real upstream API keys to the DSH subprocess.
             child_env["DEEPSEEK_BASE_URL"] = proxy_base_url
             child_env["OPENAI_BASE_URL"] = proxy_base_url
-            if not child_env.get("DEEPSEEK_API_KEY"):
-                child_env["DEEPSEEK_API_KEY"] = "proxy-managed"
+            child_env["DEEPSEEK_API_KEY"] = "proxy-managed"
+            child_env["OPENAI_API_KEY"] = "proxy-managed"
+        else:
+            child_env.update(self.load_model_env())
         if model_id:
             child_env["DSH_MODEL"] = model_id
         return child_env

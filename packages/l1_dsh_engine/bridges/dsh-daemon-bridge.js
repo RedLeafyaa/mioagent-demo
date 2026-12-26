@@ -1,26 +1,13 @@
 /**
- * dsh-daemon-bridge.js — Persistent L1 DSH Cordis Worker Plugin.
+ * dsh-daemon-bridge.js — Persistent L1 DSH Cordis Worker Plugin (Session-Persistent + Wakeup-Aware).
  *
- * Replaces per-request `dsh --profile headless` cold starts (~12s Node + Cordis + MCP boot)
- * with a long-running warm DSH process that accepts concurrent NDJSON task commands on stdin
- * and multiplexes live streaming + committed session events on stdout keyed by `taskId`.
+ * Keeps a long-running warm DSH process with per-conversation persistent Agent handles so
+ * DSH's native `ctx.jobs` + `dsh-tool-jobs` (`completionDelivery: "wakeup"` -> `owner.followup()`)
+ * can survive across turns and automatically wake the idle Agent when background jobs settle.
  *
- * Protocol (stdin -> stdout, 1 JSON object per line):
- *   Startup ready:  stdout <- {"type":"ready","pid":12345}
- *   Run task:       stdin  -> {"op":"run","taskId":"t1","cwd":"/abs/ws","prompt":"..."}
- *   Cancel task:    stdin  -> {"op":"cancel","taskId":"t1"}
- *   Ping:           stdin  -> {"op":"ping","id":"p1"}
- *                   stdout <- {"type":"pong","id":"p1"}
- *   Shutdown:       stdin  -> {"op":"shutdown"}
- *
- * Per-task stdout events (all tagged with `taskId`):
- *   {"taskId":"t1","type":"thinking","delta":true,"text":"...","block":1}
- *   {"taskId":"t1","type":"text","delta":true,"text":"...","block":1}
- *   {"taskId":"t1","type":"text","text":"..."}
- *   {"taskId":"t1","type":"tool_call","callId":"...","tool":"...","input":{...}}
- *   {"taskId":"t1","type":"tool_result","callId":"...","status":"completed"|"error","result":"..."}
- *   {"taskId":"t1","type":"status","phase":"step_end","usage":{...}}
- *   {"taskId":"t1","type":"final","sessionId":"...","text":"...","reason":{...}|null}
+ * Idle policy:
+ *   - Background 60s sweep disposes cached conversation Agents ONLY when idle > 10 min (600s)
+ *     AND `agent.status === 'idle'` AND zero running/stopping jobs exist in `ctx.jobs`.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -31,6 +18,12 @@ export const inject = ['agentDefaultModel', 'agents', 'sessions']
 
 const MAX_PART_CHARS = 4000
 const MAX_RESULT_CHARS = 8192
+const SESSION_IDLE_TTL_MS = 600_000 // 10 minutes
+const REAP_INTERVAL_MS = 60_000 // 60 seconds sweep
+
+if (!(globalThis.__mioAgentAuth instanceof Map)) {
+  globalThis.__mioAgentAuth = new Map()
+}
 
 function writeLine(obj) {
   try {
@@ -99,16 +92,16 @@ function mergeUsage(prev, next) {
   return out
 }
 
-function emitDeltaChunks(taskId, type, text, block) {
+function emitDeltaChunks(base, type, text, block) {
   if (typeof text !== 'string' || text === '') return
   if (text.length <= MAX_PART_CHARS) {
-    writeLine({ taskId, type, text, delta: true, ...(block > 0 ? { block } : {}) })
+    writeLine({ ...base, type, text, delta: true, ...(block > 0 ? { block } : {}) })
     return
   }
   const chars = Array.from(text)
   for (let i = 0; i < chars.length; i += MAX_PART_CHARS) {
     writeLine({
-      taskId,
+      ...base,
       type,
       text: chars.slice(i, i + MAX_PART_CHARS).join(''),
       delta: true,
@@ -118,13 +111,276 @@ function emitDeltaChunks(taskId, type, text, block) {
 }
 
 export function apply(ctx) {
-  const activeTasks = new Map() // taskId -> { agent, cancelled }
+  const activeTasks = new Map() // taskId -> { agent, cancelled, convEntry }
+  const convSessions = new Map() // convKey -> { convKey, handle, agent, cwd, auth, lastActive, activeTaskId, wakeupTurn, cleanup }
   let shuttingDown = false
+  let reapTimer = null
+
+  function hasLiveJobs(agentId) {
+    try {
+      const jobs = ctx.get('jobs')
+      if (!jobs || typeof jobs.list !== 'function') return false
+      const list = jobs.list(agentId)
+      return Array.isArray(list) && list.some((j) => j && (j.status === 'running' || j.status === 'stopping'))
+    } catch {
+      return false
+    }
+  }
+
+  async function disposeConvEntry(convKey) {
+    const entry = convSessions.get(convKey)
+    if (!entry) return
+    convSessions.delete(convKey)
+    try {
+      globalThis.__mioAgentAuth.delete(entry.agent?.id)
+    } catch {}
+    try {
+      entry.cleanup?.()
+    } catch {}
+    if (entry.handle && typeof entry.handle.dispose === 'function') {
+      try {
+        await entry.handle.dispose()
+      } catch {}
+    }
+  }
+
+  async function getOrCreateConvEntry(convKey, cwd, auth) {
+    const existing = convSessions.get(convKey)
+    if (existing && existing.agent) {
+      existing.lastActive = Date.now()
+      existing.auth = auth
+      globalThis.__mioAgentAuth.set(existing.agent.id, auth)
+      return existing
+    }
+
+    const agents = ctx.get('agents')
+    const defaultModel = ctx.get('agentDefaultModel')
+    const selection = defaultModel.currentSelection()
+    const agentOptions = { ...selection }
+    const sessionId = `daemon-${randomUUID()}`
+
+    const handle = await agents.create({
+      sessionId,
+      meta: { cwd },
+      agentOptions,
+    })
+    const agent = handle.agent
+    await agent.whenIdle()
+    globalThis.__mioAgentAuth.set(agent.id, auth)
+
+    const entry = {
+      convKey,
+      handle,
+      agent,
+      cwd,
+      auth,
+      lastActive: Date.now(),
+      activeTaskId: null,
+      activeOutcome: null,
+      activeFailure: undefined,
+      activeFirstSeq: 0,
+      wakeupTurn: null,
+      reasoningBlock: 0,
+      textBlock: 0,
+      stepUsage: undefined,
+      cleanup: null,
+    }
+
+    const emitBase = () => {
+      if (entry.activeTaskId) {
+        return { taskId: entry.activeTaskId }
+      }
+      if (entry.wakeupTurn) {
+        return {
+          wakeup: true,
+          wakeupId: entry.wakeupTurn.id,
+          conversationId: entry.auth?.conversationId || '',
+          ownerKey: entry.auth?.ownerKey || '',
+          tenantId: entry.auth?.tenantId || 'default',
+          userId: entry.auth?.userId || 'anon',
+          sessionId: agent.id,
+        }
+      }
+      return null
+    }
+
+    const stopStream = ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
+      try {
+        if (subject !== agent) return
+        if (!frame || frame.type !== 'chunk') return
+        const chunk = frame.chunk
+        if (!chunk || typeof chunk !== 'object') return
+        const base = emitBase()
+        if (!base) return
+        entry.lastActive = Date.now()
+        if (chunk.type === 'block-start') {
+          if (chunk.blockType === 'reasoning') entry.reasoningBlock += 1
+          else if (chunk.blockType === 'text') entry.textBlock += 1
+          return
+        }
+        if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text) {
+          emitDeltaChunks(base, 'thinking', chunk.text, entry.reasoningBlock || 1)
+          return
+        }
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text) {
+          emitDeltaChunks(base, 'text', chunk.text, entry.textBlock || 1)
+        }
+      } catch {}
+    })
+
+    const stopErrors = ctx.on('agent/error', ({ agent: subject, error }) => {
+      if (subject !== agent) return
+      if (entry.activeTaskId) {
+        entry.activeFailure = { error, atOffset: agent.session.seq }
+      } else if (entry.wakeupTurn) {
+        entry.wakeupTurn.error = error instanceof Error ? error.message : String(error)
+      }
+    })
+
+    const stopSession = ctx.on('session/event', (session, event) => {
+      if (session !== agent.session) return
+      try {
+        entry.lastActive = Date.now()
+
+        // Detect autonomous background wakeup turn (e.g., from native dsh-tool-jobs owner.followup)
+        if (!entry.activeTaskId && event.type === 'turn/start') {
+          entry.wakeupTurn = { id: `wake-${randomUUID().slice(0, 8)}`, text: '', error: null }
+          entry.reasoningBlock = 0
+          entry.textBlock = 0
+          entry.stepUsage = undefined
+        }
+
+        const base = emitBase()
+
+        if (entry.activeTaskId && entry.activeOutcome) {
+          if (event.type === 'turn/end' && entry.activeFailure !== undefined && event.seq >= entry.activeFailure.atOffset) {
+            entry.activeFailure = undefined
+          }
+          if (event.seq >= entry.activeFirstSeq) {
+            if (event.type === 'turn/start') {
+              entry.activeOutcome.started = true
+              entry.activeOutcome.reason = undefined
+            } else if (entry.activeOutcome.started) {
+              if (event.type === 'assistant/message') {
+                const joined = extractTextContent(event.data?.message?.content)
+                if (joined !== '') entry.activeOutcome.text = entry.activeOutcome.text ? `${entry.activeOutcome.text}\n\n${joined}` : joined
+              } else if (event.type === 'turn/end') {
+                entry.activeOutcome.reason = event.data?.reason
+                if (typeof entry.resolveTurnEnd === 'function') {
+                  const fn = entry.resolveTurnEnd
+                  entry.resolveTurnEnd = null
+                  fn()
+                }
+              }
+            }
+          }
+        } else if (entry.wakeupTurn) {
+          if (event.type === 'assistant/message') {
+            const joined = extractTextContent(event.data?.message?.content)
+            if (joined !== '') entry.wakeupTurn.text = joined
+          } else if (event.type === 'turn/end') {
+            const wt = entry.wakeupTurn
+            const b = emitBase()
+            entry.wakeupTurn = null
+            if (b) {
+              writeLine({
+                ...b,
+                type: 'final',
+                text: wt.text || '',
+                reason: wt.error
+                  ? { kind: 'error', error: { message: wt.error } }
+                  : (event.data?.reason ?? { kind: 'completed' }),
+              })
+            }
+            return
+          }
+        }
+
+        if (!base) return
+
+        switch (event.type) {
+          case 'assistant/attempt':
+            entry.stepUsage = mergeUsage(entry.stepUsage, extractStreamUsage(event.data?.stream))
+            return
+          case 'assistant/message': {
+            entry.stepUsage = mergeUsage(
+              entry.stepUsage,
+              event.data?.usage ?? extractStreamUsage(event.data?.stream)
+            )
+            const blocks = event.data?.message?.content
+            if (Array.isArray(blocks)) {
+              for (const b of blocks) {
+                if (b && b.type === 'text' && typeof b.text === 'string') {
+                  writeLine({ ...base, type: 'text', text: b.text })
+                }
+              }
+            }
+            return
+          }
+          case 'step/end': {
+            const u = entry.stepUsage
+            entry.stepUsage = undefined
+            writeLine({
+              ...base,
+              type: 'status',
+              phase: 'step_end',
+              ...(u ? { usage: u } : {}),
+            })
+            return
+          }
+          case 'tool/call':
+            writeLine({
+              ...base,
+              type: 'tool_call',
+              callId: event.data?.callId || `call-${Date.now()}`,
+              tool: event.data?.name || 'tool',
+              input: parseArguments(event.data?.arguments),
+            })
+            return
+          case 'tool/result': {
+            if (event.surfaceOp !== 'append') return
+            const msg = event.data?.message || {}
+            const resText = extractTextContent(msg.content).slice(0, MAX_RESULT_CHARS)
+            writeLine({
+              ...base,
+              type: 'tool_result',
+              callId: msg.toolCallId || `call-${Date.now()}`,
+              status: msg.isError === true ? 'error' : 'completed',
+              result: resText,
+              ...(event.data?.error !== undefined ? { error: event.data.error } : {}),
+            })
+            return
+          }
+          default:
+            return
+        }
+      } catch {}
+    })
+
+    entry.cleanup = () => {
+      try { stopStream?.() } catch {}
+      try { stopSession?.() } catch {}
+      try { stopErrors?.() } catch {}
+    }
+
+    convSessions.set(convKey, entry)
+    return entry
+  }
 
   async function runTask(cmd) {
     const taskId = String(cmd.taskId || randomUUID())
     const prompt = String(cmd.prompt || '')
     const cwd = typeof cmd.cwd === 'string' && cmd.cwd.trim() ? cmd.cwd.trim() : process.cwd()
+    const convKey = typeof cmd.conversationKey === 'string' && cmd.conversationKey.trim()
+      ? cmd.conversationKey.trim()
+      : `ephemeral:${taskId}`
+    const persistent = convKey !== `ephemeral:${taskId}`
+    const auth = {
+      tenantId: String(cmd.tenantId || 'default'),
+      userId: String(cmd.userId || 'anon'),
+      conversationId: String(cmd.conversationId || ''),
+      ownerKey: String(cmd.ownerKey || ''),
+    }
 
     const agents = ctx.get('agents')
     const defaultModel = ctx.get('agentDefaultModel')
@@ -139,158 +395,46 @@ export function apply(ctx) {
       return
     }
 
-    let handle = null
-    let stopStream = null
-    let stopSession = null
-    let stopErrors = null
-
+    let entry = null
     try {
-      const selection = defaultModel.currentSelection()
-      const agentOptions = { ...selection }
-      const sessionId = `daemon-${randomUUID()}`
-
-      handle = await agents.create({
-        sessionId,
-        meta: { cwd },
-        agentOptions,
-      })
-      const agent = handle.agent
-      const taskState = { agent, cancelled: false }
-      activeTasks.set(taskId, taskState)
-
+      entry = await getOrCreateConvEntry(convKey, cwd, auth)
+      const agent = entry.agent
       await agent.whenIdle()
 
-      const firstSeq = agent.session.seq
-      const outcome = { started: false, text: '', reason: undefined }
-      let failure = undefined
-      let reasoningBlock = 0
-      let textBlock = 0
-      let stepUsage = undefined
+      const taskState = { agent, cancelled: false, convEntry: entry }
+      activeTasks.set(taskId, taskState)
 
-      stopStream = ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
-        try {
-          if (subject !== agent) return
-          if (!frame || frame.type !== 'chunk') return
-          const chunk = frame.chunk
-          if (!chunk || typeof chunk !== 'object') return
-          if (chunk.type === 'block-start') {
-            if (chunk.blockType === 'reasoning') reasoningBlock += 1
-            else if (chunk.blockType === 'text') textBlock += 1
-            return
-          }
-          if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text) {
-            emitDeltaChunks(taskId, 'thinking', chunk.text, reasoningBlock || 1)
-            return
-          }
-          if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text) {
-            emitDeltaChunks(taskId, 'text', chunk.text, textBlock || 1)
-          }
-        } catch {
-          // Never break run on stream observation error
-        }
+      entry.activeTaskId = taskId
+      entry.activeFirstSeq = agent.session.seq
+      entry.activeOutcome = { started: false, text: '', reason: undefined }
+      entry.activeFailure = undefined
+      entry.reasoningBlock = 0
+      entry.textBlock = 0
+      entry.stepUsage = undefined
+      entry.lastActive = Date.now()
+
+      const turnEnded = new Promise((resolve) => {
+        entry.resolveTurnEnd = resolve
       })
-
-      stopErrors = ctx.on('agent/error', ({ agent: subject, error }) => {
-        if (subject === agent) {
-          failure = { error, atOffset: agent.session.seq }
-        }
-      })
-
-      stopSession = ctx.on('session/event', (session, event) => {
-        if (session !== agent.session) return
-        try {
-          if (event.type === 'turn/end' && failure !== undefined && event.seq >= failure.atOffset) {
-            failure = undefined
-          }
-          if (event.seq >= firstSeq) {
-            if (event.type === 'turn/start') {
-              outcome.started = true
-              outcome.reason = undefined
-            } else if (outcome.started) {
-              if (event.type === 'assistant/message') {
-                const joined = extractTextContent(event.data?.message?.content)
-                if (joined !== '') outcome.text = joined
-              } else if (event.type === 'turn/end') {
-                outcome.reason = event.data?.reason
-              }
-            }
-          }
-
-          switch (event.type) {
-            case 'assistant/attempt':
-              stepUsage = mergeUsage(stepUsage, extractStreamUsage(event.data?.stream))
-              return
-            case 'assistant/message': {
-              stepUsage = mergeUsage(
-                stepUsage,
-                event.data?.usage ?? extractStreamUsage(event.data?.stream)
-              )
-              const blocks = event.data?.message?.content
-              if (Array.isArray(blocks)) {
-                for (const b of blocks) {
-                  if (b && b.type === 'text' && typeof b.text === 'string') {
-                    writeLine({ taskId, type: 'text', text: b.text })
-                  }
-                }
-              }
-              return
-            }
-            case 'step/end': {
-              const u = stepUsage
-              stepUsage = undefined
-              writeLine({
-                taskId,
-                type: 'status',
-                phase: 'step_end',
-                ...(u ? { usage: u } : {}),
-              })
-              return
-            }
-            case 'tool/call':
-              writeLine({
-                taskId,
-                type: 'tool_call',
-                callId: event.data?.callId || `call-${Date.now()}`,
-                tool: event.data?.name || 'tool',
-                input: parseArguments(event.data?.arguments),
-              })
-              return
-            case 'tool/result': {
-              if (event.surfaceOp !== 'append') return
-              const msg = event.data?.message || {}
-              const resText = extractTextContent(msg.content).slice(0, MAX_RESULT_CHARS)
-              writeLine({
-                taskId,
-                type: 'tool_result',
-                callId: msg.toolCallId || `call-${Date.now()}`,
-                status: msg.isError === true ? 'error' : 'completed',
-                result: resText,
-                ...(event.data?.error !== undefined ? { error: event.data.error } : {}),
-              })
-              return
-            }
-            default:
-              return
-          }
-        } catch {
-          // Keep event loop healthy
-        }
-      })
-
       agent.followup(makeUserMessage(prompt))
+      // Wait for THIS turn's own turn/end (or idle if it finishes/aborts without turn/end),
+      // so a fast ctx.jobs owner.followup() wakeup is NOT swallowed into Turn 1's bubble.
+      await Promise.race([turnEnded, agent.whenIdle()])
+      entry.resolveTurnEnd = null
       const subagents = ctx.get('subagents')
-      while (true) {
-        await agent.whenIdle()
-        const idleSeq = agent.session.seq
-        const hasSub = subagents ? await subagents.waitForTreeWork(agent) : false
-        if (!hasSub && agent.status === 'idle' && agent.session.seq === idleSeq) break
+      if (subagents && agent.status === 'idle') {
+        const hasSub = await subagents.waitForTreeWork(agent)
+        if (hasSub) {
+          await agent.whenIdle()
+        }
       }
 
       try {
         await sessions.flush(agent.session)
-      } catch {
-        // Non-fatal flush error
-      }
+      } catch {}
+
+      const outcome = entry.activeOutcome || { text: '', reason: undefined }
+      const failure = entry.activeFailure
 
       if (taskState.cancelled) {
         writeLine({
@@ -328,14 +472,14 @@ export function apply(ctx) {
       })
     } finally {
       activeTasks.delete(taskId)
-      try { stopStream?.() } catch {}
-      try { stopSession?.() } catch {}
-      try { stopErrors?.() } catch {}
-      if (handle && typeof handle.dispose === 'function') {
-        try {
-          await handle.dispose()
-        } catch {
-          // Best-effort cleanup
+      if (entry) {
+        entry.activeTaskId = null
+        entry.activeOutcome = null
+        entry.activeFailure = undefined
+        entry.lastActive = Date.now()
+        // Only dispose immediately if ephemeral AND no live background jobs exist
+        if (!persistent && !hasLiveJobs(entry.agent?.id)) {
+          await disposeConvEntry(convKey)
         }
       }
     }
@@ -343,6 +487,19 @@ export function apply(ctx) {
 
   async function boot() {
     await ctx.get('loader')?.await()
+    reapTimer = setInterval(() => {
+      const now = Date.now()
+      for (const [k, entry] of Array.from(convSessions.entries())) {
+        if (entry.activeTaskId || entry.wakeupTurn) continue
+        if (entry.agent?.status && entry.agent.status !== 'idle') continue
+        if (hasLiveJobs(entry.agent?.id)) continue
+        if (now - entry.lastActive > SESSION_IDLE_TTL_MS) {
+          disposeConvEntry(k).catch(() => {})
+        }
+      }
+    }, REAP_INTERVAL_MS)
+    if (typeof reapTimer.unref === 'function') reapTimer.unref()
+
     writeLine({ type: 'ready', pid: process.pid })
 
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -377,24 +534,33 @@ export function apply(ctx) {
         }
         return
       }
+      if (cmd.op === 'dispose_session') {
+        const ck = String(cmd.conversationKey || '')
+        if (ck) disposeConvEntry(ck).catch(() => {})
+        return
+      }
       if (cmd.op === 'shutdown') {
         shuttingDown = true
+        if (reapTimer) clearInterval(reapTimer)
         for (const entry of activeTasks.values()) {
           entry.cancelled = true
           try {
             entry.agent.cancel({ kind: 'user' })
           } catch {}
         }
-        rl.close()
-        const exit = ctx.get('appExit')
-        if (typeof exit === 'function') exit(0)
-        else process.exit(0)
+        Promise.allSettled(Array.from(convSessions.keys()).map((k) => disposeConvEntry(k))).finally(() => {
+          rl.close()
+          const exit = ctx.get('appExit')
+          if (typeof exit === 'function') exit(0)
+          else process.exit(0)
+        })
       }
     })
 
     rl.on('close', () => {
       if (shuttingDown) return
       shuttingDown = true
+      if (reapTimer) clearInterval(reapTimer)
       const exit = ctx.get('appExit')
       if (typeof exit === 'function') exit(0)
       else process.exit(0)

@@ -50,6 +50,14 @@ class KernelPlugin:
         """Hook 5: Mount L3 business REST endpoints onto the unified server."""
         return None
 
+    async def on_startup(self, kernel: Any) -> None:
+        """Hook 6: Optional async startup hook (e.g. background schedulers)."""
+        return None
+
+    async def on_shutdown(self) -> None:
+        """Hook 7: Optional async shutdown hook."""
+        return None
+
 
 class PluginHost:
     def __init__(self) -> None:
@@ -93,3 +101,11 @@ class PluginHost:
     def mount_all_routes(self, app: FastAPI, kernel: Any) -> None:
         for p in self._plugins:
             p.register_routes(app, kernel)
+
+    async def run_startup(self, kernel: Any) -> None:
+        for p in self._plugins:
+            await p.on_startup(kernel)
+
+    async def run_shutdown(self) -> None:
+        for p in self._plugins:
+            await p.on_shutdown()

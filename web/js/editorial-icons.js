@@ -220,6 +220,11 @@ const ICONS = {
     ['path', { d: 'M10 17h10' }],
     ['circle', { cx: '7.5', cy: '17', r: '2' }],
   ],
+  terminal: [
+    ['rect', { x: '3.5', y: '5', width: '17', height: '14', rx: '2.5' }],
+    ['path', { d: 'M8 10l3 2.5L8 15' }],
+    ['path', { d: 'M13 15h3.5' }],
+  ],
 };
 
 export function icon(name, size = 16, className = '') {

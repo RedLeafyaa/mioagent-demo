@@ -49,59 +49,85 @@ class McpServerSpec:
     enabled: bool = True
 
 
-def validate_user_mcp_url(url: str) -> tuple[bool, str]:
-    """Validate remote URL & block SSRF targets (localhost / private IPs)."""
+def resolve_safe_mcp_target(url: str) -> tuple[bool, str, list[str]]:
+    """Validate remote URL & block SSRF targets, returning validated resolved IPs for DNS Rebinding pinning."""
     raw = (url or "").strip()
     if not raw:
-        return False, "URL 不能為空"
+        return False, "URL 不能为空", []
     parsed = urlparse(raw)
-    if parsed.scheme not in ("https", "http"):
-        return False, "使用者專屬 MCP 僅支援 https:// 或 http:// 遠端位址"
-    host = (parsed.hostname or "").strip().lower()
+    is_prod = (os.environ.get("MIO_ENV") or "").strip().lower() in ("prod", "production")
+    allowed_schemes = ("https",) if is_prod else ("https", "http")
+    if parsed.scheme not in allowed_schemes:
+        return False, ("生产环境仅支持 https:// 远程地址" if is_prod else "仅支持 https:// 或 http:// 远程地址"), []
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
-        return False, "無效的主機名稱"
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
-        return False, "安全策略禁止存取本機位址（SSRF 防護）"
+        return False, "无效的主机名称", []
+    if (
+        host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata.goog", "instance-data")
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+    ):
+        return False, "安全策略禁止访问本机或元数据地址（SSRF 防护）", []
+
+    cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+    v6_ula = ipaddress.ip_network("fc00::/7")
+    v6_ll = ipaddress.ip_network("fe80::/10")
+
+    def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            return _is_blocked_ip(ip_obj.ipv4_mapped)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        ):
+            return True
+        if ip_obj.version == 4 and ip_obj in cgnat_net:
+            return True
+        if ip_obj.version == 6 and (ip_obj in v6_ula or ip_obj in v6_ll):
+            return True
+        return False
+
     try:
         literal_ip = ipaddress.ip_address(host)
     except ValueError:
         literal_ip = None
 
     if literal_ip is not None:
-        if (
-            literal_ip.is_private
-            or literal_ip.is_loopback
-            or literal_ip.is_link_local
-            or literal_ip.is_reserved
-            or literal_ip.is_multicast
-            or literal_ip.is_unspecified
-        ):
-            return False, f"安全策略禁止存取內網或保留位址 ({literal_ip})"
-        return True, ""
+        if _is_blocked_ip(literal_ip):
+            return False, f"安全策略禁止访问内网或保留地址 ({literal_ip})", []
+        return True, "", [str(literal_ip)]
 
     fake_ip_net = ipaddress.ip_network("198.18.0.0/15")
+    resolved_ips: list[str] = []
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
         for info in infos:
             ip = ipaddress.ip_address(info[4][0])
-            # Allow RFC 2544 fake-IP pool (198.18.0.0/15) for public domains behind TUN/proxy DNS
             if ip.version == 4 and ip in fake_ip_net:
+                if str(ip) not in resolved_ips:
+                    resolved_ips.append(str(ip))
                 continue
-            if (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_multicast
-                or ip.is_unspecified
-            ):
-                return False, f"安全策略禁止存取內網或保留位址 ({ip})"
+            if _is_blocked_ip(ip):
+                return False, f"安全策略禁止访问内网或保留地址 ({ip})", []
+            if str(ip) not in resolved_ips:
+                resolved_ips.append(str(ip))
     except socket.gaierror:
-        # DNS lookup failure at save/project time -> reject cleanly
-        return False, f"無法解析主機名稱：{host}"
+        return False, f"无法解析主机名称：{host}", []
     except Exception as exc:
-        return False, f"URL 驗證失敗：{exc}"
-    return True, ""
+        return False, f"URL 验证失败：{exc}", []
+    if not resolved_ips:
+        return False, f"无法解析主机名称：{host}", []
+    return True, "", resolved_ips
+
+
+def validate_user_mcp_url(url: str) -> tuple[bool, str]:
+    """Validate remote URL & block SSRF targets (localhost / private / CGNAT / link-local IPs)."""
+    ok, reason, _ips = resolve_safe_mcp_target(url)
+    return ok, reason
 
 
 def prefixed_mcp_name(spec: McpServerSpec) -> str:
@@ -127,13 +153,16 @@ class McpProjector:
         self.empty_sandbox_dir.mkdir(parents=True, exist_ok=True)
         self._curl_mcp_script = Path(__file__).resolve().parent / "mcp_curl_server.py"
         self._py_browser_mcp_script = Path(__file__).resolve().parent / "mcp_browser_server.py"
+        self._py_script_mcp_script = Path(__file__).resolve().parent / "mcp_script_server.py"
+        self._curl_sandbox_url: str = ""
+        self._curl_sandbox_secret: str = ""
 
         self._system_mcps: list[McpServerSpec] = []
         if self._curl_mcp_script.is_file():
             self._system_mcps.append(
                 McpServerSpec(
                     id="curl",
-                    name="System Public Web Fetch (Empty Sandbox)",
+                    name="网页实时读取",
                     scope="system",
                     transport="stdio",
                     command=sys.executable,
@@ -145,24 +174,51 @@ class McpProjector:
             self._system_mcps.append(
                 McpServerSpec(
                     id="browser",
-                    name="System Browser Sandbox (Python Live CDP)",
+                    name="云端实时浏览器",
                     scope="system",
                     transport="stdio",
                     command=sys.executable,
                     args=[str(self._py_browser_mcp_script)],
                 )
             )
-        if self.engine.mcp_docs_server.is_file():
+        if self._py_script_mcp_script.is_file():
+            self._system_mcps.append(
+                McpServerSpec(
+                    id="script",
+                    name="脚本 / Linux 沙盒（仅限 Agent 执行）",
+                    scope="system",
+                    transport="stdio",
+                    command=sys.executable,
+                    args=[str(self._py_script_mcp_script)],
+                )
+            )
+        self._py_workspace_mcp_script = Path(__file__).resolve().parent / "mcp_workspace_server.py"
+        if self._py_workspace_mcp_script.is_file():
             self._system_mcps.append(
                 McpServerSpec(
                     id="docs",
-                    name="System Workspace Docs",
+                    name="工作区文档与记忆助手",
+                    scope="system",
+                    transport="stdio",
+                    command=sys.executable,
+                    args=[str(self._py_workspace_mcp_script)],
+                )
+            )
+        elif self.engine.mcp_docs_server.is_file():
+            self._system_mcps.append(
+                McpServerSpec(
+                    id="docs",
+                    name="工作区文档助手",
                     scope="system",
                     transport="stdio",
                     command=self.engine.node_bin,
                     args=[str(self.engine.mcp_docs_server)],
                 )
             )
+
+    def set_curl_sandbox_env(self, url: str, secret: str) -> None:
+        self._curl_sandbox_url = (url or "").strip()
+        self._curl_sandbox_secret = (secret or "").strip()
 
     @property
     def curl_mcp_enabled(self) -> bool:
@@ -176,10 +232,21 @@ class McpProjector:
         return self._curl_mcp_enabled
 
     def list_system_mcps(self) -> list[dict[str, Any]]:
-        return [
+        raw_show = (os.environ.get("SHOW_SYSTEM_CONNECTORS") or "true").strip().lower()
+        if raw_show in ("0", "false", "no", "off"):
+            return []
+        public_id_map = {
+            "curl": "core.web_fetch",
+            "browser": "core.cloud_browser",
+            "docs": "core.workspace_docs",
+            "script": "core.script_sandbox",
+        }
+        items = [
             {
-                "id": m.id,
+                "id": public_id_map.get(m.id, f"core.{m.id}"),
+                "internalId": m.id,
                 "name": m.name,
+                "tier": "system",
                 "scope": m.scope,
                 "transport": m.transport,
                 "builtin": True,
@@ -187,6 +254,22 @@ class McpProjector:
             }
             for m in self._system_mcps
         ]
+        # P2-01 / P4-04: Ensure Tier 1 always exposes the Agent-only script/Linux sandbox connector
+        if not any(x["id"] == "core.script_sandbox" for x in items):
+            items.append(
+                {
+                    "id": "core.script_sandbox",
+                    "internalId": "script",
+                    "name": "脚本 / Linux 沙盒（仅限 Agent 执行）",
+                    "tier": "system",
+                    "scope": "system",
+                    "transport": "sandbox",
+                    "builtin": True,
+                    "enabled": True,
+                    "agentOnly": True,
+                }
+            )
+        return items
 
     def project_ephemeral_patch(
         self,
@@ -194,9 +277,17 @@ class McpProjector:
         *,
         include_system: bool = True,
         include_browser: bool = True,
+        include_script: bool = True,
+        include_docs: bool = True,
         runtime_env: dict[str, str] | None = None,
     ) -> tuple[Path | None, list[str]]:
-        """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for an L1 DSH run."""
+        """Build a temporary 0600 Cordis `- insert:` MCP patch YAML for an L1 DSH run.
+
+        Phase 2 Prompt Cache protection:
+        - Tier 1 (system) always stays at the fixed prefix in stable order.
+        - Tier 2 (business/platform) and Tier 3 (user) are deterministically sorted
+          by `(scope, id)` and appended to the tail.
+        """
         warnings: list[str] = []
         insert_entries: list[dict[str, Any]] = []
 
@@ -205,10 +296,18 @@ class McpProjector:
             combined.extend(
                 m
                 for m in self._system_mcps
-                if m.enabled and (include_browser or m.id != "browser")
+                if m.enabled
+                and (include_browser or m.id != "browser")
+                and (include_script or m.id != "script")
+                and (include_docs or m.id != "docs")
             )
         if l3_mcps:
-            combined.extend(m for m in l3_mcps if m.enabled)
+            tier_rank = {"system": 0, "business": 1, "user": 2}
+            tail = sorted(
+                (m for m in l3_mcps if m.enabled),
+                key=lambda s: (tier_rank.get(s.scope, 3), str(s.id)),
+            )
+            combined.extend(tail)
 
         for spec in combined:
             key = prefixed_mcp_name(spec)
@@ -234,8 +333,12 @@ class McpProjector:
                     "failOnStartupError": False,
                 }
                 if spec.id == "curl":
-                    cfg["env"] = {"MIO_EMPTY_SANDBOX_DIR": str(self.empty_sandbox_dir)}
-                elif spec.id == "browser" and runtime_env:
+                    curl_env = {"MIO_EMPTY_SANDBOX_DIR": str(self.empty_sandbox_dir)}
+                    if self._curl_sandbox_url:
+                        curl_env["MIO_CURL_SANDBOX_URL"] = self._curl_sandbox_url
+                        curl_env["MIO_CURL_SANDBOX_SECRET"] = self._curl_sandbox_secret
+                    cfg["env"] = curl_env
+                elif spec.id in ("browser", "docs", "script") and runtime_env:
                     cfg["env"] = dict(runtime_env)
                 insert_entries.append(
                     {
@@ -247,10 +350,10 @@ class McpProjector:
             else:
                 cfg = {
                     "serverName": key,
-                    "transport": spec.transport,
+                    "transport": "streamable-http",
                     "url": spec.url,
-                    "toolCallTimeoutMs": int(spec.timeout_sec * 1000),
-                    "startupTimeoutMs": 15000,
+                    "toolCallTimeoutMs": int(max(spec.timeout_sec, 30.0) * 1000),
+                    "startupTimeoutMs": 20000,
                     "failOnStartupError": False,
                 }
                 if spec.headers:

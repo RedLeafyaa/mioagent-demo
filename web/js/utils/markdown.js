@@ -11,6 +11,7 @@ import { isSafeHttpUrl } from './sanitize.js';
 const FENCE_RE = /^\s{0,3}```(.*)$/;
 const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 const LIST_RE = /^\s{0,3}([-*+]|\d{1,9}\.)\s+(.*)$/;
+const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/;
 const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_SEPARATOR_CELL_RE = /^:?-{2,}:?$/;
 
@@ -65,8 +66,17 @@ function linkNode(label, url) {
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif)$/i;
 const LOCAL_IMAGE_PATH_RE = /^(?:\.{0,2}\/)?[A-Za-z0-9._~/-]+\.(?:png|jpe?g|webp|gif|avif)(?:[?#][^\s]*)?$/i;
+const MIRROR_RAW_IMAGE_RE = /^\/api\/mirror\/files\/raw\?[^\s"'<>]+$/i;
 const DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
 const MAX_IMAGE_URL = 4096;
+
+function isMirrorRawImageUrl(url) {
+  return MIRROR_RAW_IMAGE_RE.test(url);
+}
+
+function isSameOriginImageUrl(url) {
+  return isMirrorRawImageUrl(url) || (url.startsWith('/') && !url.startsWith('//'));
+}
 
 function withoutQuery(url) {
   const index = url.search(/[?#]/);
@@ -85,6 +95,7 @@ export function isRenderableImageUrl(value) {
   const url = String(value == null ? '' : value).trim();
   if (!url || url.length > MAX_IMAGE_URL) return false;
   if (DATA_IMAGE_RE.test(url) || /^blob:[^\s]+$/i.test(url)) return true;
+  if (isMirrorRawImageUrl(url)) return true;
   if (isSafeHttpUrl(url)) return true;
   // A bare relative path must not smuggle in a scheme (javascript:, etc.).
   if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return false;
@@ -94,7 +105,17 @@ export function isRenderableImageUrl(value) {
 /** A bare image URL: renderable AND carrying a raster image extension. */
 export function isImageFileUrl(value) {
   const url = String(value == null ? '' : value).trim();
-  return isRenderableImageUrl(url) && IMAGE_EXT_RE.test(withoutQuery(url));
+  if (!isRenderableImageUrl(url)) return false;
+  if (isMirrorRawImageUrl(url)) {
+    const m = /(?:^|[?&])path=([^&]+)/i.exec(url);
+    if (!m) return false;
+    try {
+      return IMAGE_EXT_RE.test(decodeURIComponent(m[1]));
+    } catch {
+      return IMAGE_EXT_RE.test(m[1]);
+    }
+  }
+  return IMAGE_EXT_RE.test(withoutQuery(url));
 }
 
 let activeLightbox = null;
@@ -120,7 +141,9 @@ export function openLightbox(url, alt) {
     class: 'v42-lightbox',
     attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': safeAlt },
   });
-  const image = el('img', { class: 'v42-lightbox__img', attrs: { alt: safeAlt } });
+  const lbAttrs = { alt: safeAlt };
+  if (!isSameOriginImageUrl(String(url).trim())) lbAttrs.referrerpolicy = 'no-referrer';
+  const image = el('img', { class: 'v42-lightbox__img', attrs: lbAttrs });
   image.addEventListener('error', () => {
     image.replaceWith(
       el('div', {
@@ -166,9 +189,11 @@ export function openLightbox(url, alt) {
 export function createImageNode(url, alt = '图片', imgClass = 'md__img') {
   const safeUrl = String(url == null ? '' : url).trim();
   const safeAlt = String(alt || '图片').slice(0, 200);
+  const imgAttrs = { alt: safeAlt, loading: 'lazy', decoding: 'async' };
+  if (!isSameOriginImageUrl(safeUrl)) imgAttrs.referrerpolicy = 'no-referrer';
   const image = el('img', {
     class: imgClass,
-    attrs: { alt: safeAlt, loading: 'lazy', decoding: 'async' },
+    attrs: imgAttrs,
   });
   image.setAttribute('src', safeUrl);
   const wrapper = el('span', { class: 'v42-image' }, image);
@@ -182,8 +207,7 @@ export function createImageNode(url, alt = '图片', imgClass = 'md__img') {
     });
     fallback.setAttribute('href', safeUrl);
     fallback.append(
-      el('span', { class: 'v42-image__fallback-icon', text: '🖼' }),
-      el('span', { text: ` ${safeAlt}（图片加载失败，点此打开）` }),
+      el('span', { text: `${safeAlt}（点击查看原图）` }),
     );
     wrapper.replaceChildren(fallback);
   });
@@ -416,6 +440,16 @@ function blocks(lines) {
         index += 1;
       }
       out.append(tableNode(headerCells, separatorCells, rows));
+      continue;
+    }
+
+    const hMatch = HEADING_RE.exec(line);
+    if (hMatch) {
+      const level = Math.min(6, Math.max(1, hMatch[1].length));
+      const hEl = el(`h${level}`, { class: `md__h md__h${level}` });
+      hEl.append(inline(hMatch[2].trim()));
+      out.append(hEl);
+      index += 1;
       continue;
     }
 
