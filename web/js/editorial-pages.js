@@ -47,9 +47,9 @@ function humanizeStepTitle(raw, lang) {
    100% wired to real /api/mirror/* & /api/auth/* endpoints. Zero innerHTML.
    ========================================================================== */
 
-import { icon } from './editorial-icons.js?v=20261225v69';
-import { renderMarkdown, openLightbox } from './utils/markdown.js?v=20261225v69';
-import { describeApiError } from './net/api-client.js';
+import { icon } from './editorial-icons.js?v=20261229v107';
+import { renderMarkdown, openLightbox } from './utils/markdown.js?v=20261229v107';
+import { describeApiError } from './net/api-client.js?v=20261229v107';
 
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -109,9 +109,11 @@ function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function createCustomSelect({ options = [], value = '', onChange, ariaLabel = '', compact = false, fullWidth = false } = {}) {
+export function createCustomSelect({ options = [], value = '', onChange, ariaLabel = '', compact = false, fullWidth = false, searchable = false, searchPlaceholder = '' } = {}) {
   let current = value;
   let open = false;
+  let filterText = '';
+  const useSearch = Boolean(searchable || options.length > 15);
   const wrap = h('div', { class: `mio-select${compact ? ' compact' : ''}${fullWidth ? ' full-width' : ''}` });
   const labelSpan = h('span', { class: 'mio-select-label' });
   const trigger = h(
@@ -127,6 +129,20 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
     h('span', { class: 'mio-select-chevron' }, icon('chevronDown', 13)),
   );
   const menu = h('div', { class: 'mio-select-menu hidden', role: 'listbox' });
+  const searchIn = useSearch
+    ? h('input', {
+        type: 'search',
+        class: 'mio-select-search',
+        placeholder: searchPlaceholder || 'Search…',
+        onClick: (ev) => ev.stopPropagation(),
+        onInput: () => {
+          filterText = searchIn.value.trim().toLowerCase();
+          renderOptionRows();
+        },
+        onKeydown: (ev) => ev.stopPropagation(),
+      })
+    : null;
+  const optionsListEl = h('div', { class: 'mio-select-options' });
 
   const syncLabel = () => {
     const found = options.find((o) => String(o.value) === String(current)) || options[0];
@@ -138,19 +154,61 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
     }
   };
 
+  const positionMenu = () => {
+    const rect = trigger.getBoundingClientRect();
+    const minW = Math.max(Math.round(rect.width), useSearch ? 260 : 196);
+    menu.style.minWidth = `${minW}px`;
+    menu.style.maxWidth = `${Math.min(380, window.innerWidth - 24)}px`;
+    menu.style.top = '0px';
+    menu.style.bottom = 'auto';
+    menu.style.left = '0px';
+    const menuRect = menu.getBoundingClientRect();
+    const menuH = Math.min(menuRect.height || menu.scrollHeight || 260, useSearch ? 320 : 260);
+    const menuW = Math.max(minW, menuRect.width || minW);
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    if (spaceBelow < menuH + 16 && spaceAbove > spaceBelow) {
+      menu.style.top = 'auto';
+      menu.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 6)}px`;
+    } else {
+      menu.style.top = `${Math.min(window.innerHeight - 60, rect.bottom + 6)}px`;
+      menu.style.bottom = 'auto';
+    }
+    let left = rect.right - menuW;
+    if (fullWidth || left < 12) left = rect.left;
+    if (left + menuW > window.innerWidth - 12) left = window.innerWidth - menuW - 12;
+    if (left < 12) left = 12;
+    menu.style.left = `${Math.round(left)}px`;
+  };
+
   const closeMenu = () => {
     if (!open) return;
     open = false;
+    filterText = '';
+    if (searchIn) searchIn.value = '';
     wrap.classList.remove('open');
     trigger.setAttribute('aria-expanded', 'false');
     menu.classList.add('hidden');
+    menu.classList.remove('is-portal');
+    if (menu.parentElement === document.body) {
+      wrap.append(menu);
+    }
   };
 
-  const renderOptions = () => {
-    menu.textContent = '';
-    for (const opt of options) {
+  const renderOptionRows = () => {
+    optionsListEl.textContent = '';
+    const filtered = filterText
+      ? options.filter((opt) =>
+          `${opt.label || ''} ${opt.desc || ''} ${opt.value || ''} ${opt.searchText || ''}`.toLowerCase().includes(filterText),
+        )
+      : options;
+    if (!filtered.length) {
+      optionsListEl.append(h('div', { class: 'list-row-sub', style: { padding: '8px 10px', textAlign: 'center' }, text: 'No matches' }));
+      return;
+    }
+    for (const opt of filtered) {
       const isSelected = String(opt.value) === String(current);
-      menu.append(
+      optionsListEl.append(
         h(
           'button',
           {
@@ -163,7 +221,7 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
               const changed = String(current) !== String(opt.value);
               current = opt.value;
               syncLabel();
-              renderOptions();
+              renderOptionRows();
               closeMenu();
               if (changed && typeof onChange === 'function') onChange(current);
             },
@@ -178,6 +236,13 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
     }
   };
 
+  const renderOptions = () => {
+    menu.textContent = '';
+    if (searchIn) menu.append(h('div', { class: 'mio-select-search-wrap' }, searchIn));
+    renderOptionRows();
+    menu.append(optionsListEl);
+  };
+
   trigger.addEventListener('click', (ev) => {
     ev.stopPropagation();
     if (open) {
@@ -189,18 +254,25 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
       renderOptions();
       wrap.classList.add('open');
       trigger.setAttribute('aria-expanded', 'true');
+      menu.classList.add('is-portal');
       menu.classList.remove('hidden');
+      document.body.append(menu);
+      positionMenu();
+      if (searchIn) window.requestAnimationFrame(() => searchIn.focus());
     }
   });
 
   const onDocClick = (ev) => {
     if (!wrap.isConnected) {
+      if (menu.parentElement === document.body) menu.remove();
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('mio-close-popovers', onCloseAll);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', closeMenu);
       return;
     }
-    if (open && !wrap.contains(ev.target)) closeMenu();
+    if (open && !wrap.contains(ev.target) && !menu.contains(ev.target)) closeMenu();
   };
   const onKey = (ev) => {
     if (open && ev.key === 'Escape') closeMenu();
@@ -208,9 +280,14 @@ export function createCustomSelect({ options = [], value = '', onChange, ariaLab
   const onCloseAll = (ev) => {
     if (ev.detail?.except !== wrap) closeMenu();
   };
+  const onScroll = (ev) => {
+    if (open && ev.target !== menu && !menu.contains(ev.target)) closeMenu();
+  };
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onKey);
   document.addEventListener('mio-close-popovers', onCloseAll);
+  window.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', closeMenu);
 
   syncLabel();
   wrap.append(trigger, menu);
@@ -650,6 +727,8 @@ export function renderWorkspacePage(view, ctx) {
         resultsBox.append(h('div', { class: 'nav-section-label', text: `${t('localMatches')} (${localHits.length})` }));
         for (const hit of localHits.slice(0, 15)) {
           const cleanSnippet = String(hit.msg.text || '')
+            .replace(/\|/g, ' ')
+            .replace(/[-:]{3,}/g, ' ')
             .replace(/[*_`#>~]+/g, '')
             .replace(/\s+/g, ' ')
             .trim()
@@ -761,7 +840,6 @@ export function renderWorkspacePage(view, ctx) {
       const urlIn = h('input', {
         class: 'input',
         value: isEdit ? (existing.url || '') : '',
-        disabled: isEdit,
         placeholder: 'https://mcp.example.com/mcp',
       });
       const authSelect = createCustomSelect({
@@ -777,16 +855,28 @@ export function renderWorkspacePage(view, ctx) {
         onChange: () => syncAuthFields(),
       });
 
+      const permSelect = createCustomSelect({
+        value: isEdit ? (existing.permissionPolicy || 'first_confirm') : 'first_confirm',
+        fullWidth: true,
+        ariaLabel: en ? 'Permission Policy' : '权限策略',
+        options: [
+          { value: 'first_confirm', label: en ? 'Confirm First Call (Default)' : '首次调用确认（默认）', desc: en ? 'Ask once per conversation, then allow this connector' : '每轮对话首次调用确认一次，批准后本轮放行' },
+          { value: 'read_write', label: en ? 'Read / Write Split' : '读写分级', desc: en ? 'Read-only auto-runs; write or unknown tools ask first' : '网关判定只读自动放行，写/未知操作需确认' },
+          { value: 'auto_allow', label: en ? 'Always Allow' : '总是免确认', desc: en ? 'Trust this connector and skip prompts' : '信任此连接器，直接调用无需确认' },
+          { value: 'always_ask', label: en ? 'Always Ask' : '始终确认', desc: en ? 'Ask before every tool call' : '每次调用工具均需手动确认' },
+        ],
+      });
+
       const secretIn = h('input', {
         class: 'input',
         type: 'password',
-        placeholder: isEdit
-          ? (en ? 'Leave blank to keep current credential' : '留空则保持原有密钥不变')
+        placeholder: isEdit && existing.hasToken
+          ? (en ? 'Credential saved · leave blank to keep' : '已保存密钥，留空则保持不变')
           : (en ? 'Paste token or API key' : '输入访问密钥或 Token'),
       });
       const headerNameIn = h('input', {
         class: 'input',
-        value: 'X-API-Key',
+        value: isEdit && existing.apiKeyHeader ? existing.apiKeyHeader : 'X-API-Key',
         placeholder: en ? 'Header name (e.g. X-Custom-Auth)' : '请求头名称（如 X-Custom-Auth）',
       });
       const authFieldsWrap = h('div', { class: 'list-stack', style: { gap: '8px' } });
@@ -834,6 +924,8 @@ export function renderWorkspacePage(view, ctx) {
           h('label', { class: 'list-row-title', text: en ? 'Authentication' : '验证方式' }),
           authSelect.el,
           authFieldsWrap,
+          h('label', { class: 'list-row-title', text: en ? 'Permission Policy' : '权限策略' }),
+          permSelect.el,
           h(
             'div',
             { class: 'field-row', style: { justifyContent: 'flex-end', marginTop: '8px' } },
@@ -849,8 +941,7 @@ export function renderWorkspacePage(view, ctx) {
                   const authVal = authSelect.getValue();
                   if (!name) return toast(t('enterName'), true);
                   if (!isEdit && !url) return toast(en ? 'Please enter service URL' : '请输入服务地址', true);
-                  const payload = { name, authType: authVal };
-                  if (!isEdit) payload.url = url;
+                  const payload = { name, url, authType: authVal, permissionPolicy: permSelect.getValue() };
                   const secVal = secretIn.value.trim();
                   if (secVal) {
                     if (authVal === 'bearer') payload.token = secVal;
@@ -894,9 +985,6 @@ export function renderWorkspacePage(view, ctx) {
         ? (item.category === 'domain'
             ? (en ? 'Specialty' : '专题服务')
             : (en ? 'Tool' : '常用接口'))
-        : '';
-      const authTag = isUser && item.authType && item.authType !== 'none'
-        ? `${item.authType}${item.lastFour ? ` ••••${item.lastFour}` : ''}`
         : '';
 
       return h(
@@ -954,7 +1042,6 @@ export function renderWorkspacePage(view, ctx) {
                     en ? 'Edit' : '编辑',
                   )
                 : null,
-              isUser && authTag ? h('span', { class: 'tag', text: authTag }) : null,
               isUser
                 ? h(
                     'button',
@@ -992,12 +1079,6 @@ export function renderWorkspacePage(view, ctx) {
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
             h('div', { class: 'list-row-title', text: en ? `My Connectors (${userList.length})` : `我的连接器（${userList.length}）` }),
-            h(
-              'button',
-              { class: 'btn btn-primary btn-sm', onClick: () => openUserConnectorModal(null) },
-              icon('plus', 13),
-              en ? 'Add Connector' : '添加连接器',
-            ),
           ),
           userList.length
             ? h('div', { class: 'connector-grid' }, ...userList.map((it) => renderConnectorCard(it, 'user')))
@@ -1402,7 +1483,7 @@ export function renderWorkspacePage(view, ctx) {
             h(
               'div',
               { class: 'list-row-sub', style: { fontSize: '12px' } },
-              `${en ? `${s.subscribers || 0} active users` : `${s.subscribers || 0} 人已启用`}${s.updatedAt ? ` · ${formatTime(s.updatedAt)}` : ''}`,
+              `${en ? `${s.subscribers || 0} subscribed globally` : `社区 ${s.subscribers || 0} 人订阅`}${s.updatedAt ? ` · ${formatTime(s.updatedAt)}` : ''}`,
             ),
             h(
               'div',
@@ -1883,17 +1964,24 @@ export function renderWorkspacePage(view, ctx) {
     const resolveSessionLabel = (slug) => {
       const s = String(slug || '').trim();
       if (!s) return en ? 'Session' : '历史会话';
-      if (s === 'main') return en ? 'Main Chat' : '主对话';
+      if (s === 'main' || s === 'primary') return en ? 'Main Chat' : '主会话';
       if (s === 'default') return en ? 'Default Chat' : '默认会话';
       const threads = Array.isArray(state.threads) ? state.threads : [];
       const found = threads.find((th) => {
         const tid = String(th?.id || '').trim();
         if (!tid) return false;
-        if (tid === s) return true;
+        if (tid.toLowerCase() === s.toLowerCase()) return true;
         const normTid = tid.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 64);
-        return normTid === s;
+        return normTid.toLowerCase() === s.toLowerCase();
       });
-      if (found) return found.title || (en ? 'Untitled Chat' : '未命名对话');
+      if (found) {
+        const cleanTitle = String(found.title || '').trim();
+        if (found.isPrimary && (!cleanTitle || cleanTitle === '未命名对话' || cleanTitle === 'Untitled Chat')) {
+          return en ? 'Main Chat' : '主会话';
+        }
+        return cleanTitle || (found.isPrimary ? (en ? 'Main Chat' : '主会话') : (en ? 'Session' : '历史会话'));
+      }
+      if (/^conv-[0-9a-f-]{12,}$/i.test(s)) return en ? 'Archived Chat' : '历史会话';
       return s;
     };
 
@@ -1915,6 +2003,7 @@ export function renderWorkspacePage(view, ctx) {
     const tabsBar = h('div', { class: 'fm-tabs' });
     const quotaBox = h('div');
     const toolbarBox = h('div', { class: 'card fm-toolbar-card' });
+    const uploadProgressBox = h('div', { class: 'fm-upload-progress', style: { display: 'none' } });
     const explorerBox = h('div', { class: 'fm-explorer-wrap' }, skeletonList(3));
     const notesWrap = h('div', { class: 'list-stack', style: { display: 'none' } });
 
@@ -1931,19 +2020,162 @@ export function renderWorkspacePage(view, ctx) {
       return en ? `${hrs}h left` : `剩 ${hrs} 小时`;
     };
 
+    const MAX_SINGLE_UPLOAD_BYTES = 25 * 1024 * 1024;
+    let activeUploadAbort = null;
+    const renderUploadErrors = (errors) => {
+      uploadProgressBox.style.display = 'flex';
+      uploadProgressBox.textContent = '';
+      uploadProgressBox.append(
+        h(
+          'div',
+          { class: 'fm-upload-error' },
+          h(
+            'div',
+            { class: 'fm-upload-error-head' },
+            h('span', { text: en ? `Upload failed (${errors.length})` : `有 ${errors.length} 个文件未能上传` }),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => { uploadProgressBox.style.display = 'none'; uploadProgressBox.textContent = ''; },
+              },
+              en ? 'Dismiss' : '关闭',
+            ),
+          ),
+          h(
+            'ul',
+            { class: 'fm-upload-error-list' },
+            ...errors.map((msg) => h('li', { text: msg })),
+          ),
+        ),
+      );
+    };
+
     const doUploadFiles = async (fileList) => {
       const files = Array.from(fileList || []);
       if (!files.length) return;
       const scope = activeTab === 'temp' ? 'temp' : 'vault';
       const targetFolder = (scope === 'temp' && tempViewMode === 'time') ? '' : currentPath;
-      let okCount = 0;
+      const quotaInfo = lastStorage && lastStorage[scope] ? lastStorage[scope] : null;
+      const usedBytes = Number(quotaInfo?.usedBytes || 0);
+      const quotaBytes = Number(quotaInfo?.quotaBytes || 0);
+
+      const uploadQueue = [];
+      const errors = [];
+      let plannedBytes = 0;
       for (const f of files) {
-        try {
-          await api.uploadUserFile({ scope, folder: targetFolder, file: f });
-          okCount += 1;
-        } catch (err) {
-          toast(`${f.name}: ${describeApiError(err)}`, true);
+        if (f.size > MAX_SINGLE_UPLOAD_BYTES) {
+          errors.push(
+            en
+              ? `${f.name} (${formatBytes(f.size)}) exceeds the 25 MB per-file limit.`
+              : `${f.name}（${formatBytes(f.size)}）超过单文件 25 MB 限制，请压缩或拆分后再试。`,
+          );
+          continue;
         }
+        if (quotaBytes > 0 && usedBytes + plannedBytes + f.size > quotaBytes) {
+          const rem = Math.max(0, quotaBytes - usedBytes - plannedBytes);
+          errors.push(
+            en
+              ? `${f.name} (${formatBytes(f.size)}) exceeds remaining quota (${formatBytes(rem)} left of ${formatBytes(quotaBytes)}).`
+              : `${f.name}（${formatBytes(f.size)}）超出剩余空间（当前剩余 ${formatBytes(rem)} / 配额 ${formatBytes(quotaBytes)}）。`,
+          );
+          continue;
+        }
+        plannedBytes += f.size;
+        uploadQueue.push(f);
+      }
+
+      if (!uploadQueue.length) {
+        if (errors.length) {
+          renderUploadErrors(errors);
+          toast(errors[0], true);
+        }
+        return;
+      }
+
+      if (activeUploadAbort) {
+        try { activeUploadAbort.abort(); } catch { /* ignore */ }
+      }
+      const batchAbort = new AbortController();
+      activeUploadAbort = batchAbort;
+      let cancelled = false;
+
+      const renderProgress = (idx, name, pct) => {
+        uploadProgressBox.style.display = 'flex';
+        uploadProgressBox.textContent = '';
+        const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+        uploadProgressBox.append(
+          h(
+            'div',
+            { class: 'fm-upload-progress-head' },
+            h('span', { class: 'fm-upload-name', text: en ? `Uploading (${idx + 1}/${uploadQueue.length}): ${name}` : `正在上传（${idx + 1}/${uploadQueue.length}）：${name}` }),
+            h(
+              'div',
+              { class: 'fm-upload-actions' },
+              h('span', { class: 'fm-upload-pct', text: `${clamped}%` }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-sm',
+                  onClick: () => {
+                    cancelled = true;
+                    try { batchAbort.abort(); } catch { /* ignore */ }
+                  },
+                },
+                en ? 'Cancel' : '取消上传',
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { class: 'fm-upload-progress-track' },
+            h('div', { class: 'fm-upload-progress-fill', style: { width: `${clamped}%` } }),
+          ),
+        );
+      };
+
+      let okCount = 0;
+      for (let idx = 0; idx < uploadQueue.length; idx += 1) {
+        if (cancelled) break;
+        const f = uploadQueue[idx];
+        renderProgress(idx, f.name, 5);
+        try {
+          await api.uploadUserFile({
+            scope,
+            folder: targetFolder,
+            file: f,
+            signal: batchAbort.signal,
+            onProgress: ({ percent }) => renderProgress(idx, f.name, percent),
+          });
+          okCount += 1;
+          renderProgress(idx, f.name, 100);
+        } catch (err) {
+          if (err?.code === 'ABORTED' || cancelled) {
+            cancelled = true;
+            break;
+          }
+          const msg = `${f.name}: ${describeApiError(err)}`;
+          errors.push(msg);
+          toast(msg, true);
+        }
+      }
+      if (activeUploadAbort === batchAbort) activeUploadAbort = null;
+
+      if (cancelled) {
+        uploadProgressBox.style.display = 'none';
+        uploadProgressBox.textContent = '';
+        toast(en ? 'Upload cancelled' : '已取消上传');
+        if (okCount > 0) void loadFiles();
+        return;
+      }
+
+      if (errors.length) {
+        renderUploadErrors(errors);
+        if (okCount === 0) toast(errors[0], true);
+      } else {
+        setTimeout(() => { uploadProgressBox.style.display = 'none'; uploadProgressBox.textContent = ''; }, 350);
       }
       if (okCount > 0) {
         toast(en ? `Uploaded ${okCount} file(s)` : `已上传 ${okCount} 个文件`);
@@ -2355,7 +2587,7 @@ export function renderWorkspacePage(view, ctx) {
         iconNode = h(
           'span',
           { class: 'fm-item-icon is-dir' },
-          icon(isTopSessionDir ? 'chat' : 'library', 15),
+          icon('folder', 15),
         );
       } else if (entry.isImage) {
         const thumbUrl = `/api/mirror/files/raw?scope=${encodeURIComponent(entry.scope)}&path=${encodeURIComponent(entry.path)}`;
@@ -2376,9 +2608,8 @@ export function renderWorkspacePage(view, ctx) {
       let mainLabel = entry.name;
       let subLabel = '';
       if (isTopSessionDir) {
-        const friendly = resolveSessionLabel(entry.name);
-        mainLabel = friendly;
-        if (friendly !== entry.name) subLabel = entry.name;
+        mainLabel = resolveSessionLabel(entry.name);
+        subLabel = en ? 'Session folder' : '会话文件夹';
       } else if (showSessionMeta && entry.scope === 'temp') {
         const parts = String(entry.path || '').split('/').filter(Boolean);
         const sessSlug = entry.conversationId || parts[0] || '';
@@ -2549,22 +2780,33 @@ export function renderWorkspacePage(view, ctx) {
         return;
       }
 
-      const table = h('div', { class: 'fm-table' }, makeTableHead());
+      const table = h('div', { class: activeTab === 'vault' ? 'fm-table is-vault' : 'fm-table' }, makeTableHead());
       for (const entry of entries) {
         table.append(buildFileRow(entry, { showSessionMeta: Boolean(searchQuery && activeTab === 'temp') }));
       }
       explorerBox.append(table);
     };
 
-    // Drag & drop upload support onto explorer
+    // Drag & drop upload support onto explorer (isolated so it never bubbles to chat window drop)
+    explorerBox.addEventListener('dragenter', (ev) => {
+      if (activeTab === 'notes') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      explorerBox.classList.add('fm-drop-active');
+    });
     explorerBox.addEventListener('dragover', (ev) => {
       if (activeTab === 'notes') return;
       ev.preventDefault();
+      ev.stopPropagation();
       explorerBox.classList.add('fm-drop-active');
     });
-    explorerBox.addEventListener('dragleave', () => explorerBox.classList.remove('fm-drop-active'));
+    explorerBox.addEventListener('dragleave', (ev) => {
+      ev.stopPropagation();
+      explorerBox.classList.remove('fm-drop-active');
+    });
     explorerBox.addEventListener('drop', (ev) => {
       ev.preventDefault();
+      ev.stopPropagation();
       explorerBox.classList.remove('fm-drop-active');
       if (activeTab !== 'notes' && ev.dataTransfer?.files?.length) {
         void doUploadFiles(ev.dataTransfer.files);
@@ -2602,88 +2844,160 @@ export function renderWorkspacePage(view, ctx) {
       }
     };
 
-    // Quick Notes tab (preserves legacy library snippets cleanly)
-    const noteListEl = h('div', { class: 'list-stack' });
-    const noteTitleIn = h('input', { class: 'input', placeholder: t('libraryItemTitle'), style: { flex: '1' } });
-    const noteContentIn = h('input', { class: 'input', placeholder: t('libraryItemContent'), style: { flex: '2' } });
-    const loadNotes = async () => {
-      try {
-        const res = await api.listLibrary();
-        const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
-        noteListEl.textContent = '';
-        if (!items.length) {
-          noteListEl.append(emptyState('library', t('noLibrary'), t('noLibraryDesc')));
-          return;
-        }
-        for (const it of items) {
-          noteListEl.append(
+    // Quick Notes tab — redesigned as warm-editorial cards with modal view/edit/delete
+    const noteGridEl = h('div', { class: 'connector-grid note-card-grid' });
+    const openNoteModal = (existing = null) => {
+      const isEdit = Boolean(existing && existing.id);
+      const titleIn = h('input', {
+        class: 'input',
+        placeholder: t('libraryItemTitle'),
+        value: existing?.title || existing?.name || '',
+      });
+      const contentIn = h('textarea', {
+        class: 'textarea',
+        rows: '8',
+        placeholder: t('libraryItemContent'),
+        value: existing?.content || existing?.summary || '',
+      });
+      ctx.openModal(
+        isEdit ? (en ? 'Edit Note' : '编辑速记笔记') : (en ? 'New Note' : '新建速记笔记'),
+        h(
+          'div',
+          { class: 'list-stack' },
+          h('div', { class: 'list-row-sub', text: en ? 'Title' : '标题' }),
+          titleIn,
+          h('div', { class: 'list-row-sub', text: en ? 'Content' : '内容' }),
+          contentIn,
+          h(
+            'div',
+            { class: 'field-row', style: { justifyContent: isEdit ? 'space-between' : 'flex-end', marginTop: '6px' } },
+            isEdit
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-danger',
+                    onClick: async () => {
+                      try {
+                        await api.removeLibrary(existing.id);
+                        ctx.closeModal();
+                        toast(t('deleted'));
+                        void loadNotes();
+                      } catch (err) {
+                        toast(describeApiError(err), true);
+                      }
+                    },
+                  },
+                  icon('trash', 13),
+                  en ? 'Delete' : '删除',
+                )
+              : null,
             h(
               'div',
-              { class: 'list-row' },
-              h(
-                'div',
-                { class: 'list-row-main' },
-                h('div', { class: 'list-row-title', text: it.title || it.name || it.id }),
-                h('div', { class: 'list-row-sub', text: it.content || it.url || it.summary || '' }),
-              ),
+              { class: 'field-row' },
+              h('button', { type: 'button', class: 'btn', onClick: () => ctx.closeModal() }, en ? 'Cancel' : '取消'),
               h(
                 'button',
                 {
-                  class: 'btn btn-sm btn-danger',
+                  type: 'button',
+                  class: 'btn btn-primary',
                   onClick: async () => {
+                    const title = titleIn.value.trim();
+                    const content = contentIn.value.trim();
+                    if (!title) return toast(t('enterName'), true);
                     try {
-                      await api.removeLibrary(it.id);
+                      if (isEdit) await api.updateLibrary(existing.id, { title, content, kind: 'note' });
+                      else await api.addLibrary({ title, content, kind: 'note' });
+                      ctx.closeModal();
+                      toast(t('saved'));
                       void loadNotes();
-                      toast(t('deleted'));
                     } catch (err) {
                       toast(describeApiError(err), true);
                     }
                   },
                 },
-                icon('trash', 13),
+                icon('check', 13),
+                t('save'),
+              ),
+            ),
+          ),
+        ),
+      );
+    };
+
+    const loadNotes = async () => {
+      try {
+        const res = await api.listLibrary();
+        const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+        noteGridEl.textContent = '';
+        if (!items.length) {
+          noteGridEl.style.display = 'block';
+          noteGridEl.append(emptyState('library', t('noLibrary'), t('noLibraryDesc')));
+          return;
+        }
+        noteGridEl.style.display = '';
+        for (const it of items) {
+          const title = it.title || it.name || it.id;
+          const bodyText = it.content || it.url || it.summary || '';
+          const ts = it.updatedAt || it.createdAt;
+          noteGridEl.append(
+            h(
+              'div',
+              { class: 'note-card', onClick: () => openNoteModal(it) },
+              h(
+                'div',
+                { class: 'note-card-head' },
+                h('div', { class: 'list-row-title note-card-title', text: title }),
+                ts ? h('span', { class: 'list-row-sub note-card-time', text: formatTime(ts) }) : null,
+              ),
+              h('div', { class: 'note-card-excerpt', text: bodyText || (en ? '(No content)' : '（无正文）') }),
+              h(
+                'div',
+                { class: 'note-card-foot' },
+                h('span', { class: 'list-row-sub', text: en ? 'Click to view or edit' : '点击查看或编辑' }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-sm btn-danger',
+                    title: en ? 'Delete note' : '删除笔记',
+                    onClick: async (ev) => {
+                      ev.stopPropagation();
+                      if (!window.confirm(en ? 'Delete this quick note?' : '确定要删除这条速记笔记吗？')) return;
+                      try {
+                        await api.removeLibrary(it.id);
+                        void loadNotes();
+                        toast(t('deleted'));
+                      } catch (err) {
+                        toast(describeApiError(err), true);
+                      }
+                    },
+                  },
+                  icon('trash', 13),
+                ),
               ),
             ),
           );
         }
       } catch (err) {
-        noteListEl.textContent = '';
-        noteListEl.append(h('div', { class: 'card', text: describeApiError(err) }));
+        noteGridEl.style.display = 'block';
+        noteGridEl.textContent = '';
+        noteGridEl.append(h('div', { class: 'card', text: describeApiError(err) }));
       }
     };
 
     notesWrap.append(
       h(
         'div',
-        { class: 'card' },
+        { class: 'card note-toolbar-card' },
         h(
           'div',
-          { class: 'field-row' },
-          noteTitleIn,
-          noteContentIn,
-          h(
-            'button',
-            {
-              class: 'btn btn-primary',
-              onClick: async () => {
-                const title = noteTitleIn.value.trim();
-                if (!title) return toast(t('enterName'), true);
-                try {
-                  await api.addLibrary({ title, content: noteContentIn.value.trim(), kind: 'note' });
-                  noteTitleIn.value = '';
-                  noteContentIn.value = '';
-                  void loadNotes();
-                  toast(t('saved'));
-                } catch (err) {
-                  toast(describeApiError(err), true);
-                }
-              },
-            },
-            icon('plus', 14),
-            t('add'),
-          ),
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' } },
+          h('span', { class: 'list-row-sub', text: en ? 'Save short snippets, links, and ideas as quick cards.' : '用卡片记录随手灵感、摘要与常用片段，点击卡片可编辑。' }),
+          h('button', { type: 'button', class: 'btn btn-primary btn-sm', onClick: () => openNoteModal(null) }, icon('plus', 13), en ? 'New Note' : '新建笔记'),
         ),
       ),
-      noteListEl,
+      noteGridEl,
     );
 
     const syncTabVisibility = () => {
@@ -2691,6 +3005,7 @@ export function renderWorkspacePage(view, ctx) {
       const isNotes = activeTab === 'notes';
       quotaBox.style.display = isNotes ? 'none' : '';
       toolbarBox.style.display = isNotes ? 'none' : '';
+      if (isNotes) uploadProgressBox.style.display = 'none';
       explorerBox.style.display = isNotes ? 'none' : '';
       notesWrap.style.display = isNotes ? '' : 'none';
       if (isNotes) void loadNotes();
@@ -2709,6 +3024,7 @@ export function renderWorkspacePage(view, ctx) {
       tabsBar,
       quotaBox,
       toolbarBox,
+      uploadProgressBox,
       explorerBox,
       notesWrap,
     );
@@ -3270,6 +3586,41 @@ export function renderWorkspacePage(view, ctx) {
               style: { fontSize: '12px' },
               text: en ? 'Quota refreshes automatically on hourly and daily rolling windows.' : '额度按小时与每日滚动窗口自动恢复，达到 90% 时将在输入框上方提醒。',
             }),
+            h(
+              'div',
+              { class: 'quota-test-bar' },
+              h('span', { class: 'list-row-sub', text: en ? 'Test Quota Controls:' : '测试调额：' }),
+              ...[
+                { label: en ? 'Low (20k/h)' : '低额压测 (2万/h)', body: { hourlyLimit: 20_000, dailyLimit: 50_000 } },
+                {
+                  label: state.auth?.mode === 'account'
+                    ? (en ? 'Default (2M/h)' : '默认 (200万/h)')
+                    : (en ? 'Default (500k/h)' : '默认 (50万/h)'),
+                  body: { clearOverride: true },
+                },
+                { label: en ? 'High (5M/h)' : '高额 (500万/h)', body: { hourlyLimit: 5_000_000, dailyLimit: 20_000_000 } },
+                { label: en ? 'Reset Used' : '重置已用', body: { resetUsage: true } },
+              ].map((preset) =>
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-sm',
+                    onClick: async () => {
+                      try {
+                        const r = await api.updateQuotaConfig(preset.body);
+                        if (r?.quota) state.quota = r.quota;
+                        toast(en ? `Updated: ${preset.label}` : `已切换：${preset.label}`);
+                        void load();
+                      } catch (err) {
+                        toast(describeApiError(err), true);
+                      }
+                    },
+                  },
+                  preset.label,
+                ),
+              ),
+            ),
           ),
         );
 
@@ -3467,7 +3818,18 @@ export function renderWorkspacePage(view, ctx) {
             {
               class: `persona-card ${isActive ? 'active' : ''}`,
               'data-persona-id': p.id,
-              onClick: () => openPersonaModal(p, false),
+              onClick: async () => {
+                if (isActive) return;
+                try {
+                  const r = await api.setActivePersona(p.id);
+                  activeId = r?.activePersonaId || r?.activeId || p.id;
+                  state.activePersonaId = activeId;
+                  toast(en ? `Switched to "${p.name || 'MioAgent'}"` : `已切换为「${p.name || 'MioAgent'}」`);
+                  renderGrid();
+                } catch (err) {
+                  toast(describeApiError(err), true);
+                }
+              },
             },
             h(
               'div',
@@ -3478,8 +3840,24 @@ export function renderWorkspacePage(view, ctx) {
                 text: isActive ? (en ? 'Active' : '当前启用') : (p.isDefault ? (en ? 'Default' : '默认') : (en ? 'Custom' : '自定义')),
               }),
             ),
-            h('div', { class: 'persona-card-excerpt', text: p.markdown || p.soul || (en ? '(No persona rules yet)' : '（暂无设定内容，点击编辑）') }),
-            h('div', { class: 'list-row-sub', text: en ? 'Click card to edit in modal' : '点击卡片弹窗编辑 / 切换启用' }),
+            h('div', { class: 'persona-card-excerpt', text: p.markdown || p.soul || (en ? '(No persona rules yet)' : '（暂无设定内容）') }),
+            h(
+              'div',
+              { class: 'persona-card-foot' },
+              h('span', { class: 'list-row-sub', text: isActive ? (en ? 'Currently selected' : '当前已启用') : (en ? 'Click to enable' : '点击切换启用') }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-sm',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    openPersonaModal(p, false);
+                  },
+                },
+                en ? 'Edit' : '编辑',
+              ),
+            ),
           ),
         );
       }
@@ -3510,6 +3888,12 @@ export function renderWorkspacePage(view, ctx) {
             isNone ? h('span', { class: 'tag ok', text: en ? 'Active' : '当前启用' }) : null,
           ),
           h('div', { class: 'persona-card-excerpt', text: en ? 'Disable custom persona prompt injection and use base assistant behavior.' : '关闭额外人格提示词注入，仅保留基础助理行为。' }),
+          h(
+            'div',
+            { class: 'persona-card-foot' },
+            h('span', { class: 'list-row-sub', text: isNone ? (en ? 'Currently selected' : '当前已启用') : (en ? 'Click to enable' : '点击切换启用') }),
+            h('span', { class: 'tag', text: en ? 'Default' : '系统默认' }),
+          ),
         ),
       );
     };
@@ -3518,7 +3902,7 @@ export function renderWorkspacePage(view, ctx) {
       try {
         const res = await api.listPersonas();
         personasList = Array.isArray(res?.personas) ? res.personas : [];
-        activeId = res?.activePersonaId || state.activePersonaId || 'default';
+        activeId = res?.activePersonaId || res?.activeId || state.activePersonaId || 'default';
         state.personas = personasList;
         state.activePersonaId = activeId;
         renderGrid();
@@ -3530,7 +3914,7 @@ export function renderWorkspacePage(view, ctx) {
 
     return pageFrame(
       t('navIdentity'),
-      en ? 'Manage persona cards here. Click any card to edit in a modal or set active. Agent can also propose diff-confirmed updates.' : '在此以小卡片管理默认与额外人格，点开弹窗即可编辑或切换启用；Agent 亦可按你的要求发起 Diff 确认修改指定身份设定。',
+      en ? 'Click any persona card to select it immediately, or click Edit to modify its instructions.' : '点击任意人格卡片即可直接切换启用，点击卡片右下角「编辑」可修改设定内容。',
       [
         h(
           'button',
@@ -3818,36 +4202,6 @@ export function renderWorkspacePage(view, ctx) {
         ),
       ),
       gridEl,
-      h(
-        'details',
-        { class: 'card', style: { marginTop: '4px' } },
-        h('summary', { class: 'list-row-title', style: { cursor: 'pointer', userSelect: 'none' }, text: en ? 'General Profile Summary (Optional)' : '个人背景总览（可选）' }),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px' } },
-          summaryArea,
-          h(
-            'div',
-            { class: 'field-row' },
-            h(
-              'button',
-              {
-                class: 'btn btn-primary btn-sm',
-                onClick: async () => {
-                  try {
-                    await api.saveMemory({ summary: summaryArea.value });
-                    toast(t('saved'));
-                  } catch (err) {
-                    toast(describeApiError(err), true);
-                  }
-                },
-              },
-              icon('check', 13),
-              t('save'),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -3863,8 +4217,36 @@ export function renderInspectorContent(tab, ctx) {
 
   if (tab === 'live') {
     const en = state.lang === 'en';
+    let feedScope = 'all';
+    try { feedScope = localStorage.getItem('mio.activity.scope') === 'current' ? 'current' : 'all'; } catch {}
+    const scopeBar = h('div', { class: 'muse-scope-bar' });
     const feedEl = h('div', { class: 'muse-feed' });
-    wrap.append(feedEl);
+    wrap.append(scopeBar, feedEl);
+    const renderScopeBar = () => {
+      scopeBar.textContent = '';
+      for (const opt of [
+        { id: 'all', label: en ? 'All Chats' : '全部' },
+        { id: 'current', label: en ? 'This Chat' : '当前会话' },
+      ]) {
+        scopeBar.append(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `muse-scope-btn${feedScope === opt.id ? ' active' : ''}`,
+              onClick: () => {
+                feedScope = opt.id;
+                try { localStorage.setItem('mio.activity.scope', feedScope); } catch {}
+                renderScopeBar();
+                if (Array.isArray(state._cachedTraces)) renderFeed(state._cachedTraces);
+              },
+            },
+            opt.label,
+          ),
+        );
+      }
+    };
+    renderScopeBar();
 
     const extractHost = (rawUrl) => {
       let s = String(rawUrl || '').trim();
@@ -3942,6 +4324,8 @@ export function renderInspectorContent(tab, ctx) {
           status,
           category: preCat,
           isSubagent: Boolean(st?.isSubagent || st?.kind === 'subagent'),
+          subagentRole: String(st?.subagentRole || ''),
+          subConvId: String(st?.subConvId || ''),
           screenshots: Array.isArray(st?.screenshots) ? st.screenshots : [],
           images: Array.isArray(st?.images) ? st.images : [],
           scriptCmd: String(st?.scriptCmd || ''),
@@ -4095,6 +4479,8 @@ export function renderInspectorContent(tab, ctx) {
         status: isErr ? 'error' : status,
         category,
         isSubagent: Boolean(st?.isSubagent || st?.kind === 'subagent'),
+        subagentRole: String(st?.subagentRole || ''),
+        subConvId: String(st?.subConvId || ''),
         screenshots: shots,
         images: imgs,
         scriptCmd: String(st?.scriptCmd || ''),
@@ -4132,6 +4518,7 @@ export function renderInspectorContent(tab, ctx) {
     const stepIconNode = (item) => {
       if (item.isStart) return h('span', { class: 'muse-tl-dot is-start' });
       if (item.status === 'running') return h('span', { class: 'muse-tl-dot is-running' });
+      if (item.status === 'cancelled' || item.status === 'stopped') return h('span', { class: 'muse-tl-dot is-cancelled' }, icon('stop', 9));
       if (item.status === 'error') return h('span', { class: 'muse-tl-dot is-error' }, icon('x', 11));
       if (item.isEnd) return h('span', { class: 'muse-tl-dot is-end-done' }, icon('check', 11));
       const cat = item.category || 'other';
@@ -4174,13 +4561,21 @@ export function renderInspectorContent(tab, ctx) {
         ...mainSteps.map((s, idx) => ({ ...s, id: `m-${idx}` })),
       ];
       if (task.status !== 'running') {
+        const isStopped = task.status === 'cancelled' || task.status === 'stopped';
         timelineItems.push({
           id: '__end__',
-          title: task.status === 'error' ? (en ? 'Incomplete' : '未能完成') : (en ? 'Completed' : '已完成'),
-          detail: task.summary || (task.status === 'error'
-            ? (en ? 'This task could not be completed. Please try again.' : '本次任务未能完成，请稍后重试或切换其他模型。')
-            : (en ? `Finished (${deduped.length} steps reviewed).` : `已完成，共执行 ${deduped.length} 个步骤。`)),
-          status: task.status === 'error' ? 'error' : 'done',
+          title: isStopped
+            ? (en ? 'Stopped' : '已停止')
+            : task.status === 'error'
+              ? (en ? 'Incomplete' : '未能完成')
+              : (en ? 'Completed' : '已完成'),
+          detail: task.summary || (isStopped
+            ? (en ? 'Stopped by user.' : '已由用户停止。')
+            : task.status === 'error'
+              ? (en ? 'This task could not be completed. Please try again.' : '本次任务未能完成，请稍后重试或切换其他模型。')
+              : (en ? `Finished (${deduped.length} steps reviewed).` : `已完成，共执行 ${deduped.length} 个步骤。`)),
+          fullMarkdown: String(task.fullSummary || task.summary || ''),
+          status: isStopped ? 'cancelled' : (task.status === 'error' ? 'error' : 'done'),
           isEnd: true,
           images: Array.isArray(task.images) ? task.images : [],
         });
@@ -4199,22 +4594,29 @@ export function renderInspectorContent(tab, ctx) {
         const cur = allSelectable.find((x) => x.id === activeId) || timelineItems[0];
         paneCol.textContent = '';
         if (!cur) return;
-        const heading = cur.isEnd && cur.status !== 'error' ? (en ? 'Summary' : '摘要') : cur.title;
+        const heading = cur.isEnd && cur.status === 'done' ? (en ? 'Summary' : '摘要') : cur.title;
         paneCol.append(h('div', { class: 'muse-detail-title', text: heading }));
-        const lines = String(cur.detail || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        const bullets = [];
-        const paras = [];
-        for (const ln of lines) {
-          if (/^[•\-*]\s+/.test(ln)) bullets.push(ln.replace(/^[•\-*]\s+/, ''));
-          else paras.push(ln);
-        }
-        for (const p of paras) {
-          paneCol.append(h('p', { class: 'muse-detail-body', text: p }));
-        }
-        if (bullets.length) {
-          paneCol.append(
-            h('ul', { class: 'muse-detail-bullets' }, ...bullets.map((b) => h('li', { text: b }))),
-          );
+        if ((cur.isEnd && cur.status === 'done') || (cur.isSubagent && String(cur.title || '').includes('总结'))) {
+          const mdText = String(cur.fullMarkdown || cur.detail || '').trim();
+          if (mdText) {
+            paneCol.append(renderMarkdown(mdText));
+          }
+        } else {
+          const lines = String(cur.detail || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const bullets = [];
+          const paras = [];
+          for (const ln of lines) {
+            if (/^[•\-*]\s+/.test(ln)) bullets.push(ln.replace(/^[•\-*]\s+/, ''));
+            else paras.push(ln);
+          }
+          for (const p of paras) {
+            paneCol.append(h('p', { class: 'muse-detail-body', text: p }));
+          }
+          if (bullets.length) {
+            paneCol.append(
+              h('ul', { class: 'muse-detail-bullets' }, ...bullets.map((b) => h('li', { text: b }))),
+            );
+          }
         }
         if (cur.scriptCmd || cur.scriptOutput) {
           if (cur.scriptCmd) {
@@ -4244,6 +4646,27 @@ export function renderInspectorContent(tab, ctx) {
         }
         if (Array.isArray(cur.screenshots)) {
           cur.screenshots.forEach((u, idx) => pushMedia(u, `${cur.title} #${idx + 1}`));
+        }
+        if (cur.isEnd && Array.isArray(task.artifacts) && task.artifacts.length) {
+          paneCol.append(
+            h(
+              'div',
+              { class: 'msg-artifacts-row', style: { marginTop: '12px' } },
+              ...task.artifacts.map((art) =>
+                h(
+                  'a',
+                  {
+                    class: 'artifact-chip',
+                    href: art.downloadUrl || `/api/mirror/files/download?scope=${encodeURIComponent(art.scope || 'temp')}&path=${encodeURIComponent(art.path || '')}`,
+                    target: '_blank',
+                    rel: 'noopener',
+                  },
+                  icon('fileText', 13),
+                  h('span', { text: art.name || art.path }),
+                ),
+              ),
+            ),
+          );
         }
         if (mediaItems.length) {
           paneCol.append(
@@ -4291,24 +4714,35 @@ export function renderInspectorContent(tab, ctx) {
           );
         }
         if (subItems.length) {
-          tlCol.append(h('div', { class: 'muse-tl-subhead', text: en ? 'Sub-agent 01' : '子智能体 01' }));
+          const byRole = new Map();
           for (const it of subItems) {
-            tlCol.append(
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: `muse-tl-item${it.id === activeId ? ' active' : ''}`,
-                  onClick: () => {
-                    activeId = it.id;
-                    renderTimeline();
-                    renderDetailPane();
+            const gKey = it.subConvId || it.subagentRole || 'default';
+            const gLabel = it.subagentRole
+              ? (en ? `Sub-agent · ${it.subagentRole}` : `子代理 · ${it.subagentRole}`)
+              : (en ? 'Sub-agent' : '子代理');
+            if (!byRole.has(gKey)) byRole.set(gKey, { label: gLabel, items: [] });
+            byRole.get(gKey).items.push(it);
+          }
+          for (const grp of byRole.values()) {
+            tlCol.append(h('div', { class: 'muse-tl-subhead', text: grp.label }));
+            for (const it of grp.items) {
+              tlCol.append(
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: `muse-tl-item${it.id === activeId ? ' active' : ''}`,
+                    onClick: () => {
+                      activeId = it.id;
+                      renderTimeline();
+                      renderDetailPane();
+                    },
                   },
-                },
-                stepIconNode(it),
-                h('span', { class: 'muse-tl-label', text: it.title }),
-              ),
-            );
+                  stepIconNode(it),
+                  h('span', { class: 'muse-tl-label', text: it.title }),
+                ),
+              );
+            }
           }
         }
       };
@@ -4316,12 +4750,15 @@ export function renderInspectorContent(tab, ctx) {
       renderTimeline();
       renderDetailPane();
 
+      const isCancelled = task.status === 'cancelled' || task.status === 'stopped';
       const pillText = task.status === 'running'
         ? (en ? 'In progress' : '执行中')
-        : task.status === 'error'
-          ? (en ? 'Incomplete' : '未能完成')
-          : (en ? 'Completed' : '已完成');
-      const pillCls = task.status === 'running' ? 'warn' : task.status === 'error' ? 'err' : 'ok';
+        : isCancelled
+          ? (en ? 'Stopped' : '已停止')
+          : task.status === 'error'
+            ? (en ? 'Incomplete' : '未能完成')
+            : (en ? 'Completed' : '已完成');
+      const pillCls = task.status === 'running' ? 'warn' : isCancelled ? 'warn' : task.status === 'error' ? 'err' : 'ok';
 
       ctx.openModal(
         task.title,
@@ -4340,8 +4777,24 @@ export function renderInspectorContent(tab, ctx) {
       );
     };
 
+    const stripPromptNoise = (raw) => {
+      let s = String(raw || '');
+      s = s.replace(/^\s*\[User Explicitly Referenced Tools\/Docs[^\]]*\]\s*(?:\n?\s*-\s+[^\n]*)*\s*/i, '');
+      s = s.replace(/^\s*\[User Explicitly Referen[^\n]*\s*/i, '');
+      s = s.replace(/\n*\s*\[User Attached Files \(temp space\)\][\s\S]*$/i, '');
+      s = s.replace(/^\s*\[(?:后台子代理完成回报|Background Subagent Update)\]\s*/i, '');
+      return s.trim();
+    };
+
+    const stripEnFiller = (raw) => {
+      const s = String(raw || '').trim();
+      if (en) return s;
+      const out = s.replace(/^(?:(?:I'll|I will|Let me|I am going to|I'm going to)\s+[^.\n]{0,120}\.\s*)+/i, '').trim();
+      return out && /[\u4e00-\u9fff]/.test(out) ? out : s;
+    };
+
     const cleanTaskTitle = (raw) => {
-      let s = String(raw || '').replace(/\s+/g, ' ').trim();
+      let s = stripPromptNoise(raw).replace(/\s+/g, ' ').trim();
       s = s.replace(/^(?:请帮我|麻烦帮我|帮我|麻烦|请问)\s*/, '').replace(/[。？?！!]+$/, '').trim();
       return s ? (s.length > 26 ? `${s.slice(0, 26)}…` : s) : (en ? 'Chat task' : '对话任务');
     };
@@ -4361,15 +4814,25 @@ export function renderInspectorContent(tab, ctx) {
 
     const normalizeTraceToTask = (tr) => {
       const spans = Array.isArray(tr?.spans) ? tr.spans.filter((s) => s && s.name !== 'task.execute' && s.kind !== 'root') : [];
-      const promptClean = String(tr?.title || tr?.prompt || '').replace(/\s+/g, ' ').trim();
+      const cleanTitleCandidate = stripPromptNoise(tr?.title || '');
+      const cleanPromptCandidate = stripPromptNoise(tr?.prompt || '');
+      const promptClean = (cleanTitleCandidate || cleanPromptCandidate).replace(/\s+/g, ' ').trim();
       const title = cleanTaskTitle(promptClean);
-      const status = tr?.status === 'done' ? 'done' : tr?.status === 'running' ? 'running' : 'error';
-      let summary = String(tr?.summary || '').trim();
+      const status = tr?.status === 'done'
+        ? 'done'
+        : tr?.status === 'running'
+          ? 'running'
+          : tr?.status === 'cancelled'
+            ? 'cancelled'
+            : 'error';
+      let summary = stripEnFiller(String(tr?.summary || '').trim());
       if (status === 'done' && /^(?:已检索约|已检索多个|搜索结果被|改用|马上去抓|目前搜尋|目前搜索|正在查询)/.test(summary)) {
         summary = '';
       }
       if (!summary) {
-        if (status === 'error') {
+        if (status === 'cancelled') {
+          summary = en ? 'Stopped by user.' : '已由用户停止';
+        } else if (status === 'error') {
           summary = en ? 'Could not complete this response.' : '本次回复未能完成';
         } else if (spans.length) {
           summary = en ? `Completed · ${spans.length} steps reviewed` : `已完成 · 共执行 ${spans.length} 个步骤`;
@@ -4404,9 +4867,14 @@ export function renderInspectorContent(tab, ctx) {
       }
       return {
         id: tr?.taskId || `tr-${tr?.ts || Math.random()}`,
+        conversationId: String(tr?.conversationId || ''),
+        subConvId: String(tr?.subConvId || ''),
+        isSubagentTrace: Boolean(tr?.isSubagentTrace),
+        artifacts: Array.isArray(tr?.artifacts) ? tr.artifacts : [],
         title,
         prompt: String(tr?.prompt || promptClean),
         summary,
+        fullSummary: String(tr?.fullSummary || tr?.summary || ''),
         status,
         category: deriveTaskCategory(spans, tr?.prompt || promptClean),
         ts: Number(tr?.ts || Date.now()),
@@ -4418,23 +4886,30 @@ export function renderInspectorContent(tab, ctx) {
     const renderFeed = (tracesList) => {
       feedEl.textContent = '';
       const tasks = [];
-      if (state.running || (Array.isArray(state.steps) && state.steps.length && !state.running && !tracesList.length)) {
-        const curSteps = Array.isArray(state.steps) ? state.steps : [];
-        const latest = curSteps.length ? humanizeLegacyStep(curSteps[curSteps.length - 1]) : null;
-        const pTitle = String(state.activePrompt || '').replace(/\s+/g, ' ').trim();
+      const curConvId = String((state.pendingNewChat && state.pendingNewChat.id) || state.activeThreadId || (ctx.identity?.getConversationId ? ctx.identity.getConversationId() : '') || '');
+      const filteredTraces = feedScope === 'current'
+        ? tracesList.filter((tr) => String(tr?.conversationId || '') === curConvId)
+        : tracesList;
+      const curSteps = Array.isArray(state.steps) ? state.steps : [];
+      const liveVisibleSteps = curSteps.filter((st) => st && !st.isSubagent && st.stepCategory !== 'subagent' && !String(st.title || '').startsWith('delegate:'));
+      const hasLiveInTraces = Boolean(state.activeTaskId && filteredTraces.some((tr) => String(tr?.taskId) === String(state.activeTaskId)));
+      if (state.running && !state.isWakeupRunning && liveVisibleSteps.length > 0 && !hasLiveInTraces) {
+        const latest = humanizeLegacyStep(liveVisibleSteps[liveVisibleSteps.length - 1]);
+        const pTitle = stripPromptNoise(state.activePrompt || '').replace(/\s+/g, ' ').trim();
         tasks.push({
           id: '__live__',
           title: pTitle ? cleanTaskTitle(pTitle) : (en ? 'Current task' : '当前任务'),
           prompt: pTitle,
           summary: latest ? latest.title : (en ? 'Working on your request...' : '正在思考与处理…'),
-          status: state.running ? 'running' : 'done',
-          category: deriveTaskCategory(curSteps, pTitle),
+          status: 'running',
+          category: deriveTaskCategory(liveVisibleSteps, pTitle),
           ts: Date.now(),
-          steps: curSteps,
+          steps: liveVisibleSteps,
         });
       }
-      for (const tr of tracesList) {
+      for (const tr of filteredTraces) {
         if (!tr || (!tr.prompt && !tr.title)) continue;
+        if (tr.status === 'done' && !tr.isSubagentTrace && (!Array.isArray(tr.spans) || tr.spans.length === 0)) continue;
         tasks.push(normalizeTraceToTask(tr));
       }
 
@@ -4499,7 +4974,32 @@ export function renderInspectorContent(tab, ctx) {
               h(
                 'div',
                 { class: 'muse-task-main' },
-                h('div', { class: 'muse-task-title', text: tk.title }),
+                h(
+                  'div',
+                  { class: 'muse-task-title-row' },
+                  h('div', { class: 'muse-task-title', text: tk.title }),
+                  tk.status === 'running'
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          class: 'muse-stop-chip',
+                          onClick: async (ev) => {
+                            ev.stopPropagation();
+                            try {
+                              if (tk.subConvId && api.cancelSubagent) await api.cancelSubagent(tk.subConvId);
+                              else if (api.cancelAgent) await api.cancelAgent(tk.id === '__live__' ? state.activeTaskId : tk.id);
+                              toast(en ? 'Stop requested' : '已请求停止');
+                              state._lastTracesFetchAt = 0;
+                            } catch (err) {
+                              toast(describeApiError(err), true);
+                            }
+                          },
+                        },
+                        en ? 'Stop' : '停止',
+                      )
+                    : null,
+                ),
                 h('div', { class: 'muse-task-summary', text: tk.summary }),
                 h('div', { class: 'muse-task-time', text: formatClockHM(tk.ts) }),
               ),
@@ -4572,6 +5072,7 @@ export function renderInspectorContent(tab, ctx) {
       {
         type: 'button',
         class: 'btn btn-sm btn-primary',
+        title: en ? 'Auto-scroll to latest output line; pauses when you scroll up' : '有新输出时自动滚动到底部；向上翻阅时自动暂停',
         style: { padding: '2px 9px', fontSize: '11.5px' },
         onClick: () => {
           followBottom = !followBottom;
@@ -4845,11 +5346,11 @@ export function renderInspectorContent(tab, ctx) {
       try {
         const q = activeConvId ? `?sessionId=${encodeURIComponent(activeConvId)}` : '';
         let res = await fetch(`/api/mirror/sandbox/terminal${q}`, { credentials: 'same-origin' }).then((r) => r.json());
-        let logs = Array.isArray(res?.logs) ? res.logs : [];
+        let logs = Array.isArray(res?.logs) ? res.logs : (Array.isArray(res?.runs) ? res.runs : []);
         let live = Array.isArray(res?.live) ? res.live : [];
         if (!logs.length && !live.length && activeConvId) {
           res = await fetch('/api/mirror/sandbox/terminal', { credentials: 'same-origin' }).then((r) => r.json());
-          logs = Array.isArray(res?.logs) ? res.logs : [];
+          logs = Array.isArray(res?.logs) ? res.logs : (Array.isArray(res?.runs) ? res.runs : []);
           live = Array.isArray(res?.live) ? res.live : [];
         }
         fetchOk = Boolean(res?.ok !== false);
@@ -4884,7 +5385,7 @@ export function renderInspectorContent(tab, ctx) {
             mr.ok = matchLog.ok !== false;
             if (matchLog.durationMs && !mr.elapsedMs) mr.elapsedMs = Number(matchLog.durationMs);
             state._completedTermIds.add(mid);
-          } else if (mid && !serverLiveIds.has(mid) && (nowMs - Number(mr.ts || 0)) > 2000) {
+          } else if (mid && !serverLiveIds.has(mid) && (serverLiveIds.size === 0 || (nowMs - Number(mr.ts || 0)) > 2000)) {
             mr.status = 'done';
             state._completedTermIds.add(mid);
           }
@@ -4894,15 +5395,23 @@ export function renderInspectorContent(tab, ctx) {
       const memLive = Array.isArray(state.liveTerminalRuns)
         ? state.liveTerminalRuns.filter((r) => !activeConvId || !r.sessionId || r.sessionId === activeConvId)
         : [];
-      memLive.forEach((r) => mergeIntoRuns(r));
+      memLive.forEach((r) => {
+        if (fetchOk && serverLiveIds.size === 0 && r.status === 'running') {
+          r.status = 'done';
+        }
+        mergeIntoRuns(r);
+      });
 
       const focusSteps = Array.isArray(state._terminalFocusSteps) ? state._terminalFocusSteps : [];
       focusSteps.forEach((st) => {
         if (!st || isBgAckJson(st.scriptOutput)) return;
-        const stepSt = st.status === 'error' ? 'error' : (st.status === 'running' ? 'running' : 'done');
+        const stCmd = String(st.scriptCmd || '').trim();
+        if (fetchOk && stCmd && runs.some((r) => r.cmd === stCmd && String(r.id || '').startsWith('run-'))) return;
+        let stepSt = st.status === 'error' ? 'error' : (st.status === 'running' ? 'running' : 'done');
+        if (fetchOk && serverLiveIds.size === 0 && stepSt === 'running') stepSt = 'done';
         mergeIntoRuns({
           id: st.stepId || st.callId,
-          cmd: st.scriptCmd || '',
+          cmd: stCmd,
           output: st.scriptOutput || '',
           language: st.scriptLang || 'bash',
           status: stepSt,
@@ -4947,15 +5456,19 @@ export function renderInspectorContent(tab, ctx) {
         if (followBottom) screenEl.scrollTop = screenEl.scrollHeight;
       } else if (kind === 'done') {
         const rec = mergeIntoRuns(runObj);
-        if (!rec) return;
-        const domRef = entryDomMap.get(rec.id);
-        if (domRef) {
-          if (domRef.cursorEl && domRef.cursorEl.parentNode) domRef.cursorEl.remove();
-          domRef.cursorEl = null;
-          domRef.metaEl.textContent = formatMeta(rec);
-        } else {
-          renderScreen();
+        const doneStatus = runObj?.stopped ? 'stopped' : (runObj?.ok === false ? 'error' : 'done');
+        if (rec) {
+          rec.status = doneStatus;
+          if (runObj?.cmd) {
+            for (const other of runs) {
+              if (other && other.status === 'running' && (other.id === rec.id || other.cmd === runObj.cmd)) {
+                other.status = doneStatus;
+              }
+            }
+          }
         }
+        screenEl.querySelectorAll('.term-cursor').forEach((el) => el.remove());
+        renderScreen();
         renderTabs();
         syncHeaderState();
       }
@@ -5045,13 +5558,28 @@ export function renderInspectorContent(tab, ctx) {
       }
       const pendingMemApprovals = (Array.isArray(state.approvals) ? state.approvals : []).filter((a) => a && a.status === 'pending');
       for (const ap of pendingMemApprovals) {
+        const isFirstMcp = ap.kind === 'mcp_tool_call' && ap.mcpPolicy === 'first_confirm';
+        const allowCategory = Boolean(!isFirstMcp && ap.category && ap.category !== 'sandbox' && ap.allowTurnGrant !== false);
+        const catTagText = en ? (ap.categoryLabelEn || ap.category || '') : (ap.categoryLabel || '');
         const decide = async (decision) => {
           try {
-            await api.resolveApproval(ap.id, decision);
-            state.approvals = (state.approvals || []).map((x) => (x && x.id === ap.id ? { ...x, status: decision } : x));
-            toast(decision === 'approved' ? (en ? 'Approved' : '已批准') : (en ? 'Rejected' : '已拒绝'));
+            const res = await api.resolveApproval(ap.id, decision);
+            const autoIds = new Set(Array.isArray(res?.autoApprovedIds) ? res.autoApprovedIds : []);
+            state.approvals = (state.approvals || []).map((x) => {
+              if (!x) return x;
+              if (x.id === ap.id) return { ...x, status: decision === 'rejected' ? 'rejected' : 'approved' };
+              if (autoIds.has(x.id)) return { ...x, status: 'approved' };
+              return x;
+            });
+            if (decision === 'approve_turn') {
+              toast(en ? 'Allowed this category for this session' : `本轮对话已允许「${ap.categoryLabel || '此类操作'}」`);
+            } else {
+              toast(decision === 'approved' ? (en ? 'Approved' : '已批准') : (en ? 'Rejected' : '已拒绝'));
+            }
             renderItems();
             if (ctx.renderChatMessagesOnly) ctx.renderChatMessagesOnly();
+            if (ctx.renderTopbar) ctx.renderTopbar();
+            if (ctx.renderInspector) ctx.renderInspector();
           } catch (err) {
             toast(describeApiError(err), true);
           }
@@ -5060,12 +5588,25 @@ export function renderInspectorContent(tab, ctx) {
           h(
             'div',
             { class: 'inline-card', 'data-approval-id': ap.id },
-            h('div', { class: 'inline-card-title' }, icon('shield', 15), ap.title || (en ? 'Approval Required' : '需要你的确认')),
+            h(
+              'div',
+              { class: 'inline-card-title', style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              icon('shield', 15),
+              h('span', { text: ap.title || (en ? 'Approval Required' : '需要你的确认') }),
+              catTagText ? h('span', { class: 'tag', text: catTagText }) : null,
+            ),
             h('div', { class: 'inline-card-body', text: ap.summary || ap.reason || ap.content || '' }),
             h(
               'div',
-              { class: 'inline-card-actions' },
-              h('button', { class: 'btn btn-primary btn-sm', onClick: () => void decide('approved') }, t('approve')),
+              { class: 'inline-card-actions', style: { flexWrap: 'wrap' } },
+              h(
+                'button',
+                { class: 'btn btn-primary btn-sm', onClick: () => void decide('approved') },
+                isFirstMcp ? (en ? 'Allow for This Chat' : '允许（本轮放行此连接器）') : (en ? 'Allow Once' : '仅本次允许'),
+              ),
+              allowCategory
+                ? h('button', { class: 'btn btn-sm', onClick: () => void decide('approve_turn') }, en ? 'Allow Category This Chat' : '本轮对话允许此类操作')
+                : null,
               h('button', { class: 'btn btn-sm', onClick: () => void decide('rejected') }, t('deny')),
             ),
           ),
@@ -5213,7 +5754,39 @@ export function renderInspectorContent(tab, ctx) {
             { class: 'field-row', style: { gap: '6px' } },
             toggleBtn,
             saveBtn,
+            h(
+              'button',
+              {
+                class: 'btn btn-sm',
+                title: en ? 'Copy Markdown' : '复制 Markdown',
+                onClick: async () => {
+                  try {
+                    await navigator.clipboard.writeText(editorEl.value || '');
+                    toast(t('copied'));
+                  } catch { /* ignore */ }
+                },
+              },
+              icon('copy', 13),
+            ),
             dlBtn,
+            h(
+              'button',
+              {
+                class: 'btn btn-sm',
+                title: en ? 'Print / Export PDF' : '打印 / 导出 PDF',
+                onClick: () => {
+                  const w = window.open('', '_blank', 'width=860,height=920');
+                  if (!w) return;
+                  const safeTitle = String(docName || 'MioAgent Document').replace(/</g, '&lt;');
+                  const html = previewEl.innerHTML || '';
+                  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:36px auto;padding:0 24px;color:#2c2a27;background:#fff;line-height:1.7}h1,h2,h3{color:#1f1d1a}table{border-collapse:collapse;width:100%;margin:14px 0}th,td{border:1px solid #ddd6ca;padding:8px 10px;text-align:left}pre{background:#f7f4ee;padding:12px;border-radius:8px;overflow:auto}</style></head><body><h1>${safeTitle}</h1>${html}</body></html>`);
+                  w.document.close();
+                  w.focus();
+                  setTimeout(() => w.print(), 250);
+                },
+              },
+              en ? 'PDF' : '导出PDF',
+            ),
             h(
               'button',
               {
@@ -5889,17 +6462,76 @@ export function openSettingsModal(ctx) {
 
       const browserTz = getBrowserTimezone();
       const curTz = readPref('mio_timezone', 'auto');
+      const offsetCache = (tz) => {
+        try {
+          const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }).formatToParts(new Date());
+          const raw = parts.find((p) => p.type === 'timeZoneName')?.value || 'GMT';
+          const m = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/i.exec(raw);
+          if (!m) return { label: 'UTC+0', mins: 0 };
+          const sign = m[1] === '-' ? -1 : 1;
+          const hh = Number(m[2] || 0);
+          const mm = Number(m[3] || 0);
+          const mins = sign * (hh * 60 + mm);
+          const label = `UTC${m[1]}${hh}${mm ? `:${String(mm).padStart(2, '0')}` : ''}`;
+          return { label, mins };
+        } catch {
+          return { label: 'UTC', mins: 0 };
+        }
+      };
+      // One classic representative per UTC offset; DST regions kept distinct
+      const CANONICAL_TIMEZONES = [
+        { tz: 'Pacific/Honolulu', zh: '夏威夷（无夏令时）', en: 'Hawaii (No DST)', kw: 'honolulu hawaii 美国' },
+        { tz: 'America/Anchorage', zh: '阿拉斯加（夏令时）', en: 'Alaska (DST)', kw: 'anchorage alaska 美国' },
+        { tz: 'America/Los_Angeles', zh: '美西：洛杉矶 / 温哥华（夏令时）', en: 'US/Canada Pacific (DST)', kw: 'los angeles seattle san francisco vancouver 加拿大 美国 西海岸' },
+        { tz: 'America/Phoenix', zh: '亚利桑那（无夏令时）', en: 'Arizona (No DST)', kw: 'phoenix 美国' },
+        { tz: 'America/Denver', zh: '山地：丹佛（夏令时）', en: 'Mountain Time: Denver (DST)', kw: 'denver calgary 美国 加拿大' },
+        { tz: 'America/Chicago', zh: '美中：芝加哥（夏令时）', en: 'US Central: Chicago (DST)', kw: 'chicago dallas houston 美国 中部' },
+        { tz: 'America/Mexico_City', zh: '墨西哥城（无夏令时）', en: 'Mexico City (No DST)', kw: 'mexico 墨西哥' },
+        { tz: 'America/New_York', zh: '美东：纽约 / 多伦多（夏令时）', en: 'US/Canada Eastern: New York (DST)', kw: 'new york toronto montreal boston miami 纽约 多伦多 美国 加拿大 东海岸' },
+        { tz: 'America/Bogota', zh: '波哥大 / 利马（无夏令时）', en: 'Bogota / Lima (No DST)', kw: 'bogota lima 哥伦比亚 秘鲁' },
+        { tz: 'America/Halifax', zh: '大西洋：哈利法克斯（夏令时）', en: 'Atlantic: Halifax (DST)', kw: 'halifax 加拿大' },
+        { tz: 'America/Santiago', zh: '圣地亚哥（南半球夏令时）', en: 'Santiago (DST)', kw: 'santiago chile 智利' },
+        { tz: 'America/Sao_Paulo', zh: '圣保罗 / 布宜诺斯艾利斯（无夏令时）', en: 'Sao Paulo / Buenos Aires (No DST)', kw: 'brazil argentina 巴西 阿根廷' },
+        { tz: 'Atlantic/Azores', zh: '亚速尔群岛（夏令时）', en: 'Azores (DST)', kw: 'azores 葡萄牙' },
+        { tz: 'Europe/London', zh: '西欧：伦敦 / 都柏林 / 里斯本（夏令时）', en: 'Western Europe: London / Dublin (DST)', kw: 'uk london dublin lisbon portugal ireland 英国 爱尔兰 葡萄牙 欧洲' },
+        { tz: 'Africa/Lagos', zh: '西非：拉各斯（无夏令时）', en: 'West Africa: Lagos (No DST)', kw: 'nigeria lagos 非洲' },
+        { tz: 'Europe/Paris', zh: '中欧：巴黎 / 柏林 / 马德里 / 罗马（夏令时）', en: 'Central Europe: Paris / Berlin / Rome (DST)', kw: 'france germany spain italy switzerland netherlands belgium austria poland czech sweden norway denmark hungary 法国 德国 西班牙 意大利 瑞士 荷兰 比利时 奥地利 波兰 捷克 瑞典 挪威 丹麦 匈牙利 苏黎世 维也纳 布拉格 华沙 阿姆斯特丹 欧洲' },
+        { tz: 'Africa/Johannesburg', zh: '南非：约翰内斯堡 / 开罗（无夏令时）', en: 'South Africa / Cairo (No DST)', kw: 'south africa cairo egypt 非洲 埃及' },
+        { tz: 'Europe/Athens', zh: '东欧：雅典 / 赫尔辛基 / 基辅（夏令时）', en: 'Eastern Europe: Athens / Helsinki (DST)', kw: 'greece finland ukraine romania bulgaria 希腊 芬兰 乌克兰 罗马尼亚 保加利亚 欧洲' },
+        { tz: 'Europe/Moscow', zh: '莫斯科 / 伊斯坦布尔 / 利雅得（无夏令时）', en: 'Moscow / Istanbul / Riyadh (No DST)', kw: 'russia turkey saudi 俄罗斯 土耳其 沙特' },
+        { tz: 'Asia/Tehran', zh: '德黑兰（伊朗）', en: 'Tehran (Iran)', kw: 'iran 伊朗' },
+        { tz: 'Asia/Dubai', zh: '迪拜 / 阿布扎比', en: 'Dubai / Abu Dhabi', kw: 'uae 阿联酋' },
+        { tz: 'Asia/Kabul', zh: '喀布尔（阿富汗）', en: 'Kabul', kw: 'afghanistan 阿富汗' },
+        { tz: 'Asia/Karachi', zh: '卡拉奇 / 塔什干', en: 'Karachi / Tashkent', kw: 'pakistan uzbekistan 巴基斯坦' },
+        { tz: 'Asia/Kolkata', zh: '印度：新德里 / 孟买', en: 'India: New Delhi / Mumbai', kw: 'india delhi mumbai 印度' },
+        { tz: 'Asia/Kathmandu', zh: '加德满都（尼泊尔）', en: 'Kathmandu (Nepal)', kw: 'nepal 尼泊尔' },
+        { tz: 'Asia/Dhaka', zh: '达卡 / 阿拉木图', en: 'Dhaka / Almaty', kw: 'bangladesh kazakhstan 孟加拉 哈萨克斯坦' },
+        { tz: 'Asia/Yangon', zh: '仰光（缅甸）', en: 'Yangon (Myanmar)', kw: 'myanmar 缅甸' },
+        { tz: 'Asia/Bangkok', zh: '曼谷 / 雅加达 / 胡志明市', en: 'Bangkok / Jakarta / Ho Chi Minh', kw: 'thailand indonesia vietnam 泰国 印尼 越南' },
+        { tz: 'Asia/Shanghai', zh: '北京 / 上海 / 香港 / 台北 / 新加坡', en: 'Beijing / Hong Kong / Taipei / Singapore', kw: 'china shanghai beijing hong kong taipei singapore kuala lumpur manila 中国 马来西亚 菲律宾 港澳台 亚洲' },
+        { tz: 'Asia/Tokyo', zh: '东京 / 首尔', en: 'Tokyo / Seoul', kw: 'japan korea 日本 韩国 亚洲' },
+        { tz: 'Australia/Adelaide', zh: '阿德莱德（夏令时）', en: 'Adelaide (DST)', kw: 'australia 澳大利亚' },
+        { tz: 'Australia/Brisbane', zh: '布里斯班（无夏令时）', en: 'Brisbane (No DST)', kw: 'australia 澳大利亚' },
+        { tz: 'Australia/Sydney', zh: '悉尼 / 墨尔本（南半球夏令时）', en: 'Sydney / Melbourne (DST)', kw: 'australia sydney melbourne 澳大利亚 大洋洲' },
+        { tz: 'Pacific/Auckland', zh: '奥克兰（南半球夏令时）', en: 'Auckland (DST)', kw: 'new zealand 新西兰 大洋洲' },
+      ];
+      const zoneItems = CANONICAL_TIMEZONES
+        .map((item) => {
+          const off = offsetCache(item.tz);
+          const name = en ? item.en : item.zh;
+          return {
+            value: item.tz,
+            label: `${name} (${off.label})`,
+            desc: item.tz,
+            searchText: `${item.tz} ${item.zh} ${item.en} ${item.kw} ${off.label}`,
+            mins: off.mins,
+          };
+        })
+        .sort((a, b) => (a.mins - b.mins) || a.label.localeCompare(b.label));
       const tzOptions = [
-        { value: 'auto', label: en ? `Auto (${browserTz})` : `跟随浏览器（${browserTz}）` },
-        { value: 'Asia/Shanghai', label: en ? 'Beijing / Shanghai (UTC+8)' : '北京 / 上海 (UTC+8)' },
-        { value: 'Asia/Hong_Kong', label: en ? 'Hong Kong (UTC+8)' : '香港 (UTC+8)' },
-        { value: 'Asia/Taipei', label: en ? 'Taipei (UTC+8)' : '台北 (UTC+8)' },
-        { value: 'Asia/Singapore', label: en ? 'Singapore (UTC+8)' : '新加坡 (UTC+8)' },
-        { value: 'Asia/Tokyo', label: en ? 'Tokyo (UTC+9)' : '东京 (UTC+9)' },
-        { value: 'America/New_York', label: en ? 'New York (UTC-5/-4)' : '纽约 (UTC-5/-4)' },
-        { value: 'America/Los_Angeles', label: en ? 'Los Angeles (UTC-8/-7)' : '洛杉矶 (UTC-8/-7)' },
-        { value: 'Europe/London', label: en ? 'London (UTC+0/+1)' : '伦敦 (UTC+0/+1)' },
-        { value: 'UTC', label: 'UTC' },
+        { value: 'auto', label: en ? `Auto (${browserTz})` : `跟随浏览器（${browserTz}）`, desc: en ? 'Follow system timezone' : '自动使用当前设备时区', searchText: `auto 跟随 自动 ${browserTz}` },
+        { value: 'UTC', label: 'UTC (UTC+0)', desc: en ? 'Coordinated Universal Time' : '世界协调时间', searchText: 'utc gmt 世界协调时间' },
+        ...zoneItems.map(({ mins: _m, ...rest }) => rest),
       ];
       if (curTz && curTz !== 'auto' && !tzOptions.some((o) => o.value === curTz)) {
         tzOptions.splice(1, 0, { value: curTz, label: curTz });
@@ -5907,6 +6539,8 @@ export function openSettingsModal(ctx) {
       const tzSel = createCustomSelect({
         value: curTz,
         compact: true,
+        searchable: true,
+        searchPlaceholder: en ? 'Search city, country, or UTC…' : '搜索时区 / 城市 / 欧洲 / UTC…',
         ariaLabel: en ? 'Timezone' : '时区',
         options: tzOptions,
         onChange: (val) => {
@@ -6064,8 +6698,9 @@ export function openSettingsModal(ctx) {
               h(
                 'button',
                 {
-                  class: 'btn btn-sm',
+                  class: 'btn btn-danger btn-sm',
                   onClick: () => {
+                    if (!window.confirm(en ? 'Clear all local chat history? This cannot be undone.' : '确定要清空所有本地历史对话吗？此操作不可撤销。')) return;
                     if (clearLocalChats) clearLocalChats();
                     toast(t('clearedChats'));
                   },

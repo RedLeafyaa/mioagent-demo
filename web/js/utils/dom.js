@@ -3,7 +3,7 @@
    No HTML strings are ever parsed. Text always goes through textContent.
    ========================================================================== */
 
-import { isSafeHttpUrl } from './sanitize.js';
+import { isSafeHttpUrl } from './sanitize.js?v=20261229v107';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 

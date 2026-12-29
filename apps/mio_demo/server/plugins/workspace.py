@@ -108,10 +108,16 @@ BUILTIN_PUBLIC_SKILLS: list[dict[str, Any]] = [
 
 
 def _normalize_github_raw_url(raw_url: str) -> str:
-    u = str(raw_url or "").strip()
+    u = str(raw_url or "").strip().rstrip("/")
     m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.*)$", u, re.I)
     if m:
         return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}/{m.group(4)}"
+    mt = re.match(r"^https://github\.com/([^/]+)/([^/]+)/tree/([^/]+)/(.*)$", u, re.I)
+    if mt:
+        sub = mt.group(4).rstrip("/")
+        if not sub.lower().endswith(".md"):
+            sub = f"{sub}/SKILL.md"
+        return f"https://raw.githubusercontent.com/{mt.group(1)}/{mt.group(2)}/{mt.group(3)}/{sub}"
     return u
 
 
@@ -379,6 +385,23 @@ class WorkspacePlugin(KernelPlugin):
                         "lastModified": str(resp.headers.get("last-modified") or ""),
                     }
         except Exception as exc:
+            mg = re.match(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.*)$", url, re.I)
+            if mg:
+                api_url = f"https://api.github.com/repos/{mg.group(1)}/{mg.group(2)}/contents/{mg.group(4)}?ref={mg.group(3)}"
+                try:
+                    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+                        ar = await client.get(api_url, headers={"User-Agent": "MioAgentSkillFetcher/1.0", "Accept": "application/vnd.github.raw+json"})
+                    if ar.status_code == 200 and ar.text.strip():
+                        text = ar.text[:MAX_SKILL_FETCH_BYTES]
+                        fallback_name = Path(urlparse(url).path).stem or "remote-skill"
+                        name, desc, content = _parse_skill_markdown(text, fallback_name=fallback_name)
+                        return {
+                            "ok": True, "notModified": False, "url": url, "name": name or fallback_name, "description": desc,
+                            "content": content, "contentHash": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+                            "etag": str(ar.headers.get("etag") or ""), "lastModified": str(ar.headers.get("last-modified") or ""),
+                        }
+                except Exception:
+                    pass
             return {"ok": False, "error": "FETCH_FAILED", "message": f"无法拉取远程技能：{exc}"}
 
     async def before_prompt(self, ctx: TenantContext, prompt_parts: list[str]) -> list[str]:
@@ -1708,6 +1731,7 @@ class WorkspacePlugin(KernelPlugin):
                 cur["timezone"] = tz.strip()[:64]
             cur["updatedAt"] = int(time.time() * 1000)
             kernel.storage.set("preferences", ctx.owner_key, cur)
+            await kernel.ws_hub.broadcast_owner(ctx.owner_key, {"type": "preferences.updated", "preferences": cur})
             return {"ok": True, "preferences": cur}
 
         @app.post("/api/mirror/uploads")

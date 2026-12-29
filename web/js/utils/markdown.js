@@ -5,8 +5,8 @@
    therefore displayed as literal text.
    ========================================================================== */
 
-import { el } from './dom.js';
-import { isSafeHttpUrl } from './sanitize.js';
+import { el } from './dom.js?v=20261229v107';
+import { isSafeHttpUrl } from './sanitize.js?v=20261229v107';
 
 const FENCE_RE = /^\s{0,3}```(.*)$/;
 const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
@@ -325,7 +325,33 @@ function fenceNode(code, lang) {
   const language = String(lang || '').replace(/[^\w+#.-]/g, '').slice(0, 24);
   const codeEl = el('code', { text: code });
   if (language) codeEl.dataset.lang = language;
-  return el('pre', { class: 'md__pre' }, codeEl);
+  const copyBtn = el('button', {
+    type: 'button',
+    class: 'md__code-copy',
+    text: '复制',
+  });
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(String(code || ''));
+      const prev = copyBtn.textContent;
+      copyBtn.textContent = '已复制';
+      copyBtn.classList.add('copied');
+      setTimeout(() => {
+        copyBtn.textContent = prev;
+        copyBtn.classList.remove('copied');
+      }, 1500);
+    } catch {
+      copyBtn.textContent = '复制失败';
+      setTimeout(() => { copyBtn.textContent = '复制'; }, 1500);
+    }
+  });
+  const header = el(
+    'div',
+    { class: 'md__code-head' },
+    el('span', { class: 'md__code-lang', text: language || 'text' }),
+    copyBtn,
+  );
+  return el('div', { class: 'md__code-wrap' }, header, el('pre', { class: 'md__pre' }, codeEl));
 }
 
 function tableNode(headerCells, separatorCells, rows) {
@@ -415,7 +441,11 @@ function blocks(lines) {
     const listMatch = LIST_RE.exec(line);
     if (listMatch) {
       const ordered = /^\d/.test(listMatch[1]);
-      const list = el(ordered ? 'ol' : 'ul', { class: 'md__list' });
+      const startNum = ordered ? parseInt(listMatch[1], 10) : 1;
+      const list = el(ordered ? 'ol' : 'ul', {
+        class: 'md__list',
+        attrs: ordered && Number.isFinite(startNum) && startNum > 1 ? { start: String(startNum) } : undefined,
+      });
       while (index < lines.length) {
         const match = LIST_RE.exec(lines[index]);
         if (!match || /^\d/.test(match[1]) !== ordered) break;

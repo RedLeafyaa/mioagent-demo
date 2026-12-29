@@ -23,6 +23,10 @@
 .dsh-runtime/
 .dsh-runtimes/
 .mirror-home/
+.mio-node-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 **/.data/
 mirror-gateway/.data/
 mirror-gateway/.tmp/

@@ -1,4 +1,4 @@
-import { icon } from './editorial-icons.js';
+import { icon } from './editorial-icons.js?v=20261229v107';
 
 const THEME_KEY = 'mio.editorial.theme.v1';
 const LANG_KEY = 'mio.editorial.lang.v1';
@@ -299,7 +299,7 @@ function render() {
       h(
         'a',
         { class: 'login-brand', href: '/' },
-        h('img', { src: './assets/mio-avatar.svg', alt: 'MioAgent' }),
+        h('img', { src: './assets/mio-avatar.svg', alt: 'MioAgent', width: '28', height: '28', decoding: 'sync' }),
         h('span', { text: 'MioAgent' }),
       ),
     ),

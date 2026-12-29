@@ -46,14 +46,45 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { loadConfig } from '../../mirror-gateway/config.js';
-import {
-  isSafeDshVersion,
-  isExecutableFile,
-  readDshRuntimePointer,
-  runtimeBinForVersion,
-  legacyDshVersion,
-} from '../../mirror-gateway/dsh-runtime.js';
+// Standalone pure-Node v4 config & runtime helpers (no mirror-gateway dependency)
+function loadConfig() {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+  const dshDir = path.join(root, 'dsh-standalone');
+  const dshHome = path.join(dshDir, '.dsh-home');
+  const dshRuntimesDir = path.join(dshDir, '.dsh-runtimes');
+  const dshRuntimePointer = path.join(dshDir, '.dsh-runtime.json');
+  const dshLegacyBin = path.join(dshDir, '.dsh-runtime', 'node_modules', '.bin', 'dsh');
+  const NPM_CACHE = path.join(dshDir, '.npm-cache');
+  const dshBinExplicit = Boolean((process.env.MIRROR_DSH_BIN || '').trim());
+  return { root, dshDir, dshHome, dshRuntimesDir, dshRuntimePointer, dshLegacyBin, NPM_CACHE, dshBinExplicit, dshBin: process.env.MIRROR_DSH_BIN || '' };
+}
+function isSafeDshVersion(v) {
+  return typeof v === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(v.trim());
+}
+function isExecutableFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+function readDshRuntimePointer(pointerPath) {
+  try {
+    if (!fs.existsSync(pointerPath)) return null;
+    const data = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
+    return data && typeof data === 'object' ? data : null;
+  } catch { return null; }
+}
+function runtimeBinForVersion(cfg, version) {
+  return path.join(cfg.dshRuntimesDir, String(version), 'node_modules', '.bin', 'dsh');
+}
+function legacyDshVersion(cfg) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(cfg.dshDir, '.dsh-runtime', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), 'utf8'));
+    return pkg?.version || null;
+  } catch { return null; }
+}
 
 const PACKAGE = '@deepseek-ai/dsh';
 const config = loadConfig();

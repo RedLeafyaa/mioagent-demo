@@ -1,3 +1,22 @@
+function _uiLang() {
+  try {
+    const l = (typeof document !== 'undefined' && document.documentElement?.lang)
+      || (typeof localStorage !== 'undefined' && (localStorage.getItem('mio.lang') || localStorage.getItem('mio_lang')))
+      || 'en';
+    if (String(l).toLowerCase().startsWith('zh')) return 'zh-CN';
+    return 'en';
+  } catch { return 'en'; }
+}
+function _errText(key) {
+  const l = _uiLang();
+  const dict = {
+    invalidResp: { en: 'Service temporarily unavailable. Please try again.', 'zh-CN': '服务响应异常，请稍后重试。', 'zh-TW': '伺服器回應異常，請稍後重試。' },
+    opFailed: { en: 'Operation failed. Please try again.', 'zh-CN': '操作失败，请稍后重试。', 'zh-TW': '操作失敗，請稍後重試。' },
+    reqFailed: { en: 'Request failed. Please try again.', 'zh-CN': '请求失败，请稍后重试。', 'zh-TW': '請求失敗，請稍後重試。' },
+  };
+  return (dict[key] && dict[key][l]) || dict[key]?.en || 'Request failed.';
+}
+
 /* ==========================================================================
    MioAgent — REST client for /api/cases and /api/mirror/*
    Same-origin only. The optional account login token lives in sessionStorage
@@ -23,6 +42,7 @@ function fallbackMessage(status, code) {
   if (status === 404) return '请求的资源不存在（404）。';
   if (status === 409) return '该操作已被处理过（409）。';
   if (status === 400) return '请求参数无效（400）。';
+  if (status === 413) return '文件超过上传大小或空间配额限制（413）。';
   if (status === 429) return '请求过于频繁，请稍后再试（429）。';
   if (status === 503) return '服务暂时不可用（503）。';
   if (status >= 500) return '服务暂时开小差了，请稍后重试。';
@@ -176,7 +196,7 @@ export function createApiClient({
     }
 
     try {
-      const headers = { Accept: 'application/json' };
+      const headers = { Accept: 'application/json', 'X-Accept-Language': _uiLang() };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (token) headers.Authorization = `Bearer ${token}`;
       // v3.0 multi-user isolation: every API call carries the active user id.
@@ -214,7 +234,7 @@ export function createApiClient({
 
       if (payload === null) {
         if (text) {
-          throw new ApiError('服务响应异常，请稍后重试。', {
+          throw new ApiError(_errText('invalidResp'), {
             status: response.status,
             code: 'INVALID_RESPONSE',
           });
@@ -230,6 +250,77 @@ export function createApiClient({
 
   const sessionPath = (sessionId, suffix = '') =>
     `/api/mirror/sessions/${encodeURIComponent(sessionId)}${suffix}`;
+
+  function xhrPostJson(path, body, { onProgress, signal, timeoutMs: customTimeout = 120000 } = {}) {
+    if (typeof XMLHttpRequest !== 'function' || (typeof onProgress !== 'function' && !signal)) {
+      return request(path, { method: 'POST', body, signal, timeoutMs: customTimeout });
+    }
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        return reject(new ApiError('已取消上传', { code: 'ABORTED' }));
+      }
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+        }
+      };
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const onAbort = () => {
+        try { xhr.abort(); } catch { /* ignore */ }
+        done(reject, new ApiError('已取消上传', { code: 'ABORTED' }));
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      xhr.open('POST', `${baseUrl}${path}`, true);
+      xhr.withCredentials = true;
+      xhr.timeout = Number.isFinite(customTimeout) ? customTimeout : 120000;
+      xhr.setRequestHeader('Accept', 'application/json');
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.setRequestHeader('X-Accept-Language', _uiLang());
+      if (identity && typeof identity.headers === 'function') {
+        for (const [key, value] of Object.entries(identity.headers())) {
+          if (key && value) xhr.setRequestHeader(key, String(value));
+        }
+      }
+      if (typeof onProgress === 'function' && xhr.upload && typeof xhr.upload.addEventListener === 'function') {
+        xhr.upload.addEventListener('progress', (ev) => {
+          const loaded = Number(ev.loaded || 0);
+          const total = Number(ev.total || 0);
+          const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+          try { onProgress({ loaded, total, percent }); } catch { /* ignore */ }
+        });
+      }
+      xhr.addEventListener('abort', () => done(reject, new ApiError('已取消上传', { code: 'ABORTED' })));
+      xhr.addEventListener('load', () => {
+        if (typeof onProgress === 'function') {
+          try { onProgress({ loaded: 1, total: 1, percent: 100 }); } catch { /* ignore */ }
+        }
+        const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+        let payload = null;
+        if (text) {
+          try { payload = JSON.parse(text); } catch { payload = null; }
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          done(resolve, payload !== null ? payload : {});
+        } else {
+          const code = payload && typeof payload.error === 'string' && payload.error ? payload.error : `HTTP_${xhr.status}`;
+          const message = payload && typeof payload.message === 'string' && payload.message ? payload.message : fallbackMessage(xhr.status, code);
+          done(reject, new ApiError(message, { status: xhr.status, code, payload }));
+        }
+      });
+      xhr.addEventListener('timeout', () => done(reject, new ApiError('上传超时，请稍后重试或选择更小的文件。', { code: 'TIMEOUT' })));
+      xhr.addEventListener('error', () => done(reject, new ApiError('网络连接失败，请稍后重试。', { code: 'NETWORK_ERROR' })));
+      xhr.send(JSON.stringify(body));
+    });
+  }
 
   const apiMethods = {
     request,
@@ -413,6 +504,14 @@ export function createApiClient({
       return request('/api/mirror/agent/cancel', { method: 'POST', body: { taskId } });
     },
 
+    cancelSubagent(subConvId) {
+      return request(`/api/mirror/subagents/${encodeURIComponent(String(subConvId || ''))}/cancel`, { method: 'POST', body: {} });
+    },
+
+    updateQuotaConfig(body) {
+      return request('/api/mirror/quota/config', { method: 'POST', body: body || {} });
+    },
+
     listTasks(conversationId) {
       const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
       return request(`/api/mirror/tasks${query}`);
@@ -574,6 +673,10 @@ export function createApiClient({
       return request('/api/mirror/library', { method: 'POST', body });
     },
 
+    updateLibrary(id, body) {
+      return request(`/api/mirror/library/${encodeURIComponent(id)}`, { method: 'PUT', body });
+    },
+
     removeLibrary(id) {
       return request(`/api/mirror/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
@@ -600,8 +703,13 @@ export function createApiClient({
     // v3.5 — uploads, models, share
     async uploadFile(body) {
       let payload = body && typeof body === 'object' ? { ...body } : {};
+      const onProgress = typeof payload.onProgress === 'function' ? payload.onProgress : null;
+      const signal = payload.signal || null;
+      delete payload.onProgress;
+      delete payload.signal;
       const fileObj = payload.file;
       if (fileObj && typeof Blob !== 'undefined' && fileObj instanceof Blob) {
+        if (signal && signal.aborted) throw new ApiError('已取消上传', { code: 'ABORTED' });
         const filename = payload.filename || fileObj.name || `upload-${Date.now()}`;
         const ext = String(filename).split('.').pop()?.toLowerCase() || '';
         const extMimeMap = {
@@ -633,6 +741,7 @@ export function createApiClient({
           contentBase64,
         };
       }
+      if (onProgress || signal) return xhrPostJson('/api/mirror/uploads', payload, { onProgress, signal, timeoutMs: 120000 });
       return request('/api/mirror/uploads', { method: 'POST', body: payload });
     },
 
@@ -847,9 +956,10 @@ export function createApiClient({
       return request('/api/mirror/files/mkdir', { method: 'POST', body: { scope, path } });
     },
 
-    async uploadUserFile({ scope = 'vault', folder = '', file, filename, content, contentType } = {}) {
+    async uploadUserFile({ scope = 'vault', folder = '', file, filename, content, contentType, onProgress, signal } = {}) {
       const payload = { scope, folder };
       if (file && typeof Blob !== 'undefined' && file instanceof Blob) {
+        if (signal && signal.aborted) throw new ApiError('已取消上传', { code: 'ABORTED' });
         const fname = filename || file.name || `upload-${Date.now()}`;
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
@@ -865,6 +975,9 @@ export function createApiClient({
         payload.filename = filename || 'note.txt';
         payload.content = content ?? '';
         if (contentType) payload.contentType = contentType;
+      }
+      if (typeof onProgress === 'function' || signal) {
+        return xhrPostJson('/api/mirror/files/upload', payload, { onProgress, signal, timeoutMs: 120000 });
       }
       return request('/api/mirror/files/upload', { method: 'POST', body: payload, timeoutMs: 120000 });
     },
@@ -1237,7 +1350,7 @@ let sandboxUiBooted = false;
 function bootSandboxUi(api) {
   if (sandboxUiBooted || typeof document === 'undefined' || typeof import.meta.url !== 'string') return;
   sandboxUiBooted = true;
-  import('../components/sandbox-card.js')
+  import('../components/sandbox-card.js?v=20261229v107')
     .then((mod) => {
       if (typeof mod.autoMountSandboxUi === 'function') mod.autoMountSandboxUi(api);
     })
@@ -1246,8 +1359,8 @@ function bootSandboxUi(api) {
 
 /** Human-friendly, honest description of an ApiError. */
 export function describeApiError(error) {
-  if (!error) return '操作失败，请稍后重试';
-  return typeof error.message === 'string' && error.message ? error.message : '请求失败，请稍后重试';
+  if (!error) return _errText('opFailed');
+  return typeof error.message === 'string' && error.message ? error.message : _errText('reqFailed');
 }
 
 /** Build display metadata for the activity drawer. */

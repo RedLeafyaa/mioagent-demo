@@ -15,7 +15,7 @@ import sys
 from typing import Any
 from urllib.parse import quote
 
-_SAFE_SID_RE = re.compile(r"^sbx-[a-f0-9]{12}$")
+_SAFE_SID_RE = re.compile(r"^(?:sbx-[a-f0-9]{12}|brw_[a-f0-9]{8,24})$")
 
 import httpx
 

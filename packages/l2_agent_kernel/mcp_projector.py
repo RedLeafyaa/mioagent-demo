@@ -204,6 +204,9 @@ class McpProjector:
                     args=[str(self._py_workspace_mcp_script)],
                 )
             )
+        self._py_platform_mcp_script = Path(__file__).resolve().parent / "mcp_platform_server.py"
+        if self._py_platform_mcp_script.is_file():
+            self._system_mcps.append(McpServerSpec(id="platform", name="平台用户设置助手", scope="system", transport="stdio", command=sys.executable, args=[str(self._py_platform_mcp_script)]))
         elif self.engine.mcp_docs_server.is_file():
             self._system_mcps.append(
                 McpServerSpec(
@@ -240,6 +243,7 @@ class McpProjector:
             "browser": "core.cloud_browser",
             "docs": "core.workspace_docs",
             "script": "core.script_sandbox",
+            "platform": "core.platform_settings",
         }
         items = [
             {
@@ -338,7 +342,7 @@ class McpProjector:
                         curl_env["MIO_CURL_SANDBOX_URL"] = self._curl_sandbox_url
                         curl_env["MIO_CURL_SANDBOX_SECRET"] = self._curl_sandbox_secret
                     cfg["env"] = curl_env
-                elif spec.id in ("browser", "docs", "script") and runtime_env:
+                elif spec.id in ("browser", "docs", "script", "platform") and runtime_env:
                     cfg["env"] = dict(runtime_env)
                 insert_entries.append(
                     {

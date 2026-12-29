@@ -7,6 +7,7 @@ the L4 Editorial Frontend when booted at layer=l4.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import os
 import re
@@ -16,9 +17,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, Request
+import websockets
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from apps.mio_demo.server.plugins.billing import BillingPlugin
@@ -251,6 +253,14 @@ def create_mio_demo_app(
                         if isinstance(body.get("memoryProposal"), dict)
                         else None
                     ),
+                    "platformAction": (
+                        {
+                            "action": str(body["platformAction"].get("action") or "")[:64],
+                            "payload": body["platformAction"].get("payload") if isinstance(body["platformAction"].get("payload"), dict) else {},
+                        }
+                        if isinstance(body.get("platformAction"), dict)
+                        else None
+                    ),
                     "status": "pending",
                     "createdAt": now_ms,
                     "expiresAt": now_ms + ttl_sec * 1000,
@@ -346,9 +356,46 @@ def create_mio_demo_app(
                     mem["updatedAt"] = now_ts
                     kernel.storage.set("memory", ctx.owner_key, mem)
                     await kernel.ws_hub.broadcast_owner(ctx.owner_key, {"type": "memory.updated", "memory": mem})
+                applied_platform = False
+                platform_result = None
+                if norm == "approved" and target.get("kind") == "platform_setting" and isinstance(target.get("platformAction"), dict):
+                    pa = target["platformAction"]
+                    p_act = str(pa.get("action") or "").strip().lower()
+                    p_pay = pa.get("payload") if isinstance(pa.get("payload"), dict) else {}
+                    loopback_base = str(request.base_url).rstrip("/")
+                    act_hdrs = {
+                        "X-Tenant-Id": str(ctx.tenant_id or "default"),
+                        "X-User-Id": str(ctx.user_id or "anon"),
+                        "X-Conversation-Id": str(target.get("sessionId") or ctx.conversation_id or "conv-default"),
+                        "X-Internal-Secret": str(getattr(kernel, "_daemon_proxy_secret", "") or os.environ.get("MIO_INTERNAL_SECRET") or ""),
+                    }
+                    try:
+                        async with httpx.AsyncClient(timeout=30.0) as _pc:
+                            r_p = None
+                            if p_act == "skills.install":
+                                r_p = await _pc.post(f"{loopback_base}/api/mirror/skills", headers=act_hdrs, json=p_pay)
+                            elif p_act == "skills.delete" and p_pay.get("skillId"):
+                                r_p = await _pc.delete(f"{loopback_base}/api/mirror/skills/{p_pay['skillId']}", headers=act_hdrs)
+                            elif p_act == "connectors.add":
+                                r_p = await _pc.post(f"{loopback_base}/api/mirror/connectors", headers=act_hdrs, json=p_pay)
+                            elif p_act == "connectors.delete" and p_pay.get("connectorId"):
+                                r_p = await _pc.delete(f"{loopback_base}/api/mirror/connectors/{p_pay['connectorId']}", headers=act_hdrs)
+                            elif p_act == "approvals.set_auto":
+                                r_p = await _pc.post(f"{loopback_base}/api/mirror/approval-scopes/auto", headers=act_hdrs, json=p_pay)
+                            if r_p is not None:
+                                try:
+                                    platform_result = r_p.json()
+                                except Exception:
+                                    platform_result = {"ok": r_p.status_code < 400, "status": r_p.status_code}
+                                applied_platform = r_p.status_code < 400 and bool((platform_result or {}).get("ok", True))
+                    except Exception as _pexc:
+                        platform_result = {"ok": False, "error": str(_pexc)}
+                    target["executionResult"] = platform_result
+                    if applied_platform:
+                        await kernel.ws_hub.broadcast_owner(ctx.owner_key, {"type": "platform_settings.updated", "action": p_act, "result": platform_result})
                 kernel.storage.set("approval_requests", ctx.owner_key, items)
                 await kernel.ws_hub.broadcast_owner(ctx.owner_key, {"type": "approval_resolved", "sessionId": str(target.get("sessionId") or ""), "approval": target})
-                return {"ok": True, "approval": target, "appliedPersona": applied_persona, "appliedMemory": applied_memory}
+                return {"ok": True, "approval": target, "appliedPersona": applied_persona, "appliedMemory": applied_memory, "appliedPlatform": applied_platform, "platformResult": platform_result}
 
             @app.post("/api/mirror/memory/propose")
             async def propose_memory_write(request: Request):
@@ -448,6 +495,95 @@ def create_mio_demo_app(
                     status_code=403,
                 )
 
+            v4_browser_base = os.environ.get("SANDBOX_BROWSER_URL", "http://127.0.0.1:8902").rstrip("/")
+            v4_browser_ws = v4_browser_base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+
+            def _v4_auth_headers(req_or_ws):
+                tok = kernel.get_session_token_from_request(req_or_ws)
+                sess = kernel.storage.get("auth_sessions", tok) if tok else None
+                if not (isinstance(sess, dict) and sess.get("userId")):
+                    return None
+                tid = str(sess.get("tenantId") or "default"); uid = str(sess.get("userId")); return {"x-mio-tenant-id": tid, "x-mio-owner-key": f"{tid}:{uid}"}
+
+            @app.post("/api/v4/browser/sessions")
+            async def v4_browser_create(request: Request):
+                hdrs = _v4_auth_headers(request)
+                if not hdrs:
+                    return JSONResponse({"error": "UNAUTHORIZED"}, status_code=401)
+                body = await request.json() if await request.body() else {}
+                try:
+                    async with httpx.AsyncClient(timeout=35.0) as client:
+                        r = await client.post(f"{v4_browser_base}/v1/browser/sessions", json=body, headers=hdrs)
+                    data = r.json()
+                    if r.status_code in (200, 201) and isinstance(data, dict) and data.get("sessionId"):
+                        sid = data["sessionId"]
+                        data["viewerPath"] = f"/api/v4/browser/sessions/{sid}/viewer"
+                        data["streamMode"] = "v4-desktop"
+                        if hasattr(kernel, "_v4_sessions"):
+                            conv_id = str((body or {}).get("conversationId") or "default")
+                            kernel._v4_sessions[sid] = {
+                                "ownerKey": hdrs["x-mio-owner-key"],
+                                "tenantId": hdrs["x-mio-tenant-id"],
+                                "conversationId": conv_id,
+                                "url": str(data.get("currentUrl") or (body or {}).get("url") or "https://example.com"),
+                            }
+                    return JSONResponse(data, status_code=r.status_code)
+                except Exception as exc:
+                    return JSONResponse({"error": "V4_BROWSER_UNAVAILABLE", "detail": str(exc)}, status_code=503)
+
+            @app.get("/api/v4/browser/sessions/{session_id}/viewer")
+            async def v4_browser_viewer(session_id: str, request: Request):
+                if not _v4_auth_headers(request):
+                    return JSONResponse({"error": "UNAUTHORIZED"}, status_code=401)
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        r = await client.get(f"{v4_browser_base}/v1/browser/sessions/{session_id}/viewer")
+                    return HTMLResponse(r.text, status_code=r.status_code)
+                except Exception as exc:
+                    return JSONResponse({"error": "V4_BROWSER_UNAVAILABLE", "detail": str(exc)}, status_code=503)
+
+            @app.delete("/api/v4/browser/sessions/{session_id}")
+            async def v4_browser_delete(session_id: str, request: Request):
+                hdrs = _v4_auth_headers(request)
+                if not hdrs:
+                    return JSONResponse({"error": "UNAUTHORIZED"}, status_code=401)
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        r = await client.delete(f"{v4_browser_base}/v1/browser/sessions/{session_id}", headers=hdrs)
+                    if r.status_code < 400:
+                        kernel._v4_sessions.pop(session_id, None)
+                    return JSONResponse(r.json(), status_code=r.status_code)
+                except Exception as exc:
+                    return JSONResponse({"error": "V4_BROWSER_UNAVAILABLE", "detail": str(exc)}, status_code=503)
+
+            @app.websocket("/ws/browser/sessions/{session_id}")
+            async def v4_browser_ws_proxy(websocket: WebSocket, session_id: str):
+                if not _v4_auth_headers(websocket):
+                    await websocket.close(code=4401)
+                    return
+                await websocket.accept()
+                try:
+                    async with websockets.connect(f"{v4_browser_ws}/ws/browser/sessions/{session_id}", max_size=8*1024*1024) as upstream:
+                        async def c2u():
+                            try:
+                                while True:
+                                    m = await websocket.receive()
+                                    if m.get("type") == "websocket.disconnect": break
+                                    if m.get("text") is not None: await upstream.send(m["text"])
+                                    elif m.get("bytes") is not None: await upstream.send(m["bytes"])
+                            except Exception: pass
+                        async def u2c():
+                            try:
+                                async for d in upstream:
+                                    if isinstance(d, bytes): await websocket.send_bytes(d)
+                                    else: await websocket.send_text(d)
+                            except Exception: pass
+                        _, pending = await asyncio.wait([asyncio.create_task(c2u()), asyncio.create_task(u2c())], return_when=asyncio.FIRST_COMPLETED)
+                        for t in pending: t.cancel()
+                except Exception:
+                    try: await websocket.close(code=1011)
+                    except Exception: pass
+
             @app.get("/login")
             async def login_page():
                 login_html = root / "login.html"
@@ -457,9 +593,17 @@ def create_mio_demo_app(
 
             @app.get("/")
             async def index_page(request: Request):
+                if request.query_params.get("login") == "1" and (root / "login.html").is_file():
+                    return RedirectResponse("/login", status_code=302)
                 tok = kernel.get_session_token_from_request(request)
                 sess = kernel.storage.get("auth_sessions", tok) if tok else None
                 if not (isinstance(sess, dict) and sess.get("userId")):
+                    ip = kernel.get_client_ip(request)
+                    if kernel.check_guest_rate_limit(ip):
+                        guest = kernel.issue_guest_session(ip, tenant_id="default")
+                        resp = FileResponse(str(root / "index.html"))
+                        kernel.set_session_cookie(resp, request, guest["token"])
+                        return resp
                     if (root / "login.html").is_file():
                         return RedirectResponse("/login", status_code=302)
                 return FileResponse(str(root / "index.html"))

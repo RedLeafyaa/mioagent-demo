@@ -5,9 +5,9 @@
    once the request is decided.
    ========================================================================== */
 
-import { el, svgIcon } from '../utils/dom.js';
-import { onSandboxRequest, onSandboxEvent, emitSandboxEvent } from '../net/api-client.js';
-import { t } from '../i18n.js';
+import { el, svgIcon } from '../utils/dom.js?v=20261229v107';
+import { onSandboxRequest, onSandboxEvent, emitSandboxEvent } from '../net/api-client.js?v=20261229v107';
+import { t } from '../i18n.js?v=20261229v107';
 
 const MAX_REASON = 500;
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000;

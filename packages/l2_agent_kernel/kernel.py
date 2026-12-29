@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import httpx
 
 SESSION_TTL_MS = 7 * 24 * 3600 * 1000
 import os
@@ -188,6 +189,8 @@ class AgentKernel:
             empty_sandbox_dir=self.data_dir / "empty-sandbox",
         )
         self.browser_sandbox = BrowserSandboxManager()
+        self._v4_browser_url = os.environ.get("SANDBOX_BROWSER_URL", "http://127.0.0.1:8902").rstrip("/")
+        self._v4_sessions: dict[str, dict[str, Any]] = {}
         self.script_sandbox = ScriptSandboxManager()
         self._sandbox_reaper_task: asyncio.Task[None] | None = None
         self._wakeup_buffers: dict[str, dict[str, Any]] = {}
@@ -1279,6 +1282,43 @@ class AgentKernel:
             initial_url = body.get("initialUrl") or body.get("url")
             conv_id = str(body.get("conversationId") or ctx.conversation_id)
             force_replace = bool(body.get("forceReplace"))
+            v4_hdrs = {"x-mio-tenant-id": str(ctx.tenant_id or "default"), "x-mio-owner-key": str(ctx.owner_key)}
+            try:
+                existing_sid = next((s for s, m in list(self._v4_sessions.items()) if m.get("ownerKey") == ctx.owner_key and m.get("conversationId") == conv_id), None)
+                if not existing_sid:
+                    existing_sid = next((s for s, m in list(self._v4_sessions.items()) if m.get("ownerKey") == ctx.owner_key), None)
+                v4_data = None
+                async with httpx.AsyncClient(timeout=35.0) as _vc:
+                    if existing_sid:
+                        chk = await _vc.get(f"{self._v4_browser_url}/v1/browser/sessions/{existing_sid}/viewer")
+                        if chk.status_code == 200:
+                            if initial_url:
+                                nr = await _vc.post(f"{self._v4_browser_url}/v1/browser/sessions/{existing_sid}/navigate", json={"url": str(initial_url)}, headers=v4_hdrs)
+                                nd = nr.json() if nr.status_code < 400 else {}
+                                self._v4_sessions[existing_sid]["url"] = nd.get("url") or str(initial_url)
+                            v4_data = {"sessionId": existing_sid, "currentUrl": self._v4_sessions[existing_sid].get("url") or "https://example.com", "owner": "agent", "width": 1280, "height": 800}
+                        else:
+                            self._v4_sessions.pop(existing_sid, None)
+                    if not v4_data:
+                        r4 = await _vc.post(f"{self._v4_browser_url}/v1/browser/sessions", json={"url": str(initial_url) if initial_url else "https://example.com"}, headers=v4_hdrs)
+                        if r4.status_code in (200, 201):
+                            v4_data = r4.json()
+                if isinstance(v4_data, dict) and v4_data.get("sessionId"):
+                    sid = str(v4_data["sessionId"])
+                    cur_url = str(v4_data.get("currentUrl") or initial_url or "https://example.com")
+                    self._v4_sessions[sid] = {"ownerKey": ctx.owner_key, "tenantId": ctx.tenant_id or "default", "conversationId": conv_id, "url": cur_url}
+                    payload = {
+                        "ok": True, "sessionId": sid, "token": "", "wsPath": f"/ws/browser/sessions/{sid}",
+                        "viewerPath": f"/api/v4/browser/sessions/{sid}/viewer", "vncWsPath": "",
+                        "streamMode": "v4-desktop", "url": cur_url, "owner": str(v4_data.get("owner") or "agent"),
+                        "activeTargetId": "", "tabs": [], "width": int(v4_data.get("width") or 1280), "height": int(v4_data.get("height") or 800),
+                    }
+                    ready_ev = {**payload, "type": "sandbox.ready", "conversationId": conv_id, "ts": int(time.time() * 1000)}
+                    await self.ws_hub.broadcast(self.ws_hub.channel_key(ctx.owner_key, conv_id), ready_ev)
+                    await self.ws_hub.broadcast_owner(ctx.owner_key, ready_ev)
+                    return JSONResponse(payload)
+            except Exception:
+                pass
             try:
                 sess = await self.browser_sandbox.create_session(
                     owner_key=ctx.owner_key,
@@ -1360,6 +1400,17 @@ class AgentKernel:
         @app.delete("/api/mirror/sessions/{session_id}")
         async def delete_session(request: Request, session_id: str) -> JSONResponse:
             ctx = await self.resolve_ctx(request)
+            v4m = self._v4_sessions.get(session_id)
+            if v4m:
+                if v4m.get("ownerKey") != ctx.owner_key:
+                    return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+                self._v4_sessions.pop(session_id, None)
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as _vc:
+                        await _vc.delete(f"{self._v4_browser_url}/v1/browser/sessions/{session_id}", headers={"x-mio-tenant-id": v4m["tenantId"], "x-mio-owner-key": v4m["ownerKey"]})
+                except Exception:
+                    pass
+                return JSONResponse({"ok": True, "sessionId": session_id, "closed": True})
             sess = self.browser_sandbox.get(session_id)
             if not sess or sess.owner_key != ctx.owner_key:
                 return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
@@ -1370,6 +1421,20 @@ class AgentKernel:
         @app.post("/api/mirror/sandbox/{session_id}/navigate")
         async def sandbox_navigate(request: Request, session_id: str) -> JSONResponse:
             ctx = await self.resolve_ctx(request)
+            v4m = self._v4_sessions.get(session_id)
+            if v4m:
+                if v4m.get("ownerKey") != ctx.owner_key:
+                    return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+                body = await request.json() if await request.body() else {}
+                async with httpx.AsyncClient(timeout=25.0) as _vc:
+                    r4 = await _vc.post(f"{self._v4_browser_url}/v1/browser/sessions/{session_id}/navigate", json=body, headers={"x-mio-tenant-id": v4m["tenantId"], "x-mio-owner-key": v4m["ownerKey"]})
+                d4 = r4.json()
+                if r4.status_code == 200 and d4.get("url"):
+                    v4m["url"] = d4["url"]
+                    url_ev = {"type": "sandbox.url", "sessionId": session_id, "url": d4["url"], "conversationId": v4m.get("conversationId") or ctx.conversation_id, "ts": int(time.time() * 1000)}
+                    await self.ws_hub.broadcast(self.ws_hub.channel_key(ctx.owner_key, str(v4m.get("conversationId") or ctx.conversation_id)), url_ev)
+                    await self.ws_hub.broadcast_owner(ctx.owner_key, url_ev)
+                return JSONResponse(d4, status_code=r4.status_code)
             sess = self.browser_sandbox.get(session_id)
             if not sess or sess.owner_key != ctx.owner_key:
                 return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
@@ -1586,6 +1651,14 @@ class AgentKernel:
         @app.post("/api/mirror/sandbox/{session_id}/extract")
         async def sandbox_extract(request: Request, session_id: str) -> JSONResponse:
             ctx = await self.resolve_ctx(request)
+            v4m = self._v4_sessions.get(session_id)
+            if v4m:
+                if v4m.get("ownerKey") != ctx.owner_key:
+                    return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+                body = await request.json() if await request.body() else {}
+                async with httpx.AsyncClient(timeout=25.0) as _vc:
+                    r4 = await _vc.post(f"{self._v4_browser_url}/v1/browser/sessions/{session_id}/extract", json=body, headers={"x-mio-tenant-id": v4m["tenantId"], "x-mio-owner-key": v4m["ownerKey"]})
+                return JSONResponse(r4.json(), status_code=r4.status_code)
             sess = self.browser_sandbox.get(session_id)
             if not sess or sess.owner_key != ctx.owner_key:
                 return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
@@ -1599,6 +1672,9 @@ class AgentKernel:
         @app.post("/api/mirror/sandbox/active/run-flow")
         async def run_active_sandbox_flow(request: Request) -> JSONResponse:
             ctx = await self.resolve_ctx(request)
+            v4_sid = next((s for s, m in self._v4_sessions.items() if m.get("ownerKey") == ctx.owner_key and m.get("conversationId") == ctx.conversation_id), None)
+            if v4_sid:
+                return await run_sandbox_flow(request, v4_sid)
             sess = self.browser_sandbox.get_for_owner_conversation(ctx.owner_key, ctx.conversation_id)
             if not sess:
                 return JSONResponse(
@@ -1610,6 +1686,15 @@ class AgentKernel:
         @app.post("/api/mirror/sandbox/{session_id}/run-flow")
         async def run_sandbox_flow(request: Request, session_id: str) -> JSONResponse:
             ctx = await self.resolve_ctx(request)
+            v4m = self._v4_sessions.get(session_id)
+            if v4m:
+                if v4m.get("ownerKey") != ctx.owner_key:
+                    return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)
+                body = await request.json() if await request.body() else {}
+                t_sec = max(30.0, min(float(body.get("timeoutSec") or 90.0) + 15.0, 320.0))
+                async with httpx.AsyncClient(timeout=t_sec) as _vc:
+                    r4 = await _vc.post(f"{self._v4_browser_url}/v1/browser/sessions/{session_id}/run-flow", json=body, headers={"x-mio-tenant-id": v4m["tenantId"], "x-mio-owner-key": v4m["ownerKey"]})
+                return JSONResponse(r4.json(), status_code=r4.status_code)
             sess = self.browser_sandbox.get(session_id)
             if not sess or sess.owner_key != ctx.owner_key:
                 return JSONResponse({"ok": False, "error": "SESSION_NOT_FOUND"}, status_code=404)

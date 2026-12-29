@@ -1,0 +1,9 @@
+# Speed up pure-Node builds
+.venv
+old
+.git
+.agent-workspaces
+.mio-node-data
+__pycache__
+*.pyc
+dsh-standalone

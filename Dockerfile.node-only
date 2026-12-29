@@ -1,0 +1,23 @@
+# Pure-Node.js MioAgent v4 Runtime Image (ZERO Python installed)
+FROM node:24-bookworm-slim
+
+WORKDIR /app
+
+# Copy only pure Node.js / TypeScript & static frontend assets (no Python files, no .venv)
+COPY package.json boot.mjs ./
+COPY apps/mio-node ./apps/mio-node
+COPY services/mcp-gateway ./services/mcp-gateway
+COPY services/sandbox-browser ./services/sandbox-browser
+COPY services/sandbox-script ./services/sandbox-script
+COPY packages/shared-protocol ./packages/shared-protocol
+COPY packages/adapters-local ./packages/adapters-local
+COPY packages/adapters-cloud ./packages/adapters-cloud
+COPY web ./web
+
+ENV MIRROR_HOST=0.0.0.0
+ENV MIRROR_PORT=8790
+ENV MIRROR_DATA_DIR=/tmp/mio-node-data
+
+EXPOSE 8790
+
+CMD ["node", "boot.mjs", "--host=0.0.0.0", "--port=8790"]
