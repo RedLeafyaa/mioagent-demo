@@ -68,7 +68,7 @@
 
 - **实时桌面画面流**：通过 X11 桌面推流把真实浏览器窗口直接呈现在对话右侧，支持缩放、放大与实时交互。
 - **单容器多 Profile 隔离**：单个容器即可隔离最多 3 个 Chrome `--profile-directory` 窗口，提供 **「跨对话保持登录」** 与 **「按对话独立资料」** 双模式。
-- **精准跨 iframe 交互**：基于 Playwright `connectOverCDP` 获取跨 iframe 可访问性树（`[ref=eN]`），可稳定操作弹窗、表单与复杂页面元素。
+- **精准跨 iframe 交互**：通过轻量级 `playwright-core`（仅作 CDP 协议客户端，不使用 Playwright 自带浏览器）经 `connectOverCDP` 连接到容器内的真实桌面 Chrome，获取跨 iframe 可访问性树（`[ref=eN]`），可稳定操作弹窗、表单与复杂页面元素。
 - **人工接管与关窗恢复**：遇到登录、确认或支付流程时支持一键人工接管（支付页面自动暂停并提示接管），误关窗口也可一键重新拉起。
 
 ### 2. 服务分离与分布式架构
@@ -222,11 +222,8 @@ npm run test:v4
 | 开源项目 | 用途说明 |
 | :--- | :--- |
 | **DeepSeek Harness** | 核心智能体运行时（位于 `dsh-standalone/`，上游源码零修改） |
-| **[Playwright](https://github.com/microsoft/playwright)** | Chrome DevTools Protocol 驱动与跨 iframe 可访问性树交互 |
+| **[`playwright-core`](https://github.com/microsoft/playwright)** | 仅作为轻量级 Chrome DevTools Protocol 客户端（不含 Playwright 自带浏览器），附着容器内的真实桌面 Chrome 获取跨 iframe 可访问性树并执行交互 |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)**（[GitHub](https://github.com/modelcontextprotocol)） | 标准化外部工具与连接器接入协议 |
-| **[KaTeX](https://github.com/KaTeX/KaTeX)** | 离线 LaTeX 数学公式渲染 |
 | **[Node.js](https://nodejs.org/)** | 服务端运行时与内置 `node:sqlite` 存储 |
-| **[Docker](https://www.docker.com/)** | 隔离的云端 Chrome 桌面与离线脚本沙盒容器 |
-| **[Pi（`pi-mono`）](https://github.com/badlogic/pi-mono)** | 「服务器作为共享工作区」设计灵感来源 |
 
 延伸设计文档：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) · [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md)
