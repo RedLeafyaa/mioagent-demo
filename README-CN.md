@@ -101,6 +101,7 @@
 - **审批硬不变量**：`RL-01` 确保浏览器沙盒启动与脚本执行永远不能自动放行；`RL-03` 确保系统级连接器永久只读。
 - **出站安全校验**：`curl_fetch` 每一跳重定向及所有远程 Model Context Protocol 请求均强制经过 SSRF 与 DNS pinning 检查，屏蔽内网、回环与云元数据地址。
 - **密钥零入库**：`.env`、`model.env`、`.mcp_master.key`、`.mio-node-data/`、`*.sqlite*` 等敏感数据均已在 [`.gitignore`](.gitignore) 中排除。
+- **公开陌生租户的隔离边界**：默认 Docker 沙盒共享宿主机内核，更适合受信任或半受信任环境；面向公开、不可信租户时，建议改用 **Firecracker** 或 **Cloud Hypervisor** MicroVM 提供内核级隔离（企业级契约 / 扩展点见 [`packages/adapters-cloud/src/microvm-drivers.ts`](packages/adapters-cloud/src/microvm-drivers.ts)、[`deploy/docker-compose.enterprise.yml`](deploy/docker-compose.enterprise.yml)）。
 
 ### 5. 多模型、并行子代理与持久化工作区
 
@@ -145,6 +146,8 @@
 - **实测对比（同一用户开启 `0 → 20` 个真实网站窗口）**：我们在同一批真实外网网站（`example.com`、Hacker News、Wikipedia、httpbin、IANA）下对比 Docker cgroup 真实不可回收工作内存（`anon`）：
   - **独立实例 / 一窗口一容器**：每多开 1 个独立 `--user-data-dir` 实例净增约 **154 MB** 与 **12 个 Chrome 进程**；开到 `20` 个窗口飙升至 **`3,065.0 MB`（242 个进程）**，若每个窗口再各起一套 Docker 容器（叠加约 `21.7 MB` Xvfb + Fluxbox 底座）总计约 **`3.40 GB`**。
   - **单容器多窗口复用（1 个容器）**：容器底座约 `150.1 MB`（含 Xvfb + Fluxbox 仅 `21.7 MB`），此后每多开 1 个真实网站窗口仅增约 **`34.5 MB`**（多 1 个渲染进程）；单容器压测开满 **`20` 个真实网站窗口也仅 `805.2 MB`（31 个进程）**——相比独立实例 **节省 73.7% 内存（省 2.26 GB，3.8×）**。
+
+> 上述均为默认 **Docker 沙盒**的实测数据。若部署在公开、不可信租户环境，建议启用 **Firecracker / Cloud Hypervisor** MicroVM 隔离（配置入口见企业级扩展点）；MicroVM 会引入独立轻量内核与最小根文件系统内存开销，具体数值随镜像与运行时配置而异。
 - **产品安全上限 `W ≤ 3` + 双浏览模式**：为了保证 Docker 隔离安全性与单机公平性，**MioAgent Demo 线上主动将单用户容器并发限制为最多 `3` 个窗口**（游客 `1` 个 / 登录账号 `3` 个，而非单容器只能开 3 个），并在这 1 个容器内通过 `--profile-directory` 提供两种可选模式（配合驱动层零日志滞留与 10 分钟闲置自动回收）：
   - **保留登录态模式（`Default` 资料目录）**：多对话各自独立窗口与标签页，共享登录态，`W = 3` 实测约 **`242 MB`**，日常查资料免重复登录。
   - **按对话独立资料模式（`Iso_<n>` 独立资料目录）**：每个对话独立 Cookie、本地存储与登录态，互不串号、关闭即清理，`W = 3` 实测约 **`323 MB`**，适合多账号切换或隐私任务。
