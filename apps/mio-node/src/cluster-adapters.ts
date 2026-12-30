@@ -11,11 +11,20 @@ CREATE TABLE IF NOT EXISTS messages (
   owner_key       TEXT NOT NULL,
   parent_id       TEXT NULL,
   role            TEXT NOT NULL,
+  kind            TEXT NOT NULL DEFAULT 'chat',
+  visibility      TEXT NOT NULL DEFAULT 'public',
+  sender_type     TEXT NOT NULL DEFAULT 'human',
+  sender_id       TEXT NULL,
+  sender_name     TEXT NULL,
+  sender_avatar   TEXT NULL,
+  sender_color    TEXT NULL,
+  mentions_json   TEXT NULL,
   content         TEXT NOT NULL,
   meta            JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_messages_owner_parent ON messages (owner_key, parent_id);
+CREATE INDEX IF NOT EXISTS idx_messages_owner_kind ON messages (owner_key, kind, created_at DESC);
 ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE messages FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS messages_owner_isolation ON messages;
@@ -24,27 +33,34 @@ CREATE POLICY messages_owner_isolation ON messages
   WITH CHECK (owner_key = current_setting('app.owner_key', true));
 
 CREATE TABLE IF NOT EXISTS conversations (
-  conversation_id TEXT NOT NULL,
-  owner_key       TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN ('user', 'branch', 'subagent')),
-  title           TEXT NOT NULL DEFAULT '',
-  head_message_id TEXT NULL,
-  parent_conv_id  TEXT NULL,
-  parent_task_id  TEXT NULL,
-  fork_at_msg_id  TEXT NULL,
-  depth           INT NOT NULL DEFAULT 0,
-  role_label      TEXT NULL,
-  status          TEXT NOT NULL DEFAULT 'idle',
-  result_summary  TEXT NULL,
-  mcp_ver         INT NOT NULL DEFAULT 0,
-  mem_ver         INT NOT NULL DEFAULT 0,
-  active_sandbox  JSONB NULL,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  conversation_id       TEXT NOT NULL,
+  owner_key             TEXT NOT NULL,
+  room_type             TEXT NOT NULL DEFAULT 'direct' CHECK (room_type IN ('direct', 'group', 'subagent')),
+  kind                  TEXT NOT NULL CHECK (kind IN ('user', 'branch', 'subagent')),
+  title                 TEXT NOT NULL DEFAULT '',
+  head_message_id       TEXT NULL,
+  parent_conv_id        TEXT NULL,
+  parent_task_id        TEXT NULL,
+  fork_at_msg_id        TEXT NULL,
+  depth                 INT NOT NULL DEFAULT 0,
+  role_label            TEXT NULL,
+  status                TEXT NOT NULL DEFAULT 'idle',
+  result_summary        TEXT NULL,
+  active_compaction_id  TEXT NULL,
+  mcp_ver               INT NOT NULL DEFAULT 0,
+  mem_ver               INT NOT NULL DEFAULT 0,
+  skill_ver             INT NOT NULL DEFAULT 0,
+  persona_ver           INT NOT NULL DEFAULT 0,
+  generation            INT NOT NULL DEFAULT 1,
+  initial_context_snapshot TEXT NULL,
+  active_sandbox        JSONB NULL,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (owner_key, conversation_id)
 );
 CREATE INDEX IF NOT EXISTS idx_conversations_owner_kind ON conversations (owner_key, kind, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_parent_task ON conversations (owner_key, parent_task_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_owner_room_type ON conversations (owner_key, room_type, updated_at DESC);
 ALTER TABLE conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE conversations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS conversations_owner_isolation ON conversations;
@@ -54,12 +70,24 @@ CREATE POLICY conversations_owner_isolation ON conversations
 `.trim();
 
 export type ConversationKind = 'user' | 'branch' | 'subagent';
+export type RoomType = 'direct' | 'group' | 'subagent';
+export type MessageKind = 'chat' | 'compaction_checkpoint' | 'system_event' | 'internal_wakeup';
+export type MessageVisibility = 'public' | 'llm_only';
+export type SenderType = 'human' | 'agent' | 'system';
 
 export interface MessageNode {
   id: string;
   ownerKey: string;
   parentId: string | null;
   role: string;
+  kind: MessageKind;
+  visibility: MessageVisibility;
+  senderType: SenderType;
+  senderId: string | null;
+  senderName: string | null;
+  senderAvatar: string | null;
+  senderColor: string | null;
+  mentions: string[];
   content: string;
   meta: Record<string, unknown>;
   createdAt: number;
@@ -68,6 +96,7 @@ export interface MessageNode {
 export interface ConversationRecord {
   conversationId: string;
   ownerKey: string;
+  roomType: RoomType;
   kind: ConversationKind;
   title: string;
   headMessageId: string | null;
@@ -78,8 +107,13 @@ export interface ConversationRecord {
   roleLabel: string | null;
   status: string;
   resultSummary: string | null;
+  activeCompactionId: string | null;
   mcpVer: number;
   memVer: number;
+  skillVer?: number;
+  personaVer?: number;
+  generation?: number;
+  initialContextSnapshot?: string | null;
   activeSandbox: Record<string, unknown> | null;
   createdAt: number;
   updatedAt: number;

@@ -1,4 +1,4 @@
-import { icon } from './editorial-icons.js?v=20261229v107';
+import { icon } from './editorial-icons.js?v=20261230v134';
 
 const THEME_KEY = 'mio.editorial.theme.v1';
 const LANG_KEY = 'mio.editorial.lang.v1';

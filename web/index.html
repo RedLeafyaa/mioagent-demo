@@ -9,12 +9,26 @@
     />
     <title>MioAgent</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <link rel="stylesheet" href="./css/editorial.css?v=20261229v107" />
+    <link rel="stylesheet" href="./css/editorial.css?v=20261230v145" />
+    <link rel="modulepreload" href="./js/editorial-app.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/utils/h.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/state/identity.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/state/ids.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/net/api-client.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/net/ws-client.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/utils/markdown.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/utils/dom.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/utils/sanitize.js?v=20261230v145" />
+    <link rel="modulepreload" href="./js/editorial-icons.js?v=20261230v145" />
   </head>
   <body>
     <div id="app" class="app">
-      <div class="boot-fallback" style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;color:#7d7166;font-size:14px;">正在加载 MioAgent…</div>
+      <div class="boot-splash" aria-busy="true" aria-label="Loading MioAgent">
+        <img class="boot-splash-logo" src="./assets/mio-avatar.svg" alt="MioAgent" width="52" height="52" />
+        <div class="boot-splash-title">MioAgent</div>
+        <div class="boot-splash-bar" role="progressbar"></div>
+      </div>
     </div>
-    <script type="module" src="./js/editorial-app.js?v=20261229v107"></script>
+    <script type="module" src="./js/editorial-app.js?v=20261230v145"></script>
   </body>
 </html>

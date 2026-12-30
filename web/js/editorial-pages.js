@@ -47,37 +47,12 @@ function humanizeStepTitle(raw, lang) {
    100% wired to real /api/mirror/* & /api/auth/* endpoints. Zero innerHTML.
    ========================================================================== */
 
-import { icon } from './editorial-icons.js?v=20261229v107';
-import { renderMarkdown, openLightbox } from './utils/markdown.js?v=20261229v107';
-import { describeApiError } from './net/api-client.js?v=20261229v107';
+import { icon } from './editorial-icons.js?v=20261230v145';
+import { renderMarkdown, openLightbox } from './utils/markdown.js?v=20261230v145';
+import { describeApiError } from './net/api-client.js?v=20261230v145';
+import { h } from './utils/h.js?v=20261230v145';
 
-export function h(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  if (props) {
-    for (const [key, val] of Object.entries(props)) {
-      if (val === undefined || val === null || val === false) continue;
-      if (key === 'class' || key === 'className') node.className = String(val);
-      else if (key === 'text') node.textContent = String(val);
-      else if (key === 'value') node.value = String(val);
-      else if (key === 'checked') node.checked = Boolean(val);
-      else if (key === 'disabled') node.disabled = Boolean(val);
-      else if (key === 'style' && typeof val === 'object') Object.assign(node.style, val);
-      else if (key.startsWith('on') && typeof val === 'function') {
-        node.addEventListener(key.slice(2).toLowerCase(), val);
-      } else {
-        node.setAttribute(key, String(val));
-      }
-    }
-  }
-  const append = (item) => {
-    if (item === undefined || item === null || item === false) return;
-    if (Array.isArray(item)) item.forEach(append);
-    else if (item instanceof Node) node.appendChild(item);
-    else node.appendChild(document.createTextNode(String(item)));
-  };
-  children.forEach(append);
-  return node;
-}
+export { h };
 
 function formatTime(ts) {
   if (!ts) return '';
@@ -497,7 +472,7 @@ function buildUsageChart(daily, en) {
   const activeDateEl = h('span', { class: 'usage-chart-readout-date', text: rows[rows.length - 1]?.date || '' });
   const activeValEl = h('span', {
     class: 'usage-chart-readout-val',
-    text: `${Number(rows[rows.length - 1]?.tokens || 0).toLocaleString()} tokens`,
+    text: fmtShort(Number(rows[rows.length - 1]?.tokens || 0)),
   });
 
   const svgNS = 'http://www.w3.org/2000/svg';
@@ -514,7 +489,7 @@ function buildUsageChart(daily, en) {
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.setAttribute('class', 'usage-svg-chart');
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', en ? 'Daily token usage chart' : '每日 Token 用量趋势图');
+  svg.setAttribute('aria-label', en ? 'Daily usage trend chart' : '每日用量趋势图');
 
   // Horizontal gridlines (0, 50%, 100%)
   for (const frac of [0, 0.5, 1]) {
@@ -577,7 +552,7 @@ function buildUsageChart(daily, en) {
       barNodes.forEach((b) => b.classList.remove('active'));
       rect.classList.add('active');
       activeDateEl.textContent = row.date;
-      activeValEl.textContent = `${row.tokens.toLocaleString()} tokens`;
+      activeValEl.textContent = fmtShort(row.tokens);
     };
     rect.addEventListener('mouseenter', activate);
     rect.addEventListener('focus', activate);
@@ -620,7 +595,7 @@ function buildUsageChart(daily, en) {
         'div',
         {},
         h('div', { class: 'list-row-title', text: en ? 'Daily Usage Trend' : '每日用量趋势' }),
-        h('div', { class: 'list-row-sub', text: en ? 'Hover or tap any bar to inspect exact daily tokens' : '悬停或点击柱状查看当日明细' }),
+        h('div', { class: 'list-row-sub', text: en ? 'Hover or tap any bar to inspect daily activity' : '悬停或点击柱状查看当日明细' }),
       ),
       h('div', { class: 'usage-chart-readout' }, activeDateEl, activeValEl),
     ),
@@ -814,7 +789,7 @@ export function renderWorkspacePage(view, ctx) {
   if (view === 'connectors') {
     const en = state.lang === 'en';
     const rootEl = h('div', { class: 'list-stack' }, skeletonList(3));
-    let showPlatformTier = false;
+    let showPlatformTier = true;
     let showSystemTier = false;
     let tiersData = { system: [], platform: [], user: [] };
 
@@ -1159,7 +1134,7 @@ export function renderWorkspacePage(view, ctx) {
       );
     };
 
-    const load = async () => {
+    const load = async (attempt = 0) => {
       try {
         const res = await api.getConnectors();
         if (res?.tiers) {
@@ -1176,10 +1151,26 @@ export function renderWorkspacePage(view, ctx) {
             user: items.filter((x) => x.tier === 'user' || !x.builtin),
           };
         }
+        const totalCount = tiersData.system.length + tiersData.platform.length + tiersData.user.length;
+        if (totalCount === 0 && attempt < 1) {
+          setTimeout(() => void load(attempt + 1), 350);
+          return;
+        }
         renderTiers();
       } catch (err) {
+        if (attempt < 1) {
+          setTimeout(() => void load(attempt + 1), 350);
+          return;
+        }
         rootEl.textContent = '';
-        rootEl.append(h('div', { class: 'card', text: describeApiError(err) }));
+        rootEl.append(
+          h(
+            'div',
+            { class: 'card', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+            h('span', { text: describeApiError(err) }),
+            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => void load(0) }, en ? 'Retry' : '重试'),
+          ),
+        );
       }
     };
     void load();
@@ -1260,7 +1251,7 @@ export function renderWorkspacePage(view, ctx) {
         const u = urlIn.value.trim();
         if (!u) return toast(en ? 'Please enter a skill URL' : '请输入技能链接', true);
         previewBox.textContent = '';
-        previewBox.append(h('div', { class: 'muted-note', text: en ? 'Fetching skill document...' : '正在解析远程 SKILL.md…' }));
+        previewBox.append(h('div', { class: 'muted-note', text: en ? 'Fetching skill instructions...' : '正在读取技能说明…' }));
         confirmBtn.disabled = true;
         previewData = null;
         try {
@@ -1380,11 +1371,15 @@ export function renderWorkspacePage(view, ctx) {
                     {
                       class: 'btn btn-sm',
                       onClick: () => {
-                        state.draftPrompt = en
+                        const promptText = en
                           ? `Use the "${skill.name}" skill to help me with: `
                           : `请使用「${skill.name}」技能帮我完成：`;
                         ctx.closeModal();
-                        openChat();
+                        if (ctx.newChatWithDraft) ctx.newChatWithDraft(promptText);
+                        else {
+                          state.draftPrompt = promptText;
+                          openChat();
+                        }
                       },
                     },
                     t('useInChat'),
@@ -1781,6 +1776,8 @@ export function renderWorkspacePage(view, ctx) {
                   const prompt = promptIn.value.trim();
                   if (!title || !prompt) return toast(t('enterRequired'), true);
                   btn.disabled = true;
+                  const origLabel = btn.textContent;
+                  btn.textContent = isEdit ? (en ? 'Saving…' : '保存中…') : (en ? 'Creating…' : '创建中…');
                   const payload = {
                     title,
                     prompt,
@@ -1802,6 +1799,7 @@ export function renderWorkspacePage(view, ctx) {
                     toast(describeApiError(err), true);
                   } finally {
                     btn.disabled = false;
+                    btn.textContent = origLabel;
                   }
                 },
               },
@@ -1833,14 +1831,16 @@ export function renderWorkspacePage(view, ctx) {
               class: 'btn btn-sm btn-primary',
               onClick: async () => {
                 runBtn.disabled = true;
+                runBtn.textContent = en ? 'Running…' : '执行中…';
                 try {
                   const r = await api.runScheduled(job.id);
-                  toast(r?.ok ? (en ? 'Executed and delivered' : '已执行并写入对应会话与消息提示') : (r?.error || 'Failed'), !r?.ok);
+                  toast(r?.ok ? (en ? 'Started · result will arrive in Inbox' : '已开始执行，完成后将写入对应会话与消息提示') : (r?.error || 'Failed'), !r?.ok);
                   void load();
                 } catch (err) {
                   toast(describeApiError(err), true);
                 } finally {
                   runBtn.disabled = false;
+                  runBtn.textContent = en ? 'Run Now' : '立即执行';
                 }
               },
             },
@@ -1872,12 +1872,18 @@ export function renderWorkspacePage(view, ctx) {
                 'button',
                 {
                   class: 'btn btn-sm',
-                  onClick: async () => {
+                  onClick: async (ev) => {
+                    const btn = ev.currentTarget;
+                    btn.disabled = true;
+                    btn.textContent = en ? 'Updating…' : '处理中…';
                     try {
                       await api.toggleScheduled(job.id, !enabled);
+                      toast(enabled ? (en ? 'Paused' : '已暂停') : (en ? 'Resumed' : '已恢复'));
                       await load();
                     } catch (err) {
                       toast(describeApiError(err), true);
+                      btn.disabled = false;
+                      btn.textContent = enabled ? t('pause') : t('resume');
                     }
                   },
                 },
@@ -2230,7 +2236,7 @@ export function renderWorkspacePage(view, ctx) {
             h(
               'div',
               { class: 'list-stack' },
-              h('div', { class: 'muted-note', text: en ? 'Binary file preview is not supported inline. Download it to inspect locally.' : '该文件为二进制格式，暂不支持在线文本预览，可直接下载查看。' }),
+              h('div', { class: 'muted-note', text: en ? 'Inline preview is not available for this file format. Download it to view locally.' : '该文件格式暂不支持在线预览，请下载后查看。' }),
               h('div', { class: 'list-row-sub', text: `${formatBytes(entry.size)} · ${entry.sandboxPath || ''}` }),
               h(
                 'div',
@@ -2443,11 +2449,11 @@ export function renderWorkspacePage(view, ctx) {
         : (en ? 'Permanent Library Space' : '长期资料库空间配额');
       const subText = isTemp
         ? (info.mode === 'guest'
-            ? (en ? 'Guest 100 MB total · View by time or session · Auto-cleaned after 24h · Sandbox read/write' : '游客默认 100 MB · 支持按时间或按会话查看 · 24 小时后自动清理 · 沙盒可读写')
-            : (en ? 'Account 500 MB total · View by time or session · Auto-cleaned after 24h · Sandbox read/write' : '注册账号默认 500 MB · 支持按时间或按会话查看 · 24 小时后自动清理 · 沙盒可读写'))
+            ? (en ? 'Guest 100 MB total · View by time or session · Auto-cleaned after 24h · Assistant read & write' : '游客默认 100 MB · 支持按时间或按会话查看 · 24 小时后自动清理 · 助手可读写')
+            : (en ? 'Account 500 MB total · View by time or session · Auto-cleaned after 24h · Assistant read & write' : '注册账号默认 500 MB · 支持按时间或按会话查看 · 24 小时后自动清理 · 助手可读写'))
         : (info.mode === 'guest'
-            ? (en ? 'Guest 20 MB total · Persistent · Sandbox read-only · Private per account' : '游客默认 20 MB · 永久保存 · 沙盒只读加载 · 按账号隔离')
-            : (en ? 'Account 100 MB total · Persistent · Sandbox read-only · Private per account' : '注册账号默认 100 MB · 永久保存 · 沙盒只读加载 · 按账号隔离'));
+            ? (en ? 'Guest 20 MB total · Persistent · Read-only for assistant · Private per account' : '游客默认 20 MB · 永久保存 · 助手仅参考不修改 · 按账号隔离')
+            : (en ? 'Account 100 MB total · Persistent · Read-only for assistant · Private per account' : '注册账号默认 100 MB · 永久保存 · 助手仅参考不修改 · 按账号隔离'));
 
       quotaBox.append(
         h(
@@ -2815,6 +2821,7 @@ export function renderWorkspacePage(view, ctx) {
 
     const loadFiles = async () => {
       if (activeTab === 'notes') return;
+      quotaBox.textContent = '';
       explorerBox.textContent = '';
       explorerBox.append(skeletonList(2));
       try {
@@ -2901,10 +2908,14 @@ export function renderWorkspacePage(view, ctx) {
                 {
                   type: 'button',
                   class: 'btn btn-primary',
-                  onClick: async () => {
+                  onClick: async (ev) => {
+                    const btn = ev.currentTarget;
                     const title = titleIn.value.trim();
                     const content = contentIn.value.trim();
                     if (!title) return toast(t('enterName'), true);
+                    btn.disabled = true;
+                    const origTxt = btn.textContent;
+                    btn.textContent = en ? 'Saving…' : '保存中…';
                     try {
                       if (isEdit) await api.updateLibrary(existing.id, { title, content, kind: 'note' });
                       else await api.addLibrary({ title, content, kind: 'note' });
@@ -2913,6 +2924,9 @@ export function renderWorkspacePage(view, ctx) {
                       void loadNotes();
                     } catch (err) {
                       toast(describeApiError(err), true);
+                    } finally {
+                      btn.disabled = false;
+                      btn.textContent = origTxt;
                     }
                   },
                 },
@@ -3016,7 +3030,7 @@ export function renderWorkspacePage(view, ctx) {
 
     return pageFrame(
       t('navLibrary'),
-      en ? 'Manage your permanent files (Vault) and 24-hour conversation workspace (Temp). Strictly isolated per account and mounted into your sandbox.' : '管理你的长期资料库与 24 小时临时工作空间，按账号严格隔离，并安全挂载至专属沙盒供助手读取与创作。',
+      en ? 'Manage your permanent files (Vault) and 24-hour conversation workspace (Temp). Privately stored per account for your assistant to reference safely.' : '管理你的长期资料库与 24 小时临时工作空间，按账号独立保存，供助手在对话中安全读取与创作。',
       [
         h('button', { class: 'btn btn-sm', onClick: () => (activeTab === 'notes' ? void loadNotes() : void loadFiles()) }, icon('refresh', 13), t('refresh')),
       ],
@@ -3039,6 +3053,13 @@ export function renderWorkspacePage(view, ctx) {
     } catch { /* ignore */ }
     const expandedGoals = new Set();
     const listEl = h('div', { class: 'list-stack' }, skeletonList(3));
+    const hiddenBannerEl = h('div', {
+      class: 'card muted-note',
+      style: { display: 'none', fontSize: '13px', textAlign: 'center', padding: '18px' },
+      text: en
+        ? 'Goals are hidden · Click "Show Goals" in the top-right to restore.'
+        : '目标列表已隐藏 · 点击右上角「显示目标」可随时恢复',
+    });
     const goalIn = h('input', { class: 'input', placeholder: t('goalPlaceholder'), style: { flex: '1' } });
     const hideBtn = h('button', { class: 'btn btn-sm' });
     const syncHideUi = () => {
@@ -3046,6 +3067,7 @@ export function renderWorkspacePage(view, ctx) {
         ? (en ? 'Show Goals' : '显示目标')
         : (en ? 'Hide Goals' : '一键隐藏');
       listEl.style.display = goalsHidden ? 'none' : '';
+      hiddenBannerEl.style.display = goalsHidden ? '' : 'none';
     };
     hideBtn.addEventListener('click', () => {
       goalsHidden = !goalsHidden;
@@ -3179,6 +3201,53 @@ export function renderWorkspacePage(view, ctx) {
                   'button',
                   {
                     class: 'btn btn-sm',
+                    title: en ? 'Edit goal title' : '编辑目标标题',
+                    onClick: () => {
+                      const editIn = h('input', { class: 'input', value: g.title || g.text || '' });
+                      ctx.openModal(
+                        en ? 'Edit Goal' : '编辑目标',
+                        h(
+                          'div',
+                          { class: 'list-stack' },
+                          editIn,
+                          h(
+                            'div',
+                            { class: 'field-row', style: { justifyContent: 'flex-end' } },
+                            h('button', { class: 'btn btn-sm', onClick: () => ctx.closeModal() }, en ? 'Cancel' : '取消'),
+                            h(
+                              'button',
+                              {
+                                class: 'btn btn-primary btn-sm',
+                                onClick: async (ev) => {
+                                  const nextTitle = editIn.value.trim();
+                                  if (!nextTitle) return toast(t('enterRequired'), true);
+                                  const btn = ev.currentTarget;
+                                  btn.disabled = true;
+                                  try {
+                                    await api.updateGoal(g.id, { title: nextTitle });
+                                    toast(t('saved'));
+                                    ctx.closeModal();
+                                    await load();
+                                  } catch (err) {
+                                    toast(describeApiError(err), true);
+                                  } finally {
+                                    btn.disabled = false;
+                                  }
+                                },
+                              },
+                              t('save'),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  },
+                  en ? 'Edit' : '编辑',
+                ),
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm',
                     title: en ? 'Expand subtasks & milestones' : '展开子任务与里程碑',
                     onClick: () => {
                       if (expandedGoals.has(g.id)) expandedGoals.delete(g.id);
@@ -3267,6 +3336,7 @@ export function renderWorkspacePage(view, ctx) {
           ),
         ),
       ),
+      hiddenBannerEl,
       listEl,
     );
   }
@@ -3521,14 +3591,10 @@ export function renderWorkspacePage(view, ctx) {
           state.quota = quotaRes.value.quota;
         }
         const totals = u.totals || u.summary || u;
-        const tokensCount = totals.totalTokens ?? totals.tokens ?? q.usedRawTokens ?? 0;
         const fallbackUsed = typeof q.remainingPercent === 'number' ? Math.max(0, Math.min(100, 100 - q.remainingPercent)) : 0;
-        const hourlyUsed = typeof q.hourlyUsedPercent === 'number' ? Math.max(0, Math.min(100, q.hourlyUsedPercent)) : fallbackUsed;
-        const hourlyRem = 100 - hourlyUsed;
         const dailyUsed = typeof q.dailyUsedPercent === 'number' ? Math.max(0, Math.min(100, q.dailyUsedPercent)) : fallbackUsed;
         const dailyRem = 100 - dailyUsed;
-        // Unified remaining quota: strictly consistent with hourly & daily bars below
-        const remPct = Math.min(hourlyRem, dailyRem);
+        const remPct = dailyRem;
 
         body.textContent = '';
         body.append(
@@ -3538,13 +3604,13 @@ export function renderWorkspacePage(view, ctx) {
             h(
               'div',
               { class: 'kpi-card' },
-              h('div', { class: 'kpi-label', text: t('totalTokens') }),
-              h('div', { class: 'kpi-value', text: Number(tokensCount || 0).toLocaleString() }),
+              h('div', { class: 'kpi-label', text: en ? 'Used Today' : '今日已用额度' }),
+              h('div', { class: 'kpi-value', text: `${dailyUsed}%` }),
             ),
             h(
               'div',
               { class: 'kpi-card' },
-              h('div', { class: 'kpi-label', text: en ? 'Remaining Quota' : '当前剩余额度' }),
+              h('div', { class: 'kpi-label', text: en ? 'Remaining Today' : '今日剩余额度' }),
               h('div', { class: 'kpi-value', text: `${remPct}%` }),
             ),
           ),
@@ -3557,23 +3623,8 @@ export function renderWorkspacePage(view, ctx) {
               h(
                 'div',
                 { class: 'quota-bar-head' },
-                h('span', { text: en ? 'Hourly Rolling Quota' : '每小时滚动额度' }),
-                h('span', { text: `${hourlyUsed}% ${en ? 'used' : '已用'} · ${hourlyRem}% ${en ? 'left' : '剩余'}` }),
-              ),
-              h(
-                'div',
-                { class: 'quota-bar-track' },
-                h('div', { class: `quota-bar-fill ${hourlyUsed >= 90 ? 'warn' : ''}`, style: { width: `${hourlyUsed}%` } }),
-              ),
-            ),
-            h(
-              'div',
-              { class: 'quota-bar-row' },
-              h(
-                'div',
-                { class: 'quota-bar-head' },
-                h('span', { text: en ? 'Daily Usage Quota' : '每日对话与工具额度' }),
-                h('span', { text: `${dailyUsed}% ${en ? 'used' : '已用'} · ${dailyRem}% ${en ? 'left' : '剩余'}` }),
+                h('span', { text: en ? 'Daily Allowance' : '每日使用额度' }),
+                h('span', { text: `${en ? `${dailyUsed}% used · ${dailyRem}% left` : `已用 ${dailyUsed}% · 剩余 ${dailyRem}%`}` }),
               ),
               h(
                 'div',
@@ -3584,43 +3635,10 @@ export function renderWorkspacePage(view, ctx) {
             h('div', {
               class: 'muted-note',
               style: { fontSize: '12px' },
-              text: en ? 'Quota refreshes automatically on hourly and daily rolling windows.' : '额度按小时与每日滚动窗口自动恢复，达到 90% 时将在输入框上方提醒。',
+              text: en
+                ? 'Daily allowance resets automatically each day. Sign in for a higher daily allowance.'
+                : '每日额度将在次日自动重置；登录账号可获得更高每日额度。',
             }),
-            h(
-              'div',
-              { class: 'quota-test-bar' },
-              h('span', { class: 'list-row-sub', text: en ? 'Test Quota Controls:' : '测试调额：' }),
-              ...[
-                { label: en ? 'Low (20k/h)' : '低额压测 (2万/h)', body: { hourlyLimit: 20_000, dailyLimit: 50_000 } },
-                {
-                  label: state.auth?.mode === 'account'
-                    ? (en ? 'Default (2M/h)' : '默认 (200万/h)')
-                    : (en ? 'Default (500k/h)' : '默认 (50万/h)'),
-                  body: { clearOverride: true },
-                },
-                { label: en ? 'High (5M/h)' : '高额 (500万/h)', body: { hourlyLimit: 5_000_000, dailyLimit: 20_000_000 } },
-                { label: en ? 'Reset Used' : '重置已用', body: { resetUsage: true } },
-              ].map((preset) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-sm',
-                    onClick: async () => {
-                      try {
-                        const r = await api.updateQuotaConfig(preset.body);
-                        if (r?.quota) state.quota = r.quota;
-                        toast(en ? `Updated: ${preset.label}` : `已切换：${preset.label}`);
-                        void load();
-                      } catch (err) {
-                        toast(describeApiError(err), true);
-                      }
-                    },
-                  },
-                  preset.label,
-                ),
-              ),
-            ),
           ),
         );
 
@@ -3628,7 +3646,7 @@ export function renderWorkspacePage(view, ctx) {
         if (daily.length) {
           body.append(buildUsageChart(daily, en));
         } else {
-          body.append(emptyState('usage', en ? 'No daily usage yet' : '暂无每日用量记录', en ? 'Start a conversation to see daily token trends.' : '开始对话后，这里将展示近 14 天的 Token 用量趋势图。'));
+          body.append(emptyState('usage', en ? 'No daily usage yet' : '暂无每日用量记录', en ? 'Start a conversation to see your 14-day usage trend.' : '开始对话后，这里将展示近 14 天的用量趋势图。'));
         }
       } catch (err) {
         body.textContent = '';
@@ -3665,6 +3683,7 @@ export function renderWorkspacePage(view, ctx) {
       });
       const isDefault = !isNew && persona?.id === 'default';
       const isActive = !isNew && persona?.id === activeId;
+      const activateChk = isNew ? h('input', { type: 'checkbox', checked: true }) : null;
 
       ctx.openModal(
         isNew ? (en ? 'New Persona' : '新增人格卡片') : (persona?.name || t('navIdentity')),
@@ -3675,6 +3694,14 @@ export function renderWorkspacePage(view, ctx) {
           nameIn,
           h('label', { class: 'list-row-title', text: t('soulLabel') }),
           mdArea,
+          isNew
+            ? h(
+                'label',
+                { style: { display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', cursor: 'pointer' } },
+                activateChk,
+                h('span', { text: en ? 'Save and activate immediately' : '保存并立即启用' }),
+              )
+            : null,
           h(
             'div',
             { class: 'field-row', style: { flexWrap: 'wrap', justifyContent: 'space-between', marginTop: '6px' } },
@@ -3785,14 +3812,18 @@ export function renderWorkspacePage(view, ctx) {
                   if (!nm) return toast(t('enterRequired'), true);
                   try {
                     const r = isNew
-                      ? await api.createPersona({ name: nm, markdown: mdArea.value })
+                      ? await api.createPersona({ name: nm, markdown: mdArea.value, activate: Boolean(activateChk?.checked) })
                       : await api.updatePersona(persona.id, { name: nm, markdown: mdArea.value });
                     if (Array.isArray(r?.personas)) {
                       personasList = r.personas;
                       state.personas = personasList;
-                      renderGrid();
                     }
-                    toast(t('saved'));
+                    if (r?.activePersonaId) {
+                      activeId = r.activePersonaId;
+                      state.activePersonaId = activeId;
+                    }
+                    renderGrid();
+                    toast(isNew && activateChk?.checked ? (en ? `Created & activated "${nm}"` : `已创建并启用「${nm}」`) : t('saved'));
                     ctx.closeModal();
                     void load();
                   } catch (err) {
@@ -3944,7 +3975,7 @@ export function renderWorkspacePage(view, ctx) {
     const gridEl = h('div', { class: 'connector-grid memory-card-grid' }, skeletonList(3));
     const searchIn = h('input', {
       class: 'input',
-      placeholder: en ? 'Search memories by keyword (vector-free RAG)...' : '搜索记忆标题、摘要或正文关键词（无向量按需检索）…',
+      placeholder: en ? 'Search memories by title, summary, or keyword...' : '搜索记忆标题、摘要或正文关键词…',
       style: { flex: '1' },
     });
     const summaryArea = h('textarea', { class: 'textarea', rows: 3, placeholder: t('memorySummaryPlaceholder') });
@@ -4052,6 +4083,8 @@ export function renderWorkspacePage(view, ctx) {
                     const body = kind === 'full' ? bodyIn.value.trim().slice(0, 10000) : '';
                     if (!title && !summary) return toast(t('enterRequired'), true);
                     btn.disabled = true;
+                    const origLabel = btn.textContent;
+                    btn.textContent = en ? 'Saving…' : '保存中…';
                     const payload = {
                       title: title || summary.slice(0, 20),
                       summary: summary || title,
@@ -4068,6 +4101,7 @@ export function renderWorkspacePage(view, ctx) {
                       toast(describeApiError(err), true);
                     } finally {
                       btn.disabled = false;
+                      btn.textContent = origLabel;
                     }
                   },
                 },
@@ -4118,20 +4152,49 @@ export function renderWorkspacePage(view, ctx) {
               'div',
               { class: 'memory-card-foot' },
               h('span', { class: 'list-row-sub', text: it.updatedAt || it.createdAt ? formatTime(it.updatedAt || it.createdAt) : '' }),
-              isFull ? h('span', { class: 'list-row-sub', text: en ? 'Includes body · on-demand RAG' : '含正文 · 按需检索' }) : null,
+              isFull ? h('span', { class: 'list-row-sub', text: en ? 'Includes details' : '含详细正文' }) : null,
             ),
           ),
         );
       }
     };
 
+    const memClearBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'icon-btn',
+        style: { display: 'none', flexShrink: '0' },
+        title: en ? 'Clear search' : '清除搜索',
+        onClick: () => {
+          searchIn.value = '';
+          activeFilterQuery = '';
+          memClearBtn.style.display = 'none';
+          renderCards(allItems);
+          searchIn.focus();
+        },
+      },
+      icon('x', 13),
+    );
+    const memSearchBtn = h(
+      'button',
+      {
+        class: 'btn btn-sm',
+        onClick: () => void runSearch(),
+      },
+      icon('search', 13),
+      en ? 'Search' : '检索',
+    );
     const runSearch = async () => {
       const q = searchIn.value.trim();
       activeFilterQuery = q;
+      memClearBtn.style.display = q ? '' : 'none';
       if (!q) {
         renderCards(allItems);
         return;
       }
+      memSearchBtn.disabled = true;
+      memSearchBtn.textContent = en ? 'Searching…' : '检索中…';
       try {
         const res = await api.searchMemory(q, 20);
         const hits = Array.isArray(res?.hits) ? res.hits : Array.isArray(res?.items) ? res.items : [];
@@ -4139,6 +4202,10 @@ export function renderWorkspacePage(view, ctx) {
       } catch {
         const lower = q.toLowerCase();
         renderCards(allItems.filter((it) => `${it.title || ''} ${it.summary || ''} ${it.body || ''} ${it.text || ''}`.toLowerCase().includes(lower)));
+      } finally {
+        memSearchBtn.disabled = false;
+        memSearchBtn.textContent = '';
+        memSearchBtn.append(icon('search', 13), en ? 'Search' : '检索');
       }
     };
 
@@ -4146,7 +4213,9 @@ export function renderWorkspacePage(view, ctx) {
       if (e.key === 'Enter') void runSearch();
     });
     searchIn.addEventListener('input', () => {
-      if (!searchIn.value.trim()) {
+      const has = Boolean(searchIn.value.trim());
+      memClearBtn.style.display = has ? '' : 'none';
+      if (!has) {
         activeFilterQuery = '';
         renderCards(allItems);
       }
@@ -4170,7 +4239,7 @@ export function renderWorkspacePage(view, ctx) {
 
     return pageFrame(
       t('navMemory'),
-      en ? 'Structured memory cards (Brief or Detailed with on-demand keyword retrieval). Click any card to view, edit, or delete.' : '以卡片管理长期记忆（支持「简记」与带正文的「详记」，按需关键词匹配检索）。点击任意卡片可查看、修改或删除。',
+      en ? 'Structured memory cards (Brief or Detailed). Click any card to view, edit, or delete.' : '以卡片管理长期记忆（支持「简记」与带详细正文的「详记」）。点击任意卡片可查看、修改或删除。',
       [
         h('button', { class: 'btn btn-primary btn-sm', onClick: () => openMemoryModal(null) }, icon('plus', 13), en ? 'New Memory' : '新建记忆'),
         h(
@@ -4198,7 +4267,8 @@ export function renderWorkspacePage(view, ctx) {
           'div',
           { class: 'field-row' },
           searchIn,
-          h('button', { class: 'btn btn-sm', onClick: () => void runSearch() }, icon('search', 13), en ? 'Search' : '检索'),
+          memClearBtn,
+          memSearchBtn,
         ),
       ),
       gridEl,
@@ -4217,36 +4287,8 @@ export function renderInspectorContent(tab, ctx) {
 
   if (tab === 'live') {
     const en = state.lang === 'en';
-    let feedScope = 'all';
-    try { feedScope = localStorage.getItem('mio.activity.scope') === 'current' ? 'current' : 'all'; } catch {}
-    const scopeBar = h('div', { class: 'muse-scope-bar' });
     const feedEl = h('div', { class: 'muse-feed' });
-    wrap.append(scopeBar, feedEl);
-    const renderScopeBar = () => {
-      scopeBar.textContent = '';
-      for (const opt of [
-        { id: 'all', label: en ? 'All Chats' : '全部' },
-        { id: 'current', label: en ? 'This Chat' : '当前会话' },
-      ]) {
-        scopeBar.append(
-          h(
-            'button',
-            {
-              type: 'button',
-              class: `muse-scope-btn${feedScope === opt.id ? ' active' : ''}`,
-              onClick: () => {
-                feedScope = opt.id;
-                try { localStorage.setItem('mio.activity.scope', feedScope); } catch {}
-                renderScopeBar();
-                if (Array.isArray(state._cachedTraces)) renderFeed(state._cachedTraces);
-              },
-            },
-            opt.label,
-          ),
-        );
-      }
-    };
-    renderScopeBar();
+    wrap.append(feedEl);
 
     const extractHost = (rawUrl) => {
       let s = String(rawUrl || '').trim();
@@ -4508,10 +4550,13 @@ export function renderInspectorContent(tab, ctx) {
     };
 
     const categoryIconName = (cat) => {
-      if (cat === 'search' || cat === 'web') return 'globe';
+      if (cat === 'search' || cat === 'web' || cat === 'research') return 'globe';
       if (cat === 'memory') return 'memory';
-      if (cat === 'file' || cat === 'doc') return 'fileText';
+      if (cat === 'file' || cat === 'doc' || cat === 'write') return 'fileText';
       if (cat === 'browser') return 'monitor';
+      if (cat === 'script') return 'terminal';
+      if (cat === 'consult') return 'messageCircle';
+      if (cat === 'collab') return 'sparkles';
       return 'check';
     };
 
@@ -4521,32 +4566,219 @@ export function renderInspectorContent(tab, ctx) {
       if (item.status === 'cancelled' || item.status === 'stopped') return h('span', { class: 'muse-tl-dot is-cancelled' }, icon('stop', 9));
       if (item.status === 'error') return h('span', { class: 'muse-tl-dot is-error' }, icon('x', 11));
       if (item.isEnd) return h('span', { class: 'muse-tl-dot is-end-done' }, icon('check', 11));
-      const cat = item.category || 'other';
+      const cat = item.phase || item.category || 'other';
       const ic = categoryIconName(cat);
-      if (cat === 'search' || cat === 'web' || cat === 'memory' || cat === 'file' || cat === 'doc' || cat === 'browser') {
-        return h('span', { class: `muse-tl-dot is-cat cat-${cat}` }, icon(ic, 12));
+      if (['search', 'web', 'research', 'memory', 'file', 'doc', 'write', 'browser', 'script', 'collab', 'consult'].includes(cat)) {
+        return h('span', { class: `muse-tl-dot is-cat cat-${cat === 'research' ? 'search' : (cat === 'write' ? 'doc' : cat)}` }, icon(ic, 12));
       }
       return h('span', { class: 'muse-tl-dot is-done' }, icon('check', 11));
     };
 
-    const openMuseTaskModal = (task) => {
-      const deduped = [];
-      const seenKeys = new Set();
-      for (const rawSt of (task.steps || [])) {
-        if (!rawSt || rawSt.name === 'task.execute' || rawSt.kind === 'root') continue;
-        const item = humanizeLegacyStep(rawSt);
-        const k = item.key;
-        if (k && seenKeys.has(k)) {
-          const idx = deduped.findIndex((x) => x.key === k);
-          if (idx >= 0) deduped[idx] = item;
-          continue;
-        }
-        if (k) seenKeys.add(k);
-        deduped.push(item);
-      }
+    const isLikelyRawJsonText = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s) return false;
+      return (s.startsWith('{') && (s.includes('":') || s.endsWith('}')))
+        || (s.startsWith('[') && s.includes('{"'));
+    };
 
-      const mainSteps = deduped.filter((s) => !s.isSubagent);
-      const subSteps = deduped.filter((s) => s.isSubagent);
+    const stripRawJsonForCustomer = (raw, fallbackText = '') => {
+      const s = String(raw || '').trim();
+      if (!s) return fallbackText;
+      if (isLikelyRawJsonText(s)) {
+        try {
+          const obj = JSON.parse(s);
+          if (obj && typeof obj === 'object') {
+            if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+            if (typeof obj.reply === 'string' && obj.reply.trim()) return obj.reply.trim();
+            if (typeof obj.url === 'string' && obj.url.trim()) {
+              return en ? `Processed ${obj.url}` : `已处理公开来源：${obj.url}`;
+            }
+          }
+        } catch { /* ignore */ }
+        return fallbackText;
+      }
+      return s;
+    };
+
+    const renderSourcesBlock = (sources, maxInitial = 8) => {
+      if (!Array.isArray(sources) || !sources.length) return null;
+      const deduped = [];
+      const seenKey = new Set();
+      for (const s of sources) {
+        if (!s) continue;
+        const href = String(s.url || '').trim();
+        const label = String(s.title || s.domain || href || (en ? 'Source' : '来源')).trim();
+        const key = (href || label).toLowerCase();
+        if (seenKey.has(key)) continue;
+        seenKey.add(key);
+        deduped.push({ ...s, url: href, label });
+      }
+      if (!deduped.length) return null;
+      const box = h('div', { class: 'muse-sources-wrap' });
+      let expanded = false;
+      const renderList = () => {
+        box.textContent = '';
+        box.append(h('div', { class: 'muse-section-label', text: en ? `Sources (${deduped.length})` : `参考来源（${deduped.length}）` }));
+        const shown = expanded ? deduped : deduped.slice(0, maxInitial);
+        const chips = h(
+          'div',
+          { class: 'muse-sources-list' },
+          ...shown.map((src) => {
+            const href = String(src.url || '').trim();
+            const label = String(src.label || src.domain || href || (en ? 'Source' : '来源'));
+            const safeHref = /^https?:\/\//i.test(href) ? href : '';
+            const tip = src.domain && src.domain !== label ? `${label} (${src.domain})` : safeHref || label;
+            if (safeHref) {
+              return h(
+                'a',
+                {
+                  class: `muse-source-chip${src.ok === false ? ' is-muted' : ''}`,
+                  href: safeHref,
+                  target: '_blank',
+                  rel: 'noopener',
+                  title: tip,
+                },
+                icon('globe', 11),
+                h('span', { text: label }),
+              );
+            }
+            return h('span', { class: 'muse-source-chip', title: tip, text: label });
+          }),
+        );
+        box.append(chips);
+        if (deduped.length > maxInitial) {
+          box.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'muse-sources-toggle',
+                onClick: () => {
+                  expanded = !expanded;
+                  renderList();
+                },
+              },
+              expanded
+                ? (en ? 'Show less' : '收起来源')
+                : (en ? `Show all ${deduped.length} sources` : `展开全部 ${deduped.length} 个来源`),
+            ),
+          );
+        }
+      };
+      renderList();
+      return box;
+    };
+
+    const openMuseTaskModal = (task) => {
+      const isV2 = task.schemaVersion === 2;
+      const mainMilestones = [];
+      const subtaskGroups = [];
+
+      if (isV2) {
+        for (const m of (Array.isArray(task.milestones) ? task.milestones : [])) {
+          if (!m) continue;
+          mainMilestones.push({
+            id: m.id || `mm-${mainMilestones.length}`,
+            title: m.label || (en ? 'Step' : '执行步骤'),
+            detail: stripRawJsonForCustomer(m.detailText || '', en ? 'Step completed.' : '已完成该步骤。'),
+            status: m.status || 'done',
+            phase: m.phase || 'other',
+            sources: Array.isArray(m.sources) ? m.sources : [],
+          });
+        }
+        for (const st of (Array.isArray(task.subtasks) ? task.subtasks : [])) {
+          if (!st) continue;
+          const sid = st.subTaskId || st.subConvId || st.role || 'sub';
+          const items = [
+            {
+              id: `sub-${sid}-start`,
+              title: en ? 'Started' : '已开始',
+              detail: stripRawJsonForCustomer(
+                st.goal || (en ? `Assigned to ${st.role || 'collaborator'}.` : `已接收主代理委派任务。`),
+                en ? 'Task started.' : '已开始执行协作分工。',
+              ),
+              status: 'done',
+              isStart: true,
+              isSubagent: true,
+              subagentRole: st.role || '',
+            },
+          ];
+          for (const [idx, m] of (Array.isArray(st.milestones) ? st.milestones : []).entries()) {
+            if (!m) continue;
+            items.push({
+              id: `sub-${sid}-${m.id || idx}`,
+              title: m.label || (en ? 'Step' : '执行步骤'),
+              detail: stripRawJsonForCustomer(m.detailText || '', en ? 'Completed.' : '已完成。'),
+              status: m.status || 'done',
+              phase: m.phase || 'other',
+              sources: Array.isArray(m.sources) ? m.sources : [],
+              isSubagent: true,
+              subagentRole: st.role || (en ? 'Collaborator' : '协作任务'),
+            });
+          }
+          const stRunning = st.status === 'running' || st.status === 'waiting_approval' || st.status === 'consulting';
+          const stCancelled = st.status === 'cancelled';
+          const stErr = st.status === 'error';
+          items.push({
+            id: `sub-${sid}-end`,
+            title: stRunning
+              ? (en ? 'Working…' : '执行中…')
+              : stCancelled
+                ? (en ? 'Stopped' : '已停止')
+                : stErr
+                  ? (en ? 'Incomplete' : '未能完成')
+                  : (en ? 'Completed' : '已完成'),
+            detail: stripRawJsonForCustomer(
+              st.summary || st.progressLabel || (stRunning ? (en ? 'Subtask is still running…' : '协作任务正在推进中…') : (en ? 'Completed.' : '已完成分工并回报主代理。')),
+              en ? 'Completed.' : '已完成。',
+            ),
+            status: stRunning ? 'running' : (stCancelled ? 'cancelled' : (stErr ? 'error' : 'done')),
+            isEnd: true,
+            isSubagent: true,
+            subagentRole: st.role || '',
+          });
+          subtaskGroups.push({
+            role: st.role || (en ? 'Collaborator' : '协作任务'),
+            status: st.status || 'done',
+            progressLabel: st.progressLabel || '',
+            sourceCount: Number(st.sourceCount || 0),
+            summary: st.summary || '',
+            items,
+          });
+        }
+      } else {
+        // Legacy trace fallback: filter noise & strip raw JSON completely
+        const deduped = [];
+        const seenKeys = new Set();
+        for (const rawSt of (task.steps || [])) {
+          if (!rawSt || rawSt.name === 'task.execute' || rawSt.kind === 'root') continue;
+          const nm = String(rawSt.name || rawSt.title || '').toLowerCase();
+          if (['get_goal', 'todo_write', 'job_list', 'report_task_title', 'tenant_mcp_describe'].includes(nm)) continue;
+          if (nm === 'skill' && rawSt.status === 'error') continue;
+          const item = humanizeLegacyStep(rawSt);
+          const cleanDetail = stripRawJsonForCustomer(item.detail, en ? 'Completed this step.' : '已完成该步骤。');
+          const mapped = { ...item, detail: cleanDetail };
+          const k = mapped.key;
+          if (k && seenKeys.has(k)) {
+            const idx = deduped.findIndex((x) => x.key === k);
+            if (idx >= 0) deduped[idx] = mapped;
+            continue;
+          }
+          if (k) seenKeys.add(k);
+          deduped.push(mapped);
+        }
+        deduped.filter((s) => !s.isSubagent).forEach((s, idx) => mainMilestones.push({ ...s, id: `m-${idx}` }));
+        const legacySub = deduped.filter((s) => s.isSubagent);
+        if (legacySub.length) {
+          const byRole = new Map();
+          for (const it of legacySub) {
+            const rk = it.subConvId || it.subagentRole || 'default';
+            if (!byRole.has(rk)) byRole.set(rk, { role: it.subagentRole || (en ? 'Collaborator' : '协作任务'), status: 'done', items: [] });
+            byRole.get(rk).items.push({ ...it, id: `ls-${rk}-${byRole.get(rk).items.length}` });
+          }
+          for (const grp of byRole.values()) subtaskGroups.push(grp);
+        }
+      }
 
       const timelineItems = [
         {
@@ -4558,49 +4790,181 @@ export function renderInspectorContent(tab, ctx) {
           status: 'done',
           isStart: true,
         },
-        ...mainSteps.map((s, idx) => ({ ...s, id: `m-${idx}` })),
+        ...mainMilestones,
       ];
-      if (task.status !== 'running') {
-        const isStopped = task.status === 'cancelled' || task.status === 'stopped';
-        timelineItems.push({
-          id: '__end__',
-          title: isStopped
+      const isStopped = task.status === 'cancelled' || task.status === 'stopped';
+      const isRunning = task.status === 'running';
+      timelineItems.push({
+        id: '__end__',
+        title: isRunning
+          ? (en ? 'Progress' : '当前进展')
+          : isStopped
             ? (en ? 'Stopped' : '已停止')
             : task.status === 'error'
               ? (en ? 'Incomplete' : '未能完成')
               : (en ? 'Completed' : '已完成'),
-          detail: task.summary || (isStopped
-            ? (en ? 'Stopped by user.' : '已由用户停止。')
-            : task.status === 'error'
-              ? (en ? 'This task could not be completed. Please try again.' : '本次任务未能完成，请稍后重试或切换其他模型。')
-              : (en ? `Finished (${deduped.length} steps reviewed).` : `已完成，共执行 ${deduped.length} 个步骤。`)),
-          fullMarkdown: String(task.fullSummary || task.summary || ''),
-          status: isStopped ? 'cancelled' : (task.status === 'error' ? 'error' : 'done'),
-          isEnd: true,
-          images: Array.isArray(task.images) ? task.images : [],
-        });
-      }
-      const subItems = subSteps.map((s, idx) => ({ ...s, id: `s-${idx}` }));
-      const allSelectable = [...timelineItems, ...subItems];
+        detail: task.summary || (isStopped
+          ? (en ? 'Stopped by user.' : '已由用户停止。')
+          : task.status === 'error'
+            ? (en ? 'This task could not be completed. Please try again.' : '本次任务未能完成，请稍后重试。')
+            : (en ? 'Task completed.' : '任务已完成。')),
+        fullMarkdown: String(task.finalSummary || task.fullSummary || task.summary || ''),
+        status: isRunning ? 'running' : (isStopped ? 'cancelled' : (task.status === 'error' ? 'error' : 'done')),
+        isEnd: true,
+        images: Array.isArray(task.images) ? task.images : [],
+      });
 
-      let activeId = task.status !== 'running'
-        ? '__end__'
-        : (mainSteps.length ? `m-${mainSteps.length - 1}` : timelineItems[0]?.id || '');
-      if (!allSelectable.some((x) => x.id === activeId)) activeId = timelineItems[0]?.id || '';
+      const allSubItems = subtaskGroups.flatMap((g) => g.items);
+      const allSelectable = [...timelineItems, ...allSubItems];
+      let activeId = '__end__';
       const tlCol = h('div', { class: 'muse-timeline' });
       const paneCol = h('div', { class: 'muse-detail-pane' });
 
       const renderDetailPane = () => {
-        const cur = allSelectable.find((x) => x.id === activeId) || timelineItems[0];
+        const cur = allSelectable.find((x) => x.id === activeId) || timelineItems[timelineItems.length - 1];
         paneCol.textContent = '';
         if (!cur) return;
-        const heading = cur.isEnd && cur.status === 'done' ? (en ? 'Summary' : '摘要') : cur.title;
+        const heading = cur.isEnd
+          ? (cur.status === 'running' ? (en ? 'Live Progress' : '当前进展') : (cur.status === 'done' ? (en ? 'Summary' : '摘要') : cur.title))
+          : cur.title;
         paneCol.append(h('div', { class: 'muse-detail-title', text: heading }));
-        if ((cur.isEnd && cur.status === 'done') || (cur.isSubagent && String(cur.title || '').includes('总结'))) {
+
+        if (cur.isEnd) {
           const mdText = String(cur.fullMarkdown || cur.detail || '').trim();
-          if (mdText) {
+          if (mdText && !isLikelyRawJsonText(mdText)) {
             paneCol.append(renderMarkdown(mdText));
           }
+          // Deliverables section (Docs / Memory / Files / Schedules)
+          const deliverables = Array.isArray(task.deliverables) ? task.deliverables : [];
+          if (deliverables.length) {
+            paneCol.append(h('div', { class: 'muse-section-label', text: en ? 'Deliverables' : '交付成果' }));
+            const delivWrap = h('div', { class: 'muse-deliverables-list' });
+            for (const d of deliverables) {
+              if (!d) continue;
+              if (d.kind === 'doc') {
+                delivWrap.append(
+                  h(
+                    'div',
+                    { class: 'muse-deliverable-card' },
+                    h('span', { class: 'muse-deliverable-icon' }, icon('fileText', 15)),
+                    h(
+                      'div',
+                      { class: 'muse-deliverable-meta' },
+                      h('div', { class: 'muse-deliverable-title', text: d.title || (en ? 'Workspace Document' : '工作区文档') }),
+                      h('div', { class: 'muse-deliverable-sub', text: en ? 'Saved to Workspace Docs' : '已保存至右侧「文档」面板' }),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-sm',
+                        onClick: () => {
+                          if (ctx.closeModal) ctx.closeModal();
+                          state.inspectorOpen = true;
+                          state.inspectorTab = 'docs';
+                          if (ctx.renderInspector) ctx.renderInspector();
+                        },
+                      },
+                      en ? 'Open Doc' : '查看文档',
+                    ),
+                  ),
+                );
+              } else if (d.kind === 'memory') {
+                delivWrap.append(
+                  h(
+                    'div',
+                    { class: 'muse-deliverable-card is-memory' },
+                    h('span', { class: 'muse-deliverable-icon' }, icon('memory', 15)),
+                    h(
+                      'div',
+                      { class: 'muse-deliverable-meta' },
+                      h('div', { class: 'muse-deliverable-title', text: en ? 'Saved to long-term memory' : '已写入长期记忆' }),
+                      d.previewText ? h('div', { class: 'muse-deliverable-sub', text: d.previewText }) : null,
+                    ),
+                  ),
+                );
+              } else if (d.downloadUrl || d.path) {
+                delivWrap.append(
+                  h(
+                    'a',
+                    {
+                      class: 'muse-deliverable-card',
+                      href: d.downloadUrl || `/api/mirror/files/download?scope=${encodeURIComponent(d.scope || 'temp')}&path=${encodeURIComponent(d.path || '')}`,
+                      target: '_blank',
+                      rel: 'noopener',
+                    },
+                    h('span', { class: 'muse-deliverable-icon' }, icon('fileText', 15)),
+                    h(
+                      'div',
+                      { class: 'muse-deliverable-meta' },
+                      h('div', { class: 'muse-deliverable-title', text: d.title || d.path }),
+                      h('div', { class: 'muse-deliverable-sub', text: d.scope === 'vault' ? (en ? 'Saved to Library' : '已存入长期资料库') : (en ? 'Temporary file' : '临时工作文件') }),
+                    ),
+                  ),
+                );
+              }
+            }
+            paneCol.append(delivWrap);
+          }
+
+          if (Array.isArray(task.artifacts) && task.artifacts.length) {
+            paneCol.append(
+              h(
+                'div',
+                { class: 'msg-artifacts-row', style: { marginTop: '10px' } },
+                ...task.artifacts.map((art) =>
+                  h(
+                    'a',
+                    {
+                      class: 'artifact-chip',
+                      href: art.downloadUrl || `/api/mirror/files/download?scope=${encodeURIComponent(art.scope || 'temp')}&path=${encodeURIComponent(art.path || '')}`,
+                      target: '_blank',
+                      rel: 'noopener',
+                    },
+                    icon('fileText', 13),
+                    h('span', { text: art.name || art.path }),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          // Collaborator subtask summary cards
+          if (subtaskGroups.length && isV2) {
+            paneCol.append(h('div', { class: 'muse-section-label', text: en ? 'Collaboration Breakdown' : '协作分工小结' }));
+            const sgWrap = h('div', { class: 'muse-subtask-cards' });
+            for (const grp of subtaskGroups) {
+              const stLabel = grp.status === 'done'
+                ? (en ? 'Done' : '已完成')
+                : grp.status === 'cancelled'
+                  ? (en ? 'Stopped' : '已停止')
+                  : grp.status === 'error'
+                    ? (en ? 'Failed' : '未完成')
+                    : (en ? 'Working' : '推进中');
+              const stCls = grp.status === 'done' ? 'ok' : (grp.status === 'error' ? 'err' : 'warn');
+              sgWrap.append(
+                h(
+                  'div',
+                  { class: 'muse-subtask-card' },
+                  h(
+                    'div',
+                    { class: 'muse-subtask-head' },
+                    h('span', { class: 'muse-subtask-role', text: grp.role }),
+                    h('span', { class: `tag ${stCls}`, text: stLabel }),
+                  ),
+                  h('div', {
+                    class: 'muse-subtask-body',
+                    text: grp.summary || grp.progressLabel || (en ? 'Processing…' : '正在整理结论…'),
+                  }),
+                ),
+              );
+            }
+            paneCol.append(sgWrap);
+          }
+
+          // Aggregated sources section
+          const srcBlock = renderSourcesBlock(task.sources || [], 8);
+          if (srcBlock) paneCol.append(srcBlock);
         } else {
           const lines = String(cur.detail || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
           const bullets = [];
@@ -4617,19 +4981,10 @@ export function renderInspectorContent(tab, ctx) {
               h('ul', { class: 'muse-detail-bullets' }, ...bullets.map((b) => h('li', { text: b }))),
             );
           }
+          const stepSrcBlock = renderSourcesBlock(cur.sources || [], 12);
+          if (stepSrcBlock) paneCol.append(stepSrcBlock);
         }
-        if (cur.scriptCmd || cur.scriptOutput) {
-          if (cur.scriptCmd) {
-            paneCol.append(
-              h('div', { class: 'script-run-section-label', style: { marginTop: '6px' } }, h('span', { text: en ? 'Script' : '执行的脚本' })),
-              h('pre', { class: 'script-code-box', text: cur.scriptCmd }),
-            );
-          }
-          paneCol.append(
-            h('div', { class: 'script-run-section-label', style: { marginTop: '4px' } }, h('span', { text: en ? 'Output' : '运行结果' })),
-            h('pre', { class: 'script-output-box', text: cur.scriptOutput || (en ? '(No extra output)' : '（无额外输出）') }),
-          );
-        }
+
         const mediaItems = [];
         const seenMedia = new Set();
         const pushMedia = (u, alt) => {
@@ -4643,30 +4998,6 @@ export function renderInspectorContent(tab, ctx) {
             if (im && typeof im === 'object') pushMedia(im.url, im.alt);
             else if (typeof im === 'string') pushMedia(im, cur.title);
           }
-        }
-        if (Array.isArray(cur.screenshots)) {
-          cur.screenshots.forEach((u, idx) => pushMedia(u, `${cur.title} #${idx + 1}`));
-        }
-        if (cur.isEnd && Array.isArray(task.artifacts) && task.artifacts.length) {
-          paneCol.append(
-            h(
-              'div',
-              { class: 'msg-artifacts-row', style: { marginTop: '12px' } },
-              ...task.artifacts.map((art) =>
-                h(
-                  'a',
-                  {
-                    class: 'artifact-chip',
-                    href: art.downloadUrl || `/api/mirror/files/download?scope=${encodeURIComponent(art.scope || 'temp')}&path=${encodeURIComponent(art.path || '')}`,
-                    target: '_blank',
-                    rel: 'noopener',
-                  },
-                  icon('fileText', 13),
-                  h('span', { text: art.name || art.path }),
-                ),
-              ),
-            ),
-          );
         }
         if (mediaItems.length) {
           paneCol.append(
@@ -4713,36 +5044,27 @@ export function renderInspectorContent(tab, ctx) {
             ),
           );
         }
-        if (subItems.length) {
-          const byRole = new Map();
-          for (const it of subItems) {
-            const gKey = it.subConvId || it.subagentRole || 'default';
-            const gLabel = it.subagentRole
-              ? (en ? `Sub-agent · ${it.subagentRole}` : `子代理 · ${it.subagentRole}`)
-              : (en ? 'Sub-agent' : '子代理');
-            if (!byRole.has(gKey)) byRole.set(gKey, { label: gLabel, items: [] });
-            byRole.get(gKey).items.push(it);
-          }
-          for (const grp of byRole.values()) {
-            tlCol.append(h('div', { class: 'muse-tl-subhead', text: grp.label }));
-            for (const it of grp.items) {
-              tlCol.append(
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: `muse-tl-item${it.id === activeId ? ' active' : ''}`,
-                    onClick: () => {
-                      activeId = it.id;
-                      renderTimeline();
-                      renderDetailPane();
-                    },
+        for (const grp of subtaskGroups) {
+          if (!grp.items.length) continue;
+          const headText = en ? `Collaboration · ${grp.role}` : `协作 · ${grp.role}`;
+          tlCol.append(h('div', { class: 'muse-tl-subhead', text: headText }));
+          for (const it of grp.items) {
+            tlCol.append(
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: `muse-tl-item${it.id === activeId ? ' active' : ''}`,
+                  onClick: () => {
+                    activeId = it.id;
+                    renderTimeline();
+                    renderDetailPane();
                   },
-                  stepIconNode(it),
-                  h('span', { class: 'muse-tl-label', text: it.title }),
-                ),
-              );
-            }
+                },
+                stepIconNode(it),
+                h('span', { class: 'muse-tl-label', text: it.title }),
+              ),
+            );
           }
         }
       };
@@ -4869,14 +5191,20 @@ export function renderInspectorContent(tab, ctx) {
         id: tr?.taskId || `tr-${tr?.ts || Math.random()}`,
         conversationId: String(tr?.conversationId || ''),
         subConvId: String(tr?.subConvId || ''),
+        schemaVersion: Number(tr?.schemaVersion || 1),
         isSubagentTrace: Boolean(tr?.isSubagentTrace),
+        subtasks: Array.isArray(tr?.subtasks) ? tr.subtasks : [],
+        milestones: Array.isArray(tr?.milestones) ? tr.milestones : [],
+        deliverables: Array.isArray(tr?.deliverables) ? tr.deliverables : [],
+        sources: Array.isArray(tr?.sources) ? tr.sources : [],
         artifacts: Array.isArray(tr?.artifacts) ? tr.artifacts : [],
         title,
         prompt: String(tr?.prompt || promptClean),
-        summary,
-        fullSummary: String(tr?.fullSummary || tr?.summary || ''),
+        summary: String(tr?.liveSummary || summary),
+        finalSummary: String(tr?.finalSummary || ''),
+        fullSummary: String(tr?.finalSummary || tr?.fullSummary || tr?.summary || ''),
         status,
-        category: deriveTaskCategory(spans, tr?.prompt || promptClean),
+        category: tr?.category || deriveTaskCategory(spans, tr?.prompt || promptClean),
         ts: Number(tr?.ts || Date.now()),
         steps: spans,
         images: taskImages,
@@ -4886,30 +5214,15 @@ export function renderInspectorContent(tab, ctx) {
     const renderFeed = (tracesList) => {
       feedEl.textContent = '';
       const tasks = [];
+      const feedScope = state.inspectorScope === 'all' ? 'all' : 'current';
       const curConvId = String((state.pendingNewChat && state.pendingNewChat.id) || state.activeThreadId || (ctx.identity?.getConversationId ? ctx.identity.getConversationId() : '') || '');
       const filteredTraces = feedScope === 'current'
         ? tracesList.filter((tr) => String(tr?.conversationId || '') === curConvId)
         : tracesList;
-      const curSteps = Array.isArray(state.steps) ? state.steps : [];
-      const liveVisibleSteps = curSteps.filter((st) => st && !st.isSubagent && st.stepCategory !== 'subagent' && !String(st.title || '').startsWith('delegate:'));
-      const hasLiveInTraces = Boolean(state.activeTaskId && filteredTraces.some((tr) => String(tr?.taskId) === String(state.activeTaskId)));
-      if (state.running && !state.isWakeupRunning && liveVisibleSteps.length > 0 && !hasLiveInTraces) {
-        const latest = humanizeLegacyStep(liveVisibleSteps[liveVisibleSteps.length - 1]);
-        const pTitle = stripPromptNoise(state.activePrompt || '').replace(/\s+/g, ' ').trim();
-        tasks.push({
-          id: '__live__',
-          title: pTitle ? cleanTaskTitle(pTitle) : (en ? 'Current task' : '当前任务'),
-          prompt: pTitle,
-          summary: latest ? latest.title : (en ? 'Working on your request...' : '正在思考与处理…'),
-          status: 'running',
-          category: deriveTaskCategory(liveVisibleSteps, pTitle),
-          ts: Date.now(),
-          steps: liveVisibleSteps,
-        });
-      }
       for (const tr of filteredTraces) {
-        if (!tr || (!tr.prompt && !tr.title)) continue;
-        if (tr.status === 'done' && !tr.isSubagentTrace && (!Array.isArray(tr.spans) || tr.spans.length === 0)) continue;
+        if (!tr || tr.isSubagentTrace) continue;
+        if (!tr.prompt && !tr.title) continue;
+        if (tr.schemaVersion !== 2 && tr.status === 'done' && (!Array.isArray(tr.spans) || tr.spans.length === 0)) continue;
         tasks.push(normalizeTraceToTask(tr));
       }
 
@@ -5001,7 +5314,25 @@ export function renderInspectorContent(tab, ctx) {
                     : null,
                 ),
                 h('div', { class: 'muse-task-summary', text: tk.summary }),
-                h('div', { class: 'muse-task-time', text: formatClockHM(tk.ts) }),
+                h(
+                  'div',
+                  { class: 'muse-card-meta-row' },
+                  h('span', { class: 'muse-task-time', text: formatClockHM(tk.ts) }),
+                  Array.isArray(tk.deliverables) && tk.deliverables.some((d) => d.kind === 'doc')
+                    ? h('span', {
+                        class: 'muse-meta-badge is-doc',
+                        text: en
+                          ? `${tk.deliverables.filter((d) => d.kind === 'doc').length} doc`
+                          : `${tk.deliverables.filter((d) => d.kind === 'doc').length} 份文档`,
+                      })
+                    : null,
+                  Array.isArray(tk.subtasks) && tk.subtasks.length > 0
+                    ? h('span', {
+                        class: 'muse-meta-badge',
+                        text: en ? `${tk.subtasks.length} collab` : `${tk.subtasks.length} 个协作任务`,
+                      })
+                    : null,
+                ),
               ),
             ),
           );
@@ -5556,7 +5887,15 @@ export function renderInspectorContent(tab, ctx) {
           );
         }
       }
-      const pendingMemApprovals = (Array.isArray(state.approvals) ? state.approvals : []).filter((a) => a && a.status === 'pending');
+      const scope = state.inspectorScope === 'all' ? 'all' : 'current';
+      const curConvId = String((state.pendingNewChat && state.pendingNewChat.id) || state.activeThreadId || (ctx.identity?.getConversationId ? ctx.identity.getConversationId() : '') || '');
+      const pendingMemApprovals = (Array.isArray(state.approvals) ? state.approvals : []).filter((a) => {
+        if (!a || a.status !== 'pending') return false;
+        if (scope === 'current') {
+          return String(a.conversationId || a.sessionId || '') === curConvId;
+        }
+        return true;
+      });
       for (const ap of pendingMemApprovals) {
         const isFirstMcp = ap.kind === 'mcp_tool_call' && ap.mcpPolicy === 'first_confirm';
         const allowCategory = Boolean(!isFirstMcp && ap.category && ap.category !== 'sandbox' && ap.allowTurnGrant !== false);
@@ -5618,10 +5957,13 @@ export function renderInspectorContent(tab, ctx) {
         localStorage.removeItem('mio_sandbox_auto_approve');
       } catch { /* ignore */ }
       if (!state.pendingSandbox.length && !state.pendingApprovals.length && !pendingMemApprovals.length) {
+        const scope = state.inspectorScope === 'all' ? 'all' : 'current';
         box.append(
           emptyState(
             'shield',
-            t('noPendingApprovals') || (en ? 'No pending approvals' : '暂无待审批事项'),
+            scope === 'current'
+              ? (en ? 'No pending approvals in this chat' : '当前会话暂无待审批事项')
+              : (t('noPendingApprovals') || (en ? 'No pending approvals' : '暂无待审批事项')),
             en ? 'Confirmations for browser actions or memory updates will appear here.' : '需要你确认的浏览器启动、记忆变更或关键操作会显示在这里。',
           ),
         );
@@ -5647,19 +5989,29 @@ export function renderInspectorContent(tab, ctx) {
     const box = h('div', { class: 'list-stack' }, skeletonList(3));
     let activeDoc = state.activeInspectorDoc || null;
     let editMode = false;
+    state.docsScope = state.inspectorScope === 'all' ? 'all' : 'current';
 
     const renderDocReader = async (docMeta) => {
+      ctx.syncInspectorToolbar?.();
       box.textContent = '';
       box.append(skeletonList(2));
       const docId = docMeta.id || docMeta.docId || docMeta.name || docMeta.path || '';
       const docName = docMeta.title || docMeta.name || docMeta.path || docId || 'document.md';
       let content = '';
       let baseRevision = docMeta.revision || 0;
+      let promotedToVault = Boolean(docMeta.promotedToVault);
+      let updatedAt = docMeta.updatedAt || null;
+      let tempPath = docMeta.tempPath || '';
+      let exportOpen = false;
+      let moreOpen = false;
       try {
         const res = await api.readDoc(docId);
         const docObj = res?.doc || res || {};
         content = typeof docObj.content === 'string' ? docObj.content : (docObj.text || '');
         if (typeof docObj.revision === 'number') baseRevision = docObj.revision;
+        if (typeof docObj.promotedToVault === 'boolean') promotedToVault = docObj.promotedToVault;
+        if (docObj.updatedAt) updatedAt = docObj.updatedAt;
+        if (docObj.tempPath) tempPath = String(docObj.tempPath);
       } catch (err) {
         content = describeApiError(err);
       }
@@ -5670,93 +6022,132 @@ export function renderInspectorContent(tab, ctx) {
         value: content,
       });
       const previewEl = h('div', { class: 'doc-inline-preview md-body' }, renderMarkdown(content || (en ? '*(Empty document)*' : '*（空文档）*')));
-
       const bodySlot = h('div', { class: 'doc-inline-body' }, editMode ? editorEl : previewEl);
-      const toggleBtn = h(
-        'button',
-        {
-          class: 'btn btn-sm',
-          onClick: () => {
-            editMode = !editMode;
-            bodySlot.textContent = '';
-            if (editMode) {
-              bodySlot.append(editorEl);
-              toggleBtn.textContent = en ? 'Preview' : '预览';
-            } else {
-              previewEl.textContent = '';
-              previewEl.append(renderMarkdown(editorEl.value || ''));
-              bodySlot.append(previewEl);
-              toggleBtn.textContent = en ? 'Edit' : '编辑';
-            }
-          },
-        },
-        editMode ? (en ? 'Preview' : '预览') : (en ? 'Edit' : '编辑'),
-      );
-      const saveBtn = h(
-        'button',
-        {
-          class: 'btn btn-primary btn-sm',
-          onClick: async () => {
-            try {
-              const saved = await api.saveDoc(docId, { baseRevision, content: editorEl.value });
-              if (typeof saved?.doc?.revision === 'number') baseRevision = saved.doc.revision;
-              else if (typeof saved?.revision === 'number') baseRevision = saved.revision;
-              content = editorEl.value;
-              toast(t('saved'));
-              if (!editMode) {
-                previewEl.textContent = '';
-                previewEl.append(renderMarkdown(content));
-              }
-            } catch (err) {
-              toast(describeApiError(err), true);
-            }
-          },
-        },
-        en ? 'Save' : '保存',
-      );
-      const dlBtn = h(
-        'button',
-        {
-          class: 'btn btn-sm',
-          title: en ? 'Download' : '下载',
-          onClick: () => {
-            const blob = new Blob([editorEl.value], { type: 'text/markdown;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = docName.split('/').pop() || 'document.md';
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
-          },
-        },
-        icon('download', 13),
-      );
-      box.append(
-        h(
-          'div',
-          { class: 'doc-inline-head' },
+      const navRow = h('div', { class: 'doc-reader-nav-row' });
+      const titleRow = h('div', { class: 'doc-reader-title-row' });
+
+      const downloadMd = () => {
+        const blob = new Blob([editorEl.value || ''], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        const fname = String(docName || 'document.md').split('/').pop() || 'document.md';
+        a.download = /\.(md|markdown|txt)$/i.test(fname) ? fname : `${fname}.md`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      };
+
+      const exportPdf = () => {
+        const w = window.open('', '_blank', 'width=860,height=920');
+        if (!w) return;
+        const docTitle = String(docName || 'MioAgent Document');
+        w.document.title = docTitle;
+        w.document.head.textContent = '';
+        const metaCharset = w.document.createElement('meta');
+        metaCharset.setAttribute('charset', 'utf-8');
+        const titleEl = w.document.createElement('title');
+        titleEl.textContent = docTitle;
+        const styleEl = w.document.createElement('style');
+        styleEl.textContent = 'body{font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:36px auto;padding:0 24px;color:#2c2a27;background:#fff;line-height:1.7}h1,h2,h3{color:#1f1d1a}table{border-collapse:collapse;width:100%;margin:14px 0}th,td{border:1px solid #ddd6ca;padding:8px 10px;text-align:left}pre{background:#f7f4ee;padding:12px;border-radius:8px;overflow:auto}';
+        w.document.head.append(metaCharset, titleEl, styleEl);
+        w.document.body.textContent = '';
+        const h1El = w.document.createElement('h1');
+        h1El.textContent = docTitle;
+        const cloned = w.document.importNode(previewEl, true);
+        w.document.body.append(h1El, cloned);
+        w.focus();
+        setTimeout(() => w.print(), 250);
+      };
+
+      const renderHeader = () => {
+        navRow.textContent = '';
+        navRow.append(
           h(
             'button',
             {
-              class: 'btn btn-sm',
+              type: 'button',
+              class: 'btn btn-sm doc-back-btn',
               onClick: () => {
                 activeDoc = null;
                 state.activeInspectorDoc = null;
                 editMode = false;
+                ctx.syncInspectorToolbar?.();
                 void loadList();
               },
             },
-            en ? '← Docs' : '← 返回列表',
+            en ? '← Back' : '← 返回',
           ),
-          h('div', { class: 'doc-inline-title', title: docName, text: docName }),
-          h(
-            'div',
-            { class: 'field-row', style: { gap: '6px' } },
-            toggleBtn,
-            saveBtn,
+        );
+
+        const actions = h('div', { class: 'doc-reader-actions' });
+        if (editMode) {
+          actions.append(
             h(
               'button',
               {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => {
+                  editorEl.value = content;
+                  editMode = false;
+                  bodySlot.textContent = '';
+                  previewEl.textContent = '';
+                  previewEl.append(renderMarkdown(content || ''));
+                  bodySlot.append(previewEl);
+                  renderHeader();
+                },
+              },
+              en ? 'Cancel' : '取消',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-primary btn-sm',
+                onClick: async () => {
+                  try {
+                    const saved = await api.saveDoc(docId, { baseRevision, content: editorEl.value });
+                    if (typeof saved?.doc?.revision === 'number') baseRevision = saved.doc.revision;
+                    if (saved?.doc?.updatedAt) updatedAt = saved.doc.updatedAt;
+                    if (saved?.doc?.tempPath) tempPath = String(saved.doc.tempPath);
+                    content = editorEl.value;
+                    editMode = false;
+                    bodySlot.textContent = '';
+                    previewEl.textContent = '';
+                    previewEl.append(renderMarkdown(content || ''));
+                    bodySlot.append(previewEl);
+                    renderHeader();
+                    toast(t('saved'));
+                  } catch (err) {
+                    toast(describeApiError(err), true);
+                  }
+                },
+              },
+              en ? 'Save' : '保存',
+            ),
+          );
+        } else {
+          actions.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => {
+                  exportOpen = false;
+                  moreOpen = false;
+                  editMode = true;
+                  bodySlot.textContent = '';
+                  bodySlot.append(editorEl);
+                  renderHeader();
+                },
+              },
+              en ? 'Edit' : '编辑',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
                 class: 'btn btn-sm',
                 title: en ? 'Copy Markdown' : '复制 Markdown',
                 onClick: async () => {
@@ -5768,48 +6159,154 @@ export function renderInspectorContent(tab, ctx) {
               },
               icon('copy', 13),
             ),
-            dlBtn,
             h(
-              'button',
-              {
-                class: 'btn btn-sm',
-                title: en ? 'Print / Export PDF' : '打印 / 导出 PDF',
-                onClick: () => {
-                  const w = window.open('', '_blank', 'width=860,height=920');
-                  if (!w) return;
-                  const safeTitle = String(docName || 'MioAgent Document').replace(/</g, '&lt;');
-                  const html = previewEl.innerHTML || '';
-                  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:36px auto;padding:0 24px;color:#2c2a27;background:#fff;line-height:1.7}h1,h2,h3{color:#1f1d1a}table{border-collapse:collapse;width:100%;margin:14px 0}th,td{border:1px solid #ddd6ca;padding:8px 10px;text-align:left}pre{background:#f7f4ee;padding:12px;border-radius:8px;overflow:auto}</style></head><body><h1>${safeTitle}</h1>${html}</body></html>`);
-                  w.document.close();
-                  w.focus();
-                  setTimeout(() => w.print(), 250);
+              'div',
+              { class: 'doc-menu-wrap' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-sm',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    moreOpen = false;
+                    exportOpen = !exportOpen;
+                    renderHeader();
+                  },
                 },
-              },
-              en ? 'PDF' : '导出PDF',
+                en ? 'Export ▾' : '导出 ▾',
+              ),
+              exportOpen
+                ? h(
+                    'div',
+                    { class: 'doc-menu-pop' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'doc-menu-item',
+                        onClick: () => {
+                          exportOpen = false;
+                          renderHeader();
+                          downloadMd();
+                        },
+                      },
+                      en ? 'Markdown (.md)' : '下载 Markdown',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'doc-menu-item',
+                        onClick: () => {
+                          exportOpen = false;
+                          renderHeader();
+                          exportPdf();
+                        },
+                      },
+                      en ? 'Print / PDF' : '打印 / 导出 PDF',
+                    ),
+                  )
+                : null,
             ),
             h(
-              'button',
-              {
-                class: 'btn btn-sm doc-del-btn',
-                title: en ? 'Delete document' : '删除文档',
-                onClick: async () => {
-                  if (!window.confirm(en ? `Delete "${docName}"?` : `确定删除文档「${docName}」吗？`)) return;
-                  try {
-                    await api.deleteDoc(docId);
-                    toast(en ? 'Deleted' : '已删除');
-                    activeDoc = null;
-                    state.activeInspectorDoc = null;
-                    editMode = false;
-                    void loadList();
-                  } catch (err) {
-                    toast(describeApiError(err), true);
-                  }
+              'div',
+              { class: 'doc-menu-wrap' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-sm',
+                  title: en ? 'More actions' : '更多操作',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    exportOpen = false;
+                    moreOpen = !moreOpen;
+                    renderHeader();
+                  },
                 },
-              },
-              en ? 'Delete' : '删除',
+                '⋯',
+              ),
+              moreOpen
+                ? h(
+                    'div',
+                    { class: 'doc-menu-pop' },
+                    !promotedToVault
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            class: 'doc-menu-item',
+                            onClick: async () => {
+                              moreOpen = false;
+                              renderHeader();
+                              try {
+                                const pr = await api.promoteDoc(docId);
+                                if (pr?.ok) {
+                                  promotedToVault = true;
+                                  renderHeader();
+                                  toast(en ? 'Saved to Library' : '已保存到长期资料库');
+                                } else {
+                                  toast(en ? 'Save failed' : '转存失败', true);
+                                }
+                              } catch (err) {
+                                toast(describeApiError(err), true);
+                              }
+                            },
+                          },
+                          en ? 'Save to Library' : '保存到长期资料库',
+                        )
+                      : null,
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'doc-menu-item is-danger',
+                        onClick: async () => {
+                          moreOpen = false;
+                          renderHeader();
+                          if (!window.confirm(en ? `Delete "${docName}"?` : `确定删除文档「${docName}」吗？`)) return;
+                          try {
+                            await api.deleteDoc(docId);
+                            toast(en ? 'Deleted' : '已删除');
+                            activeDoc = null;
+                            state.activeInspectorDoc = null;
+                            editMode = false;
+                            void loadList();
+                          } catch (err) {
+                            toast(describeApiError(err), true);
+                          }
+                        },
+                      },
+                      en ? 'Delete document' : '删除文档',
+                    ),
+                  )
+                : null,
             ),
+          );
+        }
+        navRow.append(actions);
+
+        titleRow.textContent = '';
+        titleRow.append(
+          h('div', { class: 'doc-reader-title', title: docName, text: docName }),
+          h(
+            'div',
+            { class: 'doc-reader-meta' },
+            updatedAt ? h('span', { class: 'list-row-sub', text: formatTime(updatedAt) }) : null,
+            h('span', {
+              class: `tag ${promotedToVault ? 'ok' : ''}`,
+              text: promotedToVault
+                ? (en ? 'In Library' : '已存长期资料库')
+                : (tempPath ? (en ? 'Temp space' : '会话临时空间') : (en ? 'Workspace doc' : '工作区文档')),
+            }),
           ),
-        ),
+        );
+      };
+
+      renderHeader();
+      box.append(
+        h('div', { class: 'doc-reader-header' }, navRow, titleRow),
         bodySlot,
       );
     };
@@ -5819,10 +6316,13 @@ export function renderInspectorContent(tab, ctx) {
         await renderDocReader(activeDoc);
         return;
       }
+      ctx.syncInspectorToolbar?.();
+      const scope = state.inspectorScope === 'all' ? 'all' : 'current';
+      state.docsScope = scope;
       box.textContent = '';
       box.append(skeletonList(3));
       try {
-        const res = await api.listDocs();
+        const res = await api.listDocs(state.activeThreadId, scope);
         const docs = Array.isArray(res?.docs) ? res.docs : Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
         box.textContent = '';
         const newDocBtn = h(
@@ -5832,9 +6332,9 @@ export function renderInspectorContent(tab, ctx) {
             onClick: () => {
               const name = window.prompt(en ? 'New document filename (e.g. notes.md):' : '新建文档名称（如 notes.md）：', 'notes.md');
               if (!name || !name.trim()) return;
-              void api.createDoc({ title: name.trim(), filename: name.trim(), content: `# ${name.trim()}\n\n` }).then((created) => {
+              void api.createDoc({ title: name.trim(), filename: name.trim(), conversationId: state.activeThreadId, content: `# ${name.trim()}\n\n` }).then((created) => {
                 const d = created?.doc || created || {};
-                activeDoc = { id: d.id || d.docId || name.trim(), name: d.title || name.trim(), title: d.title || name.trim() };
+                activeDoc = { id: d.id || d.docId || name.trim(), name: d.title || name.trim(), title: d.title || name.trim(), tempPath: d.tempPath || '' };
                 state.activeInspectorDoc = activeDoc;
                 editMode = true;
                 void renderDocReader(activeDoc);
@@ -5845,15 +6345,20 @@ export function renderInspectorContent(tab, ctx) {
           en ? 'New Doc' : '新建文档',
         );
         box.append(
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' } },
-            h('div', { class: 'nav-section-label', style: { padding: 0 }, text: en ? `Workspace Docs (${docs.length})` : `工作区文档 (${docs.length})` }),
-            newDocBtn,
-          ),
+          h('div', { class: 'doc-scope-row' }, newDocBtn),
         );
         if (!docs.length) {
-          box.append(emptyState('doc', t('noDocs'), t('noDocsDesc')));
+          box.append(
+            emptyState(
+              'doc',
+              scope === 'current'
+                ? (en ? 'No docs in this chat yet' : '当前会话暂无文档')
+                : t('noDocs'),
+              scope === 'current'
+                ? (en ? 'Docs generated in this conversation will appear here and sync to temp space.' : '本会话生成的文档会显示在此处并同步至临时空间，也可切换「全部」查看历史文档。')
+                : t('noDocsDesc'),
+            ),
+          );
           return;
         }
         for (const d of docs) {
@@ -5878,7 +6383,12 @@ export function renderInspectorContent(tab, ctx) {
                   'div',
                   { class: 'list-row-main', style: { minWidth: 0 } },
                   h('div', { class: 'list-row-title', style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: name }),
-                  d.updatedAt ? h('div', { class: 'list-row-sub', text: formatTime(d.updatedAt) }) : null,
+                  h(
+                    'div',
+                    { class: 'list-row-sub' },
+                    d.updatedAt ? formatTime(d.updatedAt) : '',
+                    d.promotedToVault ? (en ? ' · In Library' : ' · 已入长期库') : '',
+                  ),
                 ),
                 h('span', { class: 'tag', text: en ? 'Open' : '阅读' }),
                 h(
@@ -6557,7 +7067,11 @@ export function openSettingsModal(ctx) {
       const followUpBtn = h(
         'button',
         {
-          class: `btn btn-sm ${followUpOn ? 'btn-primary' : ''}`,
+          type: 'button',
+          role: 'switch',
+          'aria-checked': followUpOn ? 'true' : 'false',
+          'aria-label': en ? 'Follow-up Suggestion Chips' : '回复底部推荐追问',
+          class: `editorial-switch${followUpOn ? ' is-on' : ''}`,
           onClick: () => {
             const next = readPref('mio_followup_chips', '1') === '0' ? '1' : '0';
             writePref('mio_followup_chips', next);
@@ -6566,7 +7080,7 @@ export function openSettingsModal(ctx) {
             toast(t('saved'));
           },
         },
-        followUpOn ? t('enabled') : t('disabled'),
+        h('span', { class: 'editorial-switch-thumb' }),
       );
 
       const models = state.models?.length ? state.models : [{ id: 'default', label: 'DeepSeek-V4.1-Flash' }];
@@ -6581,22 +7095,6 @@ export function openSettingsModal(ctx) {
         onChange: (val) => {
           state.selectedModel = val;
           writePref('mio_default_model', val);
-          toast(t('saved'));
-        },
-      });
-
-      const effortSel = createCustomSelect({
-        value: state.thinkingEffort || 'medium',
-        compact: true,
-        ariaLabel: en ? 'Reasoning Effort' : '默认思考强度',
-        options: [
-          { value: 'low', label: en ? 'Low (Fast)' : '低（快速）' },
-          { value: 'medium', label: en ? 'Medium (Balanced)' : '中（均衡）' },
-          { value: 'high', label: en ? 'High (Deep)' : '高（深度）' },
-        ],
-        onChange: (val) => {
-          state.thinkingEffort = val;
-          writePref('mio_default_effort', val);
           toast(t('saved'));
         },
       });
@@ -6619,10 +7117,63 @@ export function openSettingsModal(ctx) {
             { class: 'card settings-card' },
             h('div', { class: 'list-row-title', text: en ? 'Conversation Defaults' : '对话默认偏好' }),
             h('div', { class: 'settings-row' }, h('span', { text: en ? 'Default Model' : '新对话默认模型' }), defModelSel.el),
-            h('div', { class: 'settings-row' }, h('span', { text: en ? 'Reasoning Effort' : '默认思考强度' }), effortSel.el),
             h('div', { class: 'settings-row' }, h('span', { text: en ? 'Follow-up Suggestion Chips' : '回复底部推荐追问' }), followUpBtn),
           ),
         ),
+        (() => {
+          let currentMode = state.browserIsolationMode === 'isolated' ? 'isolated' : 'shared';
+          const modeHost = h('div', { class: 'browser-mode-options' });
+          const renderModeCards = () => {
+            modeHost.textContent = '';
+            const opts = [
+              {
+                id: 'shared',
+                title: en ? 'Stay Signed In Across Chats' : '跨对话保持登录',
+                desc: en
+                  ? 'Stay signed in across your own chats without logging in again. Private to your session, with a separate window per chat.'
+                  : '仅在你的不同对话间保持网页登录态，登录一次即可连续使用，无需重复登录；每个对话各有独立画面。',
+              },
+              {
+                id: 'isolated',
+                title: en ? 'Independent per Chat' : '按对话独立资料',
+                desc: en
+                  ? 'Each chat runs with its own clean profile and sign-in state—ideal for switching accounts or private tasks.'
+                  : '每个对话使用独立的浏览资料与登录状态，互不串号、关闭即清理，适合多账号切换或隐私任务。',
+              },
+            ];
+            for (const o of opts) {
+              const btn = h(
+                'button',
+                {
+                  type: 'button',
+                  class: `browser-mode-card${currentMode === o.id ? ' active' : ''}`,
+                  onClick: async () => {
+                    if (currentMode === o.id) return;
+                    currentMode = o.id;
+                    state.browserIsolationMode = o.id;
+                    renderModeCards();
+                    try {
+                      await api.savePreferences({ browserIsolationMode: o.id });
+                      toast(en ? 'Browser preference saved' : '已保存浏览器设置');
+                    } catch (err) {
+                      toast(describeApiError(err), true);
+                    }
+                  },
+                },
+                h('div', { class: 'browser-mode-title', text: o.title }),
+                h('div', { class: 'browser-mode-desc', text: o.desc }),
+              );
+              modeHost.append(btn);
+            }
+          };
+          renderModeCards();
+          return h(
+            'div',
+            { class: 'card settings-card', style: { marginTop: '14px' } },
+            h('div', { class: 'list-row-title', text: en ? 'Cloud Browser' : '云端浏览器' }),
+            modeHost,
+          );
+        })(),
       );
       return;
     }
@@ -6720,7 +7271,11 @@ export function openSettingsModal(ctx) {
       const notifyBtn = h(
         'button',
         {
-          class: `btn btn-sm ${notifyOn ? 'btn-primary' : ''}`,
+          type: 'button',
+          role: 'switch',
+          'aria-checked': notifyOn ? 'true' : 'false',
+          'aria-label': en ? 'Task / Approval Desktop Alert' : '任务完成与等待审批提醒',
+          class: `editorial-switch${notifyOn ? ' is-on' : ''}`,
           onClick: async () => {
             const next = readPref('mio_notify_desktop', '1') === '0' ? '1' : '0';
             if (next === '1' && typeof Notification !== 'undefined' && Notification.permission === 'default') {
@@ -6731,7 +7286,7 @@ export function openSettingsModal(ctx) {
             toast(t('saved'));
           },
         },
-        notifyOn ? t('enabled') : t('disabled'),
+        h('span', { class: 'editorial-switch-thumb' }),
       );
       const sendSel = createCustomSelect({
         value: sendMode === 'ctrl_enter' ? 'ctrl_enter' : 'enter',
@@ -6786,7 +7341,7 @@ export function openSettingsModal(ctx) {
   openModal(
     t('settings'),
     h('div', { class: 'settings-layout settings-layout-wide' }, navEl, panelEl),
-    { wide: true },
+    { wide: true, modalClass: 'modal-card-settings' },
   );
 }
 

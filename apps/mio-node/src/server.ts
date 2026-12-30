@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { SqliteKvStore } from './storage.ts';
 import { ControlWsHub, proxyWebSocketUpgrade } from './ws-hub.ts';
 import { hashPassword, makeSessionCookie, readJsonBody, resolveCtx, sendJson, verifyPassword, type RequestCtx } from './auth.ts';
@@ -11,14 +12,16 @@ import { UserFilesPlugin } from './plugins/user-files.ts';
 import { ConnectorsPlugin } from './plugins/connectors.ts';
 import { PersonaMemoryPlugin } from './plugins/persona-memory.ts';
 import { ApprovalsPlugin, classifyApprovalCategory } from './plugins/approvals.ts';
+import { QuestionsPlugin } from './plugins/questions.ts';
 import { BrowserV4Proxy } from './browser-proxy.ts';
 import { ScriptSandboxRunner } from './script-runner.ts';
-import { NodeAgentRunner, type AgentTaskExecutor } from './dsh-runner.ts';
+import { NodeAgentRunner, isInternalWakeupMessage, type AgentTaskExecutor } from './dsh-runner.ts';
 import { ClusterEventBus, TenantConcurrencyLimiter } from './cluster-adapters.ts';
 import { McpGateway, assertSafePublicUrlWithDns } from './mcp-gateway.ts';
 import { DelegationOrchestrator } from './delegation.ts';
 import { verifyCapabilityToken, type CapabilityClaims } from './capability-token.ts';
 import type { DshWarmPool } from './dsh-pool.ts';
+import { FetchSpinTracker, readAndExtractResponse, type CurlFetchMode } from './web-extract.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8',
@@ -94,8 +97,67 @@ export function createMioNodeServer(opts: NodeServerOpts) {
   });
   const personaMemory = new PersonaMemoryPlugin(storage, wsHub);
   const approvals = new ApprovalsPlugin(storage, wsHub, workspace, connectors, personaMemory);
-  const browser = new BrowserV4Proxy(v4BrowserUrl, wsHub);
+  const questions = new QuestionsPlugin(storage, wsHub);
+  const browser = new BrowserV4Proxy(v4BrowserUrl, wsHub, {
+    resolveConversationTitle: (ownerKey: string, convId: string) => {
+      if (!convId || convId === 'default' || convId === 'conv-default') return '默认对话';
+      const conv = storage.getConversation(ownerKey, convId);
+      const t = String(conv?.title || '').trim();
+      if (!t || /^conv-[0-9a-f-]{8,}$/i.test(t)) return '未命名对话';
+      return t;
+    },
+  });
   const scriptRunner = new ScriptSandboxRunner(wsHub);
+  const spinTracker = new FetchSpinTracker();
+
+  const safeDocSlug = (raw: string, fallback = 'chat'): string =>
+    String(raw || '').toLowerCase().replace(/[^a-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || fallback;
+  const safeMdFilename = (rawTitle: string): string => {
+    const cleaned = String(rawTitle || 'document')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80) || 'document';
+    return /\.(md|markdown|txt)$/i.test(cleaned) ? cleaned : `${cleaned}.md`;
+  };
+  const syncDocToTempFile = (targetCtx: RequestCtx, uiConvId: string, doc: any): any => {
+    if (!doc || !doc.id) return doc;
+    try {
+      const convSlug = safeDocSlug(uiConvId || doc.conversationId || 'chat', 'chat');
+      const filename = safeMdFilename(doc.title || 'document');
+      const up = userFiles.upload(targetCtx, {
+        scope: 'temp',
+        folder: convSlug,
+        filename,
+        content: String(doc.content || ''),
+      }).body;
+      if (up?.ok && up.path) {
+        const updated = workspace.updateDoc(targetCtx, String(doc.id), {
+          conversationId: uiConvId || doc.conversationId || '',
+          tempPath: String(up.path),
+        }).body;
+        return updated?.doc || { ...doc, conversationId: uiConvId, tempPath: String(up.path) };
+      }
+    } catch { /* non-fatal mirror failure */ }
+    return doc;
+  };
+  const deleteDocAndMirror = (targetCtx: RequestCtx, docId: string) => {
+    const prev = workspace.getDoc(targetCtx, docId).body?.doc || null;
+    const del = workspace.deleteDoc(targetCtx, docId);
+    if (del.deleted && prev) {
+      if (prev.tempPath) {
+        try { userFiles.remove(targetCtx, 'temp', String(prev.tempPath)); } catch { /* ignore */ }
+      }
+      const hasVault = Boolean(prev.vaultPath && userFiles.statFile(targetCtx.ownerKey, 'vault', String(prev.vaultPath)).exists);
+      wsHub.broadcastOwner(targetCtx.ownerKey, {
+        type: 'doc.deleted',
+        docId: String(prev.id || docId),
+        vaultPath: hasVault ? String(prev.vaultPath) : '',
+        promotedToVault: hasVault,
+      });
+    }
+    return del;
+  };
   const delegation = new DelegationOrchestrator({
     storage,
     wsHub,
@@ -119,6 +181,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     mcpGateway,
     delegation,
     workspace,
+    userFiles,
     connectors,
     personaMemory,
     approvals,
@@ -129,21 +192,74 @@ export function createMioNodeServer(opts: NodeServerOpts) {
   });
 
   const webRoot = path.join(repoRoot, 'web');
+  const staticCache = new Map<string, { mtimeMs: number; size: number; etag: string; raw: Buffer; gz?: Buffer; br?: Buffer }>();
+  const COMPRESSIBLE_EXT = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+  const LONG_CACHE_EXT = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico', '.woff2']);
 
-  function serveStatic(res: http.ServerResponse, urlPath: string): boolean {
+  function getStaticEntry(full: string, ext: string) {
+    const st = fs.statSync(full);
+    if (!st.isFile()) return null;
+    const cached = staticCache.get(full);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+    const raw = fs.readFileSync(full);
+    const etag = `"${crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
+    const entry: { mtimeMs: number; size: number; etag: string; raw: Buffer; gz?: Buffer; br?: Buffer } = {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      etag,
+      raw,
+    };
+    if (COMPRESSIBLE_EXT.has(ext) && raw.length >= 256) {
+      entry.gz = zlib.gzipSync(raw, { level: 6 });
+      entry.br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
+    }
+    staticCache.set(full, entry);
+    return entry;
+  }
+
+  function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, urlPath: string, searchParams: URLSearchParams): boolean {
     if (!serveWeb || !fs.existsSync(webRoot)) return false;
     const rel = (urlPath === '/login' || urlPath === '/login/' || urlPath === '/register') ? 'login.html' : (urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, ''));
     const full = path.resolve(webRoot, rel);
-    if (!full.startsWith(webRoot) || !fs.existsSync(full) || !fs.statSync(full).isFile()) return false;
+    if (!full.startsWith(webRoot) || !fs.existsSync(full)) return false;
     const ext = path.extname(full).toLowerCase();
-    res.writeHead(200, {
+    const entry = getStaticEntry(full, ext);
+    if (!entry) return false;
+
+    const cacheControl = ext !== '.html' && searchParams.has('v')
+      ? 'public, max-age=31536000, immutable'
+      : (LONG_CACHE_EXT.has(ext) ? 'public, max-age=86400' : 'no-cache');
+
+    const baseHeaders: Record<string, string | number> = {
       'content-type': MIME[ext] || 'application/octet-stream',
-      'cache-control': 'no-cache, must-revalidate',
+      'cache-control': cacheControl,
+      etag: entry.etag,
+      vary: 'Accept-Encoding',
       'x-content-type-options': 'nosniff',
       'x-frame-options': 'SAMEORIGIN',
       'referrer-policy': 'no-referrer',
-    });
-    fs.createReadStream(full).pipe(res);
+    };
+
+    const inm = String(req.headers['if-none-match'] || '').trim();
+    if (inm && inm === entry.etag) {
+      res.writeHead(304, baseHeaders);
+      res.end();
+      return true;
+    }
+
+    const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+    let payload = entry.raw;
+    if (entry.br && ae.includes('br')) {
+      payload = entry.br;
+      baseHeaders['content-encoding'] = 'br';
+    } else if (entry.gz && ae.includes('gzip')) {
+      payload = entry.gz;
+      baseHeaders['content-encoding'] = 'gzip';
+    }
+    baseHeaders['content-length'] = payload.length;
+    res.writeHead(200, baseHeaders);
+    if (req.method === 'HEAD') res.end();
+    else res.end(payload);
     return true;
   }
 
@@ -151,6 +267,43 @@ export function createMioNodeServer(opts: NodeServerOpts) {
    * Authoritatively verifies the signed out-of-band capability token for `/api/internal/*` routes.
    * Completely ignores any LLM-supplied `tenantId`/`userId` fields in the request body or headers.
    */
+  function maybeSpillToolResponse<T extends Record<string, any>>(
+    capCtx: RequestCtx,
+    toolName: string,
+    payload: T,
+    thresholdChars = 32768,
+  ): T | Record<string, any> {
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(payload);
+    } catch {
+      return payload;
+    }
+    if (serialized.length <= thresholdChars) return payload;
+    const fname = `${toolName.replace(/[^a-z0-9_-]+/gi, '_')}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`;
+    const up = userFiles.upload(capCtx, {
+      scope: 'temp',
+      folder: 'tool-outputs',
+      filename: fname,
+      content: serialized,
+    });
+    if (up.status >= 400 || !up.body?.ok) {
+      return payload;
+    }
+    const spillPath = String(up.body.path || `tool-outputs/${fname}`);
+    return {
+      ok: payload?.ok !== false,
+      spilled: true,
+      tool: toolName,
+      fullChars: serialized.length,
+      spillScope: 'temp',
+      spillPath,
+      previewHead: serialized.slice(0, 12000),
+      previewTail: serialized.slice(-4000),
+      hint: `Full output (${serialized.length} chars) saved untruncated to temp space. Call workspace_tool(action="file_read", params={ scope: "temp", path: "${spillPath}", offset: 0, limit: 24576 }) or file_search to inspect any section without data loss.`,
+    };
+  }
+
   function resolveInternalCapability(req: http.IncomingMessage): { ok: true; claims: CapabilityClaims; capCtx: RequestCtx } | { ok: false; status: number; error: string } {
     const capHeader = String(req.headers['x-mio-capability-token'] || '').trim();
     const verified = verifyCapabilityToken(capHeader, internalSecret);
@@ -173,6 +326,26 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     return { ok: true, claims: c, capCtx };
   }
 
+  function pushInboxItem(ownerKey: string, item: Record<string, any>) {
+    const cur = storage.get<any[]>('inbox', ownerKey, []);
+    const list = Array.isArray(cur) ? cur.slice() : [];
+    if (item.dedupeKey && list.some((x: any) => x?.dedupeKey === item.dedupeKey)) {
+      return null;
+    }
+    const rec = {
+      id: item.id || `inbox-${crypto.randomBytes(4).toString('hex')}`,
+      read: false,
+      createdAt: Date.now(),
+      ...item,
+    };
+    list.unshift(rec);
+    const trimmed = list.slice(0, 100);
+    storage.set('inbox', ownerKey, trimmed);
+    const unreadCount = trimmed.filter((x: any) => !x.read).length;
+    wsHub.broadcastOwner(ownerKey, { type: 'inbox.updated', unreadCount, item: rec });
+    return rec;
+  }
+
   function computeOwnerQuota(qCtx: RequestCtx) {
     const stats = storage.get<any>('usage_stats', qCtx.ownerKey, {
       totalTokens: 0, requests: 0, daily: {}, hourly: {},
@@ -180,45 +353,58 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     const ov = storage.get<{ hourlyLimit?: number; dailyLimit?: number } | null>('quota_override', qCtx.ownerKey, null);
     const now = new Date();
     const dayKey = now.toISOString().slice(0, 10);
-    const hourKey = now.toISOString().slice(0, 13);
     const usedRawTokens = Number(stats?.totalTokens || 0);
     const dailyTokens = Number(stats?.daily?.[dayKey]?.totalTokens || 0);
-    const hourlyTokens = Number(stats?.hourly?.[hourKey] || 0);
-    const defHourly = qCtx.isGuest
-      ? (Number(process.env.MIO_GUEST_HOURLY_LIMIT || 500_000) || 500_000)
-      : (Number(process.env.MIO_USER_HOURLY_LIMIT || 2_000_000) || 2_000_000);
     const defDaily = qCtx.isGuest
-      ? (Number(process.env.MIO_GUEST_DAILY_LIMIT || 2_000_000) || 2_000_000)
-      : (Number(process.env.MIO_USER_DAILY_LIMIT || 10_000_000) || 10_000_000);
-    const hourlyLimit = (ov && Number.isFinite(Number(ov.hourlyLimit)) && Number(ov.hourlyLimit) > 0) ? Math.floor(Number(ov.hourlyLimit)) : defHourly;
+      ? (Number(process.env.MIO_GUEST_DAILY_LIMIT || 10_000_000) || 10_000_000)
+      : (Number(process.env.MIO_USER_DAILY_LIMIT || 30_000_000) || 30_000_000);
     const dailyLimit = (ov && Number.isFinite(Number(ov.dailyLimit)) && Number(ov.dailyLimit) > 0) ? Math.floor(Number(ov.dailyLimit)) : defDaily;
-    const hourlyUsedPercent = Math.min(100, Math.round((hourlyTokens / hourlyLimit) * 100));
     const dailyUsedPercent = Math.min(100, Math.round((dailyTokens / dailyLimit) * 100));
-    const hourlyRemainingPercent = Math.max(0, 100 - hourlyUsedPercent);
     const dailyRemainingPercent = Math.max(0, 100 - dailyUsedPercent);
-    const remainingPercent = Math.min(hourlyRemainingPercent, dailyRemainingPercent);
-    const exceeded = hourlyTokens >= hourlyLimit || dailyTokens >= dailyLimit;
-    const resetInMinutes = Math.max(1, 60 - now.getUTCMinutes());
+    const exceeded = dailyTokens >= dailyLimit;
+    const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
+    const resetInMinutes = Math.max(1, Math.ceil((nextUtcMidnight - now.getTime()) / 60_000));
     return {
       remaining: Math.max(0, dailyLimit - dailyTokens),
       limit: dailyLimit,
       requests: Number(stats?.requests || 0),
       quota: {
+        window: 'daily',
         usedRawTokens,
-        hourlyTokens,
+        hourlyTokens: dailyTokens,
         dailyTokens,
-        hourlyLimit,
+        hourlyLimit: dailyLimit,
         dailyLimit,
-        hourlyUsedPercent,
+        hourlyUsedPercent: dailyUsedPercent,
         dailyUsedPercent,
-        hourlyRemainingPercent,
-        remainingPercent,
+        hourlyRemainingPercent: dailyRemainingPercent,
+        remainingPercent: dailyRemainingPercent,
         exceeded,
         resetInMinutes,
-        nearLimit: remainingPercent <= 10,
+        nearLimit: dailyRemainingPercent <= 10,
         override: ov || null,
       },
     };
+  }
+
+  function handleQuotaExceeded(qCtx: RequestCtx, res: http.ServerResponse, q: ReturnType<typeof computeOwnerQuota>) {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    const msg = qCtx.isGuest
+      ? '今日免费体验额度已用完，将于次日自动恢复；登录账号可获得更高每日额度。'
+      : '今日额度已用完，将于次日自动恢复。';
+    pushInboxItem(qCtx.ownerKey, {
+      category: 'system',
+      kind: 'quota_exceeded',
+      dedupeKey: `quota:${dayKey}`,
+      title: '今日额度已用完',
+      body: msg,
+    });
+    return sendJson(res, 429, {
+      ok: false,
+      error: 'QUOTA_EXCEEDED',
+      message: msg,
+      quota: q.quota,
+    });
   }
 
   async function handleInternalPlatformAction(capCtx: RequestCtx, claims: CapabilityClaims, action: string, params: Record<string, any>) {
@@ -284,7 +470,10 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     }
     if (act === 'memory.list') return personaMemory.getMemory(capCtx);
     if (act === 'personas.list') return personaMemory.listPersonas(capCtx);
-    if (act === 'models.list') return { ok: true, defaultModel: llm.defaultModel, models: DEFAULT_MODELS };
+    if (act === 'models.list') {
+      const currentModel = runner.getActiveModel(capCtx.ownerKey, claims.conversationId) || llm.defaultModel;
+      return { ok: true, currentModel, defaultModel: llm.defaultModel, models: DEFAULT_MODELS };
+    }
     if (act === 'approvals.list') return approvals.list(capCtx);
     return { ok: false, error: `UNKNOWN_PLATFORM_ACTION:${act}` };
   }
@@ -306,20 +495,48 @@ export function createMioNodeServer(opts: NodeServerOpts) {
           }
         : { ok: false, error: 'READONLY_SCOPE' }
     );
-    if (act === 'doc_list') return workspace.listDocs(capCtx);
+    if (act === 'doc_list') return workspace.listDocs(capCtx, { conversationId: claims.parentConvId || claims.conversationId, scope: params.scope ? String(params.scope) : 'all' });
     if (act === 'doc_read') return workspace.getDoc(capCtx, String(params.docId || params.id || '')).body;
     if (act === 'doc_create') {
       if (readonly) return denyReadonly();
-      const created = workspace.createDoc(capCtx, params);
-      if (created?.ok && claims.depth >= 1 && created.doc) {
-        delegation.recordSubagentArtifact(claims.taskId, { scope: 'doc', path: created.doc.id, name: created.doc.title, size: String(created.doc.content || '').length });
+      const uiConvId = claims.parentConvId || claims.conversationId || '';
+      const created = workspace.createDoc(capCtx, { ...params, conversationId: uiConvId });
+      if (created?.ok && created.doc) {
+        created.doc = syncDocToTempFile(capCtx, uiConvId, created.doc);
+        if (claims.depth >= 1) {
+          delegation.recordSubagentArtifact(claims.taskId, {
+            scope: 'doc',
+            path: created.doc.tempPath || created.doc.id,
+            name: created.doc.title,
+            size: String(created.doc.content || '').length,
+            ...(created.doc.tempPath ? { downloadUrl: `/api/mirror/files/download?scope=temp&path=${encodeURIComponent(created.doc.tempPath)}` } : {}),
+          });
+        }
       }
       return created;
     }
-    if (act === 'doc_update') return readonly ? denyReadonly() : workspace.updateDoc(capCtx, String(params.docId || params.id || ''), params).body;
-    if (act === 'doc_delete') return readonly ? denyReadonly() : workspace.deleteDoc(capCtx, String(params.docId || params.id || ''));
+    if (act === 'doc_update') {
+      if (readonly) return denyReadonly();
+      const uiConvId = claims.parentConvId || claims.conversationId || '';
+      const upd = workspace.updateDoc(capCtx, String(params.docId || params.id || ''), params).body;
+      if (upd?.ok && upd.doc) {
+        upd.doc = syncDocToTempFile(capCtx, String(upd.doc.conversationId || uiConvId), upd.doc);
+      }
+      return upd;
+    }
+    if (act === 'doc_delete') return readonly ? denyReadonly() : deleteDocAndMirror(capCtx, String(params.docId || params.id || ''));
     if (act === 'file_list') return userFiles.list(capCtx, String(params.scope || 'vault'), String(params.path || ''), Boolean(params.recursive)).body;
-    if (act === 'file_read') return userFiles.readText(capCtx, String(params.scope || 'vault'), String(params.path || '')).body;
+    if (act === 'file_read') {
+      const readRes = userFiles.readText(
+        capCtx,
+        String(params.scope || 'vault'),
+        String(params.path || ''),
+        (params.offset !== undefined || params.limit !== undefined)
+          ? { offset: Number(params.offset || 0), limit: Number(params.limit || 24576) }
+          : undefined,
+      ).body;
+      return maybeSpillToolResponse(capCtx, 'file_read', readRes);
+    }
     if (act === 'file_search') return userFiles.search(capCtx, String(params.scope || 'vault'), String(params.query || params.q || '')).body;
     if (act === 'file_mkdir') return readonly ? denyReadonly() : userFiles.mkdir(capCtx, String(params.scope || 'vault'), String(params.path || '')).body;
     if (act === 'file_write_temp') {
@@ -426,7 +643,33 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       return { ok: true, deleted: next.length !== prev.length };
     }
     if (act === 'memory_search') return personaMemory.searchMemory(capCtx, String(params.query || params.q || ''));
-    if (act === 'memory_add') return readonly ? denyReadonly() : personaMemory.addMemoryItem(capCtx, params).body;
+    if (act === 'memory_add') {
+      if (readonly) return denyReadonly();
+      const targetConv = claims.parentConvId || claims.conversationId;
+      const subRole = Number(claims.depth || 0) >= 1 ? (delegation.getSubagentRole(claims.conversationId) || '子代理') : '';
+      const subPrefix = subRole ? `子代理「${subRole}」请求` : '';
+      const memContent = String(params.content || params.summary || params.title || '').trim();
+      if (!memContent) return { ok: false, error: 'EMPTY_MEMORY_CONTENT' };
+      const apr = approvals.create(capCtx, {
+        kind: 'memory_write',
+        sessionId: targetConv,
+        title: `${subPrefix}写入长期记忆`,
+        summary: memContent.slice(0, 300),
+        reason: '长期记忆会影响后续对话行为，需经你确认后写入',
+        allowTurnGrant: true,
+      });
+      if (subRole) delegation.recordSubagentWaitingApproval(claims.conversationId, '写入长期记忆');
+      const dec = await approvals.waitForDecision(capCtx.ownerKey, String(apr.approval.id), 90_000);
+      if (dec.decision !== 'approved') {
+        const expired = dec.decision === 'expired';
+        return {
+          ok: false,
+          error: expired ? 'APPROVAL_TIMEOUT' : 'USER_REJECTED',
+          message: expired ? '记忆写入确认已超时，未保存。' : '用户未确认写入长期记忆。',
+        };
+      }
+      return personaMemory.addMemoryItem(capCtx, params).body;
+    }
     if (act === 'memory_delete') return readonly ? denyReadonly() : personaMemory.deleteMemoryItem(capCtx, String(params.itemId || params.id || ''));
     if (act === 'goal_list') {
       const items = storage.get<any[]>('user_goals', capCtx.ownerKey, []);
@@ -472,39 +715,80 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         }
         if (p === '/api/internal/tools/curl') {
           const targetUrl = String(b.url || '').trim();
-          const chk = await assertSafePublicUrlWithDns(targetUrl);
-          if (!chk.ok) return sendJson(res, 403, { ok: false, error: chk.error });
-          const fr = await fetch(chk.url.toString(), { headers: { 'user-agent': 'MioAgent-Fetch/4.0' }, signal: AbortSignal.timeout(12000) });
-          const txt = (await fr.text()).slice(0, 16384);
-          return sendJson(res, 200, { ok: fr.ok, status: fr.status, url: targetUrl, text: txt });
+          const mode: CurlFetchMode = b.mode === 'raw' ? 'raw' : 'readable';
+          let currentUrl = targetUrl;
+          let fr: Response | null = null;
+          const MAX_REDIRECTS = 5;
+          for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+            const chk = await assertSafePublicUrlWithDns(currentUrl);
+            if (!chk.ok) return sendJson(res, 403, { ok: false, error: chk.error });
+            fr = await fetch(chk.url.toString(), {
+              redirect: 'manual',
+              headers: {
+                'user-agent': 'MioAgent-Fetch/4.0',
+                accept: mode === 'raw' ? '*/*' : 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5',
+              },
+              signal: AbortSignal.timeout(12000),
+            });
+            if (fr.status >= 300 && fr.status < 400) {
+              const loc = fr.headers.get('location') || '';
+              fr.body?.cancel().catch(() => {});
+              if (!loc) break;
+              if (hop === MAX_REDIRECTS) {
+                return sendJson(res, 400, { ok: false, error: 'TOO_MANY_REDIRECTS' });
+              }
+              currentUrl = new URL(loc, chk.url).toString();
+              continue;
+            }
+            break;
+          }
+          if (!fr) return sendJson(res, 502, { ok: false, error: 'FETCH_FAILED' });
+          const extracted = await readAndExtractResponse(fr, currentUrl, mode);
+          const advisory = spinTracker.record(String(cap.claims.taskId || ''), currentUrl, fr.status, extracted.hint);
+          return sendJson(res, 200, maybeSpillToolResponse(cap.capCtx, 'curl_fetch', {
+            ok: fr.ok,
+            status: fr.status,
+            url: currentUrl,
+            ...(currentUrl !== targetUrl ? { originalUrl: targetUrl } : {}),
+            ...extracted,
+            ...(advisory ? { advisory } : {}),
+          }));
         }
         if (p === '/api/internal/tools/browser') {
+          const act = String(b.action || (b.url ? 'navigate' : 'extract')).toLowerCase();
           const targetUrl = String(b.url || '').trim();
-          const chk = await assertSafePublicUrlWithDns(targetUrl);
-          if (!chk.ok) return sendJson(res, 403, { ok: false, error: chk.error });
           const uiConvId = cap.claims.parentConvId || cap.claims.conversationId;
           const uiCtx: RequestCtx = uiConvId !== cap.capCtx.conversationId
             ? { ...cap.capCtx, conversationId: uiConvId }
             : cap.capCtx;
+          const prefsNow = workspace.getPreferences(uiCtx).preferences || {};
+          const browserMode: 'shared' | 'isolated' = prefsNow.browserIsolationMode === 'isolated' ? 'isolated' : 'shared';
+          const existingSid = await browser.getLiveSessionId(cap.claims.ownerKey, uiConvId, browserMode);
+          if (targetUrl) {
+            const chk = await assertSafePublicUrlWithDns(targetUrl);
+            if (!chk.ok) return sendJson(res, 403, { ok: false, error: chk.error });
+          } else if (act === 'navigate' || !existingSid) {
+            return sendJson(res, 400, { ok: false, error: 'URL_REQUIRED', message: '首次打开或 navigate 操作必须提供合法的 http/https URL。' });
+          }
           const subRole = Number(cap.claims.depth || 0) >= 1
             ? (delegation.getSubagentRole(cap.claims.conversationId) || '子代理')
             : '';
           const subPrefix = subRole ? `子代理「${subRole}」请求` : '';
           // BUG-08 (lifecycle-based RL-01): reuse live unrecycled session without re-approval;
           // require manual user approval whenever launching a new / recycled browser session.
-          const isLive = await browser.hasLiveSession(cap.claims.ownerKey, uiConvId);
-          if (!isLive) {
+          let sid = existingSid;
+          if (!sid) {
             const apr = approvals.create(cap.capCtx, {
               kind: 'browser_launch',
               sessionId: uiConvId,
-              title: `${subPrefix}启动云端浏览器沙盒`,
+              title: `${subPrefix}启动云端浏览器`,
               summary: `将启动新的隔离浏览器会话并访问：${targetUrl}`,
               reason: subRole
-                ? `子代理「${subRole}」无法通过常规抓取获取目标页面，请求启动隔离浏览器（需你手动确认）`
-                : '当前没有可复用的活跃浏览器会话（未创建或已回收），需经你批准后启动',
+                ? `子代理「${subRole}」无法通过常规抓取获取目标页面，请求启动云端浏览器（需你手动确认）`
+                : '当前没有活跃的云端浏览器会话，需要你批准后启动。',
               allowTurnGrant: false,
             });
-            if (subRole) delegation.recordSubagentWaitingApproval(cap.claims.conversationId, '启动云端浏览器沙盒');
+            if (subRole) delegation.recordSubagentWaitingApproval(cap.claims.conversationId, '启动云端浏览器');
             const dec = await approvals.waitForDecision(cap.claims.ownerKey, String(apr.approval.id), 90_000);
             if (dec.decision !== 'approved') {
               return sendJson(res, dec.decision === 'expired' ? 408 : 403, {
@@ -513,12 +797,40 @@ export function createMioNodeServer(opts: NodeServerOpts) {
                 message: dec.decision === 'expired' ? '浏览器启动审批已超时，请重试。' : '用户已拒绝启动云端浏览器。',
               });
             }
+            const acq = await browser.acquireSession(uiCtx, { initialUrl: targetUrl, mode: browserMode, conversationId: uiConvId });
+            if (acq.status === 409 && acq.body?.error === 'BROWSER_CONTAINER_LIMIT_REACHED') {
+              wsHub.broadcastOwner(cap.claims.ownerKey, {
+                type: 'sandbox.limit_reached',
+                ...acq.body,
+                conversationId: uiConvId,
+                ts: Date.now(),
+              });
+              return sendJson(res, 409, acq.body);
+            }
+            if (acq.status >= 400 || !acq.body?.sessionId) return sendJson(res, acq.status, acq.body);
+            sid = String(acq.body.sessionId);
           }
-          const acq = await browser.acquireSession(uiCtx, { initialUrl: targetUrl });
-          if (acq.status >= 400 || !acq.body?.sessionId) return sendJson(res, acq.status, acq.body);
-          const act = String(b.action || 'extract');
-          const r = await browser.forwardAction(uiCtx, String(acq.body.sessionId), act as any, { url: targetUrl, selector: b.selector });
-          return sendJson(res, r.status, r.body);
+          const slot = browser.getSlotForConversation(cap.claims.ownerKey, sid, uiConvId);
+          const allowedActions = new Set(['navigate', 'snapshot', 'extract', 'click', 'type', 'scroll', 'run-flow']);
+          const safeAct = allowedActions.has(act) ? act : 'snapshot';
+          const payload = {
+            slot,
+            agentKey: cap.claims.conversationId,
+            ...(targetUrl ? { url: targetUrl } : {}),
+            ...(b.ref !== undefined ? { ref: String(b.ref) } : {}),
+            ...(b.selector !== undefined ? { selector: b.selector } : {}),
+            ...(b.text !== undefined ? { text: b.text } : {}),
+            ...(b.placeholder !== undefined ? { placeholder: b.placeholder } : {}),
+            ...(b.value !== undefined ? { value: b.value } : {}),
+            ...(b.submit !== undefined ? { submit: Boolean(b.submit) } : {}),
+            ...(b.deltaY !== undefined ? { deltaY: Number(b.deltaY) } : {}),
+            ...(b.direction !== undefined ? { direction: b.direction } : {}),
+            ...(b.x !== undefined ? { x: Number(b.x) } : {}),
+            ...(b.y !== undefined ? { y: Number(b.y) } : {}),
+            ...(b.maxChars !== undefined ? { maxChars: Number(b.maxChars) } : {}),
+          };
+          const r = await browser.forwardAction(uiCtx, sid, safeAct as any, payload);
+          return sendJson(res, r.status, maybeSpillToolResponse(cap.capCtx, 'browser', r.body));
         }
         if (p === '/api/internal/tools/script') {
           const lang = String(b.language || 'bash');
@@ -533,12 +845,12 @@ export function createMioNodeServer(opts: NodeServerOpts) {
           const apr = approvals.create(cap.capCtx, {
             kind: 'script_exec',
             sessionId: uiConvId,
-            title: `${subPrefix}运行隔离脚本（${lang}）`,
+            title: `${subPrefix}运行脚本（${lang}）`,
             summary: code.trim().slice(0, 600),
-            reason: '将在无网络隔离容器内执行脚本，需经你手动确认（RL-01）',
+            reason: '助手需要在受保护的离线环境中运行这段脚本，请确认是否允许。',
             allowTurnGrant: false,
           });
-          if (subRole) delegation.recordSubagentWaitingApproval(cap.claims.conversationId, `运行隔离脚本（${lang}）`);
+          if (subRole) delegation.recordSubagentWaitingApproval(cap.claims.conversationId, `运行脚本（${lang}）`);
           const dec = await approvals.waitForDecision(cap.claims.ownerKey, String(apr.approval.id), 90_000);
           if (dec.decision !== 'approved') {
             return sendJson(res, dec.decision === 'expired' ? 408 : 403, {
@@ -552,7 +864,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
             code,
             timeoutMs: b.timeoutMs ? Number(b.timeoutMs) : undefined,
           });
-          return sendJson(res, resRun.ok ? 200 : 500, resRun);
+          return sendJson(res, resRun.ok ? 200 : 500, maybeSpillToolResponse(cap.capCtx, 'run_script', resRun));
         }
         if (p === '/api/internal/mcp/describe') {
           const r = await mcpGateway.describeTools(cap.claims.ownerKey, String(b.connectorId || ''), String(b.query || ''));
@@ -605,7 +917,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
             }
           }
           const r = await mcpGateway.callTool(cap.claims.ownerKey, connectorId, toolName, b.arguments || {});
-          return sendJson(res, r.ok ? 200 : (r.code === 'CONNECTOR_NOT_FOUND' ? 404 : 403), r);
+          return sendJson(res, r.ok ? 200 : (r.code === 'CONNECTOR_NOT_FOUND' ? 404 : 403), maybeSpillToolResponse(cap.capCtx, `mcp_${toolName}`, r));
         }
         if (p === '/api/internal/delegates/run') {
           const reqScope = (b.scope === 'inherit' || b.scope === 'full') ? b.scope : 'readonly';
@@ -677,6 +989,18 @@ export function createMioNodeServer(opts: NodeServerOpts) {
             },
           );
           return sendJson(res, 200, r);
+        }
+        if (p === '/api/internal/tools/ask-user') {
+          if (cap.claims.depth >= 1) {
+            return sendJson(res, 403, { ok: false, error: 'ONLY_MAIN_AGENT_CAN_ASK_USER' });
+          }
+          const r = questions.create(
+            cap.capCtx.ownerKey,
+            String(cap.claims.conversationId || 'conv-default'),
+            String(cap.claims.taskId || ''),
+            b || {},
+          );
+          return sendJson(res, r.ok ? 200 : 400, r);
         }
         return sendJson(res, 404, { ok: false, error: 'INTERNAL_ENDPOINT_NOT_FOUND' });
       }
@@ -825,18 +1149,45 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         const all = Array.isArray(raw) ? raw : [];
         let mutated = false;
         for (const tr of all) {
-          if (tr && tr.status === 'running' && !runner.isTaskActive(String(tr.taskId || ''))) {
-            tr.status = tr.summary ? 'done' : 'error';
-            mutated = true;
+          if (tr && tr.status === 'running') {
+            const tid = String(tr.taskId || '');
+            const stillRunning = runner.isTaskActive(tid) || delegation.hasRunningSubagentsForParentTask(ctx.ownerKey, tid);
+            if (!stillRunning) {
+              tr.status = tr.summary ? 'done' : 'error';
+              if (tr.status === 'done' && /正在汇总|synthesizing/i.test(String(tr.summary || ''))) {
+                const subSums = Array.isArray(tr.subtasks)
+                  ? tr.subtasks.filter((s: any) => s?.summary).map((s: any) => `**${s.role}**：${s.summary}`)
+                  : [];
+                if (subSums.length) {
+                  tr.finalSummary = tr.finalSummary || subSums.join('\n\n');
+                  tr.fullSummary = tr.fullSummary || tr.finalSummary;
+                  tr.summary = subSums[0].replace(/\*\*/g, '').slice(0, 110);
+                  tr.liveSummary = tr.summary;
+                }
+              }
+              mutated = true;
+            }
           }
         }
         if (mutated) storage.set('task_traces', ctx.ownerKey, all);
         const significant = all.filter((tr) => {
-          if (!tr) return false;
-          if (tr.isSubagentTrace || tr.status === 'running' || tr.status === 'error') return true;
+          if (!tr || tr.isSubagentTrace) return false;
+          if (tr.schemaVersion === 2) {
+            return tr.status === 'running'
+              || tr.status === 'error'
+              || tr.status === 'cancelled'
+              || (Array.isArray(tr.milestones) && tr.milestones.length > 0)
+              || (Array.isArray(tr.subtasks) && tr.subtasks.length > 0)
+              || (Array.isArray(tr.deliverables) && tr.deliverables.length > 0);
+          }
+          if (tr.status === 'running' || tr.status === 'error') return true;
           return Array.isArray(tr.spans) && tr.spans.length > 0;
         });
-        const traces = significant.slice(0, lim);
+        const traces = significant.slice(0, lim).map((tr) => ({
+          ...tr,
+          fullSummary: typeof tr.fullSummary === 'string' ? tr.fullSummary.slice(0, 6000) : '',
+          finalSummary: typeof tr.finalSummary === 'string' ? tr.finalSummary.slice(0, 6000) : '',
+        }));
         return sendJson(res, 200, { ok: true, traces, items: traces });
       }
       if (method === 'GET' && p === '/api/mirror/traces/stats') {
@@ -863,21 +1214,15 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       if (method === 'POST' && p === '/api/mirror/compaction') {
         const b = await readJsonBody(req);
         const convId = String(b.conversationId || ctx.conversationId || 'conv-default');
-        storage.ensureConversation(ctx.ownerKey, convId);
-        const chain = storage.getAncestorChain(ctx.ownerKey, convId, { limit: 200, stopAtSummary: true });
-        let summaryText = String(b.summary || '').trim();
-        if (!summaryText) {
-          if (chain.length > 0) {
-            summaryText = `[上下文摘要] 已压缩此前 ${chain.length} 条对话：\n${chain
-              .slice(-12)
-              .map((m) => `- ${m.role}: ${String(m.content || '').replace(/\s+/g, ' ').slice(0, 90)}`)
-              .join('\n')}`.slice(0, 1200);
-          } else {
-            summaryText = '[上下文摘要] 当前会话暂无历史内容需要压缩。';
-          }
+        if (String(b.summary || '').trim()) {
+          storage.ensureConversation(ctx.ownerKey, convId);
+          const chain = storage.getAncestorChain(ctx.ownerKey, convId, { limit: 200, stopAtSummary: true });
+          const summaryNode = storage.compactConversation(ctx.ownerKey, convId, String(b.summary).trim());
+          runner.disposeConversation(ctx.ownerKey, convId);
+          return sendJson(res, 200, { ok: true, conversationId: convId, compactedCount: chain.length, summaryNode, mode: 'explicit' });
         }
-        const summaryNode = storage.compactConversation(ctx.ownerKey, convId, summaryText);
-        return sendJson(res, 200, { ok: true, conversationId: convId, compactedCount: chain.length, summaryNode });
+        const cmp = await runner.compactConversationWithLlm(ctx, convId);
+        return sendJson(res, cmp.ok ? 200 : 500, { ...cmp, conversationId: convId });
       }
 
       // ---- Conversations / Immutable Message Tree / Branching / Hidden Subagents ----
@@ -890,7 +1235,9 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         const convId = decodeURIComponent(mConvMsgs[1]);
         const conv = storage.getConversation(ctx.ownerKey, convId);
         if (!conv || conv.kind === 'subagent') return sendJson(res, 404, { ok: false, error: 'CONVERSATION_NOT_FOUND' });
-        const messages = storage.getAncestorChain(ctx.ownerKey, convId, { limit: 500 });
+        const messages = storage
+          .getAncestorChain(ctx.ownerKey, convId, { limit: 500 })
+          .filter((m) => !(m.visibility === 'llm_only' || m.kind === 'internal_wakeup' || isInternalWakeupMessage(m)));
         return sendJson(res, 200, { ok: true, conversation: conv, messages });
       }
       const mConvFork = p.match(/^\/api\/mirror\/conversations\/([^/]+)\/fork$/);
@@ -904,6 +1251,10 @@ export function createMioNodeServer(opts: NodeServerOpts) {
             String(b.messageId || b.forkAtMsgId || ''),
             b.newConversationId ? String(b.newConversationId) : undefined,
             b.title ? String(b.title) : undefined,
+            {
+              taskId: b.taskId ? String(b.taskId) : undefined,
+              visibleIndex: typeof b.visibleIndex === 'number' ? b.visibleIndex : undefined,
+            },
           );
           return sendJson(res, 201, { ok: true, conversation: forked });
         } catch (err: any) {
@@ -914,6 +1265,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       if (method === 'POST' && mConvClear) {
         const convId = decodeURIComponent(mConvClear[1]);
         const resClr = storage.clearConversation(ctx.ownerKey, convId);
+        runner.disposeConversation(ctx.ownerKey, convId);
         return sendJson(res, 200, { ok: true, conversationId: convId, ...resClr });
       }
       const mConvCompact = p.match(/^\/api\/mirror\/conversations\/([^/]+)\/compact$/);
@@ -922,12 +1274,19 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         const b = await readJsonBody(req);
         const conv = storage.getConversation(ctx.ownerKey, convId);
         if (!conv) return sendJson(res, 404, { ok: false, error: 'CONVERSATION_NOT_FOUND' });
-        const node = storage.compactConversation(ctx.ownerKey, convId, String(b.summary || 'Previous context summarized.'));
-        return sendJson(res, 200, { ok: true, summaryNode: node });
+        if (String(b.summary || '').trim()) {
+          const node = storage.compactConversation(ctx.ownerKey, convId, String(b.summary).trim());
+          runner.disposeConversation(ctx.ownerKey, convId);
+          return sendJson(res, 200, { ok: true, summaryNode: node });
+        }
+        const cmp = await runner.compactConversationWithLlm(ctx, convId);
+        return sendJson(res, cmp.ok ? 200 : 500, { ...cmp, conversationId: convId });
       }
       const mConvId = p.match(/^\/api\/mirror\/conversations\/([^/]+)$/);
       if (method === 'DELETE' && mConvId) {
-        const resDel = storage.deleteConversationSafe(ctx.ownerKey, decodeURIComponent(mConvId[1]));
+        const delConvId = decodeURIComponent(mConvId[1]);
+        const resDel = storage.deleteConversationSafe(ctx.ownerKey, delConvId);
+        runner.disposeConversation(ctx.ownerKey, delConvId);
         return sendJson(res, resDel.deleted ? 200 : 404, { ok: resDel.deleted, ...resDel });
       }
       const mSubCancel = p.match(/^\/api\/mirror\/subagents\/([^/]+)\/cancel$/);
@@ -1002,12 +1361,62 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
 
       // ---- Docs, Preferences, Scheduled ----
-      if (method === 'GET' && p === '/api/mirror/docs') return sendJson(res, 200, workspace.listDocs(ctx));
-      if (method === 'POST' && p === '/api/mirror/docs') return sendJson(res, 201, workspace.createDoc(ctx, await readJsonBody(req)));
+      if (method === 'GET' && p === '/api/mirror/docs') {
+        const scope = String(u.searchParams.get('scope') || 'all');
+        const convId = String(u.searchParams.get('conversationId') || ctx.conversationId || '');
+        return sendJson(res, 200, workspace.listDocs(ctx, { scope, conversationId: convId }));
+      }
+      if (method === 'POST' && p === '/api/mirror/docs') {
+        const b = await readJsonBody(req);
+        const uiConvId = String(b.conversationId || ctx.conversationId || '');
+        const created = workspace.createDoc(ctx, { ...b, conversationId: uiConvId });
+        if (created?.ok && created.doc) {
+          created.doc = syncDocToTempFile(ctx, uiConvId, created.doc);
+        }
+        return sendJson(res, 201, created);
+      }
+      const mDocPromote = p.match(/^\/api\/mirror\/docs\/([^/]+)\/promote$/);
+      if (mDocPromote && method === 'POST') {
+        const docId = decodeURIComponent(mDocPromote[1]);
+        const found = workspace.getDoc(ctx, docId);
+        if (found.status !== 200 || !found.body?.doc) return sendJson(res, found.status, found.body);
+        const doc = found.body.doc;
+        let vaultPath = '';
+        if (doc.tempPath) {
+          const pr = userFiles.promote(ctx, String(doc.tempPath), safeMdFilename(doc.title || 'document'), '').body;
+          if (pr?.ok && pr.path) vaultPath = String(pr.path);
+        }
+        if (!vaultPath) {
+          const up = userFiles.upload(ctx, {
+            scope: 'vault',
+            folder: '',
+            filename: safeMdFilename(doc.title || 'document'),
+            content: String(doc.content || ''),
+          }).body;
+          if (!up?.ok || !up.path) return sendJson(res, 500, { ok: false, error: up?.error || 'PROMOTE_FAILED' });
+          vaultPath = String(up.path);
+        }
+        const upd = workspace.updateDoc(ctx, String(doc.id), { vaultPath, promotedToVault: true }).body;
+        const promoIdx = { ...(storage.get<Record<string, any>>('promoted_docs_index', ctx.ownerKey, {}) || {}) };
+        promoIdx[String(doc.id)] = { vaultPath, title: String(doc.title || ''), promotedAt: Date.now() };
+        storage.set('promoted_docs_index', ctx.ownerKey, promoIdx);
+        return sendJson(res, 200, {
+          ok: true,
+          doc: upd?.doc || { ...doc, vaultPath, promotedToVault: true },
+          vaultPath,
+          downloadUrl: `/api/mirror/files/download?scope=vault&path=${encodeURIComponent(vaultPath)}`,
+        });
+      }
       const mDocId = p.match(/^\/api\/mirror\/docs\/([^/]+)$/);
       if (mDocId && method === 'GET') { const r = workspace.getDoc(ctx, decodeURIComponent(mDocId[1])); return sendJson(res, r.status, r.body); }
-      if (mDocId && method === 'PUT') { const r = workspace.updateDoc(ctx, decodeURIComponent(mDocId[1]), await readJsonBody(req)); return sendJson(res, r.status, r.body); }
-      if (mDocId && method === 'DELETE') return sendJson(res, 200, workspace.deleteDoc(ctx, decodeURIComponent(mDocId[1])));
+      if (mDocId && method === 'PUT') {
+        const r = workspace.updateDoc(ctx, decodeURIComponent(mDocId[1]), await readJsonBody(req));
+        if (r.status === 200 && r.body?.doc) {
+          r.body.doc = syncDocToTempFile(ctx, String(r.body.doc.conversationId || ctx.conversationId || ''), r.body.doc);
+        }
+        return sendJson(res, r.status, r.body);
+      }
+      if (mDocId && method === 'DELETE') return sendJson(res, 200, deleteDocAndMirror(ctx, decodeURIComponent(mDocId[1])));
 
       if (method === 'GET' && p === '/api/mirror/preferences') return sendJson(res, 200, workspace.getPreferences(ctx));
       if (method === 'PUT' && p === '/api/mirror/preferences') return sendJson(res, 200, workspace.setPreferences(ctx, await readJsonBody(req)));
@@ -1031,8 +1440,55 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
       const mSchedRun = p.match(/^\/api\/mirror\/scheduled\/([^/]+)\/run$/);
       if (method === 'POST' && mSchedRun) {
-        const r = workspace.runScheduled(ctx, decodeURIComponent(mSchedRun[1]));
-        return sendJson(res, r.status, r.body);
+        const jobId = decodeURIComponent(mSchedRun[1]);
+        const r = workspace.runScheduled(ctx, jobId);
+        if (r.status !== 200 || !r.body?.job) return sendJson(res, r.status, r.body);
+        const job = r.body.job;
+        const convId = job.targetMode === 'main'
+          ? (ctx.conversationId || 'conv-default')
+          : String(job.conversationId || `conv-sched-${job.id}`);
+        const convTitle = String(job.title || '定时任务').slice(0, 48);
+        storage.ensureConversation(ctx.ownerKey, convId, { kind: 'user', title: convTitle });
+        wsHub.broadcastOwner(ctx.ownerKey, { type: 'conversations.updated', conversationId: convId, title: convTitle });
+        const q = computeOwnerQuota(ctx);
+        if (q.quota.exceeded) {
+          pushInboxItem(ctx.ownerKey, {
+            category: 'system',
+            kind: 'quota_exceeded',
+            dedupeKey: `quota:${new Date().toISOString().slice(0, 10)}`,
+            title: '今日额度已用完',
+            body: `定时任务「${convTitle}」未执行：今日额度已用完。`,
+          });
+          return sendJson(res, 429, { ok: false, error: 'QUOTA_EXCEEDED', message: '今日额度已用完，定时任务暂未执行。', quota: q.quota });
+        }
+        const taskPrompt = String(job.prompt || job.title || '');
+        const taskId = `task-sched-${crypto.randomBytes(4).toString('hex')}`;
+        void runner
+          .runTask(ctx, { conversationId: convId, prompt: taskPrompt }, undefined, taskId)
+          .then(() => {
+            const chain = storage.getAncestorChain(ctx.ownerKey, convId, { limit: 10 });
+            const lastAssistant = [...chain].reverse().find((m) => m.role === 'assistant');
+            const summaryPreview = String(lastAssistant?.content || '任务已执行完成').replace(/\s+/g, ' ').trim().slice(0, 160);
+            pushInboxItem(ctx.ownerKey, {
+              category: 'results',
+              kind: 'scheduled_result',
+              title: `定时任务已完成：${convTitle}`,
+              body: summaryPreview || '点击前往对应会话查看详情。',
+              sessionId: convId,
+              conversationId: convId,
+            });
+          })
+          .catch((err: any) => {
+            pushInboxItem(ctx.ownerKey, {
+              category: 'results',
+              kind: 'scheduled_result',
+              title: `定时任务执行异常：${convTitle}`,
+              body: String(err?.message || err).slice(0, 160),
+              sessionId: convId,
+              conversationId: convId,
+            });
+          });
+        return sendJson(res, 200, { ...r.body, conversationId: convId, taskId, queued: true });
       }
       const mSchedId = p.match(/^\/api\/mirror\/scheduled\/([^/]+)$/);
       if (mSchedId && method === 'PUT') {
@@ -1067,7 +1523,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
       if (method === 'POST' && p === '/api/mirror/personas') {
         const b = await readJsonBody(req);
-        const list = storage.get<any[]>('personas', ctx.ownerKey, []);
+        const list = personaMemory.listPersonas(ctx).personas.slice();
         const rec = {
           id: `persona-${crypto.randomBytes(4).toString('hex')}`,
           name: String(b.name || 'Custom Persona').slice(0, 64),
@@ -1077,7 +1533,12 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         };
         list.push(rec);
         storage.set('personas', ctx.ownerKey, list);
-        return sendJson(res, 201, { ok: true, persona: rec, personas: list });
+        let activePersonaId = storage.get<string>('active_persona', ctx.ownerKey, 'default');
+        if (b.activate) {
+          personaMemory.setActivePersona(ctx, rec.id);
+          activePersonaId = rec.id;
+        }
+        return sendJson(res, 201, { ok: true, persona: rec, personas: list, activePersonaId });
       }
       const mPersonaId = p.match(/^\/api\/mirror\/personas\/([^/]+)$/);
       if (mPersonaId && method === 'PUT') {
@@ -1090,14 +1551,23 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         if (typeof b.markdown === 'string' || typeof b.soul === 'string') hit.markdown = String(b.markdown ?? b.soul ?? '').slice(0, 16000);
         hit.updatedAt = Date.now();
         storage.set('personas', ctx.ownerKey, cur);
+        const activeId = storage.get<string>('active_persona', ctx.ownerKey, 'default');
+        if (activeId === pid) {
+          personaMemory.bumpPersonaVersion(ctx.ownerKey, `当前人格「${hit.name || pid}」设定已更新${hit.markdown ? ` — ${String(hit.markdown).slice(0, 240)}` : ''}`);
+        }
         return sendJson(res, 200, { ok: true, persona: hit, personas: cur });
       }
       if (mPersonaId && method === 'DELETE') {
         const pid = decodeURIComponent(mPersonaId[1]);
         if (pid === 'default') return sendJson(res, 400, { ok: false, error: 'CANNOT_DELETE_DEFAULT_PERSONA' });
-        const cur = storage.get<any[]>('personas', ctx.ownerKey, []).filter((x: any) => x.id !== pid);
+        const cur = personaMemory.listPersonas(ctx).personas.filter((x: any) => x.id !== pid);
         storage.set('personas', ctx.ownerKey, cur);
-        return sendJson(res, 200, { ok: true, deleted: true, personas: cur });
+        let activePersonaId = storage.get<string>('active_persona', ctx.ownerKey, 'default');
+        if (activePersonaId === pid) {
+          personaMemory.setActivePersona(ctx, 'default');
+          activePersonaId = 'default';
+        }
+        return sendJson(res, 200, { ok: true, deleted: true, personas: cur, activePersonaId });
       }
 
       // ---- User Files (Vault & 24h Temp Space, strictly tenant-isolated) ----
@@ -1160,7 +1630,37 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         return sendJson(res, r.status, r.body);
       }
       if (method === 'DELETE' && p === '/api/mirror/files') {
-        const r = userFiles.remove(ctx, u.searchParams.get('scope') || 'vault', u.searchParams.get('path') || '');
+        const delScope = String(u.searchParams.get('scope') || 'vault').toLowerCase() === 'temp' ? 'temp' : 'vault';
+        const r = userFiles.remove(ctx, delScope, u.searchParams.get('path') || '');
+        if (r.status === 200 && r.body?.deleted) {
+          const delPath = String(r.body.path || u.searchParams.get('path') || '');
+          const docs = storage.get<any[]>('docs', ctx.ownerKey, []);
+          const docIdSet = new Set<string>();
+          for (const d of Array.isArray(docs) ? docs : []) {
+            if (!d?.id) continue;
+            docIdSet.add(String(d.id));
+            if (delScope === 'vault' && d.vaultPath === delPath) {
+              workspace.updateDoc(ctx, String(d.id), { vaultPath: '', promotedToVault: false });
+            } else if (delScope === 'temp' && d.tempPath === delPath) {
+              if (!d.promotedToVault) deleteDocAndMirror(ctx, String(d.id));
+              else workspace.updateDoc(ctx, String(d.id), { tempPath: '' });
+            }
+          }
+          if (delScope === 'vault') {
+            const promoIdx = { ...(storage.get<Record<string, any>>('promoted_docs_index', ctx.ownerKey, {}) || {}) };
+            let promoChanged = false;
+            for (const [docId, entry] of Object.entries(promoIdx)) {
+              if (entry?.vaultPath === delPath) {
+                delete promoIdx[docId];
+                promoChanged = true;
+                if (!docIdSet.has(docId)) {
+                  wsHub.broadcastOwner(ctx.ownerKey, { type: 'doc.deleted', docId, vaultPath: '', promotedToVault: false });
+                }
+              }
+            }
+            if (promoChanged) storage.set('promoted_docs_index', ctx.ownerKey, promoIdx);
+          }
+        }
         return sendJson(res, r.status, r.body);
       }
       if (method === 'GET' && (p === '/api/mirror/files/download' || p === '/api/mirror/files/raw')) {
@@ -1394,7 +1894,12 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
       const mConvAct = p.match(/^\/api\/mirror\/conversations\/([^/]+)\/activity$/);
       if (method === 'GET' && mConvAct) {
-        return sendJson(res, 200, runner.getConversationActivity(ctx.ownerKey, decodeURIComponent(mConvAct[1])));
+        const targetConvId = decodeURIComponent(mConvAct[1]);
+        const act = runner.getConversationActivity(ctx.ownerKey, targetConvId);
+        return sendJson(res, 200, {
+          ...act,
+          pendingQuestion: questions.getPending(ctx.ownerKey, targetConvId),
+        });
       }
       // ---- Inbox (storage-backed) ----
       if (method === 'GET' && p === '/api/mirror/inbox') {
@@ -1450,6 +1955,43 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         return sendJson(res, 200, { ok: true, id: decodeURIComponent(mPlanAct[1]), status: mPlanAct[2] === 'approve' ? 'approved' : 'rejected' });
       }
       if (method === 'GET' && p === '/api/mirror/approval-scopes') return sendJson(res, 200, approvals.listScopes(ctx));
+      // ---- User Questions (DB-persisted, single-path zero-wait) ----
+      if (method === 'GET' && p === '/api/mirror/questions') {
+        const qConvId = String(u.searchParams.get('conversationId') || '').trim();
+        return sendJson(res, 200, {
+          ok: true,
+          pending: qConvId ? questions.getPending(ctx.ownerKey, qConvId) : null,
+          items: questions.list(ctx.ownerKey, qConvId || undefined),
+        });
+      }
+      const mQAns = p.match(/^\/api\/mirror\/questions\/([^/]+)\/answer$/);
+      if (method === 'POST' && mQAns) {
+        const b = await readJsonBody(req);
+        const qLang: 'en' | 'zh-CN' = String(b.lang || ctx.lang || 'zh-CN').toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+        const r = questions.answer(ctx.ownerKey, decodeURIComponent(mQAns[1]), b.answers, Boolean(b.skipped), qLang);
+        if (r.body.ok && b.autoContinue === true) {
+          const taskId = `task-${crypto.randomBytes(5).toString('hex')}`;
+          r.body.taskId = taskId;
+          void runner.runTask(
+            ctx,
+            {
+              conversationId: r.body.card.conversationId,
+              prompt: r.body.prompt,
+              displayPrompt: r.body.prompt,
+              model: b.model,
+              lang: qLang,
+            },
+            undefined,
+            taskId,
+          );
+        }
+        return sendJson(res, r.status, r.body);
+      }
+      const mQDis = p.match(/^\/api\/mirror\/questions\/([^/]+)\/dismiss$/);
+      if (method === 'POST' && mQDis) {
+        const r = questions.dismiss(ctx.ownerKey, decodeURIComponent(mQDis[1]));
+        return sendJson(res, r.status, r.body);
+      }
       if (method === 'POST' && p === '/api/mirror/approval-scopes/auto') {
         const b = await readJsonBody(req);
         const r = approvals.setAutoScope(ctx, String(b.scope || ''), Boolean(b.autoApprove));
@@ -1457,15 +1999,29 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
 
       // ---- Pure v4 Browser Sandbox Routes ----
+      if (method === 'GET' && p === '/api/v4/browser/sessions') {
+        if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
+        const prefs = workspace.getPreferences(ctx).preferences || {};
+        return sendJson(res, 200, {
+          ok: true,
+          isGuest: ctx.isGuest,
+          limit: 3,
+          mode: prefs.browserIsolationMode === 'isolated' ? 'isolated' : 'shared',
+          sessions: browser.listOwnerSessions(ctx.ownerKey),
+        });
+      }
       if (method === 'POST' && p === '/api/v4/browser/sessions') {
         if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
-        const r = await browser.createSession(ctx, await readJsonBody(req));
+        const body = await readJsonBody(req);
+        const prefs = workspace.getPreferences(ctx).preferences || {};
+        const r = await browser.acquireSession(ctx, { ...body, mode: body.mode || prefs.browserIsolationMode });
         return sendJson(res, r.status, r.body);
       }
       const mV4Viewer = p.match(/^\/api\/v4\/browser\/sessions\/([^/]+)\/viewer$/);
       if (method === 'GET' && mV4Viewer) {
         if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
-        const r = await browser.getViewerHtml(decodeURIComponent(mV4Viewer[1]), u.search);
+        const r = await browser.getViewerHtml(ctx, decodeURIComponent(mV4Viewer[1]), u.search);
+        if (r.status === 403) return sendJson(res, 403, { ok: false, error: 'FORBIDDEN' });
         res.writeHead(r.status, { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'SAMEORIGIN' });
         return res.end(r.html);
       }
@@ -1473,14 +2029,21 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       if (method === 'GET' && mV4Shot) {
         if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
         const fmt = u.searchParams.get('format') === 'png' ? 'png' : 'jpeg';
-        const r = await browser.getScreenshot(ctx, decodeURIComponent(mV4Shot[1]), fmt);
+        const slot = Number(u.searchParams.get('slot') || 0) || 0;
+        const r = await browser.getScreenshot(ctx, decodeURIComponent(mV4Shot[1]), fmt, slot);
         res.writeHead(r.status, { 'content-type': r.contentType, 'cache-control': 'no-store' });
         return res.end(r.body);
       }
-      const mV4Ctrl = p.match(/^\/api\/v4\/browser\/sessions\/([^/]+)\/(input|takeover|quality)$/);
+      const mV4Ctrl = p.match(/^\/api\/v4\/browser\/sessions\/([^/]+)\/(input|takeover|quality|reopen)$/);
       if (method === 'POST' && mV4Ctrl) {
         if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
-        const r = await browser.forwardControl(ctx, decodeURIComponent(mV4Ctrl[1]), mV4Ctrl[2] as 'input' | 'takeover' | 'quality', await readJsonBody(req));
+        const r = await browser.forwardControl(ctx, decodeURIComponent(mV4Ctrl[1]), mV4Ctrl[2] as 'input' | 'takeover' | 'quality' | 'reopen', await readJsonBody(req));
+        return sendJson(res, r.status, r.body);
+      }
+      const mV4SlotDel = p.match(/^\/api\/v4\/browser\/sessions\/([^/]+)\/slots\/([^/]+)$/);
+      if (method === 'DELETE' && mV4SlotDel) {
+        if (!ctx.authenticated) return sendJson(res, 401, { error: 'UNAUTHORIZED' });
+        const r = await browser.releaseSlot(ctx, decodeURIComponent(mV4SlotDel[1]), decodeURIComponent(mV4SlotDel[2]));
         return sendJson(res, r.status, r.body);
       }
       const mV4Del = p.match(/^\/api\/v4\/browser\/sessions\/([^/]+)$/);
@@ -1490,7 +2053,9 @@ export function createMioNodeServer(opts: NodeServerOpts) {
         return sendJson(res, r.status, r.body);
       }
       if (method === 'POST' && p === '/api/mirror/sandbox/acquire') {
-        const r = await browser.acquireSession(ctx, await readJsonBody(req));
+        const body = await readJsonBody(req);
+        const prefs = workspace.getPreferences(ctx).preferences || {};
+        const r = await browser.acquireSession(ctx, { ...body, mode: body.mode || prefs.browserIsolationMode });
         return sendJson(res, r.status, r.body);
       }
       const mBrAct = p.match(/^\/api\/mirror\/sessions\/([^/]+)\/(navigate|extract|run-flow)$/);
@@ -1521,25 +2086,41 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       if (method === 'POST' && p === '/api/mirror/tasks') {
         const q = computeOwnerQuota(ctx);
         if (q.quota.exceeded) {
-          return sendJson(res, 429, {
-            ok: false,
-            error: 'QUOTA_EXCEEDED',
-            message: ctx.isGuest
-              ? `当前游客额度已达上限，约 ${q.quota.resetInMinutes} 分钟后恢复（或登录账号提升至 4 倍额度）。`
-              : `当前周期额度已达上限，约 ${q.quota.resetInMinutes} 分钟后恢复。`,
-            quota: q.quota,
-          });
+          return handleQuotaExceeded(ctx, res, q);
         }
         const b = await readJsonBody(req);
         const taskId = String(b.taskId || `task-${crypto.randomBytes(5).toString('hex')}`);
         const convId = String(b.conversationId || ctx.conversationId || 'conv-default');
+        questions.dismissPendingForConversation(ctx.ownerKey, convId);
         sendJson(res, 200, { ok: true, taskId, conversationId: convId, status: 'started', nodeId });
         void runner.runTask(ctx, b, undefined, taskId);
         return;
       }
+      if (method === 'POST' && p === '/api/mirror/tasks/steer') {
+        const q = computeOwnerQuota(ctx);
+        if (q.quota.exceeded) {
+          return handleQuotaExceeded(ctx, res, q);
+        }
+        const b = await readJsonBody(req);
+        const convId = String(b.conversationId || ctx.conversationId || 'conv-default');
+        const text = String(b.text || b.prompt || b.message || '').trim();
+        const queueId = b.queueId ? String(b.queueId) : undefined;
+        if (!text) return sendJson(res, 400, { ok: false, error: 'EMPTY_TEXT' });
+        const result = await runner.steerActiveTask(ctx, convId, text, queueId);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+      const mQueueDel = p.match(/^\/api\/mirror\/tasks\/queue\/([^/]+)$/);
+      if (method === 'DELETE' && mQueueDel) {
+        const convId = String(u.searchParams.get('conversationId') || ctx.conversationId || 'conv-default');
+        const removed = runner.removeQueued(ctx.ownerKey, convId, decodeURIComponent(mQueueDel[1]));
+        return sendJson(res, 200, { ok: true, removed });
+      }
       if (method === 'POST' && p === '/api/mirror/agent/cancel') {
         const b = await readJsonBody(req);
-        return sendJson(res, 200, { ok: true, cancelled: runner.cancelTask(String(b.taskId || ''), ctx.ownerKey) });
+        return sendJson(res, 200, {
+          ok: true,
+          cancelled: runner.cancelTask(String(b.taskId || ''), ctx.ownerKey, String(b.conversationId || ctx.conversationId || '')),
+        });
       }
       if (method === 'GET' && p === '/api/mirror/goals') {
         const items = storage.get<any[]>('user_goals', ctx.ownerKey, []);
@@ -1604,7 +2185,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
 
       // ---- Static Web UI ----
-      if (method === 'GET' && serveStatic(res, p)) return;
+      if ((method === 'GET' || method === 'HEAD') && serveStatic(req, res, p, u.searchParams)) return;
       return sendJson(res, 404, { ok: false, error: 'NOT_FOUND', path: p });
     } catch (err: any) {
       if (String(err?.message || '') === 'PAYLOAD_TOO_LARGE') {
@@ -1625,6 +2206,12 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     }
     const mBrWs = p.match(/^\/ws\/browser\/sessions\/([^/]+)$/);
     if (mBrWs) {
+      const sid = decodeURIComponent(mBrWs[1]);
+      if (!ctx.authenticated || !browser.isOwnedBy(sid, ctx.ownerKey)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const up = new URL(v4BrowserUrl);
       proxyWebSocketUpgrade(req, socket as any, head, up.hostname, Number(up.port || 8902), `/ws/browser/sessions/${mBrWs[1]}${u.search}`);
       return;

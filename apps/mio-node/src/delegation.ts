@@ -5,6 +5,14 @@ import type { SqliteKvStore } from './storage.ts';
 import type { ControlWsHub } from './ws-hub.ts';
 import type { ClusterEventBus } from './cluster-adapters.ts';
 import { DEFAULT_MODELS } from './models.ts';
+import {
+  appendOrAggregateMilestone,
+  cleanCustomerSummary,
+  type TaskActivityMilestone,
+  type TaskDeliverable,
+  type TaskSourceItem,
+  type TaskSubtaskSummary,
+} from './activity-presenter.ts';
 
 export interface SubagentArtifact {
   scope: string;
@@ -85,6 +93,15 @@ export interface SubagentExecutor {
   ): Promise<{ ok: boolean; text: string; cancelled?: boolean; error?: string }>;
 }
 
+export interface SubtaskUpdateEvent {
+  ownerKey: string;
+  parentTaskId: string;
+  parentConvId: string;
+  subtask: TaskSubtaskSummary;
+  deliverable?: TaskDeliverable;
+  source?: TaskSourceItem;
+}
+
 interface RunningSubagentEntry {
   subConvId: string;
   subTaskId: string;
@@ -94,10 +111,18 @@ interface RunningSubagentEntry {
   role: string;
   prompt: string;
   title: string;
+  goal: string;
   lang: 'en' | 'zh-CN';
   startedAt: number;
   lastEventAt: number;
   cancelled: boolean;
+  status: TaskSubtaskSummary['status'];
+  progressLabel: string;
+  sourceCount: number;
+  retry?: number;
+  maxRetries?: number;
+  summary?: string;
+  milestones: TaskActivityMilestone[];
   artifacts: SubagentArtifact[];
   steps: Array<Record<string, any>>;
   ctrl: AbortController;
@@ -159,6 +184,8 @@ export class DelegationOrchestrator {
   private parentStepRecorder: ((parentTaskId: string, step: Record<string, any>) => void) | null = null;
   private onAsyncComplete: ((ev: SubagentAsyncCompletion) => void) | null = null;
   private onSubagentAskParent: ((ev: SubagentAskParentEvent) => void) | null = null;
+  private onSubtaskUpdate: ((ev: SubtaskUpdateEvent) => void) | null = null;
+  private onParentMilestone: ((ev: { ownerKey: string; parentTaskId: string; parentConvId: string; milestone: TaskActivityMilestone; lang: 'en' | 'zh-CN' }) => void) | null = null;
   private watchdogTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: {
@@ -195,6 +222,71 @@ export class DelegationOrchestrator {
 
   setOnSubagentAskParent(fn: (ev: SubagentAskParentEvent) => void): void {
     this.onSubagentAskParent = fn;
+  }
+
+  setOnSubtaskUpdate(fn: (ev: SubtaskUpdateEvent) => void): void {
+    this.onSubtaskUpdate = fn;
+  }
+
+  setOnParentMilestone(fn: (ev: { ownerKey: string; parentTaskId: string; parentConvId: string; milestone: TaskActivityMilestone; lang: 'en' | 'zh-CN' }) => void): void {
+    this.onParentMilestone = fn;
+  }
+
+  private buildSubtaskSnapshot(entry: RunningSubagentEntry): TaskSubtaskSummary {
+    return {
+      subConvId: entry.subConvId,
+      subTaskId: entry.subTaskId,
+      role: entry.role,
+      goal: entry.goal,
+      status: entry.status,
+      progressLabel: entry.progressLabel,
+      sourceCount: entry.sourceCount,
+      ...(entry.retry ? { retry: entry.retry, maxRetries: entry.maxRetries || 5 } : {}),
+      ...(entry.summary ? { summary: entry.summary } : {}),
+      milestones: entry.milestones.slice(),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private emitSubtaskUpdate(
+    entry: RunningSubagentEntry,
+    extra?: { deliverable?: TaskDeliverable; source?: TaskSourceItem },
+  ): void {
+    this.onSubtaskUpdate?.({
+      ownerKey: entry.ownerKey,
+      parentTaskId: entry.parentTaskId,
+      parentConvId: entry.parentConvId,
+      subtask: this.buildSubtaskSnapshot(entry),
+      ...(extra?.deliverable ? { deliverable: extra.deliverable } : {}),
+      ...(extra?.source ? { source: extra.source } : {}),
+    });
+  }
+
+  hasRunningSubagentsForParentTask(ownerKey: string, parentTaskId: string): boolean {
+    if (!parentTaskId) return false;
+    for (const entry of this.runningSubagents.values()) {
+      if (entry.ownerKey === ownerKey && entry.parentTaskId === parentTaskId && !entry.cancelled) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  recordSubagentMilestone(
+    subConvId: string,
+    milestone: TaskActivityMilestone,
+    extra?: { deliverable?: TaskDeliverable; source?: TaskSourceItem },
+  ): void {
+    const entry = this.runningSubagents.get(subConvId);
+    if (!entry || entry.cancelled) return;
+    entry.lastEventAt = Date.now();
+    entry.milestones = appendOrAggregateMilestone(entry.milestones, { ...milestone, subRole: entry.role }, entry.lang);
+    if (extra?.source) entry.sourceCount += 1;
+    entry.progressLabel = milestone.label;
+    if (entry.status === 'waiting_approval' || entry.status === 'consulting') {
+      entry.status = 'running';
+    }
+    this.emitSubtaskUpdate(entry, extra);
   }
 
   private settlePendingRepliesForSubagent(subConvId: string, error: string): void {
@@ -252,32 +344,22 @@ export class DelegationOrchestrator {
       subagentRole: entry.role,
       ts: Date.now(),
     };
+    entry.lastEventAt = Date.now();
+    entry.status = needReply ? 'consulting' : entry.status;
+    entry.progressLabel = entry.lang === 'en' ? 'Confirming task scope…' : '正在确认执行口径…';
+    const consultMilestone: TaskActivityMilestone = {
+      id: msgId,
+      phase: 'consult',
+      label: entry.lang === 'en' ? 'Confirming scope' : '确认执行口径',
+      detailText: options.length
+        ? `${question}\n${entry.lang === 'en' ? 'Options' : '可选方向'}：${options.join(' / ')}`
+        : question,
+      status: needReply ? 'running' : 'done',
+      subRole: entry.role,
+      ts: Date.now(),
+    };
+    this.recordSubagentMilestone(subConvId, consultMilestone);
     this.recordSubagentStep(subConvId, stepBase);
-    const traceSummary = entry.lang === 'en'
-      ? `Consulting main agent: ${question.slice(0, 60)}`
-      : `向主代理请示：${question.slice(0, 60)}`;
-    this.upsertTrace(entry.ownerKey, {
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      role: entry.role,
-      isSubagentTrace: true,
-      prompt: entry.prompt.slice(0, 200),
-      title: entry.title,
-      status: 'running',
-      summary: traceSummary,
-      spans: entry.steps.slice(),
-      artifacts: entry.artifacts.slice(),
-      ts: entry.startedAt,
-    });
-    this.wsHub.broadcastOwner(entry.ownerKey, {
-      type: 'trace.updated',
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      status: 'running',
-      title: entry.title,
-    });
 
     const ev: SubagentAskParentEvent = {
       ownerKey: entry.ownerKey,
@@ -342,34 +424,21 @@ export class DelegationOrchestrator {
     });
 
     const mergedDetail = waitResult.ok
-      ? `${entry.lang === 'en' ? 'Question' : '请示'}：${question}\n\n${entry.lang === 'en' ? 'Main Agent Reply' : '主代理回复'}：${waitResult.reply || ''}`
-      : `${entry.lang === 'en' ? 'Question' : '请示'}：${question}\n\n${entry.lang === 'en' ? 'Status' : '状态'}：${waitResult.error || 'TIMEOUT'}`;
+      ? `${entry.lang === 'en' ? 'Question' : '确认事项'}：${question}\n\n${entry.lang === 'en' ? 'Decision' : '已确认口径'}：${waitResult.reply || ''}`
+      : `${entry.lang === 'en' ? 'Question' : '确认事项'}：${question}\n\n${entry.lang === 'en' ? 'Note' : '说明'}：${entry.lang === 'en' ? 'No immediate reply; continuing with best judgment.' : '未在时限内收到回复，先基于现有进展收敛。'}`;
     if (this.runningSubagents.has(subConvId)) {
+      entry.status = 'running';
+      entry.progressLabel = waitResult.ok
+        ? (entry.lang === 'en' ? 'Scope confirmed, continuing…' : '已确认口径，继续推进…')
+        : (entry.lang === 'en' ? 'Continuing…' : '继续整理中…');
+      this.recordSubagentMilestone(subConvId, {
+        ...consultMilestone,
+        label: entry.lang === 'en' ? 'Confirmed scope' : '确认执行口径',
+        detailText: mergedDetail,
+        status: 'done',
+        ts: Date.now(),
+      });
       this.recordSubagentStep(subConvId, { ...stepBase, status: 'done', humanDetail: mergedDetail, ts: Date.now() });
-      if (waitResult.ok) {
-        this.upsertTrace(entry.ownerKey, {
-          taskId: entry.subTaskId,
-          conversationId: entry.parentConvId,
-          subConvId: entry.subConvId,
-          role: entry.role,
-          isSubagentTrace: true,
-          prompt: entry.prompt.slice(0, 200),
-          title: entry.title,
-          status: 'running',
-          summary: entry.lang === 'en' ? 'Received main agent reply, continuing…' : '收到主代理回复，继续执行…',
-          spans: entry.steps.slice(),
-          artifacts: entry.artifacts.slice(),
-          ts: entry.startedAt,
-        });
-        this.wsHub.broadcastOwner(entry.ownerKey, {
-          type: 'trace.updated',
-          taskId: entry.subTaskId,
-          conversationId: entry.parentConvId,
-          subConvId: entry.subConvId,
-          status: 'running',
-          title: entry.title,
-        });
-      }
     }
     return { ok: waitResult.ok, msgId, reply: waitResult.reply, error: waitResult.error, instruction: waitResult.instruction };
   }
@@ -408,6 +477,26 @@ export class DelegationOrchestrator {
       };
     }
     pending.resolve({ ok: true, reply });
+    const entry = this.runningSubagents.get(subConvId);
+    if (entry) {
+      const en = entry.lang === 'en';
+      this.onParentMilestone?.({
+        ownerKey: entry.ownerKey,
+        parentTaskId: entry.parentTaskId,
+        parentConvId: entry.parentConvId,
+        lang: entry.lang,
+        milestone: {
+          id: `reply-${targetId}`,
+          phase: 'consult',
+          label: en ? `Replied to ${entry.role}` : `答复请示：${entry.role}`,
+          detailText: en
+            ? `Subagent asked: ${pending.question}\n\nMain agent replied: ${reply}`
+            : `子代理请示：${pending.question}\n\n主代理答复：${reply}`,
+          status: 'done',
+          ts: Date.now(),
+        },
+      });
+    }
     return { ok: true, delivered: true, mode: 'live_reply', subConvId, msgId: targetId };
   }
 
@@ -467,65 +556,19 @@ export class DelegationOrchestrator {
     const idx = entry.steps.findIndex((s) => s.stepId === step.stepId);
     if (idx >= 0) entry.steps[idx] = { ...entry.steps[idx], ...step };
     else entry.steps.push(step);
-    this.upsertTrace(entry.ownerKey, {
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      role: entry.role,
-      isSubagentTrace: true,
-      prompt: entry.prompt.slice(0, 200),
-      title: entry.title,
-      status: 'running',
-      summary: stripMdSnippet(step.humanTitle || '', 100),
-      spans: entry.steps.slice(),
-      artifacts: entry.artifacts.slice(),
-      ts: entry.startedAt,
-    });
-    this.wsHub.broadcastOwner(entry.ownerKey, {
-      type: 'trace.updated',
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      status: 'running',
-      title: entry.title,
-    });
+    // Do NOT create peer isSubagentTrace cards; progress flows into parent TaskActivityRecord via onSubtaskUpdate.
   }
 
-  recordSubagentRetry(subConvId: string, retry: number, maxRetries: number, delayMs = 0, reason = ''): void {
+  recordSubagentRetry(subConvId: string, retry: number, maxRetries: number, _delayMs = 0, _reason = ''): void {
     const entry = this.runningSubagents.get(subConvId);
     if (!entry || entry.cancelled) return;
     entry.lastEventAt = Date.now();
-    const summary = entry.lang === 'en'
+    entry.retry = retry;
+    entry.maxRetries = maxRetries;
+    entry.progressLabel = entry.lang === 'en'
       ? `Reconnecting model (${retry}/${maxRetries})…`
       : `模型重连 (${retry}/${maxRetries})…`;
-    this.upsertTrace(entry.ownerKey, {
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      role: entry.role,
-      isSubagentTrace: true,
-      prompt: entry.prompt.slice(0, 200),
-      title: entry.title,
-      status: 'running',
-      retry,
-      maxRetries,
-      delayMs,
-      retryReason: reason.slice(0, 120),
-      summary,
-      spans: entry.steps.slice(),
-      artifacts: entry.artifacts.slice(),
-      ts: entry.startedAt,
-    });
-    this.wsHub.broadcastOwner(entry.ownerKey, {
-      type: 'trace.updated',
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      status: 'running',
-      retry,
-      maxRetries,
-      title: entry.title,
-    });
+    this.emitSubtaskUpdate(entry);
   }
 
   getSubagentRole(subConvId: string): string {
@@ -537,31 +580,11 @@ export class DelegationOrchestrator {
     if (!entry || entry.cancelled) return;
     entry.lastEventAt = Date.now();
     const cleanLabel = String(label || '').trim();
-    const summary = entry.lang === 'en'
+    entry.status = 'waiting_approval';
+    entry.progressLabel = entry.lang === 'en'
       ? `Waiting for approval: ${cleanLabel}`
       : `等待你批准：${cleanLabel}`;
-    this.upsertTrace(entry.ownerKey, {
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      role: entry.role,
-      isSubagentTrace: true,
-      prompt: entry.prompt.slice(0, 200),
-      title: entry.title,
-      status: 'running',
-      summary,
-      spans: entry.steps.slice(),
-      artifacts: entry.artifacts.slice(),
-      ts: entry.startedAt,
-    });
-    this.wsHub.broadcastOwner(entry.ownerKey, {
-      type: 'trace.updated',
-      taskId: entry.subTaskId,
-      conversationId: entry.parentConvId,
-      subConvId: entry.subConvId,
-      status: 'running',
-      title: entry.title,
-    });
+    this.emitSubtaskUpdate(entry);
   }
 
   recordSubagentArtifact(subTaskId: string, artifact: SubagentArtifact): void {
@@ -608,28 +631,10 @@ export class DelegationOrchestrator {
         const stallMsg = entry.lang === 'en'
           ? 'Subagent stopped responding and was aborted automatically by watchdog.'
           : '子代理长时间无响应，后台巡检已自动中止该任务。';
-        this.upsertTrace(entry.ownerKey, {
-          taskId: entry.subTaskId,
-          conversationId: entry.parentConvId,
-          subConvId: entry.subConvId,
-          role: entry.role,
-          isSubagentTrace: true,
-          prompt: entry.prompt.slice(0, 200),
-          title: entry.title,
-          status: 'error',
-          summary: stallMsg,
-          fullSummary: stallMsg,
-          spans: entry.steps.slice(),
-          artifacts: entry.artifacts.slice(),
-          ts: entry.startedAt,
-        });
-        this.wsHub.broadcastOwner(entry.ownerKey, {
-          type: 'trace.updated',
-          taskId: entry.subTaskId,
-          conversationId: entry.parentConvId,
-          subConvId: entry.subConvId,
-          status: 'error',
-        });
+        entry.status = 'error';
+        entry.progressLabel = stallMsg;
+        entry.summary = stallMsg;
+        this.emitSubtaskUpdate(entry);
         this.onAsyncComplete?.({
           ownerKey: entry.ownerKey,
           parentConvId: entry.parentConvId,
@@ -659,27 +664,23 @@ export class DelegationOrchestrator {
       this.runningSubagents.delete(subConvId);
       this.taskToSubConv.delete(entry.subTaskId);
       const cancelMsg = entry.lang === 'en' ? 'Stopped by user' : '已由用户停止';
-      this.upsertTrace(ownerKey, {
-        taskId: entry.subTaskId,
-        conversationId: entry.parentConvId,
-        subConvId: entry.subConvId,
-        role: entry.role,
-        isSubagentTrace: true,
-        prompt: entry.prompt.slice(0, 200),
-        title: entry.title,
-        status: 'cancelled',
-        summary: cancelMsg,
-        fullSummary: cancelMsg,
-        spans: entry.steps.slice(),
-        artifacts: entry.artifacts.slice(),
-        ts: entry.startedAt,
-      });
-      this.wsHub.broadcastOwner(ownerKey, {
-        type: 'trace.updated',
-        taskId: entry.subTaskId,
-        conversationId: entry.parentConvId,
-        subConvId: entry.subConvId,
-        status: 'cancelled',
+      entry.status = 'cancelled';
+      entry.progressLabel = cancelMsg;
+      entry.summary = cancelMsg;
+      this.emitSubtaskUpdate(entry);
+      this.onParentMilestone?.({
+        ownerKey,
+        parentTaskId: entry.parentTaskId,
+        parentConvId: entry.parentConvId,
+        lang: entry.lang,
+        milestone: {
+          id: `delegate-${subConvId}`,
+          phase: 'collab',
+          label: entry.lang === 'en' ? `Delegated: ${entry.role}` : `委派协作：${entry.role}`,
+          detailText: cancelMsg,
+          status: 'cancelled',
+          ts: Date.now(),
+        },
       });
       this.wsHub.broadcastOwner(ownerKey, {
         type: 'subagent.cancelled',
@@ -754,7 +755,7 @@ export class DelegationOrchestrator {
     let subConv = null;
     if (req.subConvId) {
       const cand = this.storage.getConversation(parentAuth.ownerKey, req.subConvId);
-      if (cand && cand.kind === 'subagent') subConv = cand;
+      if (cand && cand.kind === 'subagent' && cand.parentConvId === parentConvId) subConv = cand;
     }
     if (!subConv) {
       const parentConv = this.storage.getConversation(parentAuth.ownerKey, parentConvId);
@@ -812,15 +813,34 @@ export class DelegationOrchestrator {
       role,
       prompt,
       title: cleanSubTitle(role, prompt),
+      goal: goalSnippet,
       lang,
       startedAt: Date.now(),
       lastEventAt: Date.now(),
       cancelled: false,
+      status: 'running',
+      progressLabel: lang === 'en' ? 'Starting…' : '正在启动…',
+      sourceCount: 0,
+      milestones: [],
       artifacts: [],
       steps: [],
       ctrl: new AbortController(),
     };
     this.runningSubagents.set(subConv.conversationId, entry);
+    this.onParentMilestone?.({
+      ownerKey: parentAuth.ownerKey,
+      parentTaskId,
+      parentConvId,
+      lang,
+      milestone: {
+        id: `delegate-${subConv.conversationId}`,
+        phase: 'collab',
+        label: lang === 'en' ? `Delegated: ${role}` : `委派协作：${role}`,
+        detailText: prompt.slice(0, 1200),
+        status: 'running',
+        ts: Date.now(),
+      },
+    });
 
     const runExecution = async (): Promise<DelegateRunResult> => {
       const heartbeatIntervalMs = Math.max(50, Math.min(10_000, Math.floor(this.staleSubagentMs / 3)));
@@ -842,9 +862,7 @@ export class DelegationOrchestrator {
           conversationId: subConv!.conversationId,
           lang,
         };
-        const subPrompt = lang === 'zh-CN'
-          ? `[语言要求：全程使用简体中文回复与总结，禁止英文开场白]\n\n${prompt}`
-          : prompt;
+        const subPrompt = prompt;
         const res = await this.executor!.runSubagentTurn(subCtx, {
           taskId: subTaskId,
           conversationId: subConv!.conversationId,
@@ -905,27 +923,28 @@ export class DelegationOrchestrator {
         });
 
         if (req.async && !entry.cancelled) {
-          this.upsertTrace(parentAuth.ownerKey, {
-            taskId: subTaskId,
-            conversationId: parentConvId,
-            subConvId: subConv!.conversationId,
-            role,
-            isSubagentTrace: true,
-            prompt: prompt.slice(0, 200),
-            title: entry.title,
-            status: finalStatus === 'done' ? 'done' : 'error',
-            summary: stripMdSnippet(summary, 110, lang),
-            fullSummary: String(res.text || res.error || '').slice(0, 6000),
-            spans: entry.steps.slice(),
-            artifacts: collectedArtifacts,
-            ts: entry.startedAt,
-          });
-          this.wsHub.broadcastOwner(parentAuth.ownerKey, {
-            type: 'trace.updated',
-            taskId: subTaskId,
-            conversationId: parentConvId,
-            subConvId: subConv!.conversationId,
-            status: finalStatus === 'done' ? 'done' : 'error',
+          entry.status = finalStatus === 'done' ? 'done' : (finalStatus === 'cancelled' ? 'cancelled' : 'error');
+          entry.summary = cleanCustomerSummary(summary, lang, 160);
+          entry.progressLabel = entry.status === 'done'
+            ? (lang === 'en' ? 'Completed' : '已完成')
+            : (entry.status === 'cancelled' ? (lang === 'en' ? 'Stopped' : '已停止') : (lang === 'en' ? 'Failed' : '未完成'));
+          entry.retry = undefined;
+          entry.maxRetries = undefined;
+          this.runningSubagents.delete(subConv!.conversationId);
+          this.emitSubtaskUpdate(entry);
+          this.onParentMilestone?.({
+            ownerKey: parentAuth.ownerKey,
+            parentTaskId,
+            parentConvId,
+            lang,
+            milestone: {
+              id: `delegate-${subConv!.conversationId}`,
+              phase: 'collab',
+              label: lang === 'en' ? `Delegated: ${role}` : `委派协作：${role}`,
+              detailText: `${lang === 'en' ? 'Assigned goal' : '委派目标'}：${prompt.slice(0, 400)}\n\n${lang === 'en' ? 'Summary' : '回报小结'}：${cleanCustomerSummary(summary, lang, 400)}`,
+              status: entry.status === 'done' ? 'done' : (entry.status === 'cancelled' ? 'cancelled' : 'error'),
+              ts: Date.now(),
+            },
           });
           this.onAsyncComplete?.({
             ownerKey: parentAuth.ownerKey,
@@ -966,27 +985,26 @@ export class DelegationOrchestrator {
           });
         } catch {}
         if (req.async && !entry.cancelled) {
-          this.upsertTrace(parentAuth.ownerKey, {
-            taskId: subTaskId,
-            conversationId: parentConvId,
-            subConvId: subConv!.conversationId,
-            role,
-            isSubagentTrace: true,
-            prompt: prompt.slice(0, 200),
-            title: entry.title,
-            status: 'error',
-            summary: msg,
-            fullSummary: msg,
-            spans: entry.steps.slice(),
-            artifacts: this.taskArtifacts.get(subTaskId) || [],
-            ts: entry.startedAt,
-          });
-          this.wsHub.broadcastOwner(parentAuth.ownerKey, {
-            type: 'trace.updated',
-            taskId: subTaskId,
-            conversationId: parentConvId,
-            subConvId: subConv!.conversationId,
-            status: 'error',
+          entry.status = 'error';
+          entry.summary = msg.slice(0, 160);
+          entry.progressLabel = lang === 'en' ? 'Failed' : '未完成';
+          entry.retry = undefined;
+          entry.maxRetries = undefined;
+          this.runningSubagents.delete(subConv!.conversationId);
+          this.emitSubtaskUpdate(entry);
+          this.onParentMilestone?.({
+            ownerKey: parentAuth.ownerKey,
+            parentTaskId,
+            parentConvId,
+            lang,
+            milestone: {
+              id: `delegate-${subConv!.conversationId}`,
+              phase: 'collab',
+              label: lang === 'en' ? `Delegated: ${role}` : `委派协作：${role}`,
+              detailText: `${lang === 'en' ? 'Assigned goal' : '委派目标'}：${prompt.slice(0, 400)}\n\n${lang === 'en' ? 'Summary' : '回报小结'}：${cleanCustomerSummary(summary, lang, 400)}`,
+              status: entry.status === 'done' ? 'done' : (entry.status === 'cancelled' ? 'cancelled' : 'error'),
+              ts: Date.now(),
+            },
           });
           this.onAsyncComplete?.({
             ownerKey: parentAuth.ownerKey,
@@ -1015,28 +1033,7 @@ export class DelegationOrchestrator {
     };
 
     if (req.async) {
-      this.upsertTrace(parentAuth.ownerKey, {
-        taskId: subTaskId,
-        conversationId: parentConvId,
-        subConvId: subConv.conversationId,
-        role,
-        isSubagentTrace: true,
-        prompt: prompt.slice(0, 200),
-        title: entry.title,
-        status: 'running',
-        summary: lang === 'en' ? 'Working in background...' : '子代理后台执行中…',
-        spans: [],
-        artifacts: [],
-        ts: entry.startedAt,
-      });
-      this.wsHub.broadcastOwner(parentAuth.ownerKey, {
-        type: 'trace.updated',
-        taskId: subTaskId,
-        conversationId: parentConvId,
-        subConvId: subConv.conversationId,
-        status: 'running',
-        title: entry.title,
-      });
+      this.emitSubtaskUpdate(entry);
       void runExecution();
       return {
         ok: true,

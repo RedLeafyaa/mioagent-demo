@@ -437,7 +437,7 @@ export function createApiClient({
     },
 
     compactConversation(body = {}) {
-      return request('/api/mirror/compaction', { method: 'POST', body });
+      return request('/api/mirror/compaction', { method: 'POST', body, timeoutMs: 60000 });
     },
 
     // v5.3 — context lens preview: what the next task will inject.
@@ -500,8 +500,8 @@ export function createApiClient({
     },
 
     // v3.4: real stop button + conversation task sync + per-user connectors.
-    cancelAgent(taskId) {
-      return request('/api/mirror/agent/cancel', { method: 'POST', body: { taskId } });
+    cancelAgent(taskId, conversationId) {
+      return request('/api/mirror/agent/cancel', { method: 'POST', body: { taskId, ...(conversationId ? { conversationId } : {}) } });
     },
 
     cancelSubagent(subConvId) {
@@ -661,6 +661,18 @@ export function createApiClient({
 
     savePreferences(body) {
       return request('/api/mirror/preferences', { method: 'PUT', body });
+    },
+
+    listBrowserSessions() {
+      return request('/api/v4/browser/sessions');
+    },
+
+    deleteBrowserSession(sessionId) {
+      return request(`/api/v4/browser/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    },
+
+    deleteBrowserSlot(sessionId, convId) {
+      return request(`/api/v4/browser/sessions/${encodeURIComponent(sessionId)}/slots/${encodeURIComponent(convId)}`, { method: 'DELETE' });
     },
 
     // v3.5 — library
@@ -1053,9 +1065,18 @@ export function createApiClient({
     // X-Conversation-Id / X-Session-Token) and LOGIN_REQUIRED handling apply.
     // `docId` is an opaque server handle; when a list item predates docId we
     // fall back to the relPath (encoded as a single path segment).
-    listDocs(conversationId) {
-      const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
-      return request(`/api/mirror/docs${query}`);
+    listDocs(conversationId, scope) {
+      const params = new URLSearchParams();
+      if (scope) params.set('scope', String(scope));
+      if (conversationId) params.set('conversationId', String(conversationId));
+      const qs = params.toString();
+      return request(`/api/mirror/docs${qs ? `?${qs}` : ''}`);
+    },
+
+    promoteDoc(docId) {
+      return request(`/api/mirror/docs/${encodeURIComponent(String(docId ?? ''))}/promote`, {
+        method: 'POST',
+      });
     },
 
     readDoc(docId) {
@@ -1335,6 +1356,25 @@ export function createApiClient({
       });
     },
 
+    listQuestions(conversationId) {
+      const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+      return request(`/api/mirror/questions${qs}`);
+    },
+
+    answerQuestionCard(id, body) {
+      return request(`/api/mirror/questions/${encodeURIComponent(id)}/answer`, {
+        method: 'POST',
+        body: body && typeof body === 'object' ? body : {},
+      });
+    },
+
+    dismissQuestion(id) {
+      return request(`/api/mirror/questions/${encodeURIComponent(id)}/dismiss`, {
+        method: 'POST',
+        body: {},
+      });
+    },
+
     previewLink(url) {
       return request('/api/links/preview', { method: 'POST', body: { url } });
     },
@@ -1350,7 +1390,7 @@ let sandboxUiBooted = false;
 function bootSandboxUi(api) {
   if (sandboxUiBooted || typeof document === 'undefined' || typeof import.meta.url !== 'string') return;
   sandboxUiBooted = true;
-  import('../components/sandbox-card.js?v=20261229v107')
+  import('../components/sandbox-card.js?v=20261230v134')
     .then((mod) => {
       if (typeof mod.autoMountSandboxUi === 'function') mod.autoMountSandboxUi(api);
     })

@@ -12,7 +12,7 @@ import {
   sanitizeText,
   normalizeQuality,
   validateNavigateUrl,
-} from '../utils/sanitize.js?v=20261229v107';
+} from '../utils/sanitize.js?v=20261230v134';
 
 export const FRAME_HEADER_BYTES = 16;
 

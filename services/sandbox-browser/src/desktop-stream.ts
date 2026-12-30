@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 interface StreamCfg {
-  containerName: string; width: number; height: number; fps: number; qscale: number;
+  containerName: string; width: number; height: number; fps: number; qscale: number; offsetX: number;
 }
 
 export class X11DesktopStreamer {
@@ -13,28 +13,42 @@ export class X11DesktopStreamer {
   private cfg: StreamCfg | null = null;
   private stopping = false;
 
-  isRunningWith(containerName: string, o: { width: number; height: number; fps: number; qscale: number }): boolean {
+  isRunningWith(containerName: string, o: { width: number; height: number; fps: number; qscale: number; offsetX?: number }): boolean {
     if (!this.proc || this.proc.killed || this.proc.exitCode !== null || !this.cfg) return false;
+    const ox = Math.max(0, Math.round(o.offsetX ?? 0));
     return this.cfg.containerName === containerName && this.cfg.width === o.width &&
-      this.cfg.height === o.height && this.cfg.fps === o.fps && this.cfg.qscale === o.qscale;
+      this.cfg.height === o.height && this.cfg.fps === o.fps && this.cfg.qscale === o.qscale &&
+      this.cfg.offsetX === ox;
   }
 
   start(
     containerName: string,
-    opts: { width: number; height: number; fps: number; qscale: number },
+    opts: { width: number; height: number; fps: number; qscale: number; offsetX?: number },
     onFrame: (jpeg: Buffer) => void,
     onExit?: () => void
   ): void {
-    if (this.isRunningWith(containerName, opts)) return;
+    const offsetX = Math.max(0, Math.round(opts.offsetX ?? 0));
+    if (this.isRunningWith(containerName, { ...opts, offsetX })) return;
     this.stop();
     this.stopping = false;
-    const ffCmd = `exec 3<&0; ffmpeg -loglevel error -threads 1 -filter_threads 1 -filter_complex_threads 1 -f x11grab -framerate ${opts.fps} -video_size ${opts.width}x${opts.height} -i :99.0+0,0 -pix_fmt yuvj420p -threads 1 -f mjpeg -q:v ${opts.qscale} pipe:1 </dev/null & P=$!; (cat <&3 >/dev/null 2>&1; kill -TERM $P 2>/dev/null) & W=$!; wait $P; kill $W 2>/dev/null`;
+    const ffCmd = `exec 3<&0; ffmpeg -loglevel error -threads 1 -filter_threads 1 -filter_complex_threads 1 -f x11grab -framerate ${opts.fps} -video_size ${opts.width}x${opts.height} -i :99.0+${offsetX},0 -pix_fmt yuvj420p -threads 1 -f mjpeg -q:v ${opts.qscale} pipe:1 </dev/null & P=$!; (cat <&3 >/dev/null 2>&1; kill -TERM $P 2>/dev/null) & W=$!; wait $P; kill $W 2>/dev/null`;
     const args = ['exec', '-i', containerName, 'bash', '-c', ffCmd];
     const p = spawn('docker', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = p;
-    this.cfg = { containerName, ...opts };
+    this.cfg = { containerName, ...opts, offsetX };
     this.buf = Buffer.alloc(0);
     p.on('exit', () => { if (this.proc === p) { this.proc = null; this.cfg = null; if (!this.stopping) onExit?.(); } });
+    const resetStreamer = () => {
+      if (this.proc === p) {
+        this.proc = null;
+        this.cfg = null;
+        this.buf = Buffer.alloc(0);
+        if (!this.stopping) onExit?.();
+      }
+    };
+    p.on('error', resetStreamer);
+    p.stdin?.on('error', resetStreamer);
+    p.stdout?.on('error', resetStreamer);
     p.stdout?.on('data', (chunk: Buffer) => {
       this.buf = Buffer.concat([this.buf, chunk]);
       while (true) {
@@ -57,13 +71,14 @@ export class X11DesktopStreamer {
   }
 }
 
-export async function captureX11DesktopFrame(containerName: string, width: number, height: number): Promise<Buffer> {
+export async function captureX11DesktopFrame(containerName: string, width: number, height: number, offsetX = 0): Promise<Buffer> {
+  const ox = Math.max(0, Math.round(offsetX));
   const { stdout } = await execFileAsync(
     'docker',
     [
       'exec', containerName,
       'ffmpeg', '-loglevel', 'error', '-threads', '1', '-filter_threads', '1', '-filter_complex_threads', '1',
-      '-f', 'x11grab', '-video_size', `${width}x${height}`, '-i', ':99.0+0,0',
+      '-f', 'x11grab', '-video_size', `${width}x${height}`, '-i', `:99.0+${ox},0`,
       '-vframes', '1', '-pix_fmt', 'yuvj420p', '-threads', '1', '-f', 'mjpeg', '-q:v', '4', 'pipe:1',
     ],
     { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024, timeout: 10_000 }
@@ -105,6 +120,7 @@ interface WorkerState {
   inFlight: boolean;
   watchdog: NodeJS.Timeout | null;
   pressedButtons: Set<string>;
+  pressedInTabBar: boolean;
 }
 
 const workers = new Map<string, WorkerState>();
@@ -127,6 +143,7 @@ function getOrCreateState(containerName: string): WorkerState {
       inFlight: false,
       watchdog: null,
       pressedButtons: new Set(),
+      pressedInTabBar: false,
     };
     workers.set(containerName, w);
   }
@@ -141,6 +158,33 @@ function spawnWorker(containerName: string, w: WorkerState): ChildProcess {
   w.stdoutBuf = '';
   w.inFlight = false;
   clearWatchdog(w);
+
+  p.on('error', () => {
+    if (w.proc === p) {
+      clearWatchdog(w);
+      w.proc = null;
+      w.inFlight = false;
+      w.stdoutBuf = '';
+    }
+  });
+
+  p.stdin?.on('error', () => {
+    if (w.proc === p) {
+      clearWatchdog(w);
+      w.proc = null;
+      w.inFlight = false;
+      w.stdoutBuf = '';
+    }
+  });
+
+  p.stdout?.on('error', () => {
+    if (w.proc === p) {
+      clearWatchdog(w);
+      w.proc = null;
+      w.inFlight = false;
+      w.stdoutBuf = '';
+    }
+  });
 
   p.stdout?.on('data', (chunk: Buffer) => {
     if (w.proc !== p) return;
@@ -170,7 +214,7 @@ function spawnWorker(containerName: string, w: WorkerState): ChildProcess {
 }
 
 function ensureWorker(containerName: string, w: WorkerState): ChildProcess | null {
-  if (!w.proc || w.proc.killed || w.proc.exitCode !== null || !w.proc.stdin?.writable) {
+  if (!w.proc || w.proc.killed || w.proc.exitCode !== null || !w.proc.stdin?.writable || w.proc.stdin?.destroyed) {
     spawnWorker(containerName, w);
   }
   return w.proc;
@@ -190,7 +234,7 @@ function pumpWorker(containerName: string, w: WorkerState): void {
 
   const p = ensureWorker(containerName, w);
   const stdin = p?.stdin;
-  if (!p || !stdin || !stdin.writable) return;
+  if (!p || !stdin || !stdin.writable || stdin.destroyed) return;
 
   w.inFlight = true;
   clearWatchdog(w);
@@ -236,6 +280,7 @@ export function releaseX11Buttons(containerName: string): void {
   if (!w) return;
   w.pendingMove = null;
   w.pressedButtons.clear();
+  w.pressedInTabBar = false;
   enqueueCmd(containerName, w, 'RA');
 }
 
@@ -246,28 +291,42 @@ export function clearX11InputQueue(containerName: string): void {
     w.queue.length = 0;
     w.pendingMove = null;
     w.pressedButtons.clear();
+    w.pressedInTabBar = false;
     if (w.proc) { try { w.proc.kill('SIGKILL'); } catch {} w.proc = null; }
   }
   workers.delete(containerName);
 }
 
-export async function forwardX11Input(containerName: string, ev: Record<string, unknown>): Promise<void> {
+export async function forwardX11Input(
+  containerName: string,
+  ev: Record<string, unknown>,
+  bounds?: { width: number; height: number; offsetX: number },
+): Promise<void> {
   const w = getOrCreateState(containerName);
   const kind = String(ev.kind ?? '');
-  const x = Math.max(0, Math.round(Number(ev.x ?? 0)));
-  const y = Math.max(0, Math.round(Number(ev.y ?? 0)));
+  const maxW = Math.max(1, Math.round(bounds?.width ?? 1280));
+  const maxH = Math.max(1, Math.round(bounds?.height ?? 800));
+  const offsetX = Math.max(0, Math.round(bounds?.offsetX ?? 0));
+  const localX = Math.max(0, Math.min(maxW - 1, Math.round(Number(ev.x ?? 0))));
+  const localY = Math.max(0, Math.min(maxH - 1, Math.round(Number(ev.y ?? 0))));
+  const x = offsetX + localX;
+  const y = localY;
 
   if (kind === 'mouse') {
     const t = String(ev.type ?? 'mousePressed');
     const btn = ev.button === 'right' ? '3' : ev.button === 'middle' ? '2' : '1';
     if (t === 'mousePressed') {
       w.pressedButtons.add(btn);
+      if (localY < 40) w.pressedInTabBar = true;
       enqueueCmd(containerName, w, `MD ${x} ${y} ${btn}`);
     } else if (t === 'mouseReleased') {
       w.pressedButtons.delete(btn);
+      if (w.pressedButtons.size === 0) w.pressedInTabBar = false;
       w.pendingMove = null;
       enqueueCmd(containerName, w, `MU ${x} ${y} ${btn}`);
     } else {
+      // Block tab-bar drag motion to prevent detaching tabs or moving windows across slots.
+      if (w.pressedInTabBar) return;
       // Latest-wins coalescing prevents drag mousemove flooding from freezing X11.
       w.pendingMove = { x, y };
       pumpWorker(containerName, w);

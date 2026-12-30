@@ -12,13 +12,13 @@ interface LocalizedMeta {
 const SYSTEM_CONNECTOR_DEFS: Array<LocalizedMeta & { id: string; internalId: string; transport: string }> = [
   {
     id: 'core.web_fetch', internalId: 'curl', transport: 'stdio',
-    name: { en: 'Web Search & Fetch Sandbox', 'zh-CN': '公共联网检索沙盒' },
-    description: { en: 'Fetch and inspect public web pages safely inside an isolated sandbox.', 'zh-CN': '在隔离沙盒中安全检索并读取公开网页内容。' },
+    name: { en: 'Web Search', 'zh-CN': '联网搜索' },
+    description: { en: 'Search and read public web pages safely.', 'zh-CN': '安全检索并读取公开网页内容。' },
   },
   {
     id: 'core.cloud_browser', internalId: 'browser', transport: 'stdio',
-    name: { en: 'Cloud Browser Sandbox (v4)', 'zh-CN': '云端原生浏览器沙盒 (v4)' },
-    description: { en: 'Isolated Chrome browser with live view, click/type control, and manual takeover.', 'zh-CN': '隔离容器化 Chrome 浏览器，支持实时画面、自动化操作与人工接管。' },
+    name: { en: 'Cloud Browser', 'zh-CN': '云端浏览器' },
+    description: { en: 'Cloud Chrome browser with live view, automated actions, and manual takeover.', 'zh-CN': '云端浏览器，支持实时画面预览、自动浏览与随时人工接管。' },
   },
   {
     id: 'core.workspace_docs', internalId: 'docs', transport: 'stdio',
@@ -27,13 +27,13 @@ const SYSTEM_CONNECTOR_DEFS: Array<LocalizedMeta & { id: string; internalId: str
   },
   {
     id: 'core.script_sandbox', internalId: 'script', transport: 'stdio',
-    name: { en: 'Script / Linux Sandbox', 'zh-CN': '脚本 / Linux 沙盒' },
-    description: { en: 'Run isolated commands and data scripts with explicit per-action approval.', 'zh-CN': '在隔离环境中运行命令与数据处理脚本（每次执行均需确认）。' },
+    name: { en: 'Code & Script Runner', 'zh-CN': '代码与脚本运行' },
+    description: { en: 'Run data scripts and commands safely with your approval each time.', 'zh-CN': '在受保护环境中运行数据处理脚本与命令（每次运行均需你确认）。' },
   },
   {
     id: 'core.platform_settings', internalId: 'platform', transport: 'stdio',
     name: { en: 'Platform Settings Assistant', 'zh-CN': '平台用户设置助手' },
-    description: { en: 'Manage skills, MCP connectors, preferences, and approval policies from chat.', 'zh-CN': '在对话中直接管理技能、MCP 连接器、偏好设置与审批策略。' },
+    description: { en: 'Manage skills, connectors, preferences, and approval settings from chat.', 'zh-CN': '在对话中直接管理技能、连接器、偏好设置与审批选项。' },
   },
 ];
 

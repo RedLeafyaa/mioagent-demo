@@ -28,9 +28,10 @@ export function createBrowserSandboxServer(
   const rawMax = opts?.maxSessions ?? process.env.MIO_BROWSER_MAX_SESSIONS;
   const maxSessions = rawMax === undefined || rawMax === '' ? 0 : Math.max(0, Math.floor(Number(rawMax) || 0));
   const rawMaxGuest = opts?.maxPerGuest ?? process.env.MIO_BROWSER_MAX_PER_GUEST;
-  const maxPerGuest = rawMaxGuest === undefined || rawMaxGuest === '' ? 0 : Math.max(0, Math.floor(Number(rawMaxGuest) || 0));
+  const maxPerGuest = rawMaxGuest === undefined || rawMaxGuest === '' ? 1 : Math.max(0, Math.floor(Number(rawMaxGuest) || 1));
   const rawMaxAccount = opts?.maxPerAccount ?? process.env.MIO_BROWSER_MAX_PER_ACCOUNT;
-  const maxPerAccount = rawMaxAccount === undefined || rawMaxAccount === '' ? 0 : Math.max(0, Math.floor(Number(rawMaxAccount) || 0));
+  const maxPerAccount = rawMaxAccount === undefined || rawMaxAccount === '' ? 3 : Math.max(0, Math.floor(Number(rawMaxAccount) || 3));
+  const defaultSharedMaxSlots = Math.max(1, Math.min(5, Number(process.env.MIO_BROWSER_SHARED_MAX_CONVS || 3) || 3));
   const sessions = new Map<string, RealChromeSession>();
 
   const detectIsGuest = (req: IncomingMessage, ownerKey: string): boolean => {
@@ -82,8 +83,9 @@ export function createBrowserSandboxServer(
           idleTtlMs, maxSessions, maxSessionsLabel: maxSessions > 0 ? maxSessions : 'unlimited',
           maxPerGuest, maxPerGuestLabel: maxPerGuest > 0 ? maxPerGuest : 'unlimited',
           maxPerAccount, maxPerAccountLabel: maxPerAccount > 0 ? maxPerAccount : 'unlimited',
+          sharedMaxConvs: defaultSharedMaxSlots,
           supported: ['docker', 'cloud-hypervisor'],
-          features: ['cdp-screencast-ws', 'multi-tab', 'quality-presets', 'human-takeover-input', 'idle-reaper'],
+          features: ['cdp-screencast-ws', 'playwright-axtree-refs', 'multi-tab', 'quality-presets', 'human-takeover-input', 'idle-reaper'],
         });
       }
       if (req.method === 'POST' && url.pathname === '/v1/browser/sessions') {
@@ -116,11 +118,13 @@ export function createBrowserSandboxServer(
           }
         }
         const body = await readJson(req);
+        const mode = String(body.mode ?? 'shared') === 'isolated' ? 'isolated' : 'shared';
+        const maxSlots = Math.max(1, Math.min(defaultSharedMaxSlots, Number(body.maxSlots ?? defaultSharedMaxSlots) || defaultSharedMaxSlots));
         const sess = await spawnRealChromeSession({
           tenantId: String(req.headers['x-mio-tenant-id'] ?? 'default'),
           ownerKey: String(req.headers['x-mio-owner-key'] ?? 'default'),
           driver: String(body.driver ?? defaultDriver) as SandboxRuntimeType,
-          image, network,
+          image, network, mode, maxSlots,
           initialUrl: body.url ? assertSafeTargetUrl(String(body.url)) : 'https://example.com',
           width: Math.max(640, Math.min(1920, Number(body.width ?? 1280))),
           height: Math.max(480, Math.min(1200, Number(body.height ?? 800))),
@@ -128,6 +132,34 @@ export function createBrowserSandboxServer(
         sess.onEnded = () => { sessions.delete(sess.sessionId); };
         sessions.set(sess.sessionId, sess);
         return sendJson(res, 201, sess.toPublicDict());
+      }
+      const mSlotAcq = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/slots\/acquire$/);
+      if (req.method === 'POST' && mSlotAcq) {
+        const s = requireOwned(req, res, mSlotAcq[1]); if (!s) return;
+        const body = await readJson(req);
+        const r = await s.acquireSlot(
+          String(body.conversationId ?? body.convId ?? 'default'),
+          body.url ? String(body.url) : undefined,
+          {
+            forceReuse: Boolean(body.forceReuse),
+            forceReuseSlotIndex: body.forceReuseSlotIndex !== undefined ? Number(body.forceReuseSlotIndex) : undefined,
+            mode: body.mode === 'isolated' ? 'isolated' : (body.mode === 'shared' ? 'shared' : undefined),
+          },
+        );
+        if (!r.ok) {
+          return sendJson(res, 409, r);
+        }
+        return sendJson(res, 200, { ...r, session: s.toPublicDict(r.slotIndex) });
+      }
+      const mSlotRel = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/slots\/release$/);
+      if (req.method === 'POST' && mSlotRel) {
+        const s = requireOwned(req, res, mSlotRel[1]); if (!s) return;
+        const body = await readJson(req);
+        const r = await s.releaseSlot(
+          String(body.conversationId ?? body.convId ?? ''),
+          { slotIndex: body.slotIndex !== undefined ? Number(body.slotIndex) : undefined },
+        );
+        return sendJson(res, 200, r);
       }
       const mTabs = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/tabs$/);
       if (mTabs) {
@@ -148,35 +180,110 @@ export function createBrowserSandboxServer(
       const mQual = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/quality$/);
       if (req.method === 'POST' && mQual) {
         const s = requireOwned(req, res, mQual[1]); if (!s) return;
-        await s.setQuality(String((await readJson(req)).quality ?? 'clear') as StreamQuality);
-        return sendJson(res, 200, { ok: true, quality: s.quality });
+        const b = await readJson(req);
+        const slot = Number(b.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        await s.setQuality(String(b.quality ?? 'clear') as StreamQuality, slot);
+        return sendJson(res, 200, { ok: true, quality: s.getSlotQuality(slot), slot });
       }
       const mOwn = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/takeover$/);
       if (req.method === 'POST' && mOwn) {
         const s = requireOwned(req, res, mOwn[1]); if (!s) return;
-        await s.setOwner(((await readJson(req)).owner === 'human' ? 'human' : 'agent') as SessionOwner);
-        return sendJson(res, 200, { ok: true, owner: s.owner });
+        const b = await readJson(req);
+        const slot = Number(b.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        await s.setOwner((b.owner === 'human' ? 'human' : 'agent') as SessionOwner, slot);
+        return sendJson(res, 200, { ok: true, owner: s.getSlotOwner(slot), slot });
+      }
+      const mReopen = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/reopen$/);
+      if (req.method === 'POST' && mReopen) {
+        const s = requireOwned(req, res, mReopen[1]); if (!s) return;
+        const b = await readJson(req);
+        const slot = Number(b.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const r = await s.reopenSlot(slot);
+        return sendJson(res, 200, r);
       }
       const mInp = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/input$/);
       if (req.method === 'POST' && mInp) {
         const s = requireOwned(req, res, mInp[1]); if (!s) return;
-        await s.forwardInput(await readJson(req));
+        const b = await readJson(req);
+        const slot = Number(b.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        await s.forwardInput(b, slot);
         return sendJson(res, 200, { ok: true });
       }
       const mNav = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/navigate$/);
       if (req.method === 'POST' && mNav) {
         const s = requireOwned(req, res, mNav[1]); if (!s) return;
         const body = await readJson(req);
-        if (s.owner === 'human' && !body.fromHuman) {
+        const slot = Number(body.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const agentKey = body.agentKey ? String(body.agentKey) : undefined;
+        if (s.getSlotOwner(slot) === 'human' && !body.fromHuman) {
           return sendJson(res, 423, { ok: false, error: 'HUMAN_CONTROL_ACTIVE', message: '用户正在接管浏览器，Agent 操作已暂停锁定。' });
         }
-        return sendJson(res, 200, { ok: true, ...(await s.navigate(String(body.url ?? ''))) });
+        return sendJson(res, 200, { ok: true, ...(await s.navigate(String(body.url ?? ''), { slotIndex: slot, agentKey })) });
       }
-      const mExt = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/extract$/);
+      const mExt = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/(?:extract|snapshot)$/);
       if (req.method === 'POST' && mExt) {
         const s = requireOwned(req, res, mExt[1]); if (!s) return;
         const body = await readJson(req);
-        return sendJson(res, 200, await s.extractPage(Number(body.maxChars ?? 8000)));
+        const slot = Number(body.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const agentKey = body.agentKey ? String(body.agentKey) : undefined;
+        if (s.getSlotOwner(slot) === 'human') {
+          return sendJson(res, 423, { ok: false, error: 'HUMAN_CONTROL_ACTIVE', message: '用户正在接管浏览器，Agent 操作已暂停锁定。' });
+        }
+        return sendJson(res, 200, await s.extractPage(Number(body.maxChars ?? 4000), { slotIndex: slot, agentKey }));
+      }
+      const mClick = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/click$/);
+      if (req.method === 'POST' && mClick) {
+        const s = requireOwned(req, res, mClick[1]); if (!s) return;
+        const body = await readJson(req);
+        const slot = Number(body.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const agentKey = body.agentKey ? String(body.agentKey) : undefined;
+        if (s.getSlotOwner(slot) === 'human') {
+          return sendJson(res, 423, { ok: false, error: 'HUMAN_CONTROL_ACTIVE', message: '用户正在接管浏览器，Agent 操作已暂停锁定。' });
+        }
+        return sendJson(res, 200, await s.clickElement({
+          ref: body.ref ? String(body.ref) : undefined,
+          text: body.text ? String(body.text) : undefined,
+          selector: body.selector ? String(body.selector) : undefined,
+          x: typeof body.x === 'number' ? body.x : undefined,
+          y: typeof body.y === 'number' ? body.y : undefined,
+          slotIndex: slot,
+          agentKey,
+        }));
+      }
+      const mType = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/type$/);
+      if (req.method === 'POST' && mType) {
+        const s = requireOwned(req, res, mType[1]); if (!s) return;
+        const body = await readJson(req);
+        const slot = Number(body.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const agentKey = body.agentKey ? String(body.agentKey) : undefined;
+        if (s.getSlotOwner(slot) === 'human') {
+          return sendJson(res, 423, { ok: false, error: 'HUMAN_CONTROL_ACTIVE', message: '用户正在接管浏览器，Agent 操作已暂停锁定。' });
+        }
+        return sendJson(res, 200, await s.typeElement({
+          ref: body.ref ? String(body.ref) : undefined,
+          selector: body.selector ? String(body.selector) : undefined,
+          placeholder: body.placeholder ? String(body.placeholder) : undefined,
+          text: String(body.value ?? body.text ?? ''),
+          submit: Boolean(body.submit),
+          slotIndex: slot,
+          agentKey,
+        }));
+      }
+      const mScroll = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/scroll$/);
+      if (req.method === 'POST' && mScroll) {
+        const s = requireOwned(req, res, mScroll[1]); if (!s) return;
+        const body = await readJson(req);
+        const slot = Number(body.slot ?? url.searchParams.get('slot') ?? 0) || 0;
+        const agentKey = body.agentKey ? String(body.agentKey) : undefined;
+        if (s.getSlotOwner(slot) === 'human') {
+          return sendJson(res, 423, { ok: false, error: 'HUMAN_CONTROL_ACTIVE', message: '用户正在接管浏览器，Agent 操作已暂停锁定。' });
+        }
+        return sendJson(res, 200, await s.scrollPage({
+          deltaY: typeof body.deltaY === 'number' ? body.deltaY : undefined,
+          direction: body.direction === 'up' ? 'up' : 'down',
+          slotIndex: slot,
+          agentKey,
+        }));
       }
       const mFlow = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/run-flow$/);
       if (req.method === 'POST' && mFlow) {
@@ -188,17 +295,23 @@ export function createBrowserSandboxServer(
       if (req.method === 'GET' && mShot) {
         const s = requireOwned(req, res, mShot[1]); if (!s) return;
         const fmt = url.searchParams.get('format') === 'png' ? 'png' : 'jpeg';
-        const buf = await s.captureScreenshot(fmt);
-        if (url.searchParams.get('encoding') === 'json') return sendJson(res, 200, { ok: true, format: fmt, bytes: buf.length });
+        const slot = Number(url.searchParams.get('slot') ?? 0) || 0;
+        const buf = await s.captureScreenshot(fmt, slot);
+        if (url.searchParams.get('encoding') === 'json') return sendJson(res, 200, { ok: true, format: fmt, bytes: buf.length, slot });
         res.writeHead(200, { 'content-type': fmt === 'png' ? 'image/png' : 'image/jpeg', 'cache-control': 'no-store' });
         return res.end(buf);
       }
       const mView = url.pathname.match(/^\/v1\/browser\/sessions\/([^/]+)\/viewer$/);
       if (req.method === 'GET' && mView) {
-        if (!sessions.has(mView[1])) {
+        const sess = sessions.get(mView[1]);
+        if (!sess) {
           // Keep HTTP 404 so BrowserV4Proxy.acquireSession() detects stale sessions, while rendering clean HTML for iframe viewers.
           res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' });
           return res.end(renderViewerExpiredHtml(mView[1], url.searchParams.get('lang') || 'zh-CN', url.searchParams.get('theme') || 'day'));
+        }
+        const reqOwner = String(req.headers['x-mio-owner-key'] || '').trim();
+        if (reqOwner && sess.ownerKey && reqOwner !== sess.ownerKey) {
+          return sendJson(res, 403, { ok: false, error: 'FORBIDDEN' });
         }
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(renderViewerHtml(mView[1]));
@@ -223,18 +336,21 @@ export function createBrowserSandboxServer(
     const m = url.pathname.match(/^\/ws\/browser\/sessions\/([^/]+)$/);
     const sess = m ? sessions.get(m[1]) : undefined;
     if (!sess) { socket.destroy(); return; }
+    const slot = Math.max(0, Number(url.searchParams.get('slot') ?? 0) || 0);
     const ws = upgradeToWebSocket(req, socket);
     if (!ws) return;
-    sess.addViewer(ws);
+    sess.addViewer(ws, slot);
     ws.onText((raw) => {
       try {
         const msg = JSON.parse(raw) as Record<string, unknown>;
+        const msgSlot = msg.slot !== undefined ? (Number(msg.slot) || 0) : slot;
         if (msg.type === 'tab.new') sess.createTab(msg.url ? String(msg.url) : undefined).catch(() => {});
         else if (msg.type === 'tab.switch') sess.switchTab(String(msg.targetId ?? '')).catch(() => {});
         else if (msg.type === 'tab.close') sess.closeTab(String(msg.targetId ?? '')).catch(() => {});
-        else if (msg.type === 'quality') sess.setQuality(String(msg.quality ?? 'clear') as StreamQuality).catch(() => {});
-        else if (msg.type === 'owner') sess.setOwner((msg.owner === 'human' ? 'human' : 'agent') as SessionOwner).catch(() => {});
-        else if (msg.type === 'input') sess.forwardInput({ ...msg, type: msg.eventType }).catch(() => {});
+        else if (msg.type === 'quality') sess.setQuality(String(msg.quality ?? 'clear') as StreamQuality, msgSlot).catch(() => {});
+        else if (msg.type === 'owner') sess.setOwner((msg.owner === 'human' ? 'human' : 'agent') as SessionOwner, msgSlot, ws).catch(() => {});
+        else if (msg.type === 'slot.reopen') sess.reopenSlot(msgSlot).catch(() => {});
+        else if (msg.type === 'input') sess.forwardInput({ ...msg, type: msg.eventType }, msgSlot, ws).catch(() => {});
       } catch {}
     });
   });

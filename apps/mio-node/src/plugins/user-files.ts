@@ -207,14 +207,34 @@ export class UserFilesPlugin {
     };
   }
 
-  readText(ctx: RequestCtx, scopeRaw: string, relPath: string) {
+  readText(ctx: RequestCtx, scopeRaw: string, relPath: string, opts?: { offset?: number; limit?: number }) {
     const scope = this.normalizeScope(scopeRaw);
     const resolved = this.resolveSafePath(ctx.ownerKey, scope, relPath);
     if (!resolved || !fs.existsSync(resolved.full) || !fs.statSync(resolved.full).isFile()) {
       return { status: 404, body: { ok: false, error: 'FILE_NOT_FOUND' } };
     }
-    const content = fs.readFileSync(resolved.full, 'utf8').slice(0, 64 * 1024);
-    return { status: 200, body: { ok: true, scope, path: resolved.rel, content } };
+    const raw = fs.readFileSync(resolved.full, 'utf8');
+    if (opts && (opts.offset !== undefined || opts.limit !== undefined)) {
+      const totalChars = raw.length;
+      const offset = Math.max(0, Math.min(totalChars, Math.floor(Number(opts.offset || 0) || 0)));
+      const limit = Math.max(1, Math.min(64 * 1024, Math.floor(Number(opts.limit || 24576) || 24576)));
+      const content = raw.slice(offset, offset + limit);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          scope,
+          path: resolved.rel,
+          content,
+          totalChars,
+          offset,
+          returnedChars: content.length,
+          hasMore: offset + content.length < totalChars,
+        },
+      };
+    }
+    const content = raw.slice(0, 64 * 1024);
+    return { status: 200, body: { ok: true, scope, path: resolved.rel, content, totalChars: raw.length, hasMore: raw.length > content.length } };
   }
 
   search(ctx: RequestCtx, scopeRaw: string, query: string) {
@@ -262,6 +282,24 @@ export class UserFilesPlugin {
     }
     fs.rmSync(resolved.full, { recursive: true, force: true });
     return { status: 200, body: { ok: true, deleted: true, scope, path: resolved.rel } };
+  }
+
+  statFile(ownerKey: string, scopeRaw: 'vault' | 'temp', relPath: string): { exists: boolean; expired?: boolean; size?: number; mtimeMs?: number } {
+    const scope = this.normalizeScope(scopeRaw);
+    const cleaned = String(relPath || '').trim();
+    if (!cleaned) return { exists: false };
+    const resolved = this.resolveSafePath(ownerKey, scope, cleaned);
+    if (!resolved || !resolved.rel) return { exists: false };
+    try {
+      if (!fs.existsSync(resolved.full)) return { exists: false };
+      const st = fs.statSync(resolved.full);
+      if (!st.isFile()) return { exists: false };
+      const expired = scope === 'temp' && (Date.now() - st.mtimeMs >= 24 * 3600 * 1000);
+      if (expired) return { exists: false, expired: true, size: st.size, mtimeMs: st.mtimeMs };
+      return { exists: true, size: st.size, mtimeMs: st.mtimeMs };
+    } catch {
+      return { exists: false };
+    }
   }
 
   readBinary(ctx: RequestCtx, scopeRaw: string, relPath: string): { ok: true; data: Buffer; mime: string; name: string } | { ok: false; status: number; error: string } {

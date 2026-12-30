@@ -29,5 +29,8 @@
     "test:v4": "node --test tests/v4/test_v4_e2e.ts",
     "test:v4:arch": "node --test tests/v4/test_v4_architecture_suite.ts",
     "start:node": "node boot.mjs --host=0.0.0.0 --port=8790"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
   }
 }

@@ -142,6 +142,35 @@ export class PersonaMemoryPlugin {
     return { ok: true, items: matched, hits: matched, summary: mem.summary || '' };
   }
 
+  getPersonaVersion(ownerKey: string): number {
+    const meta = this.storage.get<{ version?: number } | null>('persona_ver', ownerKey, null);
+    return Number(meta?.version || 1);
+  }
+
+  bumpPersonaVersion(ownerKey: string, note: string): number {
+    const meta = this.storage.get<{ version?: number; notes?: Array<{ ver: number; text: string }> } | null>(
+      'persona_ver',
+      ownerKey,
+      { version: 1, notes: [] },
+    );
+    const nextVer = Number(meta?.version || 1) + 1;
+    const notes = [...(Array.isArray(meta?.notes) ? meta!.notes! : []), { ver: nextVer, text: note }].slice(-20);
+    this.storage.set('persona_ver', ownerKey, { version: nextVer, notes, updatedAt: Date.now() });
+    return nextVer;
+  }
+
+  getPersonaDeltaNote(ownerKey: string, sinceVer: number): { version: number; note: string } {
+    const meta = this.storage.get<{ version?: number; notes?: Array<{ ver: number; text: string }> } | null>(
+      'persona_ver',
+      ownerKey,
+      { version: 1, notes: [] },
+    );
+    const curVer = Number(meta?.version || 1);
+    if (curVer <= sinceVer) return { version: curVer, note: '' };
+    const notes = (meta?.notes || []).filter((n) => n.ver > sinceVer).map((n) => n.text).slice(-3);
+    return { version: curVer, note: notes.join('；') || '当前人格设定已更新' };
+  }
+
   getIdentity(ctx: RequestCtx) {
     const ident = this.storage.get<any>('identity', ctx.ownerKey, { displayName: 'MioAgent', soul: '' });
     return { ok: true, identity: ident };
@@ -150,6 +179,7 @@ export class PersonaMemoryPlugin {
   saveIdentity(ctx: RequestCtx, body: Record<string, any>) {
     const ident = { displayName: String(body.displayName || 'MioAgent').slice(0, 64), soul: String(body.soul || '').slice(0, 16000), updatedAt: Date.now() };
     this.storage.set('identity', ctx.ownerKey, ident);
+    this.bumpPersonaVersion(ctx.ownerKey, `当前助手设定已更新为「${ident.displayName}」${ident.soul ? ` — ${ident.soul.slice(0, 240)}` : ''}`);
     return { ok: true, identity: ident };
   }
 
@@ -167,21 +197,38 @@ export class PersonaMemoryPlugin {
         this.storage.set('personas', ctx.ownerKey, personas);
       }
     }
+    this.bumpPersonaVersion(ctx.ownerKey, '已恢复默认人格「MioAgent」');
     return { ok: true, identity: ident };
   }
 
   listPersonas(ctx: RequestCtx) {
-    let list = this.storage.get<any[]>('personas', ctx.ownerKey, []);
-    if (!Array.isArray(list) || !list.length) {
+    const raw = this.storage.get<any[]>('personas', ctx.ownerKey, []);
+    const list = Array.isArray(raw) ? raw.filter((p) => p && typeof p === 'object') : [];
+    const hasDefault = list.some((p: any) => p.id === 'default' || p.isDefault);
+    if (!hasDefault) {
       const ident = this.getIdentity(ctx).identity;
-      list = [{ id: 'default', name: ident.displayName || 'MioAgent', markdown: ident.soul || '', isDefault: true, updatedAt: Date.now() }];
+      list.unshift({
+        id: 'default',
+        name: ident.displayName || 'MioAgent',
+        markdown: ident.soul || '',
+        isDefault: true,
+        updatedAt: Date.now(),
+      });
+      this.storage.set('personas', ctx.ownerKey, list);
     }
     const activeId = this.storage.get<string>('active_persona', ctx.ownerKey, 'default');
     return { ok: true, personas: list, activeId, activePersonaId: activeId };
   }
 
   setActivePersona(ctx: RequestCtx, personaId: string) {
-    this.storage.set('active_persona', ctx.ownerKey, personaId || 'default');
-    return { ok: true, activeId: personaId || 'default' };
+    const targetId = personaId || 'default';
+    this.storage.set('active_persona', ctx.ownerKey, targetId);
+    const list = this.listPersonas(ctx).personas;
+    const hit = list.find((x: any) => x.id === targetId);
+    const desc = hit
+      ? `已切换人格为「${hit.name || targetId}」${hit.markdown ? ` — ${String(hit.markdown).slice(0, 240)}` : ''}`
+      : `已切换人格（${targetId}）`;
+    const personaVersion = this.bumpPersonaVersion(ctx.ownerKey, desc);
+    return { ok: true, activeId: targetId, personaVersion };
   }
 }

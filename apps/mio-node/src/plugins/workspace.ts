@@ -147,6 +147,35 @@ export class WorkspacePlugin {
     return { status: 200, body: { ok: true, preview: { name: res.name, description: res.description, url: res.url, contentHash: res.contentHash, contentLength: String(res.content || "").length, contentPreview: String(res.content || "").slice(0, 3500) } } };
   }
 
+  getSkillVersion(ownerKey: string): number {
+    const meta = this.storage.get<{ version?: number } | null>('skill_ver', ownerKey, null);
+    return Number(meta?.version || 1);
+  }
+
+  private bumpSkillVersion(ownerKey: string, note: string): number {
+    const meta = this.storage.get<{ version?: number; notes?: Array<{ ver: number; text: string }> } | null>(
+      'skill_ver',
+      ownerKey,
+      { version: 1, notes: [] },
+    );
+    const nextVer = Number(meta?.version || 1) + 1;
+    const notes = [...(Array.isArray(meta?.notes) ? meta!.notes! : []), { ver: nextVer, text: note }].slice(-20);
+    this.storage.set('skill_ver', ownerKey, { version: nextVer, notes, updatedAt: Date.now() });
+    return nextVer;
+  }
+
+  getSkillDeltaNote(ownerKey: string, sinceVer: number): { version: number; note: string } {
+    const meta = this.storage.get<{ version?: number; notes?: Array<{ ver: number; text: string }> } | null>(
+      'skill_ver',
+      ownerKey,
+      { version: 1, notes: [] },
+    );
+    const curVer = Number(meta?.version || 1);
+    if (curVer <= sinceVer) return { version: curVer, note: '' };
+    const notes = (meta?.notes || []).filter((n) => n.ver > sinceVer).map((n) => n.text).slice(-4);
+    return { version: curVer, note: notes.join('；') || '技能列表已更新' };
+  }
+
   async addSkill(ctx: RequestCtx, body: Record<string, any>) {
     const catalog = this.loadSkillsCatalog();
     let sourceUrl = normalizeGithubRawUrl(String(body.sourceUrl || body.url || '').trim());
@@ -172,6 +201,7 @@ export class WorkspacePlugin {
     const enabled = new Set(Array.isArray(prefs?.enabled) ? prefs.enabled : []);
     enabled.add(item.id);
     this.storage.set('user_skill_prefs', ctx.ownerKey, { enabled: [...enabled] });
+    this.bumpSkillVersion(ctx.ownerKey, `已新增技能：${name} (${item.id})`);
     return { status: 201, body: { ok: true, skill: { ...item, enabled: true } } };
   }
 
@@ -180,6 +210,8 @@ export class WorkspacePlugin {
     const set = new Set(Array.isArray(prefs?.enabled) ? prefs.enabled : []);
     if (enabledFlag) set.add(skillId); else set.delete(skillId);
     this.storage.set('user_skill_prefs', ctx.ownerKey, { enabled: [...set] });
+    const target = this.loadSkillsCatalog().find((s) => s.id === skillId);
+    this.bumpSkillVersion(ctx.ownerKey, `${enabledFlag ? '已启用' : '已停用'}技能：${target?.name || skillId} (${skillId})`);
     return { ok: true, skillId, enabled: enabledFlag };
   }
 
@@ -189,6 +221,7 @@ export class WorkspacePlugin {
     if (!target) return { status: 404, body: { ok: false, error: 'NOT_FOUND' } };
     if (target.builtin) return { status: 403, body: { ok: false, error: 'BUILTIN_READONLY' } };
     this.saveCustomSkills(catalog.filter((s) => s.id !== skillId));
+    this.bumpSkillVersion(ctx.ownerKey, `已删除技能：${target.name || skillId} (${skillId})`);
     return { status: 200, body: { ok: true, deleted: true, skillId } };
   }
 
@@ -203,6 +236,7 @@ export class WorkspacePlugin {
     if (body.sourceUrl !== undefined || body.url !== undefined) target.sourceUrl = normalizeGithubRawUrl(String(body.sourceUrl ?? body.url ?? '').trim());
     target.updatedAt = Date.now();
     this.saveCustomSkills(catalog);
+    this.bumpSkillVersion(ctx.ownerKey, `已更新技能：${target.name || skillId} (${skillId})`);
     return { status: 200, body: { ok: true, skill: target } };
   }
 
@@ -222,6 +256,7 @@ export class WorkspacePlugin {
       if (res.description) target.description = res.description;
       target.updatedAt = Date.now();
       this.saveCustomSkills(catalog);
+      this.bumpSkillVersion(ctx.ownerKey, `已更新技能：${target.name || skillId} (${skillId})`);
     }
     return { status: 200, body: { ok: true, skillId, hasUpdate, updated: Boolean(apply && hasUpdate && !target.builtin), skill: target } };
   }
@@ -238,11 +273,30 @@ export class WorkspacePlugin {
     return { ok: true, checked: customWithUrl.length, updates };
   }
 
-  listDocs(ctx: RequestCtx) { return { ok: true, docs: this.storage.get<any[]>('docs', ctx.ownerKey, []) }; }
+  listDocs(ctx: RequestCtx, opts?: { conversationId?: string; scope?: string }) {
+    const all = this.storage.get<any[]>('docs', ctx.ownerKey, []);
+    const scope = String(opts?.scope || 'all').toLowerCase();
+    const convId = String(opts?.conversationId || '').trim();
+    if (scope === 'current' && convId) {
+      const filtered = all.filter((d) => String(d?.conversationId || '') === convId);
+      return { ok: true, docs: filtered, totalCount: all.length };
+    }
+    return { ok: true, docs: all, totalCount: all.length };
+  }
   createDoc(ctx: RequestCtx, body: Record<string, any>) {
     const docs = this.storage.get<any[]>('docs', ctx.ownerKey, []);
     const now = Date.now();
-    const doc = { id: `doc-${crypto.randomBytes(5).toString('hex')}`, title: String(body.title || 'untitled.md').slice(0, 160), content: String(body.content || ''), updatedAt: now, createdAt: now };
+    const doc: Record<string, any> = {
+      id: `doc-${crypto.randomBytes(5).toString('hex')}`,
+      title: String(body.title || 'untitled.md').slice(0, 160),
+      content: String(body.content || ''),
+      conversationId: String(body.conversationId || ctx.conversationId || '').trim(),
+      tempPath: body.tempPath ? String(body.tempPath) : '',
+      vaultPath: body.vaultPath ? String(body.vaultPath) : '',
+      promotedToVault: Boolean(body.promotedToVault),
+      updatedAt: now,
+      createdAt: now,
+    };
     docs.unshift(doc);
     this.storage.set('docs', ctx.ownerKey, docs.slice(0, 200));
     return { ok: true, doc };
@@ -257,6 +311,10 @@ export class WorkspacePlugin {
     if (!doc) return { status: 404, body: { ok: false, error: 'NOT_FOUND' } };
     if (body.title !== undefined) doc.title = String(body.title).slice(0, 160);
     if (body.content !== undefined) doc.content = String(body.content);
+    if (body.conversationId !== undefined && !doc.conversationId) doc.conversationId = String(body.conversationId);
+    if (body.tempPath !== undefined) doc.tempPath = String(body.tempPath);
+    if (body.vaultPath !== undefined) doc.vaultPath = String(body.vaultPath);
+    if (body.promotedToVault !== undefined) doc.promotedToVault = Boolean(body.promotedToVault);
     doc.updatedAt = Date.now();
     this.storage.set('docs', ctx.ownerKey, docs);
     return { status: 200, body: { ok: true, doc } };
@@ -268,12 +326,21 @@ export class WorkspacePlugin {
     return { ok: true, deleted: next.length !== docs.length };
   }
 
-  getPreferences(ctx: RequestCtx) { return { ok: true, preferences: this.storage.get<any>('preferences', ctx.ownerKey, {}) }; }
+  getPreferences(ctx: RequestCtx) {
+    const cur = { ...(this.storage.get<any>('preferences', ctx.ownerKey, {}) || {}) };
+    cur.browserIsolationMode = cur.browserIsolationMode === 'isolated' ? 'isolated' : 'shared';
+    cur.browserContainerLimit = 3;
+    return { ok: true, preferences: cur };
+  }
   setPreferences(ctx: RequestCtx, body: Record<string, any>) {
     const cur = { ...(this.storage.get<any>('preferences', ctx.ownerKey, {}) || {}) };
     if (['zh-CN', 'zh-TW', 'en'].includes(body.lang)) cur.lang = body.lang;
     if (['light', 'dark'].includes(body.theme)) cur.theme = body.theme;
     if (typeof body.timezone === 'string' && body.timezone.trim()) cur.timezone = body.timezone.trim().slice(0, 64);
+    if (body.browserIsolationMode === 'shared' || body.browserIsolationMode === 'isolated') {
+      cur.browserIsolationMode = body.browserIsolationMode;
+    }
+    cur.browserContainerLimit = 3;
     cur.updatedAt = Date.now();
     this.storage.set('preferences', ctx.ownerKey, cur);
     this.wsHub.broadcastOwner(ctx.ownerKey, { type: 'preferences.updated', preferences: cur });
@@ -287,7 +354,25 @@ export class WorkspacePlugin {
   createScheduled(ctx: RequestCtx, body: Record<string, any>) {
     const jobs = this.storage.get<any[]>('scheduled_jobs', ctx.ownerKey, []);
     const label = String(body.title || body.name || 'Scheduled Task').trim().slice(0, 120);
-    const job = { id: `job-${crypto.randomBytes(4).toString('hex')}`, name: label, title: label, cron: String(body.cron || body.schedule || '0 9 * * *'), prompt: String(body.prompt || body.description || label).slice(0, 500), enabled: body.enabled !== false, createdAt: Date.now() };
+    const id = `job-${crypto.randomBytes(4).toString('hex')}`;
+    const targetMode = String(body.targetMode || body.sessionMode || 'dedicated').slice(0, 32);
+    const job = {
+      id,
+      name: label,
+      title: label,
+      cron: String(body.cron || body.schedule || '0 9 * * *'),
+      prompt: String(body.prompt || body.description || label).slice(0, 500),
+      enabled: body.enabled !== false,
+      targetMode,
+      frequency: String(body.frequency || 'daily').slice(0, 24),
+      weekday: body.weekday !== undefined ? String(body.weekday).slice(0, 8) : '',
+      runDate: body.runDate !== undefined ? String(body.runDate).slice(0, 24) : '',
+      runTime: body.runTime !== undefined ? String(body.runTime).slice(0, 16) : '',
+      timezone: body.timezone !== undefined ? String(body.timezone).slice(0, 64) : '',
+      conversationId: body.conversationId ? String(body.conversationId).slice(0, 120) : (targetMode === 'main' ? '' : `conv-sched-${id}`),
+      runCount: 0,
+      createdAt: Date.now(),
+    };
     jobs.unshift(job);
     this.storage.set('scheduled_jobs', ctx.ownerKey, jobs.slice(0, 100));
     return { ok: true, job };
@@ -312,6 +397,10 @@ export class WorkspacePlugin {
     if (typeof body.enabled === 'boolean') job.enabled = body.enabled;
     if (body.targetMode !== undefined) job.targetMode = String(body.targetMode).slice(0, 32);
     if (body.sessionMode !== undefined) job.sessionMode = String(body.sessionMode).slice(0, 32);
+    if (body.frequency !== undefined) job.frequency = String(body.frequency).slice(0, 24);
+    if (body.weekday !== undefined) job.weekday = String(body.weekday).slice(0, 8);
+    if (body.runDate !== undefined) job.runDate = String(body.runDate).slice(0, 24);
+    if (body.runTime !== undefined) job.runTime = String(body.runTime).slice(0, 16);
     if (body.conversationId !== undefined) job.conversationId = String(body.conversationId || '').slice(0, 120);
     if (body.timezone !== undefined) job.timezone = String(body.timezone || '').slice(0, 64);
     job.updatedAt = Date.now();
@@ -332,6 +421,10 @@ export class WorkspacePlugin {
     const job = jobs.find((j) => j.id === id);
     if (!job) return { status: 404, body: { ok: false, error: 'NOT_FOUND' } };
     job.lastRunAt = Date.now();
+    job.runCount = Number(job.runCount || 0) + 1;
+    if (job.targetMode !== 'main' && !job.conversationId) {
+      job.conversationId = `conv-sched-${job.id}`;
+    }
     this.storage.set('scheduled_jobs', ctx.ownerKey, jobs);
     return { status: 200, body: { ok: true, job, triggered: true } };
   }

@@ -5,8 +5,8 @@
    therefore displayed as literal text.
    ========================================================================== */
 
-import { el } from './dom.js?v=20261229v107';
-import { isSafeHttpUrl } from './sanitize.js?v=20261229v107';
+import { el } from './dom.js?v=20261230v134';
+import { isSafeHttpUrl } from './sanitize.js?v=20261230v134';
 
 const FENCE_RE = /^\s{0,3}```(.*)$/;
 const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
@@ -14,6 +14,102 @@ const LIST_RE = /^\s{0,3}([-*+]|\d{1,9}\.)\s+(.*)$/;
 const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/;
 const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_SEPARATOR_CELL_RE = /^:?-{2,}:?$/;
+const SINGLE_MATH_DOLLAR_RE = /^\s{0,3}\$\$(.+?)\$\$\s*$/;
+const SINGLE_MATH_BRACKET_RE = /^\s{0,3}\\\[(.+?)\\\]\s*$/;
+const OPEN_MATH_DOLLAR_RE = /^\s{0,3}\$\$\s*$/;
+const OPEN_MATH_BRACKET_RE = /^\s{0,3}\\\[\s*$/;
+const CLOSE_MATH_BRACKET_RE = /^\s{0,3}\\\]\s*$/;
+const KATEX_ASSET_VER = '20261230v134';
+
+let katexPromise = null;
+
+function loadKatex() {
+  if (globalThis.katex && typeof globalThis.katex.render === 'function') {
+    return Promise.resolve(globalThis.katex);
+  }
+  if (katexPromise) return katexPromise;
+  katexPromise = new Promise((resolve) => {
+    try {
+      if (!document.querySelector('link[data-mio-katex="1"]')) {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = `./vendor/katex/katex.min.css?v=${KATEX_ASSET_VER}`;
+        link.setAttribute('data-mio-katex', '1');
+        document.head.append(link);
+      }
+      const existing = document.querySelector('script[data-mio-katex="1"]');
+      if (existing) {
+        if (globalThis.katex && typeof globalThis.katex.render === 'function') {
+          resolve(globalThis.katex);
+          return;
+        }
+        existing.addEventListener('load', () => resolve(globalThis.katex || null), { once: true });
+        existing.addEventListener('error', () => { katexPromise = null; resolve(null); }, { once: true });
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = `./vendor/katex/katex.min.js?v=${KATEX_ASSET_VER}`;
+      script.async = true;
+      script.setAttribute('data-mio-katex', '1');
+      script.addEventListener('load', () => {
+        if (globalThis.katex && typeof globalThis.katex.render === 'function') {
+          resolve(globalThis.katex);
+        } else {
+          katexPromise = null;
+          resolve(null);
+        }
+      }, { once: true });
+      script.addEventListener('error', () => {
+        katexPromise = null;
+        resolve(null);
+      }, { once: true });
+      document.head.append(script);
+    } catch {
+      katexPromise = null;
+      resolve(null);
+    }
+  });
+  return katexPromise;
+}
+
+function createMathNode(tex, displayMode) {
+  const expr = String(tex == null ? '' : tex).trim();
+  const node = el(displayMode ? 'div' : 'span', {
+    class: displayMode ? 'md__math-block' : 'md__math-inline',
+  });
+  const opts = {
+    displayMode: Boolean(displayMode),
+    throwOnError: false,
+    strict: 'ignore',
+    trust: false,
+    maxExpand: 500,
+  };
+  if (globalThis.katex && typeof globalThis.katex.render === 'function') {
+    try {
+      globalThis.katex.render(expr, node, opts);
+      return node;
+    } catch {
+      /* fall through to fallback text */
+    }
+  }
+  node.append(el('code', { class: 'md__math-fallback', text: expr }));
+  loadKatex().then((k) => {
+    if (!k || typeof k.render !== 'function') return;
+    try {
+      k.render(expr, node, opts);
+    } catch {
+      /* keep fallback text */
+    }
+  });
+  return node;
+}
+
+function findMathBlockClose(lines, startIndex, closeRe) {
+  for (let i = startIndex + 1; i < lines.length; i += 1) {
+    if (closeRe.test(lines[i])) return i;
+  }
+  return -1;
+}
 
 function splitRow(line) {
   let text = String(line).trim();
@@ -241,6 +337,70 @@ function inline(source) {
       }
     }
 
+    if (ch === '\\') {
+      const next = text[index + 1];
+      if (next === '$') {
+        buffer += '$';
+        index += 2;
+        continue;
+      }
+      if (next === '(' || next === '[') {
+        const closeTok = next === '(' ? '\\)' : '\\]';
+        const nl = text.indexOf('\n', index + 2);
+        const end = text.indexOf(closeTok, index + 2);
+        if (end > index + 2 && (nl === -1 || end < nl)) {
+          const expr = text.slice(index + 2, end).trim();
+          if (expr) {
+            flush();
+            out.append(createMathNode(expr, next === '['));
+            index = end + 2;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (ch === '$') {
+      if (text[index + 1] === '$') {
+        const nl = text.indexOf('\n', index + 2);
+        const end = text.indexOf('$$', index + 2);
+        if (end > index + 2 && (nl === -1 || end < nl)) {
+          const expr = text.slice(index + 2, end).trim();
+          if (expr) {
+            flush();
+            out.append(createMathNode(expr, true));
+            index = end + 2;
+            continue;
+          }
+        }
+      } else if (index + 1 < text.length && !/\s/.test(text[index + 1])) {
+        let end = -1;
+        for (let j = index + 1; j < text.length && text[j] !== '\n' && text[j] !== '`'; j += 1) {
+          if (text[j] === '\\') {
+            j += 1;
+            continue;
+          }
+          if (text[j] === '$') {
+            const prevIsSpace = /\s/.test(text[j - 1]);
+            const nextIsDigit = j + 1 < text.length && /[0-9]/.test(text[j + 1]);
+            if (j > index + 1 && !prevIsSpace && !nextIsDigit) {
+              end = j;
+            }
+            break;
+          }
+        }
+        if (end !== -1) {
+          const expr = text.slice(index + 1, end);
+          if (expr.trim()) {
+            flush();
+            out.append(createMathNode(expr, false));
+            index = end + 1;
+            continue;
+          }
+        }
+      }
+    }
+
     // v42: images — ![alt](url) → validated <img> with graceful fallback.
     // Must precede the '[' link branch so the leading '!' is consumed.
     if (ch === '!' && text[index + 1] === '[') {
@@ -303,6 +463,10 @@ function startsBlock(lines, index) {
   if (!String(line).trim()) return true;
   return (
     FENCE_RE.test(line) ||
+    SINGLE_MATH_DOLLAR_RE.test(line) ||
+    SINGLE_MATH_BRACKET_RE.test(line) ||
+    (OPEN_MATH_DOLLAR_RE.test(line) && findMathBlockClose(lines, index, OPEN_MATH_DOLLAR_RE) !== -1) ||
+    (OPEN_MATH_BRACKET_RE.test(line) && findMathBlockClose(lines, index, CLOSE_MATH_BRACKET_RE) !== -1) ||
     QUOTE_RE.test(line) ||
     LIST_RE.test(line) ||
     HR_RE.test(line) ||
@@ -424,6 +588,40 @@ function blocks(lines) {
       if (index < lines.length) index += 1; // consume closing fence
       out.append(fenceNode(code.join('\n'), lang));
       continue;
+    }
+
+    const singleMathDollar = SINGLE_MATH_DOLLAR_RE.exec(line);
+    if (singleMathDollar && singleMathDollar[1].trim()) {
+      out.append(createMathNode(singleMathDollar[1].trim(), true));
+      index += 1;
+      continue;
+    }
+
+    const singleMathBracket = SINGLE_MATH_BRACKET_RE.exec(line);
+    if (singleMathBracket && singleMathBracket[1].trim()) {
+      out.append(createMathNode(singleMathBracket[1].trim(), true));
+      index += 1;
+      continue;
+    }
+
+    if (OPEN_MATH_DOLLAR_RE.test(line)) {
+      const closeIdx = findMathBlockClose(lines, index, OPEN_MATH_DOLLAR_RE);
+      if (closeIdx !== -1) {
+        const expr = lines.slice(index + 1, closeIdx).join('\n').trim();
+        if (expr) out.append(createMathNode(expr, true));
+        index = closeIdx + 1;
+        continue;
+      }
+    }
+
+    if (OPEN_MATH_BRACKET_RE.test(line)) {
+      const closeIdx = findMathBlockClose(lines, index, CLOSE_MATH_BRACKET_RE);
+      if (closeIdx !== -1) {
+        const expr = lines.slice(index + 1, closeIdx).join('\n').trim();
+        if (expr) out.append(createMathNode(expr, true));
+        index = closeIdx + 1;
+        continue;
+      }
     }
 
     if (QUOTE_RE.test(line)) {

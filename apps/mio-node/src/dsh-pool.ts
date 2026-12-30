@@ -24,6 +24,9 @@ export interface DshPoolTaskRequest {
   depth: number;
   scope: 'full' | 'readonly';
   model: string;
+  reasoningEffort?: 'off' | 'low' | 'high' | 'max';
+  generation?: number;
+  isSubagent?: boolean;
   prompt: string;
   cwd: string;
   seedMessages?: Array<{ role: string; content: string }>;
@@ -41,6 +44,8 @@ export interface DshPoolEvent {
   status?: string;
   result?: unknown;
   error?: unknown;
+  kind?: string;
+  summary?: string;
   reason?: { kind?: string; error?: { message?: string } };
   usage?: Record<string, unknown>;
   [key: string]: unknown;
@@ -67,17 +72,27 @@ export interface DshWarmPoolOptions {
 const DISABLED_PLUGINS = [
   'headless-runner',
   'session-title-llm',
+  'working-directory-context',
+  'agent-instructions',
   'tool-bash',
   'tool-pwsh',
   'tool-fs',
   'tool-fs-search',
   'tool-plugin-manager',
   'tool-web',
+  'tool-goal',
+  'tool-skill',
+  'tool-todo',
   'tool-subagent',
   'tool-subagent-fork',
   'tool-subagent-control',
   'tool-workflow',
   'tool-jobs',
+  'session-persistence-jsonl',
+  'session-query-sqlite',
+  'session-checkpoint-policy',
+  'agent-team',
+  'tool-agent-team',
 ];
 
 function writeMode0600(filePath: string, content: string): void {
@@ -169,6 +184,7 @@ export class DshWarmPool {
   private readonly opts: DshWarmPoolOptions;
   private readonly slots: PoolSlot[] = [];
   private readonly taskToSlot = new Map<string, PoolSlot>();
+  private onCompactionCommitted?: (ev: { conversationKey: string; conversationId: string; ownerKey: string; summary: string; taskId?: string }) => void;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private watchdogBusy = false;
   private closed = false;
@@ -283,6 +299,10 @@ export class DshWarmPool {
     };
   }
 
+  setOnCompactionCommitted(cb: (ev: { conversationKey: string; conversationId: string; ownerKey: string; summary: string; taskId?: string }) => void): void {
+    this.onCompactionCommitted = cb;
+  }
+
   private buildDaemonPatch(slotId: number): string {
     const bridgeJs = path.join(this.opts.repoRoot, 'packages', 'l1_dsh_engine', 'bridges', 'dsh-daemon-bridge.js');
     const toolsJs = path.join(this.opts.repoRoot, 'packages', 'l1_dsh_engine', 'bridges', 'dsh-mio-tools-plugin.js');
@@ -292,8 +312,19 @@ export class DshWarmPool {
     if (fs.existsSync(toolsJs)) {
       inserts.push({ id: 'mio-inprocess-tools', name: toolsJs });
     }
+    const compactThresholdRatio = Math.max(0.05, Math.min(0.9, Number(process.env.MIO_COMPACT_THRESHOLD_RATIO || 0.14) || 0.14));
+    const compactRetainTokens = Math.max(2048, Number(process.env.MIO_COMPACT_RETAIN_TOKENS || 16384) || 16384);
     const patchDoc: Array<Record<string, unknown>> = [
       ...DISABLED_PLUGINS.map((id) => ({ id, disabled: true })),
+      {
+        id: 'system-prompt',
+        config: {
+          includeHarnessIdentity: true,
+          includeRuntimeContext: true,
+          personaPrefix: 'You are MioAgent, an AI agent powered by the {{model}} model.',
+        },
+      },
+      { id: 'compaction-basic', config: { auto: true, thresholdRatio: compactThresholdRatio, retainTokens: compactRetainTokens } },
       { id: 'llm-deepseek', config: { baseURL: this.opts.llmBaseUrl } },
       { id: 'agent-default-model', config: { provider: 'deepseek-official', model: this.opts.defaultModel } },
       { insert: inserts },
@@ -411,7 +442,7 @@ export class DshWarmPool {
             reject(new Error(String((ev as any).message || 'DSH_DAEMON_FATAL')));
             return;
           }
-          if ((ev.type === 'pong' || ev.type === 'stats') && typeof (ev as any).id === 'string') {
+          if ((ev.type === 'pong' || ev.type === 'stats' || ev.type === 'compact_result') && typeof (ev as any).id === 'string') {
             const w = slot.ctrlWaiters.get((ev as any).id);
             if (w) {
               clearTimeout(w.timer);
@@ -421,6 +452,18 @@ export class DshWarmPool {
               }
               w.resolve(ev);
             }
+            return;
+          }
+          if (ev.type === 'compaction_committed') {
+            try {
+              this.onCompactionCommitted?.({
+                conversationKey: String((ev as any).conversationKey || ''),
+                conversationId: String((ev as any).conversationId || ''),
+                ownerKey: String((ev as any).ownerKey || ''),
+                summary: String((ev as any).summary || ''),
+                taskId: ev.taskId ? String(ev.taskId) : undefined,
+              });
+            } catch {}
             return;
           }
           if (ev.taskId) {
@@ -585,10 +628,13 @@ export class DshWarmPool {
           depth: req.depth,
           scope: req.scope,
           model: req.model,
+          reasoningEffort: req.reasoningEffort,
+          generation: Math.max(1, Number(req.generation || 1)),
+          isSubagent: Boolean(req.isSubagent),
           prompt: req.prompt,
           cwd: req.cwd,
           seedMessages: req.seedMessages,
-          disposeAfterTurn: req.disposeAfterTurn ?? true,
+          disposeAfterTurn: req.disposeAfterTurn ?? false,
         })}\n`);
       });
     } finally {
@@ -611,6 +657,63 @@ export class DshWarmPool {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  refreshAuth(conversationKey: string, taskId: string, capabilityToken: string): boolean {
+    const slot = this.taskToSlot.get(taskId) || (this.slots.length ? this.pickSlot(conversationKey) : null);
+    if (!slot || !slot.proc || !slot.ready || slot.proc.killed) return false;
+    try {
+      slot.proc.stdin.write(`${JSON.stringify({ op: 'refresh_auth', conversationKey, taskId, capabilityToken })}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  steerTask(conversationKey: string, taskId: string, text: string): boolean {
+    const slot = this.taskToSlot.get(taskId);
+    if (!slot || !slot.proc || !slot.ready || slot.proc.killed) return false;
+    try {
+      slot.proc.stdin.write(`${JSON.stringify({ op: 'steer', conversationKey, taskId, text })}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  injectNote(conversationKey: string, taskId: string, text: string): boolean {
+    const slot = this.taskToSlot.get(taskId);
+    if (!slot || !slot.proc || !slot.ready || slot.proc.killed) return false;
+    try {
+      slot.proc.stdin.write(`${JSON.stringify({ op: 'inject', conversationKey, taskId, text })}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async compactSession(conversationKey: string, timeoutMs = 45_000): Promise<{ ok: boolean; summary?: string; error?: string }> {
+    const slot = this.pickSlot(conversationKey);
+    if (!slot || !slot.proc || !slot.ready || slot.proc.killed) {
+      return { ok: false, error: 'NO_WARM_WORKER' };
+    }
+    try {
+      const ev = await new Promise<DshPoolEvent>((resolve, reject) => {
+        const id = `cmp-${crypto.randomBytes(4).toString('hex')}`;
+        const timer = setTimeout(() => {
+          slot.ctrlWaiters.delete(id);
+          reject(new Error('COMPACT_TIMEOUT'));
+        }, timeoutMs);
+        slot.ctrlWaiters.set(id, { resolve, timer });
+        slot.proc?.stdin.write(`${JSON.stringify({ op: 'compact', id, conversationKey })}\n`);
+      });
+      if (ev.ok === true && typeof ev.summary === 'string') {
+        return { ok: true, summary: ev.summary };
+      }
+      return { ok: false, error: String(ev.error || 'COMPACT_FAILED') };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || err) };
     }
   }
 
