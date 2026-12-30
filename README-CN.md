@@ -46,7 +46,7 @@
 可以把本仓库理解为一座**「样板房」**：
 
 - **成品定位（本样板是什么）**：这是一套将偏本地的 **DeepSeek Harness** 改造为可上服务器、可分布式部署的多租户云端智能体工作台——集成了真实桌面级云端 Chrome 浏览器沙盒、离线脚本沙盒、双层 Model Context Protocol 连接器、并行子代理与数据库持久化交互选择卡片，作为完整的运行样板与契约参考。
-- **毕设集成规划（L1 + L2 接入自动化预订）**：后续将把本项目的 **L1（DeepSeek Harness 热池与进程内工具桥接层）** 与 **L2（多租户控制面、会话状态管理、Model Context Protocol 映射与沙盒调度层）** 接入我的毕设项目，作为**自动化预订（Booking）流程的智能体框架**（可参考 [`examples/restaurant-booking/`](examples/restaurant-booking/) 中的餐厅预订接入示例）。
+- **毕设集成规划（L1 + L2 接入自动化预订）**：后续将把本项目的 **L1（DeepSeek Harness 热池与进程内工具桥接层）** 与 **L2（多租户控制面、会话状态管理、Model Context Protocol 映射与沙盒调度层）** 接入我的毕设项目，作为**自动化预订（Booking）流程的智能体框架**。
 - **后续演进设想（多真人 + 多智能体群聊开发）**：在不锁死当前单人对话模式的前提下，规划进一步演进为**多真人（群主 + 邀请成员）+ 多个平级智能体**的群聊协作工作台，采用聊天气泡形态，并内置两个协同子系统：一是**看板帖子系统**（智能体发帖、评论、`@其他智能体` 查看、结帖关闭隐藏），二是**即时内部通信**（类子代理实时通讯）。
 
 ### 设计灵感来源
@@ -254,6 +254,40 @@ npm run test:v4
 
 </details>
 
+## 📂 仓库目录与框架说明
+
+本仓库上传至 GitHub 的核心目录与模块职责如下：
+
+```text
+mioagent-demo/
+├── apps/
+│   ├── mio-node/            # v4 Node.js 控制面（鉴权、配额、消息树、选择卡片，入口 boot.mjs）
+│   └── mio_demo/            # 早期 Python 参考入口（boot.py）
+├── packages/
+│   ├── l1_dsh_engine/       # L1 DeepSeek Harness 桥接与 13 个进程内工具插件
+│   ├── l1-dsh-pool/         # L1 共享热池调度与优雅轮转封装
+│   ├── l2-kernel/           # L2 控制面核心编排与契约（Node.js）
+│   ├── l2_agent_kernel/     # L2 智能体编排参考实现（Python）
+│   ├── l3-enterprise/       # L3 企业级治理与多节点扩展能力
+│   ├── adapters-local/      # 单机本地适配器（SQLite 等）
+│   ├── adapters-cloud/      # 云端分布式适配器（PostgreSQL / Redis / MinIO）
+│   └── shared-protocol/     # 跨服务共享协议与类型定义
+├── services/
+│   ├── sandbox-browser/     # 云端真实 Chrome 桌面容器管理与 X11 推流服务（:8902）
+│   ├── sandbox-script/      # 离线脚本沙盒执行服务（--network=none）
+│   └── mcp-gateway/         # 统一远程 Model Context Protocol 网关与 AES-256-GCM 凭证注入
+├── web/                     # 免构建前端工作台（对话、公式排版、实时浏览器面板、交互卡片）
+├── dsh-standalone/          # 未改动的 DeepSeek Harness 运行时接入层、配置模板与 update-dsh.mjs
+├── deploy/                  # docker-compose.core.yml / docker-compose.enterprise.yml 编排配置
+├── examples/                # Chrome 桌面沙盒镜像 Dockerfile 及集成示例
+├── tests/                   # 架构契约、1,000 租户并发压测与端到端测试
+├── docs/                    # 架构图、性能曲线图与界面预览截图
+├── boot.mjs / boot.py       # 单机启动入口
+└── Dockerfile.*             # 服务与离线脚本沙盒构建文件
+```
+
+> 运行时密钥、本地数据与上游二进制（`model.env`、`.mcp_master.key`、`.mio-node-data/`、`*.sqlite*`、`dsh-standalone/.dsh-runtimes/`）均已在 [`.gitignore`](.gitignore) 中排除，不会上传至 GitHub。
+
 ## 🔗 使用的开源项目与链接
 
 | 开源项目 | 用途说明 |
@@ -262,5 +296,3 @@ npm run test:v4
 | **[Playwright](https://github.com/microsoft/playwright)** | 使用 `playwright-core` 通过 Chrome DevTools Protocol（`connectOverCDP`）附着桌面 Chrome，获取跨 iframe 可访问性树并执行页面交互 |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)**（[GitHub](https://github.com/modelcontextprotocol)） | 标准化外部工具与连接器接入协议 |
 | **[Node.js](https://nodejs.org/)** | 服务端运行时与内置 `node:sqlite` 存储 |
-
-延伸设计文档：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) · [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md)

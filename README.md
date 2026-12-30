@@ -46,7 +46,7 @@
 Think of this repository as a **reference showcase ("sample room")**:
 
 - **What this Demo is**: A server-hosted, multi-tenant cloud AI Agent workbench built by re-engineering local-first **DeepSeek Harness** for cloud deployment — combining a real-Chrome cloud browser sandbox, offline script execution, two-tier Model Context Protocol connectors, parallel subagents, and persistent interactive choice cards as a complete working showcase and contract reference.
-- **Graduation Project Integration (L1 + L2 for Automated Booking)**: Next, the **L1 (DeepSeek Harness warm pool &amp; in-process tool bridge)** and **L2 (multi-tenant control plane, conversation state, Model Context Protocol mapping, and sandbox orchestration)** layers will be extracted and integrated into my graduation project as the core agent framework for **automated reservation/booking workflows** (previewed by [`examples/restaurant-booking/`](examples/restaurant-booking/)).
+- **Graduation Project Integration (L1 + L2 for Automated Booking)**: Next, the **L1 (DeepSeek Harness warm pool &amp; in-process tool bridge)** and **L2 (multi-tenant control plane, conversation state, Model Context Protocol mapping, and sandbox orchestration)** layers will be extracted and integrated into my graduation project as the core agent framework for **automated reservation/booking workflows**.
 - **Future Vision — Multi-Human + Multi-Agent Group Chat Collaboration**: Keeping the current single-user mode unboxed, the next architectural stage explores a **multi-human (group owner + invited human members) + multiple peer agents** group-chat workspace featuring chat bubbles, an internal **Kanban / Forum Board** (agents post tasks, comment, `@mention` peers, and close/hide completed threads), and **instant inter-agent messaging**.
 
 ### Where the Ideas Come From
@@ -254,6 +254,40 @@ npm run test:v4
 
 </details>
 
+## 📂 Repository Structure &amp; Framework Overview
+
+Key directories committed to GitHub and their responsibilities:
+
+```text
+mioagent-demo/
+├── apps/
+│   ├── mio-node/            # v4 Node.js control plane (auth, quotas, message tree, choice cards; entry: boot.mjs)
+│   └── mio_demo/            # Legacy Python reference entry (boot.py)
+├── packages/
+│   ├── l1_dsh_engine/       # L1 DeepSeek Harness bridge & 13 in-process tool plugins
+│   ├── l1-dsh-pool/         # L1 shared warm-pool scheduler & graceful rotation
+│   ├── l2-kernel/           # L2 control-plane orchestration & contracts (Node.js)
+│   ├── l2_agent_kernel/     # L2 agent orchestration reference (Python)
+│   ├── l3-enterprise/       # L3 enterprise governance & multi-node extensions
+│   ├── adapters-local/      # Single-host local adapters (SQLite, etc.)
+│   ├── adapters-cloud/      # Distributed cloud adapters (PostgreSQL / Redis / MinIO)
+│   └── shared-protocol/     # Shared cross-service protocol & type definitions
+├── services/
+│   ├── sandbox-browser/     # Real-Chrome desktop container manager & X11 streaming service (:8902)
+│   ├── sandbox-script/      # Offline script sandbox execution service (--network=none)
+│   └── mcp-gateway/         # Centralized remote Model Context Protocol gateway & AES-256-GCM injection
+├── web/                     # Zero-build frontend workbench (chat, formulas, live browser, choice cards)
+├── dsh-standalone/          # Unmodified DeepSeek Harness wrapper, config templates & update-dsh.mjs
+├── deploy/                  # docker-compose.core.yml & docker-compose.enterprise.yml manifests
+├── examples/                # Chrome desktop sandbox Dockerfile & integration examples
+├── tests/                   # Architecture invariants, 1,000-tenant stress test & E2E tests
+├── docs/                    # Architecture diagrams, scaling curve charts & preview screenshots
+├── boot.mjs / boot.py       # Single-host startup entrypoints
+└── Dockerfile.*             # Service & offline script-sandbox Dockerfiles
+```
+
+> Runtime secrets, local data, and upstream binaries (`model.env`, `.mcp_master.key`, `.mio-node-data/`, `*.sqlite*`, `dsh-standalone/.dsh-runtimes/`) are excluded via [`.gitignore`](.gitignore) and never pushed to GitHub.
+
 ## 🔗 Open-Source Projects &amp; Links
 
 | Project | Role |
@@ -262,5 +296,3 @@ npm run test:v4
 | **[Playwright](https://github.com/microsoft/playwright)** | Uses `playwright-core` as a Chrome DevTools Protocol client (`connectOverCDP`) to attach to desktop Chrome for cross-iframe accessibility tree interaction |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** ([GitHub](https://github.com/modelcontextprotocol)) | Standardized connector and tool-calling protocol |
 | **[Node.js](https://nodejs.org/)** | Server runtime and built-in `node:sqlite` storage |
-
-Internal design docs: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) · [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md)
