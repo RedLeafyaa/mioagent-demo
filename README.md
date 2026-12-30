@@ -198,7 +198,7 @@ MIRROR_DEFAULT_MODEL=deepseek-v4.1-flash
 
 ```bash
 # Cloud Real-Chrome desktop image (requires base image dockerdemo/chrome-node:latest)
-docker build -t dockerdemo/chrome-desktop:latest -f examples/python-sandbox-images/chrome-desktop.Dockerfile .
+docker build -t dockerdemo/chrome-desktop:latest -f Dockerfile.chrome-desktop .
 
 # Offline script sandbox image
 docker build -t dockerdemo/mio-script-sandbox:latest -f Dockerfile.script-sandbox .
@@ -223,7 +223,6 @@ Visit **`http://127.0.0.1:8790`**. Health checks are exposed at `/healthz` on bo
 | **Single-Host Demo** | [`boot.mjs`](boot.mjs) + `npm run start:sandbox-browser` | Local evaluation, personal cloud server, live reference demo |
 | **Single-Server Docker** | [`deploy/docker-compose.core.yml`](deploy/docker-compose.core.yml) | Team server with SQLite + Docker sandboxes |
 | **Multi-Node Distributed** | [`deploy/docker-compose.enterprise.yml`](deploy/docker-compose.enterprise.yml) | High-concurrency production: Nginx gateway, multiple control-plane nodes (`brain-a` / `brain-b`), PostgreSQL, Redis, MinIO, standalone MCP &amp; sandbox services |
-| **Embed Into Your App** | [`examples/restaurant-booking/`](examples/restaurant-booking/) | Sample vertical integration connecting an existing business service over Model Context Protocol |
 
 <details>
 <summary><b>Environment Variables, Upgrades &amp; Testing</b></summary>
@@ -260,30 +259,26 @@ Key directories committed to GitHub and their responsibilities:
 
 ```text
 mioagent-demo/
-├── apps/
-│   ├── mio-node/            # v4 Node.js control plane (auth, quotas, message tree, choice cards; entry: boot.mjs)
-│   └── mio_demo/            # Legacy Python reference entry (boot.py)
+├── apps/mio-node/             # v4 Node.js control plane (auth, quotas, message tree, choice cards; entry: boot.mjs)
 ├── packages/
-│   ├── l1_dsh_engine/       # L1 DeepSeek Harness bridge & 13 in-process tool plugins
-│   ├── l1-dsh-pool/         # L1 shared warm-pool scheduler & graceful rotation
-│   ├── l2-kernel/           # L2 control-plane orchestration & contracts (Node.js)
-│   ├── l2_agent_kernel/     # L2 agent orchestration reference (Python)
-│   ├── l3-enterprise/       # L3 enterprise governance & multi-node extensions
-│   ├── adapters-local/      # Single-host local adapters (SQLite, etc.)
-│   ├── adapters-cloud/      # Distributed cloud adapters (PostgreSQL / Redis / MinIO)
-│   └── shared-protocol/     # Shared cross-service protocol & type definitions
+│   ├── l1_dsh_engine/bridges/ # L1 DeepSeek Harness bridge & 13 in-process tool plugins
+│   ├── l1-dsh-pool/           # L1 shared warm-pool scheduler & graceful rotation
+│   ├── l2-kernel/             # L2 control-plane orchestration & contracts
+│   ├── l3-enterprise/         # L3 enterprise governance & multi-node extensions
+│   ├── adapters-local/        # Single-host local adapters (SQLite, etc.)
+│   ├── adapters-cloud/        # Distributed cloud adapters (PostgreSQL / Redis / MinIO)
+│   └── shared-protocol/       # Shared cross-service protocol & type definitions
 ├── services/
-│   ├── sandbox-browser/     # Real-Chrome desktop container manager & X11 streaming service (:8902)
-│   ├── sandbox-script/      # Offline script sandbox execution service (--network=none)
-│   └── mcp-gateway/         # Centralized remote Model Context Protocol gateway & AES-256-GCM injection
-├── web/                     # Zero-build frontend workbench (chat, formulas, live browser, choice cards)
-├── dsh-standalone/          # Unmodified DeepSeek Harness wrapper, config templates & update-dsh.mjs
-├── deploy/                  # docker-compose.core.yml & docker-compose.enterprise.yml manifests
-├── examples/                # Chrome desktop sandbox Dockerfile & integration examples
-├── tests/                   # Architecture invariants, 1,000-tenant stress test & E2E tests
-├── docs/                    # Architecture diagrams, scaling curve charts & preview screenshots
-├── boot.mjs / boot.py       # Single-host startup entrypoints
-└── Dockerfile.*             # Service & offline script-sandbox Dockerfiles
+│   ├── sandbox-browser/       # Real-Chrome desktop container manager & X11 streaming service (:8902)
+│   ├── sandbox-script/        # Offline script sandbox execution service (--network=none)
+│   └── mcp-gateway/           # Centralized remote Model Context Protocol gateway & AES-256-GCM injection
+├── web/                       # Zero-build frontend workbench (chat, formulas, live browser, choice cards)
+├── dsh-standalone/            # Unmodified DeepSeek Harness wrapper, config templates & update-dsh.mjs
+├── deploy/                    # docker-compose.core.yml & docker-compose.enterprise.yml manifests
+├── tests/v4/                  # Architecture invariants, 1,000-tenant stress test & E2E tests
+├── docs/                      # 4 v4 architecture/curve SVGs & 3 live UI screenshots
+├── boot.mjs                   # Single-host startup entrypoint
+└── Dockerfile.{node-only,chrome-desktop,script-sandbox}
 ```
 
 > Runtime secrets, local data, and upstream binaries (`model.env`, `.mcp_master.key`, `.mio-node-data/`, `*.sqlite*`, `dsh-standalone/.dsh-runtimes/`) are excluded via [`.gitignore`](.gitignore) and never pushed to GitHub.

@@ -198,7 +198,7 @@ MIRROR_DEFAULT_MODEL=deepseek-v4.1-flash
 
 ```bash
 # 云端真实 Chrome 桌面镜像（需已有基础镜像 dockerdemo/chrome-node:latest）
-docker build -t dockerdemo/chrome-desktop:latest -f examples/python-sandbox-images/chrome-desktop.Dockerfile .
+docker build -t dockerdemo/chrome-desktop:latest -f Dockerfile.chrome-desktop .
 
 # 离线脚本沙盒镜像
 docker build -t dockerdemo/mio-script-sandbox:latest -f Dockerfile.script-sandbox .
@@ -223,7 +223,6 @@ MIO_DSH_POOL_SIZE=2 npm run start:node
 | **单机样板 Demo** | [`boot.mjs`](boot.mjs) + `npm run start:sandbox-browser` | 本地体验、个人云服务器、在线演示样板 |
 | **单机 Docker 化** | [`deploy/docker-compose.core.yml`](deploy/docker-compose.core.yml) | 小团队部署（SQLite + Docker 沙盒） |
 | **多节点分布式集群** | [`deploy/docker-compose.enterprise.yml`](deploy/docker-compose.enterprise.yml) | 高并发生产环境：Nginx 网关、多控制面节点（`brain-a` / `brain-b`）、PostgreSQL、Redis、MinIO 及独立 MCP / 沙盒服务 |
-| **嵌入自有业务 App** | [`examples/restaurant-booking/`](examples/restaurant-booking/) | 通过 Model Context Protocol 接入垂直业务（如餐厅预订） |
 
 <details>
 <summary><b>环境变量、升级与测试</b></summary>
@@ -260,30 +259,26 @@ npm run test:v4
 
 ```text
 mioagent-demo/
-├── apps/
-│   ├── mio-node/            # v4 Node.js 控制面（鉴权、配额、消息树、选择卡片，入口 boot.mjs）
-│   └── mio_demo/            # 早期 Python 参考入口（boot.py）
+├── apps/mio-node/             # v4 Node.js 控制面（鉴权、配额、消息树、选择卡片，入口 boot.mjs）
 ├── packages/
-│   ├── l1_dsh_engine/       # L1 DeepSeek Harness 桥接与 13 个进程内工具插件
-│   ├── l1-dsh-pool/         # L1 共享热池调度与优雅轮转封装
-│   ├── l2-kernel/           # L2 控制面核心编排与契约（Node.js）
-│   ├── l2_agent_kernel/     # L2 智能体编排参考实现（Python）
-│   ├── l3-enterprise/       # L3 企业级治理与多节点扩展能力
-│   ├── adapters-local/      # 单机本地适配器（SQLite 等）
-│   ├── adapters-cloud/      # 云端分布式适配器（PostgreSQL / Redis / MinIO）
-│   └── shared-protocol/     # 跨服务共享协议与类型定义
+│   ├── l1_dsh_engine/bridges/ # L1 DeepSeek Harness 桥接与 13 个进程内工具插件
+│   ├── l1-dsh-pool/           # L1 共享热池调度与优雅轮转封装
+│   ├── l2-kernel/             # L2 控制面核心编排与契约
+│   ├── l3-enterprise/         # L3 企业级治理与多节点扩展能力
+│   ├── adapters-local/        # 单机本地适配器（SQLite 等）
+│   ├── adapters-cloud/        # 云端分布式适配器（PostgreSQL / Redis / MinIO）
+│   └── shared-protocol/       # 跨服务共享协议与类型定义
 ├── services/
-│   ├── sandbox-browser/     # 云端真实 Chrome 桌面容器管理与 X11 推流服务（:8902）
-│   ├── sandbox-script/      # 离线脚本沙盒执行服务（--network=none）
-│   └── mcp-gateway/         # 统一远程 Model Context Protocol 网关与 AES-256-GCM 凭证注入
-├── web/                     # 免构建前端工作台（对话、公式排版、实时浏览器面板、交互卡片）
-├── dsh-standalone/          # 未改动的 DeepSeek Harness 运行时接入层、配置模板与 update-dsh.mjs
-├── deploy/                  # docker-compose.core.yml / docker-compose.enterprise.yml 编排配置
-├── examples/                # Chrome 桌面沙盒镜像 Dockerfile 及集成示例
-├── tests/                   # 架构契约、1,000 租户并发压测与端到端测试
-├── docs/                    # 架构图、性能曲线图与界面预览截图
-├── boot.mjs / boot.py       # 单机启动入口
-└── Dockerfile.*             # 服务与离线脚本沙盒构建文件
+│   ├── sandbox-browser/       # 云端真实 Chrome 桌面容器管理与 X11 推流服务（:8902）
+│   ├── sandbox-script/        # 离线脚本沙盒执行服务（--network=none）
+│   └── mcp-gateway/           # 统一远程 Model Context Protocol 网关与 AES-256-GCM 凭证注入
+├── web/                       # 免构建前端工作台（对话、公式排版、实时浏览器面板、交互卡片）
+├── dsh-standalone/            # 未改动的 DeepSeek Harness 运行时接入层、配置模板与 update-dsh.mjs
+├── deploy/                    # docker-compose.core.yml / docker-compose.enterprise.yml 编排配置
+├── tests/v4/                  # 架构契约、1,000 租户并发压测与端到端测试
+├── docs/                      # 4 张 v4 架构/曲线 SVG 与 3 张界面实拍截图
+├── boot.mjs                   # 单机启动入口
+└── Dockerfile.{node-only,chrome-desktop,script-sandbox}
 ```
 
 > 运行时密钥、本地数据与上游二进制（`model.env`、`.mcp_master.key`、`.mio-node-data/`、`*.sqlite*`、`dsh-standalone/.dsh-runtimes/`）均已在 [`.gitignore`](.gitignore) 中排除，不会上传至 GitHub。

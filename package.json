@@ -15,8 +15,7 @@
     "packages/l2-kernel",
     "services/mcp-gateway",
     "services/sandbox-script",
-    "services/sandbox-browser",
-    "examples/restaurant-booking"
+    "services/sandbox-browser"
   ],
   "scripts": {
     "start:slim": "MIO_PROFILE=slim node packages/l2-kernel/src/boot.ts",
@@ -25,7 +24,6 @@
     "start:mcp-gateway": "node services/mcp-gateway/src/server.ts",
     "start:sandbox-script": "node services/sandbox-script/src/server.ts",
     "start:sandbox-browser": "node services/sandbox-browser/src/server.ts",
-    "start:restaurant-mcp": "node examples/restaurant-booking/src/booking-mcp-server.ts",
     "test:v4": "node --test tests/v4/test_v4_e2e.ts",
     "test:v4:arch": "node --test tests/v4/test_v4_architecture_suite.ts",
     "start:node": "node boot.mjs --host=0.0.0.0 --port=8790"

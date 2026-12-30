@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,15 +10,42 @@ import { MioKernel } from '../../packages/l2-kernel/src/index.ts';
 import { KataMicroVmDriver, POSTGRES_RLS_DDL, S3SessionBlobStore } from '../../packages/adapters-cloud/src/index.ts';
 import { LlmRouter, OidcAuthAdapter, RbacEngine } from '../../packages/l3-enterprise/src/index.ts';
 import { assertSafeUserMcpUrl, McpGateway } from '../../services/mcp-gateway/src/server.ts';
-import { createRestaurantBookingServer } from '../../examples/restaurant-booking/src/booking-mcp-server.ts';
+
+function createMockBookingMcpServer(): http.Server {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    if (req.method === 'POST' && url.pathname === '/mcp/call') {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const args = (body.arguments ?? {}) as Record<string, unknown>;
+      if (body.tool === 'create_booking') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({
+          ok: true,
+          booking: {
+            bookingId: `BK-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+            guestName: String(args.guestName ?? 'Guest'),
+            partySize: Number(args.partySize ?? 2),
+            timeSlot: String(args.timeSlot ?? '19:00'),
+            tableId: 'T1(2p)',
+            status: 'confirmed',
+          },
+        }));
+      }
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+  });
+}
 
 function tmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('1. Slim Profile (Restaurant Booking): zero sandboxes + live booking MCP turn', async () => {
+test('1. Slim Profile (Remote MCP Booking): zero sandboxes + live booking MCP turn', async () => {
   const dir = tmpDir('mio-slim-');
-  const bookingServer = createRestaurantBookingServer();
+  const bookingServer = createMockBookingMcpServer();
   await new Promise<void>((r) => bookingServer.listen(0, '127.0.0.1', r));
   const bPort = (bookingServer.address() as { port: number }).port;
 
