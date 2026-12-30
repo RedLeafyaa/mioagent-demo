@@ -7,11 +7,11 @@
 **将偏本地化的 DeepSeek Harness 改造为可分布式部署、可嵌入业务的多租户云端智能体平台与样板房，核心亮点是真实桌面级云端 Chrome 浏览器沙盒。**
 
 [![Live Demo](https://img.shields.io/badge/在线样板-agentdemo.mioai.cloud-c25d3a?style=flat-square)](https://agentdemo.mioai.cloud/)
-[![DeepSeek Harness](https://img.shields.io/badge/内核-DeepSeek%20Harness-1f7a5c?style=flat-square)](#项目定位与设计灵感)
+[![DeepSeek Harness](https://img.shields.io/badge/内核-DeepSeek%20Harness-1f7a5c?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
 [![Cloud Chrome Sandbox](https://img.shields.io/badge/沙盒-真实%20Chrome%20桌面-2d5a7b?style=flat-square)](#1-真实-chrome-云端浏览器沙盒核心特性)
 [![Service-Separated](https://img.shields.io/badge/架构-服务分离分布式-6e6459?style=flat-square)](#架构与部署)
 
-[在线样板](https://agentdemo.mioai.cloud/) · [定位与灵感](#-项目定位与设计灵感) · [核心特性](#-核心特性) · [缓存架构管理](#-缓存架构管理) · [架构与部署](#-架构与部署) · [开源项目与链接](#-使用的开源项目与链接)
+[在线样板](https://agentdemo.mioai.cloud/) · [定位与灵感](#-项目定位与设计灵感) · [核心特性](#-核心特性) · [缓存架构管理](#-缓存架构管理) · [内存与并发优化](#-内存与并发性能优化) · [架构与部署](#-架构与部署) · [开源项目与链接](#-使用的开源项目与链接)
 
 [English](README.md) | **简体中文**
 
@@ -123,6 +123,40 @@
 
 ---
 
+## 🚀 内存与并发性能优化
+
+把本地单人优先的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 与真实桌面 Chrome 搬上多租户服务器，最大的现实瓶颈是**进程数与内存随并发线性膨胀**。MioAgent Demo 在不修改 DeepSeek Harness 上游源码的前提下，从**引擎热池化**与**云端浏览器单容器双模式复用**两个维度做了系统性优化：
+
+### 1. DeepSeek Harness 共享热池与零子进程工具架构
+
+- **传统直搬的瓶颈**：原生 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 面向本地单人工作区设计，每个实例维护独立进程，且配置的 `stdio` 类型 Model Context Protocol 工具会各自拉起子进程。若在云端按人起独立实例（单内核线性扩容，约 `190.6 MB / 会话`），或按早期多租户封装方式每轮临时拉起 `1 个 DeepSeek Harness + 4 个 stdio 子进程 = 5 个进程`（约 `350–550 MB / 并发`），4C8G 服务器仅能支撑十余至四十余个并发。
+- **MioAgent Demo 的优化方案**：服务端仅常驻固定 **2–4 个精简版共享热进程**（禁用 23 个宿主机本地插件，单进程基线约 `190.6 MB`，配合 **512 MB RSS / 3,000 任务优雅轮转**），将 13 个平台核心工具直接实现为进程内原生插件（通过带外 HMAC 能力令牌鉴权回调控制面，**零 `stdio` 子进程**）；用户自定义的远程 Model Context Protocol 连接器统一收口至服务端 `McpGateway` 连接池，不占用工作进程子进程配额。
+
+![Engine Memory Scaling Curve — Concurrency N from 0 to 1000](docs/v4-bench-engine.svg)
+
+| 对比指标 | 早期 1+4 多进程方案 | 单内核 / 会话（无 `stdio`） | MioAgent Demo 共享热池 |
+| :--- | :--- | :--- | :--- |
+| **内存增长函数** | `M(N) ≈ 0.45 · N GB`（`350–550 MB/轮`） | `M(N) ≈ 0.1906 · N GB`（线性外推） | `M(N) = 0.3812 + 0.0000788 · N GB`（2 进程） |
+| **单并发新增进程** | **5 个**（1 内核 + 4 `stdio` MCP） | **1 个**（独立内核进程） | **0 个**（13 个进程内工具） |
+| **8 GB 服务器上限 / 实测** | 约 `N ≈ 18` 并发触顶 | 约 `N ≈ 42` 并发触顶 | **1,000 / 1,000 并发压测通过**，总增量仅 **78.8 MB** |
+
+### 2. 云端浏览器单容器双模式：更省资源，让同用户更多对话并发用上浏览器
+
+- **传统方案的瓶颈**：常规“一对话一容器”模式中，每个桌面 Chrome 容器常驻约 **200–300 MB**。若同一用户需要同时在多个对话里操作网页，或者 20 路窗口并行运行，就需要 20 个完整容器（约 **4–6 GB**），多数平台被迫把单用户并发浏览器限制为 1 个。
+- **单容器 × 3 资料槽位 + 双浏览模式**：我们在单个 `dockerdemo/chrome-desktop` 容器内共享同一套 Chrome 引擎与虚拟桌面底座，通过独立的 `--profile-directory` 最多并行承载 **3 个窗口槽位**（每个槽位独立推流至各自对话、互不抢屏，支持随时人工接管），并额外提供**按对话独立资料模式**，让同一用户在节省服务器资源的前提下拥有更多并发浏览器会话：
+  - **保留登录态模式（`Default` 资料目录）**：多对话各自独立窗口与标签页，但共享登录态，日常查资料或操作同一平台免重复登录。
+  - **按对话独立资料模式（`Iso_<n>` 独立资料目录）**：为每个对话分配独立 Cookie、本地存储与登录态，互不串号、关闭即清理，适合多账号切换或隐私任务；同时依旧复用同一容器底座，无需新起整套 Docker 容器（配驱动层零日志滞留与 10 分钟闲置自动回收）。
+
+![Cloud Real-Chrome Memory Scaling Curve — Windows W from 0 to 20](docs/v4-bench-browser.svg)
+
+| 对比维度 | 传统「一对话一容器」（`C = W`） | MioAgent Demo「单容器双模式 × 3 槽位」（`C = ⌈W/3⌉`） |
+| :--- | :--- | :--- |
+| **容器数与模式** | 1 窗口 = 1 容器，单一隔离模式 | 最多 **3 窗口共享 1 容器**，支持「保留登录态」与「按对话独立资料」双模式 |
+| **3 路并发实测** | 3 容器 · 约 **600–900 MB**（均值 `750 MB`） | 1 容器 · 实测约 **323 MB**（节省约 **57%–64%** 内存） |
+| **20 路并发累计（公式外推）** | 20 容器 · 约 **5.00 GB**（区间 `4–6 GB`） | 7 容器 · 约 **2.21 GB**（**少 65% 容器**，节省约 **56%–60%** 内存） |
+
+---
+
 ## 🏗️ 架构与部署
 
 ![MioAgent Demo — Distributed DeepSeek Harness Cloud Architecture](docs/v4-architecture.svg)
@@ -221,7 +255,7 @@ npm run test:v4
 
 | 开源项目 | 用途说明 |
 | :--- | :--- |
-| **DeepSeek Harness** | 核心智能体运行时（位于 `dsh-standalone/`，上游源码零修改） |
+| **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)** | 核心智能体运行时（位于 `dsh-standalone/`，上游源码零修改） |
 | **[Playwright](https://github.com/microsoft/playwright)** | 使用 `playwright-core` 通过 Chrome DevTools Protocol（`connectOverCDP`）附着桌面 Chrome，获取跨 iframe 可访问性树并执行页面交互 |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)**（[GitHub](https://github.com/modelcontextprotocol)） | 标准化外部工具与连接器接入协议 |
 | **[Node.js](https://nodejs.org/)** | 服务端运行时与内置 `node:sqlite` 存储 |

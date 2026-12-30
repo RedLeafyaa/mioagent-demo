@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 556" width="1120" height="556" role="img" aria-label="Engine Memory Scaling Curve — Concurrency N from 0 to 1000">
+  <defs>
+    <style>
+      .t-title  { font: 700 20.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #231f1b; }
+      .t-sub    { font: 400 12.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #6e6459; }
+      .t-axis   { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #574f46; }
+      .t-tick   { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #756b5f; }
+      .t-end    { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+      .t-endsub { font: 500 10.2px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6e6459; }
+      .t-pill   { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+      .t-badge  { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .t-leg-t  { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #231f1b; }
+      .t-leg-f  { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .t-leg-d  { font: 400 10.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #6e6459; }
+      .t-note   { font: 400 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #8a7f72; }
+    </style>
+    <linearGradient id="warm-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1f7a5c" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1f7a5c" stop-opacity="0.03"/>
+    </linearGradient>
+    <filter id="soft-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#2a2117" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0" y="0" width="1120" height="556" rx="20" fill="#fcfaf6" stroke="#e5ddd0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="34" y="26" width="9" height="44" rx="4.5" fill="#1f7a5c"/>
+  <text x="54" y="47" class="t-title">Engine Memory Scaling Curve — Concurrency N ∈ [0, 1,000]</text>
+  <text x="54" y="67" class="t-sub">Log-Scale Memory Footprint (GB) · Per-Turn Multi-Process (1+4) vs. Single Kernel / Session vs. MioAgent Shared Warm Pool</text>
+
+  <!-- Header Badge -->
+  <rect x="866" y="34" width="220" height="28" rx="14" fill="#e8f3ee" stroke="#c3dfd2"/>
+  <text x="976" y="52" text-anchor="middle" class="t-badge" fill="#1f7a5c">1,000/1,000 Stress · +78.8 MB Δ</text>
+
+  <!-- Plot Panel Background -->
+  <rect x="92" y="116" width="826" height="310" rx="4" fill="#fffdf9" stroke="#ddd4c6" stroke-width="1.2"/>
+
+  <!-- Gridlines & Ticks -->
+  
+      <line x1="92" y1="426" x2="918" y2="426" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="430" text-anchor="end" class="t-tick">0.1 GB</text>
+      <line x1="92" y1="369.2" x2="918" y2="369.2" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="373.2" text-anchor="end" class="t-tick">0.5 GB</text>
+      <line x1="92" y1="344.7" x2="918" y2="344.7" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="348.7" text-anchor="end" class="t-tick">1 GB</text>
+      <line x1="92" y1="263.4" x2="918" y2="263.4" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="267.4" text-anchor="end" class="t-tick">10 GB</text>
+      <line x1="92" y1="206.6" x2="918" y2="206.6" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="210.6" text-anchor="end" class="t-tick">50 GB</text>
+      <line x1="92" y1="182.1" x2="918" y2="182.1" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="186.1" text-anchor="end" class="t-tick">100 GB</text>
+      <line x1="92" y1="125.3" x2="918" y2="125.3" stroke="#ebe3d6" stroke-width="1"/>
+      <text x="82" y="129.3" text-anchor="end" class="t-tick">500 GB</text>
+  
+        <line x1="92" y1="116" x2="92" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="92" y1="426" x2="92" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="92" y="446" text-anchor="middle" class="t-tick">0</text>
+<line x1="133.3" y1="426" x2="133.3" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="174.6" y1="116" x2="174.6" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="174.6" y1="426" x2="174.6" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="174.6" y="446" text-anchor="middle" class="t-tick">100</text>
+<line x1="215.9" y1="426" x2="215.9" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="257.2" y1="116" x2="257.2" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="257.2" y1="426" x2="257.2" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="257.2" y="446" text-anchor="middle" class="t-tick">200</text>
+<line x1="298.5" y1="426" x2="298.5" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="339.8" y1="116" x2="339.8" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="339.8" y1="426" x2="339.8" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="339.8" y="446" text-anchor="middle" class="t-tick">300</text>
+<line x1="381.1" y1="426" x2="381.1" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="422.4" y1="116" x2="422.4" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="422.4" y1="426" x2="422.4" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="422.4" y="446" text-anchor="middle" class="t-tick">400</text>
+<line x1="463.7" y1="426" x2="463.7" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="505" y1="116" x2="505" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="505" y1="426" x2="505" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="505" y="446" text-anchor="middle" class="t-tick">500</text>
+<line x1="546.3" y1="426" x2="546.3" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="587.6" y1="116" x2="587.6" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="587.6" y1="426" x2="587.6" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="587.6" y="446" text-anchor="middle" class="t-tick">600</text>
+<line x1="628.9" y1="426" x2="628.9" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="670.2" y1="116" x2="670.2" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="670.2" y1="426" x2="670.2" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="670.2" y="446" text-anchor="middle" class="t-tick">700</text>
+<line x1="711.5" y1="426" x2="711.5" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="752.8" y1="116" x2="752.8" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="752.8" y1="426" x2="752.8" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="752.8" y="446" text-anchor="middle" class="t-tick">800</text>
+<line x1="794.1" y1="426" x2="794.1" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="835.4" y1="116" x2="835.4" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="835.4" y1="426" x2="835.4" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="835.4" y="446" text-anchor="middle" class="t-tick">900</text>
+<line x1="876.7" y1="426" x2="876.7" y2="429" stroke="#dfd6c8" stroke-width="1"/>
+
+        <line x1="918" y1="116" x2="918" y2="426" stroke="#efe8dc" stroke-width="1"/>
+        <line x1="918" y1="426" x2="918" y2="431" stroke="#c9beae" stroke-width="1.2"/>
+        <text x="918" y="446" text-anchor="middle" class="t-tick">1000</text>
+
+  <!-- 8 GB Server Ceiling Line -->
+  <line x1="92" y1="271.3" x2="918" y2="271.3" stroke="#b44a32" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <rect x="330" y="247.3" width="218" height="19" rx="9.5" fill="#fdf2ef" stroke="#eccbc2" stroke-width="1"/>
+  <text x="439" y="260.3" text-anchor="middle" class="t-badge" fill="#a63f28">8 GB Server Ceiling (4C8G Host)</text>
+
+  <!-- Uncertainty Band for 1+4 (350–550 MB / turn) -->
+  <path d="M92.8,365.8 L93.7,341.3 L94.5,327 L95.3,316.9 L96.1,309 L97.8,297.1 L100.3,284.5 L103.6,272.6 L106.7,264.2 L110.2,256.7 L115.1,248.1 L120.9,240.3 L126.7,233.9 L133.3,227.7 L145.7,218.4 L158.1,211.1 L174.6,203.2 L195.3,195.3 L215.9,188.9 L240.7,182.4 L273.7,175.4 L306.8,169.5 L339.8,164.4 L381.1,159 L422.4,154.3 L463.7,150.1 L505,146.4 L554.6,142.4 L604.1,138.8 L653.7,135.5 L703.2,132.5 L752.8,129.8 L802.4,127.2 L851.9,124.8 L885,123.3 L918,121.9 L918,137.9 L885,139.3 L851.9,140.8 L802.4,143.2 L752.8,145.7 L703.2,148.5 L653.7,151.5 L604.1,154.7 L554.6,158.3 L505,162.3 L463.7,166.1 L422.4,170.2 L381.1,174.9 L339.8,180.4 L306.8,185.4 L273.7,191.3 L240.7,198.4 L215.9,204.8 L195.3,211.3 L174.6,219.2 L158.1,227 L145.7,234.4 L133.3,243.6 L126.7,249.8 L120.9,256.2 L115.1,264.1 L110.2,272.6 L106.7,280.1 L103.6,288.6 L100.3,300.5 L97.8,313.1 L96.1,324.9 L95.3,332.8 L94.5,343 L93.7,357.3 L92.8,381.8 Z" fill="#c25d3a" opacity="0.09"/>
+
+  <!-- Shaded Area under Warm Pool Curve -->
+  <path d="M92,426 L92,378.8 L133.3,378.4 L174.6,378 L215.9,377.7 L257.2,377.3 L298.5,377 L339.8,376.6 L381.1,376.3 L422.4,375.9 L463.7,375.6 L505,375.3 L546.3,374.9 L587.6,374.6 L628.9,374.3 L670.2,374 L711.5,373.7 L752.8,373.3 L794.1,373 L835.4,372.7 L876.7,372.4 L918,372.1 L918,426 Z" fill="url(#warm-grad)"/>
+
+  <!-- Vertical comparison bracket at N=820 -->
+  <line x1="769.3" y1="136" x2="769.3" y2="373.2" stroke="#1f7a5c" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.65"/>
+  <circle cx="769.3" cy="136" r="3" fill="#c25d3a"/>
+  <circle cx="769.3" cy="166.3" r="3" fill="#2d5a7b"/>
+  <circle cx="769.3" cy="373.2" r="3" fill="#1f7a5c"/>
+  <rect x="687.3" y="294" width="164" height="38" rx="9" fill="#e8f3ee" stroke="#bddacb" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="769.3" y="310" text-anchor="middle" class="t-pill" fill="#165c44">~415× – 978× Less RAM</text>
+  <text x="769.3" y="324" text-anchor="middle" class="t-endsub" fill="#1f7a5c">@ N = 1,000 concurrent</text>
+
+  <!-- Three Mathematical Curves -->
+  <path d="M92.8,372.9 L93.7,348.4 L94.5,334.1 L95.3,323.9 L96.1,316.1 L97.8,304.2 L100.3,291.6 L103.6,279.7 L106.7,271.3 L110.2,263.7 L115.1,255.2 L120.9,247.4 L126.7,240.9 L133.3,234.8 L145.7,225.5 L158.1,218.2 L174.6,210.3 L195.3,202.4 L215.9,196 L240.7,189.5 L273.7,182.4 L306.8,176.5 L339.8,171.5 L381.1,166.1 L422.4,161.3 L463.7,157.2 L505,153.5 L554.6,149.5 L604.1,145.9 L653.7,142.6 L703.2,139.6 L752.8,136.9 L802.4,134.3 L851.9,131.9 L885,130.4 L918,129" fill="none" stroke="#c25d3a" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M92.8,403.2 L93.7,378.8 L94.5,364.4 L95.3,354.3 L96.1,346.4 L97.8,334.5 L100.3,321.9 L103.6,310 L106.7,301.6 L110.2,294.1 L115.1,285.6 L120.9,277.7 L126.7,271.3 L133.3,265.1 L145.7,255.8 L158.1,248.5 L174.6,240.6 L195.3,232.7 L215.9,226.3 L240.7,219.9 L273.7,212.8 L306.8,206.9 L339.8,201.8 L381.1,196.4 L422.4,191.7 L463.7,187.5 L505,183.8 L554.6,179.8 L604.1,176.2 L653.7,172.9 L703.2,169.9 L752.8,167.2 L802.4,164.6 L851.9,162.3 L885,160.8 L918,159.3" fill="none" stroke="#2d5a7b" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M92,378.8 L133.3,378.4 L174.6,378 L215.9,377.7 L257.2,377.3 L298.5,377 L339.8,376.6 L381.1,376.3 L422.4,375.9 L463.7,375.6 L505,375.3 L546.3,374.9 L587.6,374.6 L628.9,374.3 L670.2,374 L711.5,373.7 L752.8,373.3 L794.1,373 L835.4,372.7 L876.7,372.4 L918,372.1" fill="none" stroke="#1f7a5c" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Crossing Markers at 8 GB Ceiling -->
+  <circle cx="106.7" cy="271.3" r="5" fill="#fffdf9" stroke="#c25d3a" stroke-width="2.4"/>
+  <polyline points="106.7,266.3 106.7,225.3 118.7,225.3" fill="none" stroke="#c25d3a" stroke-width="1.2"/>
+  <rect x="118.7" y="214.3" width="128" height="21" rx="6" fill="#fcf1ed" stroke="#e8c7ba" stroke-width="1"/>
+  <text x="182.7" y="228.3" text-anchor="middle" class="t-badge" fill="#a8492a">1+4 hits 8 GB @ N≈18</text>
+
+  <circle cx="126.7" cy="271.3" r="5" fill="#fffdf9" stroke="#2d5a7b" stroke-width="2.4"/>
+  <polyline points="126.7,276.3 126.7,301.3 140.7,301.3" fill="none" stroke="#2d5a7b" stroke-width="1.2"/>
+  <rect x="140.7" y="290.3" width="152" height="21" rx="6" fill="#edf4f8" stroke="#c1d5e3" stroke-width="1"/>
+  <text x="216.7" y="304.3" text-anchor="middle" class="t-badge" fill="#234c69">1-kernel hits 8 GB @ N≈42</text>
+
+  <!-- Subtle Midpoint Dots at N=500 -->
+  <circle cx="505" cy="153.5" r="3.6" fill="#c25d3a" stroke="#fffdf9" stroke-width="1.4"/>
+  <text x="505" y="143.5" text-anchor="middle" class="t-badge" fill="#a8492a">225 GB</text>
+  <circle cx="505" cy="183.8" r="3.6" fill="#2d5a7b" stroke="#fffdf9" stroke-width="1.4"/>
+  <text x="505" y="199.8" text-anchor="middle" class="t-badge" fill="#234c69">95.3 GB</text>
+  <circle cx="505" cy="375.3" r="3.6" fill="#1f7a5c" stroke="#fffdf9" stroke-width="1.4"/>
+  <text x="505" y="365.3" text-anchor="middle" class="t-badge" fill="#186349">0.42 GB</text>
+
+  <!-- Endpoint Markers & Right-Margin Labels (N=1,000) -->
+  <circle cx="918" cy="129" r="5" fill="#c25d3a" stroke="#fffdf9" stroke-width="1.8"/>
+  <text x="929" y="127" class="t-end" fill="#b34d2c">450 GB</text>
+  <text x="929" y="141" class="t-endsub">1+4 Multi-Process (350–550)</text>
+
+  <circle cx="918" cy="159.3" r="5" fill="#2d5a7b" stroke="#fffdf9" stroke-width="1.8"/>
+  <text x="929" y="157.3" class="t-end" fill="#234c69">190.6 GB</text>
+  <text x="929" y="171.3" class="t-endsub">Single Kernel / Session</text>
+
+  <circle cx="918" cy="372.1" r="5.5" fill="#1f7a5c" stroke="#fffdf9" stroke-width="2"/>
+  <text x="929" y="369.1" class="t-end" fill="#186349">0.46 GB</text>
+  <text x="929" y="383.1" class="t-endsub">Shared Warm Pool (+78.8 MB)</text>
+
+  <!-- Axes Labels -->
+  <text x="505" y="467" text-anchor="middle" class="t-axis">Concurrent Sessions / Requests (N)</text>
+  <text x="26" y="271" text-anchor="middle" class="t-axis" transform="rotate(-90 26 271)">Memory Footprint (GB · Log₁₀ Scale)</text>
+
+  <!-- Bottom 3-Card Legend -->
+  <g filter="url(#soft-shadow)">
+    <rect x="34" y="482" width="338" height="58" rx="10" fill="#fffdf9" stroke="#e8cfc5" stroke-width="1.2"/>
+    <rect x="48" y="497" width="18" height="4" rx="2" fill="#c25d3a"/>
+    <text x="74" y="503" class="t-leg-t">1+4 Multi-Process (Early Wrapper)</text>
+    <text x="48" y="520" class="t-leg-f" fill="#b34d2c">M(N) ≈ 0.45 · N GB  (band: 0.35–0.55 GB/turn)</text>
+    <text x="48" y="533" class="t-leg-d">1 DeepSeek Harness + 4 stdio MCP child processes per turn</text>
+
+    <rect x="388" y="482" width="338" height="58" rx="10" fill="#fffdf9" stroke="#c8d9e5" stroke-width="1.2"/>
+    <rect x="402" y="497" width="18" height="4" rx="2" fill="#2d5a7b"/>
+    <text x="428" y="503" class="t-leg-t">Single Kernel per Session (No stdio)</text>
+    <text x="402" y="520" class="t-leg-f" fill="#234c69">M(N) ≈ 0.1906 · N GB  (linear extrapolation)</text>
+    <text x="402" y="533" class="t-leg-d">Dedicated native DeepSeek Harness process per active user</text>
+
+    <rect x="742" y="482" width="344" height="58" rx="10" fill="#f4faf7" stroke="#b9d8c9" stroke-width="1.3"/>
+    <rect x="756" y="497" width="18" height="4" rx="2" fill="#1f7a5c"/>
+    <text x="782" y="503" class="t-leg-t">MioAgent Shared Warm Pool (v4)</text>
+    <text x="756" y="520" class="t-leg-f" fill="#186349">M(N) = 0.3812 + 0.0000788 · N GB  (2 workers)</text>
+    <text x="756" y="533" class="t-leg-d">13 in-process tools · 0 stdio · 512 MB graceful rotation cap</text>
+  </g>
+</svg>

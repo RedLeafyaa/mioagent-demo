@@ -7,11 +7,11 @@
 **Bringing local-first DeepSeek Harness to distributed cloud servers — a reference showcase ("sample room") and embeddable AI Agent platform centered on a real-Chrome cloud browser sandbox.**
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-agentdemo.mioai.cloud-c25d3a?style=flat-square)](https://agentdemo.mioai.cloud/)
-[![DeepSeek Harness](https://img.shields.io/badge/Built%20on-DeepSeek%20Harness-1f7a5c?style=flat-square)](#positioning--design-inspirations)
+[![DeepSeek Harness](https://img.shields.io/badge/Built%20on-DeepSeek%20Harness-1f7a5c?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
 [![Cloud Chrome Sandbox](https://img.shields.io/badge/Sandbox-Real%20Chrome%20Desktop-2d5a7b?style=flat-square)](#1-real-chrome-cloud-browser-sandbox)
 [![Service-Separated](https://img.shields.io/badge/Architecture-Service--Separated-6e6459?style=flat-square)](#architecture--deployment)
 
-[Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Caching Architecture](#-kv-cache--context-caching-architecture) · [Architecture &amp; Deployment](#-architecture--deployment) · [Open-Source Projects](#-open-source-projects--links)
+[Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Caching Architecture](#-kv-cache--context-caching-architecture) · [Memory &amp; Concurrency](#-memory--concurrency-optimization) · [Architecture &amp; Deployment](#-architecture--deployment) · [Open-Source Projects](#-open-source-projects--links)
 
 **English** | [简体中文](README-CN.md)
 
@@ -123,6 +123,40 @@ Multi-turn and multi-tenant agent workloads quickly get expensive if every turn 
 
 ---
 
+## 🚀 Memory &amp; Concurrency Optimization
+
+Bringing local-first [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and real desktop Chrome to multi-tenant cloud servers hits one hard wall first: **process count and memory scale linearly with concurrency**. Without modifying upstream DeepSeek Harness source code, MioAgent Demo addresses this on two fronts: **engine warm pooling** and **dual-mode single-container Chrome concurrency**.
+
+### 1. DeepSeek Harness Shared Warm Pool &amp; Zero-Subprocess Tools
+
+- **Why naive cloud ports stall**: Native [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) is designed for a single-user local workspace — each instance runs its own process and spawns child processes for configured `stdio` Model Context Protocol servers. Giving every active user a dedicated kernel (`~190.6 MB / session`), or spawning `1 DeepSeek Harness + 4 stdio MCP = 5 processes` per concurrent turn (`350–550 MB / turn`) as in early multi-tenant wrappers, exhausts an 8 GB host at roughly 18–42 concurrent sessions.
+- **MioAgent Demo's solution**: Keep a fixed pool of **2–4 slim shared warm workers** (23 host-local plugins disabled, `~190.6 MB` baseline each, graceful **512 MB RSS / 3,000-task drain-and-rotate** so in-flight streams never drop). All 13 core platform tools run as **in-process native plugins** authorized via out-of-band HMAC capability tokens (**zero `stdio` child processes**), while user-configured remote Model Context Protocol connectors terminate in the pooled control-plane `McpGateway`.
+
+![Engine Memory Scaling Curve — Concurrency N from 0 to 1000](docs/v4-bench-engine.svg)
+
+| Metric | Early 1+4 Multi-Process | Single Kernel / Session (No `stdio`) | MioAgent Demo Shared Warm Pool |
+| :--- | :--- | :--- | :--- |
+| **Memory Scaling Function** | `M(N) ≈ 0.45 · N GB` (`350–550 MB/turn`) | `M(N) ≈ 0.1906 · N GB` *(linear extrapolation)* | `M(N) = 0.3812 + 0.0000788 · N GB` *(2 workers)* |
+| **Processes Spawned / Turn** | **5** (1 kernel + 4 `stdio` MCP) | **1** (dedicated kernel process) | **0** (13 in-process tools) |
+| **8 GB Host Limit / Measured** | Hits ceiling at `N ≈ 18` | Hits ceiling at `N ≈ 42` | **1,000 / 1,000 stress pass**, total **+78.8 MB Δ** |
+
+### 2. Dual-Mode Single-Container Chrome: More Concurrent Sessions per User, Lower Server Cost
+
+- **Why 1-container-per-chat doesn't scale**: Conventional browser sandboxes launch a full desktop Chrome Docker container (`~200–300 MB` each) per conversation. Running 20 concurrent browser windows requires 20 full containers (`~4–6 GB`), forcing most platforms to cap each user to a single browser session.
+- **1 container × 3 profile slots with two user-selectable modes**: Inside a single `dockerdemo/chrome-desktop` container, MioAgent Demo shares one Chrome engine and virtual desktop across up to **3 independent `--profile-directory` window slots** (each streams independently to its own conversation with one-click human takeover). An extra **Isolated Per-Chat** mode lets users run multiple isolated browser sessions simultaneously without spawning extra Docker containers:
+  - **Stay Signed In (`Default` profile)**: Separate windows and tabs per conversation while sharing login state — ideal for daily browsing without repeatedly signing in.
+  - **Isolated Per-Chat (`Iso_<n>` profile)**: Dedicated profile directory per conversation with isolated cookies, storage, and login sessions (wiped on close) — ideal for multi-account workflows or privacy tasks, still sharing the same lightweight container base (plus zero in-memory log retention and a 10-minute idle reaper).
+
+![Cloud Real-Chrome Memory Scaling Curve — Windows W from 0 to 20](docs/v4-bench-browser.svg)
+
+| Dimension | 1 Container per Chat (`C = W`) | MioAgent Demo Single-Container × 3 Slots (`C = ⌈W/3⌉`) |
+| :--- | :--- | :--- |
+| **Container Density &amp; Modes** | 1 window = 1 container, single isolation mode | Up to **3 windows share 1 container**, dual mode (**Stay Signed In** + **Isolated Per-Chat**) |
+| **3 Concurrent Windows (Measured)** | 3 containers · `~600–900 MB` *(mid `750 MB`)* | 1 container · **`~323 MB` measured** *(~57%–64% RAM saved)* |
+| **20 Concurrent Windows (Extrapolated)** | 20 containers · `~5.00 GB` *(range `4–6 GB`)* | 7 containers · **`~2.21 GB`** *(65% fewer containers, ~56%–60% less RAM)* |
+
+---
+
 ## 🏗️ Architecture &amp; Deployment
 
 ![MioAgent Demo — Distributed DeepSeek Harness Cloud Architecture](docs/v4-architecture.svg)
@@ -221,7 +255,7 @@ npm run test:v4
 
 | Project | Role |
 | :--- | :--- |
-| **DeepSeek Harness** | Core agent harness runtime (`dsh-standalone/`, unmodified upstream) |
+| **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)** | Core agent harness runtime (`dsh-standalone/`, unmodified upstream) |
 | **[Playwright](https://github.com/microsoft/playwright)** | Uses `playwright-core` as a Chrome DevTools Protocol client (`connectOverCDP`) to attach to desktop Chrome for cross-iframe accessibility tree interaction |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** ([GitHub](https://github.com/modelcontextprotocol)) | Standardized connector and tool-calling protocol |
 | **[Node.js](https://nodejs.org/)** | Server runtime and built-in `node:sqlite` storage |
