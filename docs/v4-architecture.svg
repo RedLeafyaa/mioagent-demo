@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 660" width="1120" height="660" role="img" aria-label="MioAgent v4 Architecture">
+  <defs>
+    <style>
+      .t-title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #231f1b; }
+      .t-sub   { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #6e6459; }
+      .t-band  { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; letter-spacing: 0.08em; text-transform: uppercase; }
+      .t-card  { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #231f1b; }
+      .t-body  { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #574f46; }
+      .t-mono  { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #574f46; }
+      .t-pill  { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .t-edge  { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6e6459; }
+    </style>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#6e6459"/>
+    </marker>
+    <marker id="arr-acc" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#c25d3a"/>
+    </marker>
+    <marker id="arr-sage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#1f7a5c"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#2d5a7b"/>
+    </marker>
+    <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#2a2117" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Warm Paper Canvas (legible on GitHub Light & Dark) -->
+  <rect x="0" y="0" width="1120" height="660" rx="20" fill="#fcfaf6" stroke="#e5ddd0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="34" y="28" width="10" height="44" rx="5" fill="#c25d3a"/>
+  <text x="56" y="49" class="t-title">MioAgent v4 — Pure Node.js + DSH Warm Pool Architecture</text>
+  <text x="56" y="69" class="t-sub">Zero-Python Runtime · Zero-Stdio In-Process Tools · Multi-Profile Cloud Sandboxes · Zero-Patch DSH Upgrades</text>
+
+  <!-- Right Header Badges -->
+  <rect x="854" y="34" width="106" height="26" rx="13" fill="#f3ebe2" stroke="#dfd3c3"/>
+  <text x="907" y="51" text-anchor="middle" class="t-pill" fill="#8b4228">Node.js v24</text>
+  <rect x="970" y="34" width="116" height="26" rx="13" fill="#e8f3ee" stroke="#c7e2d5"/>
+  <text x="1028" y="51" text-anchor="middle" class="t-pill" fill="#1f7a5c">DSH 0.3.0-rc.4</text>
+
+  <!-- ==================== BAND 1: WEB WORKBENCH ==================== -->
+  <rect x="34" y="96" width="1052" height="92" rx="14" fill="#f6f1e9" stroke="#e3d9c9" stroke-width="1.2"/>
+  <text x="54" y="117" class="t-band" fill="#8b4228">L4 · Editorial Web Workbench (web/)</text>
+  <text x="1066" y="117" text-anchor="end" class="t-mono">HTTP + SSE / WebSocket</text>
+
+  <!-- Band 1 cards -->
+  <g filter="url(#card-shadow)">
+    <rect x="54" y="128" width="240" height="46" rx="9" fill="#ffffff" stroke="#e3d9c9"/>
+    <text x="68" y="147" class="t-card">Warm Paper × Nocturne UI</text>
+    <text x="68" y="164" class="t-body">zh-CN / zh-TW / en · Offline KaTeX</text>
+
+    <rect x="308" y="128" width="240" height="46" rx="9" fill="#ffffff" stroke="#e3d9c9"/>
+    <text x="322" y="147" class="t-card">In-Place Streaming &amp; Copy</text>
+    <text x="322" y="164" class="t-body">Coalesced patches · 0ms selection</text>
+
+    <rect x="562" y="128" width="244" height="46" rx="9" fill="#ffffff" stroke="#e3d9c9"/>
+    <text x="576" y="147" class="t-card">DB-Persisted Choice Cards</text>
+    <text x="576" y="164" class="t-body">ask_user_question · survive reloads</text>
+
+    <rect x="820" y="128" width="246" height="46" rx="9" fill="#ffffff" stroke="#e3d9c9"/>
+    <text x="834" y="147" class="t-card">Live Browser &amp; Terminal</text>
+    <text x="834" y="164" class="t-body">X11 viewer · Takeover · Reopen slot</text>
+  </g>
+
+  <!-- Connectors Band 1 <-> Band 2 -->
+  <line x1="320" y1="188" x2="320" y2="218" stroke="#c25d3a" stroke-width="1.8" marker-start="url(#arr-acc)" marker-end="url(#arr-acc)"/>
+  <text x="330" y="207" class="t-edge">/api/mirror/* · /api/events/stream</text>
+  <line x1="880" y1="188" x2="880" y2="218" stroke="#2d5a7b" stroke-width="1.8" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <text x="890" y="207" class="t-edge">/ws/control · /ws/browser/*</text>
+
+  <!-- ==================== BAND 2: NODE.JS CONTROL PLANE ==================== -->
+  <rect x="34" y="220" width="1052" height="132" rx="14" fill="#fffaf3" stroke="#e3c8b8" stroke-width="1.4"/>
+  <text x="54" y="241" class="t-band" fill="#c25d3a">L2 / L3 · Pure Node.js Control Plane (boot.mjs · apps/mio-node/src/)</text>
+  <text x="1066" y="241" text-anchor="end" class="t-mono">Port 8790 · /healthz</text>
+
+  <g filter="url(#card-shadow)">
+    <!-- 5 cards evenly across 1012px: 5*192 + 4*13 = 1012 -->
+    <rect x="54" y="254" width="192" height="82" rx="10" fill="#ffffff" stroke="#e6d6ca"/>
+    <text x="68" y="275" class="t-card">Auth &amp; Daily Quota</text>
+    <text x="68" y="294" class="t-body">Session tokens · Guest/User</text>
+    <text x="68" y="310" class="t-body">10M/day guest · 30M/day acct</text>
+    <text x="68" y="326" class="t-mono">server.ts · auth.ts</text>
+
+    <rect x="259" y="254" width="192" height="82" rx="10" fill="#ffffff" stroke="#e6d6ca"/>
+    <text x="273" y="275" class="t-card">SQLite Message Tree</text>
+    <text x="273" y="294" class="t-body">Immutable DAG · 0-copy fork</text>
+    <text x="273" y="310" class="t-body">DSH /compact checkpoints</text>
+    <text x="273" y="326" class="t-mono">storage.ts · mio.sqlite</text>
+
+    <rect x="464" y="254" width="192" height="82" rx="10" fill="#ffffff" stroke="#e6d6ca"/>
+    <text x="478" y="275" class="t-card">Questions &amp; Approvals</text>
+    <text x="478" y="294" class="t-body">0-wait DB choice cards (409)</text>
+    <text x="478" y="310" class="t-body">RL-01 manual sandbox gates</text>
+    <text x="478" y="326" class="t-mono" style="font-size:9.8px;">questions · approvals.ts</text>
+
+    <rect x="669" y="254" width="192" height="82" rx="10" fill="#ffffff" stroke="#e6d6ca"/>
+    <text x="683" y="275" class="t-card">Flat Delegation</text>
+    <text x="683" y="294" class="t-body">Parallel async subagents</text>
+    <text x="683" y="310" class="t-body">ask_parent / reply_subagent</text>
+    <text x="683" y="326" class="t-mono">delegation.ts (depth ≤ 1)</text>
+
+    <rect x="874" y="254" width="192" height="82" rx="10" fill="#ffffff" stroke="#e6d6ca"/>
+    <text x="888" y="275" class="t-card">MCP Gateway &amp; Web</text>
+    <text x="888" y="294" class="t-body">AES-256-GCM credentials</text>
+    <text x="888" y="310" class="t-body">SSRF + DNS pinning guard</text>
+    <text x="888" y="326" class="t-mono" style="font-size:9.8px;">mcp-gateway · web-extract</text>
+  </g>
+
+  <!-- Connectors Band 2 <-> Band 3 -->
+  <line x1="290" y1="352" x2="290" y2="384" stroke="#1f7a5c" stroke-width="1.8" marker-start="url(#arr-sage)" marker-end="url(#arr-sage)"/>
+  <text x="300" y="372" class="t-edge">stdio NDJSON (O(1) dispatch · ping watchdog)</text>
+  <line x1="770" y1="352" x2="770" y2="384" stroke="#c25d3a" stroke-width="1.8" marker-start="url(#arr-acc)" marker-end="url(#arr-acc)"/>
+  <text x="780" y="372" class="t-edge">loopback /api/internal/* (HMAC token)</text>
+
+  <!-- ==================== BAND 3: L1 DSH WARM POOL ==================== -->
+  <rect x="34" y="386" width="1052" height="106" rx="14" fill="#eef6f2" stroke="#c3dfd1" stroke-width="1.4"/>
+  <text x="54" y="407" class="t-band" fill="#1f7a5c">L1 · DSH Warm Pool (dsh-pool.ts · packages/l1_dsh_engine/bridges/)</text>
+  <text x="1066" y="407" text-anchor="end" class="t-mono">dsh-standalone/ untouched (upgradable)</text>
+
+  <g filter="url(#card-shadow)">
+    <rect x="54" y="418" width="246" height="58" rx="9" fill="#ffffff" stroke="#c8e1d4"/>
+    <text x="68" y="439" class="t-card">Persistent Worker Slots (N)</text>
+    <text x="68" y="456" class="t-body">LRU/TTL eviction · crash auto-heal</text>
+    <text x="68" y="469" class="t-mono">MIO_DSH_POOL_SIZE=2</text>
+
+    <rect x="314" y="418" width="248" height="58" rx="9" fill="#ffffff" stroke="#c8e1d4"/>
+    <text x="328" y="439" class="t-card">dsh-daemon-bridge.js</text>
+    <text x="328" y="456" class="t-body">3 global listeners · O(1) Map lookup</text>
+    <text x="328" y="469" class="t-mono">dynamic installModelSelection()</text>
+
+    <rect x="576" y="418" width="248" height="58" rx="9" fill="#ffffff" stroke="#c8e1d4"/>
+    <text x="590" y="439" class="t-card">dsh-mio-tools-plugin.js</text>
+    <text x="590" y="456" class="t-body">13 in-process tools · zero stdio MCP</text>
+    <text x="590" y="469" class="t-mono">mio:runtime-prefix (order 150)</text>
+
+    <rect x="838" y="418" width="228" height="58" rx="9" fill="#ffffff" stroke="#c8e1d4"/>
+    <text x="852" y="439" class="t-card">DSH Native Runtime</text>
+    <text x="852" y="456" class="t-body">system-prompt · compaction-basic</text>
+    <text x="852" y="469" class="t-mono">scripts/update-dsh.mjs</text>
+  </g>
+
+  <!-- Connectors Band 3 <-> Band 4 -->
+  <line x1="178" y1="492" x2="178" y2="526" stroke="#2d5a7b" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+  <line x1="436" y1="492" x2="436" y2="526" stroke="#6e6459" stroke-width="1.8" marker-end="url(#arr-dark)"/>
+  <line x1="696" y1="492" x2="696" y2="526" stroke="#c25d3a" stroke-width="1.8" marker-end="url(#arr-acc)"/>
+  <line x1="948" y1="492" x2="948" y2="526" stroke="#1f7a5c" stroke-width="1.8" marker-end="url(#arr-sage)"/>
+
+  <!-- ==================== BAND 4: SANDBOXES & EXTERNAL ==================== -->
+  <rect x="34" y="528" width="1052" height="106" rx="14" fill="#f1f4f7" stroke="#cfd8e2" stroke-width="1.2"/>
+  <text x="54" y="549" class="t-band" fill="#2d5a7b">Execution Sandboxes, Models &amp; External Connectors</text>
+
+  <g filter="url(#card-shadow)">
+    <!-- 4 cards evenly across 1012px: 4*241 + 3*16 = 1012 -->
+    <rect x="54" y="560" width="241" height="58" rx="9" fill="#ffffff" stroke="#cdd7e2"/>
+    <text x="68" y="581" class="t-card">Cloud Chrome Sandbox</text>
+    <text x="68" y="598" class="t-body">1 container × 3 --profile-directory</text>
+    <text x="68" y="611" class="t-mono">Port 8902 · Playwright [ref=eN]</text>
+
+    <rect x="311" y="560" width="241" height="58" rx="9" fill="#ffffff" stroke="#cdd7e2"/>
+    <text x="325" y="581" class="t-card">Offline Script Sandbox</text>
+    <text x="325" y="598" class="t-body">Docker --network=none · Live logs</text>
+    <text x="325" y="611" class="t-mono">Python 3 · Node.js · Bash (RL-01)</text>
+
+    <rect x="568" y="560" width="241" height="58" rx="9" fill="#ffffff" stroke="#cdd7e2"/>
+    <text x="582" y="581" class="t-card">Upstream LLM Gateway</text>
+    <text x="582" y="598" class="t-body">DeepSeek-V4.1-Flash · Kimi-K3.2-Flash</text>
+    <text x="582" y="611" class="t-mono">MiniMax-M4 · OpenAI-compatible</text>
+
+    <rect x="825" y="560" width="241" height="58" rx="9" fill="#ffffff" stroke="#cdd7e2"/>
+    <text x="839" y="581" class="t-card">Tenant MCP &amp; Public Web</text>
+    <text x="839" y="598" class="t-body">Remote HTTP/HTTPS MCP connectors</text>
+    <text x="839" y="611" class="t-mono">curl_fetch (readable / raw)</text>
+  </g>
+</svg>

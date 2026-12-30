@@ -1,133 +1,161 @@
+<div align="center">
+
 # MioAgent v4
 
-基于 **纯 Node.js（零 Python 运行时依赖）+ DeepSeek Harness（DSH）热池** 构建的多租户 AI Agent 运行时与一体化工作台。支持实时流式输出、原生 `{{model}}` 模型身份注入与会话内切换、多 Profile 云端 Chrome 沙盒、离线隔离脚本沙盒、私有 MCP 网关、并行平级子代理协作、不可变消息树与数据库持久化交互选择卡片。
+**Pure Node.js AI Agent Runtime & Multi-Tenant Workbench on a DeepSeek Harness (DSH) Warm Pool**
 
-## 核心特性
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.18%20%7C%20v24-3c873a)](#quick-start)
+[![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.4%20Warm%20Pool-1f7a5c)](#upgrading-dsh-runtime)
+[![Runtime](https://img.shields.io/badge/Python-Zero%20Dependency-c25d3a)](#architecture)
+[![UI](https://img.shields.io/badge/UI-zh--CN%20%7C%20zh--TW%20%7C%20en-2d5a7b)](#capabilities)
 
-- **纯 Node.js v4 主服务**：基于 Node.js `>= 22.18.0`（推荐 v24 原生 TypeScript 支持），通过 [boot.mjs](boot.mjs) 一键启动统一服务（默认端口 `8790`），无需 Python 虚拟环境。
-- **DSH 热池与进程内零 stdio 工具**：
-  - [apps/mio-node/src/dsh-pool.ts](apps/mio-node/src/dsh-pool.ts) 管理常驻 DSH（`0.3.0-rc.4`）worker 池，通过 [packages/l1_dsh_engine/bridges/dsh-daemon-bridge.js](packages/l1_dsh_engine/bridges/dsh-daemon-bridge.js) 实现 O(1) 事件分发与会话 LRU/TTL 回收。
-  - [packages/l1_dsh_engine/bridges/dsh-mio-tools-plugin.js](packages/l1_dsh_engine/bridges/dsh-mio-tools-plugin.js) 以进程内插件方式挂载 13 个 MioAgent 工具（零 stdio 子进程开销）。
-  - 遵循 DSH 标准 `system-prompt` 分段机制：`harness:identity`（`-1000`）→ `deployment:persona-prefix`（`0`，原生 `{{model}}` 变量插值）→ `mio:runtime-prefix`（`150`，[mio-shared-prompt.js](packages/l1_dsh_engine/bridges/mio-shared-prompt.js) 精简共享前缀，不破坏同模型跨租户 KV Cache）。
-  - 挂载 DSH 原生 `installModelSelection`（含版本兼容兜底），同会话切换模型时自动注入并展示 `上下文注入 · model-selection · 旧模型 → 新模型`。
-  - **零侵入可升级**：`dsh-standalone/` 运行时源码保持零修改，可通过 `dsh-standalone/scripts/update-dsh.mjs` 平滑升级 DSH。
-- **多模型与常驻思考**：内置已核实模型清单（[apps/mio-node/src/models.ts](apps/mio-node/src/models.ts)）：`deepseek-v4.1-flash`（默认）、`kimi-k3.2-flash`、`minimax-m4`，均支持视觉输入与常驻思考（兼容任意 OpenAI 接口网关）。
-- **多 Profile 云端 Chrome 沙盒**：[services/sandbox-browser/](services/sandbox-browser/) 在单个 Docker 容器（`dockerdemo/chrome-desktop:latest`）内通过 `--profile-directory` 隔离最多 3 个对话窗口，支持「跨对话保持登录」与「按对话独立资料」双模式、`playwright-core` `connectOverCDP` 跨 iframe 可访问性树（`[ref=eN]`）、实时 X11 桌面流、人工接管、关窗一键重开及支付拦截。
-- **离线隔离脚本沙盒（`run_script`）**：在 `--network=none` 的受限 Docker 容器中流式执行 Python 3 / Node.js / Bash 脚本，实时输出到侧边栏终端，且强制人工审批（`RL-01`）。
-- **多租户 MCP 网关与安全网页抓取**：AES-256-GCM 加密存储租户远程 HTTP/HTTPS MCP 凭证（`tenant_mcp_describe` / `tenant_mcp_call`）；`curl_fetch` 支持 `readable` / `raw` 双模式并内置 SSRF + DNS pinning 防护。
-- **并行子代理与双向请示**：`delegate_task` 支持同轮并发扇出（`async=true`）、`subConvId` 会话复用与分支隔离（分支不复用父会话子代理）；子代理通过 `ask_parent` 中途请示，主代理通过 `reply_subagent` 实时回复。
-- **不可变消息树与持久化交互能力**：
-  - SQLite 不可变消息树支持零拷贝对话分支（Fork）、DSH 原生上下文压缩（`/compact` 与自动压缩）。
-  - 数据库持久化交互选择卡片（`ask_user_question`，[apps/mio-node/src/plugins/questions.ts](apps/mio-node/src/plugins/questions.ts)）：零等待落盘，跨刷新/跨天/跨任意共享 worker 可还原并继续对话。
-  - 工作区文档、资料库（24h 临时空间 + 长期资料库）、速记笔记、长期记忆、自定义人格、目标管理、定时任务与每日 Token 配额（游客 10M/天，登录账号 30M/天）。
-- **Editorial Web 工作台（`web/`）**：暖纸日间 / 柔和夜间双主题、简中 / 繁中 / 英文自动识别、离线 KaTeX 数学公式渲染（`web/vendor/katex`）、零闪烁原地流式渲染与即时划词复制。
+**English** | [简体中文](README-CN.md)
 
-## 架构与目录结构
+</div>
 
-![MioAgent 4-Layer Architecture](docs/architecture.svg)
+---
 
-| 路径 | 职责 |
+MioAgent v4 is a pure Node.js (zero Python runtime) multi-tenant AI agent platform powered by a persistent **DeepSeek Harness (DSH)** worker pool, zero-stdio in-process tools, multi-profile cloud Chrome isolation, offline Docker script execution, immutable SQLite conversation trees, and an editorial web workbench.
+
+## Why MioAgent v4
+
+- **Pure Node.js + Zero-Stdio Warm Pool**: Launches the full stack from a single entrypoint ([`boot.mjs`](boot.mjs)) on Node.js `>= 22.18` (v24 native TypeScript stripping). DSH workers stay warm with O(1) event dispatch and 13 in-process tools — zero per-turn cold spawns, zero stdio MCP subprocess overhead.
+- **KV-Cache-First Prompt Engineering**: Follows DSH's native `system-prompt` ordering (`harness:identity` → `deployment:persona-prefix` with `{{model}}` → deduplicated `mio:runtime-prefix`) so same-model tenants share a byte-identical prefix. Mid-session model switches inject native `model-selection` notices without rewriting history.
+- **Zero-Patch DSH Upgradability**: Never modifies `dsh-standalone/` runtime internals. Upgrade DSH cleanly via [`dsh-standalone/scripts/update-dsh.mjs`](dsh-standalone/scripts/update-dsh.mjs).
+- **Multi-Profile Cloud Chrome Sandbox**: Runs up to **3 isolated Chrome `--profile-directory` slots inside a single Docker container** (`shared` login-preserving or `isolated` per-conversation profiles), with Playwright CDP accessibility trees (`[ref=eN]`), live X11 desktop streaming, human takeover, and one-click closed-window recovery.
+- **Zero-Wait DB-Persisted Choice Cards**: `ask_user_question` saves interactive option cards straight to SQLite (`status: pending`) and returns immediately — no hanging workers, no timeout timers. Cards survive page reloads, container restarts, and next-day resumes across any shared worker.
+- **Parallel Subagents with Bidirectional Consultation**: Concurrent `delegate_task(..., async=true)` fan-out (`depth ≤ 1`), `subConvId` session reuse, strict fork isolation, and real-time `ask_parent` / `reply_subagent` mid-task guidance.
+- **Editorial Web Workbench**: Warm Paper (Light) × Softened Nocturne (Dark) theme, auto-detected `zh-CN` / `zh-TW` / `en`, offline KaTeX math rendering ([`web/vendor/katex`](web/vendor/katex)), coalesced in-place streaming, and instant text selection/copy.
+
+## Architecture
+
+![MioAgent v4 Architecture](docs/v4-architecture.svg)
+
+### Repository Layout
+
+| Path | Responsibility |
 | :--- | :--- |
-| `boot.mjs` | 纯 Node.js v4 统一启动入口（默认监听 `8790`，托管 Web UI + API + WS/SSE + DSH 热池） |
-| `apps/mio-node/src/` | 核心服务：`server.ts`、`dsh-pool.ts`、`dsh-runner.ts`、`storage.ts`、`mcp-gateway.ts`、`delegation.ts`、`browser-proxy.ts`、`script-runner.ts`、`web-extract.ts`、`models.ts` 及 `plugins/`（`workspace`、`user-files`、`connectors`、`persona-memory`、`approvals`、`questions`） |
-| `packages/l1_dsh_engine/bridges/` | DSH 热池桥接层：`dsh-daemon-bridge.js`、`dsh-mio-tools-plugin.js`、`mio-shared-prompt.js` |
-| `services/sandbox-browser/` | 独立云端 Chrome 桌面与 CDP 驱动服务（默认监听 `8902`，`playwright-core` + `x11grab`） |
-| `services/sandbox-script/` | 独立隔离脚本沙盒服务 |
-| `services/mcp-gateway/` | 独立 MCP 网关服务包 |
-| `web/` | Editorial 前端工作台（`index.html`、`css/editorial.css`、`js/editorial-app.js`、`js/editorial-pages.js`、`js/net/api-client.js`、`vendor/katex`） |
-| `dsh-standalone/` | 可独立升级的 DSH 运行时配置模板与更新脚本（运行时源码不纳入改造） |
-| `examples/` | 沙盒镜像 Dockerfile（`examples/python-sandbox-images/chrome-desktop.Dockerfile` 等）与示例 MCP 服务 |
-| `deploy/` | 容器编排与 Nginx 反向代理参考配置 |
-| `docs/` | 架构文档、分层契约与重构方案（`ARCHITECTURE.md`、`LAYER-CONTRACTS.md` 等） |
-| `tests/v4/` | v4 架构与端到端测试套件 |
+| [`boot.mjs`](boot.mjs) | Unified pure-Node.js v4 server entrypoint (default port `8790`, serves UI + API + SSE/WS + DSH pool) |
+| [`apps/mio-node/src/`](apps/mio-node/src/) | Control plane: `server.ts`, `dsh-pool.ts`, `dsh-runner.ts`, `storage.ts`, `mcp-gateway.ts`, `delegation.ts`, `browser-proxy.ts`, `script-runner.ts`, `web-extract.ts`, `models.ts`, and `plugins/` (`workspace`, `user-files`, `connectors`, `persona-memory`, `approvals`, `questions`) |
+| [`packages/l1_dsh_engine/bridges/`](packages/l1_dsh_engine/bridges/) | DSH warm-pool bridges: `dsh-daemon-bridge.js`, `dsh-mio-tools-plugin.js`, `mio-shared-prompt.js` |
+| [`services/sandbox-browser/`](services/sandbox-browser/) | Cloud Chrome desktop & CDP service (default port `8902`, `playwright-core` + `x11grab`) |
+| [`services/sandbox-script/`](services/sandbox-script/) | Standalone isolated script sandbox service |
+| [`services/mcp-gateway/`](services/mcp-gateway/) | Standalone MCP gateway package |
+| [`web/`](web/) | Editorial workbench (`index.html`, `css/editorial.css`, `js/editorial-app.js`, `js/editorial-pages.js`, `js/net/api-client.js`, `vendor/katex`) |
+| [`dsh-standalone/`](dsh-standalone/) | Upgradable DSH runtime configuration templates & updater scripts (runtime untouched) |
+| [`examples/`](examples/) | Sandbox image Dockerfiles (`examples/python-sandbox-images/chrome-desktop.Dockerfile`) and sample MCP server |
+| [`deploy/`](deploy/) | Docker Compose and Nginx reference configurations |
+| [`docs/`](docs/) | Architecture notes, layer contracts, and v4 diagrams |
+| [`tests/v4/`](tests/v4/) | v4 architecture, concurrency stress, and end-to-end test suites |
 
-### 请求与记忆链路
+## KV-Cache Prompt Layering & Stateless Flows
 
-![MioAgent Request & Memory Flow](docs/request-flow.svg)
+![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
 
-详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md)。
+1. **System Prompt Stack**: DSH assembles `harness:identity` (`-1000`), `deployment:persona-prefix` (`0`, dynamically interpolating `{{model}}`), and `mio:runtime-prefix` (`150`, compact cross-tool rules) ahead of the 13 in-process tool schemas.
+2. **Dynamic Model Switching**: `dsh-daemon-bridge.js` dynamically loads `@deepseek-ai/dsh-agent`'s `installModelSelection` (with a version-safe fallback) and forwards `model-selection` context-injection steps into the UI and SQLite history.
+3. **Zero-Wait Choice Cards**: `QuestionsPlugin` persists cards in SQLite under `user_questions` with idempotent atomic transitions (`pending → answered | skipped | dismissed`, duplicate submits return `409`). Sending a regular chat message automatically dismisses any stale pending card.
+4. **Immutable Conversation Tree & Compaction**: Zero-copy branching (forked conversations never reuse parent subagents), manual `/compact`, and automatic DSH compaction checkpoints.
 
-## 快速开始
+## Capabilities
 
-### 1. 环境要求
-- **Node.js `>= 22.18.0`**（推荐 v24，可直接原生运行 `.ts` 文件）
-- **DSH 运行时**：位于 `dsh-standalone/` 下（详见 `dsh-standalone/README.md`）
-- **Docker（可选）**：用于云端 Chrome 浏览器沙盒（`dockerdemo/chrome-desktop:latest`）与离线脚本沙盒（`Dockerfile.script-sandbox`）
+| Module | Details |
+| :--- | :--- |
+| **Models** | Verified OpenAI-compatible catalog in [`apps/mio-node/src/models.ts`](apps/mio-node/src/models.ts): `deepseek-v4.1-flash` (default), `kimi-k3.2-flash`, `minimax-m4` (vision + always-on reasoning) |
+| **Cloud Browser** | Single-container multi-profile Chrome (`dockerdemo/chrome-desktop:latest`), `shared` & `isolated` modes (3 slots), cross-iframe `[ref=eN]` actions, live takeover, closed-window reopen, payment takeover guard |
+| **Script Sandbox** | `run_script` executes Python 3 / Node.js / Bash inside `--network=none` Docker containers with live terminal streaming (`RL-01` approval required) |
+| **MCP & Web Fetch** | Remote HTTP/HTTPS tenant MCP connectors encrypted with AES-256-GCM; `curl_fetch` (`readable` / `raw`) with SSRF & DNS pinning |
+| **Subagents** | Parallel `delegate_task` (`async=true`), `subConvId` reuse, `cancel_subagent`, `ask_parent` / `reply_subagent` |
+| **Workbench & Quotas** | Docs, Library (24h Temp + Vault), Quick Notes, Long-Term Memory, Personas, Goals, Scheduled Tasks, Daily Quotas (Guest `10M/day`, Account `30M/day`) |
 
-### 2. 安装依赖
+## Quick Start
+
+### 1. Prerequisites
+- **Node.js `>= 22.18.0`** (Node.js v24 recommended for native TypeScript execution)
+- **DSH runtime** under `dsh-standalone/` (see [`dsh-standalone/README.md`](dsh-standalone/README.md))
+- **Docker** *(optional)* — required only for the Cloud Chrome browser sandbox and offline script sandbox
+
+### 2. Install Dependencies
 ```bash
 npm install
 ```
 
-### 3. 配置模型网关
-复制示例配置并填入你的 OpenAI 兼容 API Key 与 Base URL：
+### 3. Configure Upstream Model Gateway
 ```bash
 cp dsh-standalone/config/model.env.example dsh-standalone/config/model.env
-# 编辑 dsh-standalone/config/model.env：
-#   DEEPSEEK_API_KEY=<your-api-key>
-#   DEEPSEEK_BASE_URL=<your-openai-compatible-base-url>
-#   MIRROR_DEFAULT_MODEL=deepseek-v4.1-flash
+```
+Edit `dsh-standalone/config/model.env`:
+```env
+DEEPSEEK_API_KEY=<your-api-key>
+DEEPSEEK_BASE_URL=<your-openai-compatible-base-url>
+MIRROR_DEFAULT_MODEL=deepseek-v4.1-flash
 ```
 
-### 4. 构建沙盒镜像（可选）
+### 4. Build Optional Sandbox Images
 ```bash
-# 云端 Chrome 桌面镜像（若已存在基础镜像 dockerdemo/chrome-node:latest）
+# Multi-profile Cloud Chrome desktop image (requires base image dockerdemo/chrome-node:latest)
 docker build -t dockerdemo/chrome-desktop:latest -f examples/python-sandbox-images/chrome-desktop.Dockerfile .
 
-# 脚本沙盒补充镜像（可选）
+# Script sandbox image
 docker build -t dockerdemo/mio-script-sandbox:latest -f Dockerfile.script-sandbox .
 ```
 
-### 5. 启动服务
+### 5. Launch
 ```bash
-# 1.（可选）启动云端 Chrome 沙盒服务（端口 8902）
+# (Optional) Start Cloud Chrome Sandbox service on port 8902
 npm run start:sandbox-browser
 
-# 2. 启动 MioAgent v4 主服务（端口 8790，预热 2 个 DSH worker）
+# Start MioAgent v4 unified server on port 8790 (2 warm DSH workers)
 MIO_DSH_POOL_SIZE=2 npm run start:node
-# 等价于：
+# Equivalent to:
 # MIO_DSH_POOL_SIZE=2 node boot.mjs --host=0.0.0.0 --port=8790 --data-dir=./.mio-node-data
 ```
 
-启动后访问 `http://127.0.0.1:8790`，健康检查端点：
-- 主服务：`http://127.0.0.1:8790/healthz`
-- 云端浏览器服务：`http://127.0.0.1:8902/healthz`
+Open `http://127.0.0.1:8790`.
+- Main server health: `http://127.0.0.1:8790/healthz`
+- Browser sandbox health: `http://127.0.0.1:8902/healthz`
 
-## 常用环境变量
+## Environment Variables
 
-| 变量 | 说明 | 默认值 |
+| Variable | Description | Default |
 | :--- | :--- | :--- |
-| `DEEPSEEK_API_KEY` | 上游模型网关 API Key（可写在 `dsh-standalone/config/model.env`） | 无 |
-| `DEEPSEEK_BASE_URL` | 上游 OpenAI 兼容网关地址 | `https://api.deepseek.com/v1` |
-| `MIRROR_DEFAULT_MODEL` | 默认模型 ID | `deepseek-v4.1-flash` |
-| `MIRROR_HOST` / `MIRROR_PORT` | 主服务监听地址与端口 | `127.0.0.1` / `8790` |
-| `MIRROR_DATA_DIR` | SQLite 与工作区数据目录 | `./.mio-node-data` |
-| `MIO_DSH_POOL_SIZE` | DSH 热池常驻 worker 数量 | `1`（线上建议 `>= 2`） |
-| `SANDBOX_BROWSER_URL` | 云端 Chrome 沙盒服务地址 | `http://127.0.0.1:8902` |
-| `MIO_COMPACT_THRESHOLD_RATIO` | DSH 自动压缩触发比例 | `0.14` |
-| `MIO_COMPACT_RETAIN_TOKENS` | DSH 自动压缩保留最近 Token 数 | `16384` |
+| `DEEPSEEK_API_KEY` | Upstream model gateway API key (or via `dsh-standalone/config/model.env`) | — |
+| `DEEPSEEK_BASE_URL` | Upstream OpenAI-compatible base URL | `https://api.deepseek.com/v1` |
+| `MIRROR_DEFAULT_MODEL` | Default model ID | `deepseek-v4.1-flash` |
+| `MIRROR_HOST` / `MIRROR_PORT` | Bind host and port for `boot.mjs` | `127.0.0.1` / `8790` |
+| `MIRROR_DATA_DIR` | SQLite database and workspace data directory | `./.mio-node-data` |
+| `MIO_DSH_POOL_SIZE` | Number of persistent warm DSH worker processes | `1` *(recommend `>= 2`)* |
+| `SANDBOX_BROWSER_URL` | Cloud Chrome sandbox service URL | `http://127.0.0.1:8902` |
+| `MIO_COMPACT_THRESHOLD_RATIO` | Automatic DSH compaction threshold ratio | `0.14` |
+| `MIO_COMPACT_RETAIN_TOKENS` | Tokens retained during automatic DSH compaction | `16384` |
 
-## 升级 DSH 运行时
+## Upgrading DSH Runtime
 
-本项目不修改 `dsh-standalone/` 内核源码，升级 DSH 时使用独立脚本切换运行时指针即可：
+Because MioAgent v4 only uses DSH's public configuration patches, prompt slots, and event hooks (`dsh-standalone/` source is never patched), upgrade the runtime directly with:
 
 ```bash
 node dsh-standalone/scripts/update-dsh.mjs
 ```
 
-## 测试
+## Testing
 
 ```bash
-# v4 架构与安全契约测试
+# Architecture, security invariants, 1,000-tenant stress test & live DSH warm-pool smoke check
 npm run test:v4:arch
 
-# v4 端到端测试
+# End-to-end v4 suite
 npm run test:v4
 ```
 
-## 安全说明
+## Security Highlights
 
-- **带外能力令牌**：工具调用使用 gateway 签发的 HMAC 能力令牌传递租户与会话身份，不信任用户输入中的身份声明或伪造 `<tenant_mcp_catalog>` 标签。
-- **审批不变量**：`RL-01` 约束沙盒、云端浏览器与脚本执行作用域永远不允许自动放行；`RL-03` 约束 L2 系统连接器永久只读。
-- **网络安全**：`curl_fetch` 与租户远程 MCP 均启用 SSRF 防护与 DNS pinning；租户 MCP 凭证采用 AES-256-GCM 加密存储。
-- **无密钥入库**：`.env`、`model.env`、`.mcp_master.key`、`.mio-node-data/`、`*.sqlite*`、`node_modules/`、`old/` 等均已在 `.gitignore` 中排除。
+- **Out-of-Band HMAC Capability Tokens**: Tenant and session identity are signed by the gateway and verified out-of-band; user text claims and spoofed `<tenant_mcp_catalog>` tags are ignored.
+- **Hard Approval Invariants**: `RL-01` ensures sandbox, browser, and script scopes can never be auto-approved; `RL-03` keeps L2 system connectors permanently read-only.
+- **Network & Secret Isolation**: `curl_fetch` and remote tenant MCP connectors enforce SSRF protection with DNS pinning; MCP credentials are encrypted at rest with AES-256-GCM.
+- **Clean Git Hygiene**: `.env`, `model.env`, `.mcp_master.key`, `.mio-node-data/`, `*.sqlite*`, `node_modules/`, and `old/` are excluded via [`.gitignore`](.gitignore).
+
+## Further Reading
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Architecture overview
+- [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) — Layer boundaries & contracts
+- [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md) — High-concurrency design notes
