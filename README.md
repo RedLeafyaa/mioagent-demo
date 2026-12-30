@@ -11,7 +11,7 @@
 [![Cloud Chrome Sandbox](https://img.shields.io/badge/Sandbox-Real%20Chrome%20Desktop-2d5a7b?style=flat-square)](#1-real-chrome-cloud-browser-sandbox)
 [![Service-Separated](https://img.shields.io/badge/Architecture-Service--Separated-6e6459?style=flat-square)](#architecture--deployment)
 
-[Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Architecture &amp; Deployment](#-architecture--deployment) · [Roadmap](#-roadmap)
+[Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Caching Architecture](#-kv-cache--context-caching-architecture) · [Architecture &amp; Deployment](#-architecture--deployment) · [Open-Source Projects](#-open-source-projects--links)
 
 **English** | [简体中文](README-CN.md)
 
@@ -45,9 +45,9 @@
 
 Think of this repository as a **reference showcase ("sample room")**:
 
-- **Use it as-is** as a cloud AI Agent workbench you can deploy for your team.
-- **Embed it into your own product** to give existing apps real agent capabilities (for example, [`examples/restaurant-booking/`](examples/restaurant-booking/) shows how to plug a restaurant reservation flow in over Model Context Protocol).
-- **Customize it for private enterprise needs**, such as an internal intranet cloud development or operations platform.
+- **What this Demo is**: A server-hosted, multi-tenant cloud AI Agent workbench built by re-engineering local-first **DeepSeek Harness** for cloud deployment — combining a real-Chrome cloud browser sandbox, offline script execution, two-tier Model Context Protocol connectors, parallel subagents, and persistent interactive choice cards as a complete working showcase and contract reference.
+- **Graduation Project Integration (L1 + L2 for Automated Booking)**: Next, the **L1 (DeepSeek Harness warm pool &amp; in-process tool bridge)** and **L2 (multi-tenant control plane, conversation state, Model Context Protocol mapping, and sandbox orchestration)** layers will be extracted and integrated into my graduation project as the core agent framework for **automated reservation/booking workflows** (previewed by [`examples/restaurant-booking/`](examples/restaurant-booking/)).
+- **Future Vision — Multi-Human + Multi-Agent Group Chat Collaboration**: Keeping the current single-user mode unboxed, the next architectural stage explores a **multi-human (group owner + invited human members) + multiple peer agents** group-chat workspace featuring chat bubbles, an internal **Kanban / Forum Board** (agents post tasks, comment, `@mention` peers, and close/hide completed threads), and **instant inter-agent messaging**.
 
 ### Where the Ideas Come From
 
@@ -107,6 +107,19 @@ Every major responsibility is decoupled behind clean contracts so you can start 
 - **Seamless multi-model routing**: Built-in verified catalog (`DeepSeek-V4.1-Flash`, `Kimi-K3.2-Flash`, `MiniMax-M4`) plus any OpenAI-compatible gateway, with native `{{model}}` identity injection and mid-conversation `model-selection` notices.
 - **Parallel subagents with bidirectional consultation**: Emit multiple `delegate_task` calls concurrently (`depth ≤ 1`), reuse sessions via `subConvId`, isolate forked conversations from parent subagents, and consult the main agent mid-task with `ask_parent` / `reply_subagent`.
 - **Database-persisted interactive choice cards &amp; workspace**: Selectable `ask_user_question` cards stored in SQLite with zero waiting threads (surviving refreshes, restarts, and next-day resumes), zero-copy conversation branching, `/compact` checkpoints, docs, 24h temp &amp; long-term library, quick notes, memory, custom personas, goals, scheduled tasks, and daily token quotas (`10M/day` guest, `30M/day` account).
+
+---
+
+## ⚡ KV-Cache &amp; Context Caching Architecture
+
+Multi-turn and multi-tenant agent workloads quickly get expensive if every turn rewrites the system prompt or tool definitions. MioAgent Demo structures context into four cache-friendly tiers so warm turns stay fast and keep high prefix hit rates:
+
+![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
+
+1. **L0 — Shared Static Prefix (Cross-Tenant Reuse)**: Follows DeepSeek Harness native `system-prompt` ordering (`harness:identity` at `-1000` → `deployment:persona-prefix` at `0` with native `{{model}}` interpolation → deduplicated `mio:runtime-prefix` at `150`), followed by 13 deterministically ordered in-process tool schemas. All tenants using the same model share a byte-identical prefix (95–98% cache hit on warm turns).
+2. **L1 — Frozen Session Snapshot (Immutable History)**: On turn 1, the active persona, enabled skills, long-term memory, and initial Model Context Protocol catalog freeze into `[Session Profile]` and persist in SQLite — never re-injected or mutated in prior turns.
+3. **L2 — Append-Only Turn Deltas**: Mid-conversation changes to memory, skills, connectors, persona, or the active model only append a 1-line delta at the tail of the turn (including DeepSeek Harness native `model-selection` notices `A → B`), preserving upstream KV-Cache prefixes.
+4. **Warm Pool Memory Control &amp; Cross-Worker Recovery**: Worker pool LRU/TTL session eviction bounds memory under high concurrency, while the immutable SQLite message tree and DeepSeek Harness native `/compact` checkpoints allow seamless cold recovery across any shared worker.
 
 ---
 
@@ -176,18 +189,6 @@ Visit **`http://127.0.0.1:8790`**. Health checks are exposed at `/healthz` on bo
 | **Embed Into Your App** | [`examples/restaurant-booking/`](examples/restaurant-booking/) | Sample vertical integration connecting an existing business service over Model Context Protocol |
 
 <details>
-<summary><b>Deep Dive: KV-Cache Prompt Layering &amp; Stateless Flows</b></summary>
-<br />
-
-![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
-
-- **Shared static prefix**: DeepSeek Harness assembles `harness:identity` (`-1000`), `deployment:persona-prefix` (`0`, interpolating `{{model}}`), and a compact `mio:runtime-prefix` (`150`) ahead of the 13 in-process tool schemas so same-model tenants share a byte-identical prefix.
-- **Incremental turn deltas**: Session persona, skills, memory, and connector catalogs freeze once; subsequent turns append compact deltas and native `model-selection` notices on model switches.
-- **Zero-wait choice cards**: Saved in SQLite (`pending → answered | skipped | dismissed`, `409` on duplicate submit) and routed to any shared worker when answered.
-
-</details>
-
-<details>
 <summary><b>Environment Variables, Upgrades &amp; Testing</b></summary>
 <br />
 
@@ -216,21 +217,16 @@ npm run test:v4
 
 </details>
 
-## 🗺️ Roadmap
+## 🔗 Open-Source Projects &amp; Links
 
-- [x] Distributed DeepSeek Harness warm pool &amp; service-separated architecture
-- [x] Single-container multi-profile Cloud Real-Chrome Sandbox with live takeover &amp; recovery
-- [x] Three-tier network boundary (`curl_fetch` outside sandbox, online Chrome sandbox, offline script sandbox)
-- [x] Two-tier Model Context Protocol mapping with AES-256-GCM encrypted credentials
-- [x] Parallel subagents with bidirectional consultation &amp; DB-persisted choice cards
-- [ ] Multi-agent group chat workspace with shared Kanban board &amp; instant inter-agent messaging
-- [ ] Turnkey enterprise intranet templates (Git, CI/CD, internal ticket &amp; database connectors)
-- [ ] Expanded vertical app integration samples alongside restaurant booking
+| Project | Role |
+| :--- | :--- |
+| **DeepSeek Harness** | Core agent harness runtime (`dsh-standalone/`, unmodified upstream) |
+| **[Playwright](https://github.com/microsoft/playwright)** | Chrome DevTools Protocol &amp; cross-iframe accessibility tree interaction |
+| **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** ([GitHub](https://github.com/modelcontextprotocol)) | Standardized connector and tool-calling protocol |
+| **[KaTeX](https://github.com/KaTeX/KaTeX)** | Offline LaTeX math rendering |
+| **[Node.js](https://nodejs.org/)** | Server runtime and built-in `node:sqlite` storage |
+| **[Docker](https://www.docker.com/)** | Isolated Cloud Chrome &amp; offline script sandbox containers |
+| **[Pi (`pi-mono`)](https://github.com/badlogic/pi-mono)** | Inspiration for the server-as-a-workspace multi-user model |
 
-## 🤝 Contributing &amp; Further Reading
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Architecture overview
-- [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) — Service &amp; layer contracts
-- [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md) — High-concurrency design plan
-
-Built on **DeepSeek Harness**, **Playwright**, **Model Context Protocol**, and **KaTeX**.
+Internal design docs: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) · [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md)

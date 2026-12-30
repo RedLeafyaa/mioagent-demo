@@ -11,7 +11,7 @@
 [![Cloud Chrome Sandbox](https://img.shields.io/badge/沙盒-真实%20Chrome%20桌面-2d5a7b?style=flat-square)](#1-真实-chrome-云端浏览器沙盒核心特性)
 [![Service-Separated](https://img.shields.io/badge/架构-服务分离分布式-6e6459?style=flat-square)](#架构与部署)
 
-[在线样板](https://agentdemo.mioai.cloud/) · [定位与灵感](#-项目定位与设计灵感) · [核心特性](#-核心特性) · [架构与部署](#-架构与部署) · [路线图](#-路线图)
+[在线样板](https://agentdemo.mioai.cloud/) · [定位与灵感](#-项目定位与设计灵感) · [核心特性](#-核心特性) · [缓存架构管理](#-缓存架构管理) · [架构与部署](#-架构与部署) · [开源项目与链接](#-使用的开源项目与链接)
 
 [English](README.md) | **简体中文**
 
@@ -45,9 +45,9 @@
 
 可以把本仓库理解为一座**「样板房」**：
 
-- **直接当成品用**：部署到服务器后就是一套完整的云端智能体工作台。
-- **嵌入你自己的 App**：把智能体与工具能力集成到现有业务里（例如 [`examples/restaurant-booking/`](examples/restaurant-booking/) 展示了餐厅预订业务的 Model Context Protocol 接入示例）。
-- **做企业定制开发**：在其基础上扩展为企业内网云开发平台、运维协同台或垂直业务助手。
+- **成品定位（本样板是什么）**：这是一套将偏本地的 **DeepSeek Harness** 改造为可上服务器、可分布式部署的多租户云端智能体工作台——集成了真实桌面级云端 Chrome 浏览器沙盒、离线脚本沙盒、双层 Model Context Protocol 连接器、并行子代理与数据库持久化交互选择卡片，作为完整的运行样板与契约参考。
+- **毕设集成规划（L1 + L2 接入自动化预订）**：后续将把本项目的 **L1（DeepSeek Harness 热池与进程内工具桥接层）** 与 **L2（多租户控制面、会话状态管理、Model Context Protocol 映射与沙盒调度层）** 接入我的毕设项目，作为**自动化预订（Booking）流程的智能体框架**（可参考 [`examples/restaurant-booking/`](examples/restaurant-booking/) 中的餐厅预订接入示例）。
+- **后续演进设想（多真人 + 多智能体群聊开发）**：在不锁死当前单人对话模式的前提下，规划进一步演进为**多真人（群主 + 邀请成员）+ 多个平级智能体**的群聊协作工作台，采用聊天气泡形态，并内置两个协同子系统：一是**看板帖子系统**（智能体发帖、评论、`@其他智能体` 查看、结帖关闭隐藏），二是**即时内部通信**（类子代理实时通讯）。
 
 ### 设计灵感来源
 
@@ -107,6 +107,19 @@
 - **多模型无缝切换**：内置已核实模型清单（`DeepSeek-V4.1-Flash`、`Kimi-K3.2-Flash`、`MiniMax-M4`）及任意 OpenAI 兼容网关，支持原生 `{{model}}` 身份插值与会话中途 `model-selection` 切换注入。
 - **并行子代理与双向请示**：支持同轮并发 `delegate_task`（`depth ≤ 1`）、`subConvId` 会话复用、分支严格隔离（分支不复用父会话子代理）以及 `ask_parent` / `reply_subagent` 实时双向通信。
 - **持久化交互与工作区**：`ask_user_question` 选择卡片零等待落盘 SQLite（刷新、重启、次日回到对话均可继续作答），并提供零拷贝分支（Fork）、`/compact` 压缩、文档、资料库、速记、记忆、人格、目标、定时任务与每日配额（游客 `10M/天`，账号 `30M/天`）。
+
+---
+
+## ⚡ 缓存架构管理
+
+在多轮对话与多租户并发场景下，如果每轮都重写系统提示词或工具列表，前缀缓存就会反复失效。MioAgent Demo 通过四层机制保障高 KV-Cache 命中率与可控的常驻内存占用：
+
+![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
+
+1. **L0 共享静态前缀（跨租户复用）**：严格遵循 DeepSeek Harness 原生 `system-prompt` 槽位顺序（`harness:identity` `-1000` → `deployment:persona-prefix` `0` 原生 `{{model}}` 插值 → 精简去重的 `mio:runtime-prefix` `150`），后接 13 个顺序固定的进程内工具 Schema。同一模型下的所有租户共享逐字节一致的前缀（连续对话热轮缓存命中率可达 95%–98%）。
+2. **L1 冻结会话快照（历史不可变）**：首轮将当前人格、已启用技能、长期记忆与初始 Model Context Protocol 目录冻结为 `[Session Profile]` 并持久化到 SQLite，后续轮次不再修改或重注入历史消息。
+3. **L2 尾部增量追加（Append-Only Deltas）**：对话中途如果记忆、技能、连接器、人格或当前模型发生变化，只在当前轮尾部追加一行简短增量通知（含 DeepSeek Harness 原生 `model-selection` 切换提示 `旧模型 → 新模型`），最大限度保护前序前缀缓存。
+4. **热池内存控制与跨节点恢复**：worker 热池通过 LRU/TTL 机制回收空闲会话，控制高并发下的常驻内存；结合 SQLite 不可变消息树与 DeepSeek Harness 原生 `/compact` 压缩检查点，可随时在任意共享 worker 上无缝冷恢复。
 
 ---
 
@@ -176,18 +189,6 @@ MIO_DSH_POOL_SIZE=2 npm run start:node
 | **嵌入自有业务 App** | [`examples/restaurant-booking/`](examples/restaurant-booking/) | 通过 Model Context Protocol 接入垂直业务（如餐厅预订） |
 
 <details>
-<summary><b>技术细节：KV-Cache 提示词分层与无状态交互链路</b></summary>
-<br />
-
-![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
-
-- **共享静态前缀**：DeepSeek Harness 按原生顺序拼装 `harness:identity`（`-1000`）→ `deployment:persona-prefix`（`0`，自动插值 `{{model}}`）→ 精简版 `mio:runtime-prefix`（`150`），后接 13 个进程内工具 Schema，同模型多租户前缀逐字节一致。
-- **增量追加变更**：人格、技能、记忆与连接器目录在会话首次冻结；后续轮次仅追加简短变更提示与原生 `model-selection` 切换通知。
-- **零等待选择卡片**：保存在 SQLite（`pending → answered | skipped | dismissed`，重复提交返回 `409`），用户提交后自动交由任意空闲 worker 继续执行。
-
-</details>
-
-<details>
 <summary><b>环境变量、升级与测试</b></summary>
 <br />
 
@@ -216,21 +217,16 @@ npm run test:v4
 
 </details>
 
-## 🗺️ 路线图
+## 🔗 使用的开源项目与链接
 
-- [x] 分布式 DeepSeek Harness 热池与服务分离架构
-- [x] 单容器多 Profile 云端真实 Chrome 沙盒、人工接管与关窗恢复
-- [x] 三层网络执行边界（沙盒外受控 `curl_fetch`、在线 Chrome 沙盒、离线脚本沙盒）
-- [x] 双层 Model Context Protocol 映射与 AES-256-GCM 加密凭证托管
-- [x] 并行子代理双向请示与数据库持久化选择卡片
-- [ ] 多智能体群聊协作工作台、共享看板与即时内部通信
-- [ ] 企业内网云开发平台模板（Git、CI/CD、工单与数据库只读连接器）
-- [ ] 更多垂直业务接入样板（在餐厅预订示例基础上继续扩展）
+| 开源项目 | 用途说明 |
+| :--- | :--- |
+| **DeepSeek Harness** | 核心智能体运行时（位于 `dsh-standalone/`，上游源码零修改） |
+| **[Playwright](https://github.com/microsoft/playwright)** | Chrome DevTools Protocol 驱动与跨 iframe 可访问性树交互 |
+| **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)**（[GitHub](https://github.com/modelcontextprotocol)） | 标准化外部工具与连接器接入协议 |
+| **[KaTeX](https://github.com/KaTeX/KaTeX)** | 离线 LaTeX 数学公式渲染 |
+| **[Node.js](https://nodejs.org/)** | 服务端运行时与内置 `node:sqlite` 存储 |
+| **[Docker](https://www.docker.com/)** | 隔离的云端 Chrome 桌面与离线脚本沙盒容器 |
+| **[Pi（`pi-mono`）](https://github.com/badlogic/pi-mono)** | 「服务器作为共享工作区」设计灵感来源 |
 
-## 🤝 参与贡献与延伸阅读
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构说明
-- [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) — 分层与服务契约
-- [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md) — 高并发架构方案
-
-基于 **DeepSeek Harness**、**Playwright**、**Model Context Protocol** 与 **KaTeX** 构建。
+延伸设计文档：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) · [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md)
