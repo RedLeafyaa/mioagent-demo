@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="web/assets/mio-avatar.svg" width="76" height="76" alt="MioAgent" />
+<img src="web/assets/mio-avatar.svg" width="76" height="76" alt="MioAgent Demo" />
 
-# MioAgent
+# MioAgent Demo
 
-**An open-source AI Agent workbench with live cloud browsers, isolated code sandboxes, parallel subagents, and multi-model reasoning.**
+**Bringing local-first DeepSeek Harness to distributed cloud servers — a reference showcase ("sample room") and embeddable AI Agent platform centered on a real-Chrome cloud browser sandbox.**
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-agentdemo.mioai.cloud-c25d3a?style=flat-square)](https://agentdemo.mioai.cloud/)
-[![Node.js](https://img.shields.io/badge/Node.js-22.18%2B%20%7C%20v24-3c873a?style=flat-square)](#quick-start)
-[![Zero Python](https://img.shields.io/badge/Runtime-Pure%20Node.js-1f7a5c?style=flat-square)](#architecture)
-[![DSH Powered](https://img.shields.io/badge/Engine-DeepSeek%20Harness-2d5a7b?style=flat-square)](#architecture)
+[![DeepSeek Harness](https://img.shields.io/badge/Built%20on-DeepSeek%20Harness-1f7a5c?style=flat-square)](#positioning--design-inspirations)
+[![Cloud Chrome Sandbox](https://img.shields.io/badge/Sandbox-Real%20Chrome%20Desktop-2d5a7b?style=flat-square)](#1-real-chrome-cloud-browser-sandbox)
+[![Service-Separated](https://img.shields.io/badge/Architecture-Service--Separated-6e6459?style=flat-square)](#architecture--deployment)
 
-[Live Demo](https://agentdemo.mioai.cloud/) · [Features](#-features) · [Quick Start](#-quick-start) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
+[Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Architecture &amp; Deployment](#-architecture--deployment) · [Roadmap](#-roadmap)
 
 **English** | [简体中文](README-CN.md)
 
@@ -20,54 +20,109 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/preview-workbench-light.png" alt="MioAgent Warm Paper Workbench" width="100%" />
+  <img src="docs/assets/preview-cloud-browser.png" alt="MioAgent Demo with Live Real-Chrome Cloud Browser Sandbox" width="100%" />
+  <br /><sub><b>Live Cloud Browser Sandbox</b> · Real desktop Chrome running in an isolated container, docked beside the conversation with one-click human takeover</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/preview-workbench-dark.png" alt="Softened Nocturne Dark Mode" width="100%" />
-      <br /><sub><b>Softened Nocturne Dark Mode</b> · Offline KaTeX &amp; rich Markdown</sub>
+      <img src="docs/assets/preview-workbench-light.png" alt="MioAgent Demo Reasoning Workbench" width="100%" />
+      <br /><sub><b>Multi-Model Reasoning Workbench</b> · Streaming answers, formulas &amp; follow-ups</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/preview-choice-card.png" alt="Persistent Interactive Choice Cards" width="100%" />
-      <br /><sub><b>Interactive Choice Cards</b> · Saved to DB, survive reloads &amp; restarts</sub>
+      <br /><sub><b>Persistent Interactive Choice Cards</b> · Saved to database, survive reloads &amp; restarts</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## What is MioAgent?
+## 🎯 Positioning &amp; Design Inspirations
 
-MioAgent is a self-hostable, multi-tenant AI Agent workbench built purely on Node.js. It pairs deep-reasoning models with real interactive tools — a live cloud Chrome browser, an offline Docker code sandbox, encrypted private MCP connectors, and background subagents — inside a calm, distraction-free editorial interface.
+**DeepSeek Harness** is a strong local-first agent harness — great on one developer's machine. **MioAgent Demo** re-engineers it for **distributed, multi-tenant cloud servers**, without modifying upstream DeepSeek Harness source code.
 
-No Python virtual environment required. No sprawling microservices needed to get started. One command brings up the entire workbench with warm-pooled **DeepSeek Harness (DSH)** workers.
+Think of this repository as a **reference showcase ("sample room")**:
 
-## ✨ Features
+- **Use it as-is** as a cloud AI Agent workbench you can deploy for your team.
+- **Embed it into your own product** to give existing apps real agent capabilities (for example, [`examples/restaurant-booking/`](examples/restaurant-booking/) shows how to plug a restaurant reservation flow in over Model Context Protocol).
+- **Customize it for private enterprise needs**, such as an internal intranet cloud development or operations platform.
 
-- **🧠 Multi-Model & Always-On Reasoning**
-  Switch between `DeepSeek-V4.1-Flash`, `Kimi-K3.2-Flash`, `MiniMax-M4`, or any OpenAI-compatible gateway — even mid-conversation, with automatic context continuity and high KV-Cache hit rates.
-- **🌐 Live Cloud Browser Sandbox**
-  Launch real Chrome sessions with live X11 desktop streaming and one-click human takeover. A single container supports up to 3 isolated profiles (*shared login* or *clean per-chat profile*), with automatic payment-page protection and one-click window recovery.
-- **🧪 Offline Script Sandbox**
-  Execute Python 3, Node.js, and Bash scripts inside network-disabled (`--network=none`) Docker containers with live streaming terminal output and mandatory human approval.
-- **🤝 Parallel Subagents**
-  Delegate multi-step research to concurrent background subagents that can consult the main agent mid-task when blocked or ambiguous, then deliver structured summaries automatically.
-- **🗳️ Persistent Choice Cards & Branching**
-  Built-in interactive option cards are saved directly to SQLite with zero waiting threads — answer immediately, after a refresh, or the next day. Includes zero-copy conversation branching and `/compact` context compression.
-- **📚 Complete Personal Workspace**
-  Workspace Docs, 24h Temp & Long-Term Library, Quick Notes, Long-Term Memory, Custom Personas, Goals, Scheduled Tasks, and encrypted remote MCP connectors — with built-in trilingual UI (`en` / `zh-CN` / `zh-TW`) and offline KaTeX math.
+### Where the Ideas Come From
 
-## 🚀 Quick Start
+| Inspiration | What We Adapted |
+| :--- | :--- |
+| **DeepSeek Harness** | Core agent loop, system-prompt slot assembly, native model switching, and context compaction — kept untouched for clean upstream upgrades. |
+| **Pi (Server-as-a-Workspace)** | Treating the server as a shared multi-user workspace where multiple users run isolated sessions concurrently instead of fighting over a single local process. |
+| **Muse** | A visual cloud-sandbox butler experience: users watch the agent operate inside a real browser/desktop sandbox and take over smoothly whenever needed. |
+| **Gemini** | Structured Model Context Protocol connector workflows, clean workbench layout, and everyday personal-assistant ergonomics (memory, docs, goals, schedules, choice cards). |
 
-### Prerequisites
+---
 
-- **Node.js `>= 22.18.0`** *(v24 recommended for native TypeScript execution)*
-- **DSH runtime** under `dsh-standalone/` *(see [`dsh-standalone/README.md`](dsh-standalone/README.md))*
-- **Docker** *(optional — required only for the Cloud Browser and Script sandboxes)*
+## Core Capabilities
 
-### 1. Clone & install
+### 1. Real-Chrome Cloud Browser Sandbox *(Flagship)*
+
+Instead of relying solely on bare headless scripts, MioAgent Demo runs **real desktop Google Chrome / Chromium** inside isolated containers (`dockerdemo/chrome-desktop:latest`), managed by a standalone browser service on port `8902`.
+
+- **Live visual desktop stream**: Watch the real Chrome window update in real time right beside the chat via X11 desktop streaming, with zoom and full-screen expand controls.
+- **Single-container multi-profile isolation**: One container hosts up to 3 isolated Chrome `--profile-directory` slots, letting users choose between **Shared Login** (keep cookies/sessions across chats) and **Isolated Profile** (clean throwaway session per conversation).
+- **Structured element interaction**: Powered by Playwright over Chrome DevTools Protocol (`connectOverCDP`), returning cross-iframe accessibility snapshots (`[ref=eN]`) so agents click and type accurately through iframes and cookie dialogs.
+- **Human-in-the-loop takeover & recovery**: Take control of the browser with one click for logins, confirmations, or payment steps (payment pages automatically pause and request human takeover), plus one-click recovery if a window is closed.
+
+### 2. Service Separation &amp; Distributed Architecture
+
+Every major responsibility is decoupled behind clean contracts so you can start on one machine today and scale horizontally tomorrow:
+
+- **Control Plane (`apps/mio-node/`)**: Handles multi-tenant authentication, daily quotas, immutable conversation storage, Model Context Protocol credential management, approvals, and subagent orchestration.
+- **Shared DeepSeek Harness Worker Pool (`packages/l1_dsh_engine/bridges/`)**: Keeps warm DeepSeek Harness worker processes ready for concurrent multi-tenant turns with O(1) event dispatch and 13 in-process tools — never spawning a fresh subprocess per request or modifying upstream `dsh-standalone/`.
+- **Cloud Chrome Browser Service (`services/sandbox-browser/`)**: Standalone container orchestrator and desktop streaming proxy.
+- **Script Sandbox (`services/sandbox-script/` / `run_script`)**: Isolated container execution for Python 3, Node.js, and Bash.
+- **Model Context Protocol Gateway (`services/mcp-gateway/`)**: Dedicated boundary for credential injection and outbound request governance.
+
+### 3. Two-Tier Model Context Protocol Mapping &amp; Three-Tier Network Boundary
+
+- **Model Context Protocol (MCP) Mapping** *(inspired by Gemini-style connector workflows)*:
+  - **System-level connectors** (read-only platform services) and **Tenant-level remote HTTP/HTTPS connectors** (user-added tools).
+  - Tenant credentials are encrypted at rest with **AES-256-GCM** and injected exclusively by the gateway — the model never sees raw secrets.
+  - Connector catalogs are projected incrementally per conversation to keep KV-Cache prefixes stable.
+- **Three-Tier Tool &amp; Network Execution Boundary** *(clarifying why an offline script sandbox does not break web access)*:
+
+| Tool | Where It Runs | Network Policy | Approval | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **`curl_fetch`** | **Outside** the Docker script sandbox (directly on the server control plane) | Outbound public HTTP/HTTPS allowed, guarded by per-hop SSRF + DNS pinning | Automatic | Fast reading of public webpages &amp; APIs (`readable` or `raw` mode); works even without Docker |
+| **`browser_open_and_extract`** | Standalone **Cloud Real-Chrome Sandbox** service (`:8902`) | Online interactive browsing with live desktop stream | Manual approval on first container launch (`RL-01`) | Interactive sites, dynamic rendering, forms, logins, and visual human takeover |
+| **`run_script`** | Isolated **Docker Script Sandbox** container | Strictly offline (`--network=none`) | Mandatory manual approval every run (`RL-01`) | Running arbitrary Python 3, Node.js, or Bash code safely with live terminal output |
+
+### 4. Security Standards &amp; Multi-Tenant Governance
+
+- **Out-of-band HMAC capability tokens**: Every internal tool call is authorized by a gateway-signed token. Identity claims or spoofed `<tenant_mcp_catalog>` tags inside user prompts are ignored; web and connector responses are always treated as untrusted data.
+- **Hard approval invariants**: `RL-01` ensures browser sandbox launches and script executions can never be auto-approved; `RL-03` keeps system-level connectors permanently read-only.
+- **Safe outbound fetch**: Every redirect hop in `curl_fetch` and every remote Model Context Protocol request passes SSRF validation and DNS pinning to block private/loopback/metadata IP ranges.
+- **Secret &amp; workspace hygiene**: API keys, encryption keys, SQLite databases, and runtime state (`.env`, `model.env`, `.mcp_master.key`, `.mio-node-data/`, `*.sqlite*`) are excluded via [`.gitignore`](.gitignore).
+
+### 5. Multi-Model, Parallel Subagents &amp; Persistent Workspace
+
+- **Seamless multi-model routing**: Built-in verified catalog (`DeepSeek-V4.1-Flash`, `Kimi-K3.2-Flash`, `MiniMax-M4`) plus any OpenAI-compatible gateway, with native `{{model}}` identity injection and mid-conversation `model-selection` notices.
+- **Parallel subagents with bidirectional consultation**: Emit multiple `delegate_task` calls concurrently (`depth ≤ 1`), reuse sessions via `subConvId`, isolate forked conversations from parent subagents, and consult the main agent mid-task with `ask_parent` / `reply_subagent`.
+- **Database-persisted interactive choice cards &amp; workspace**: Selectable `ask_user_question` cards stored in SQLite with zero waiting threads (surviving refreshes, restarts, and next-day resumes), zero-copy conversation branching, `/compact` checkpoints, docs, 24h temp &amp; long-term library, quick notes, memory, custom personas, goals, scheduled tasks, and daily token quotas (`10M/day` guest, `30M/day` account).
+
+---
+
+## 🏗️ Architecture &amp; Deployment
+
+![MioAgent Demo — Distributed DeepSeek Harness Cloud Architecture](docs/v4-architecture.svg)
+
+### Quick Start (Single-Host Demo)
+
+#### Prerequisites
+
+- **Node.js `>= 22.18.0`** *(v24 recommended)*
+- **DeepSeek Harness runtime** under `dsh-standalone/` *(see [`dsh-standalone/README.md`](dsh-standalone/README.md))*
+- **Docker** *(optional — needed only for the Cloud Real-Chrome Sandbox and offline Script Sandbox)*
+
+#### 1. Clone &amp; install
 
 ```bash
 git clone https://github.com/cheesesnowleopard-create/mioagent-demo.git
@@ -75,13 +130,13 @@ cd mioagent-demo
 npm install
 ```
 
-### 2. Configure your model gateway
+#### 2. Configure upstream model gateway
 
 ```bash
 cp dsh-standalone/config/model.env.example dsh-standalone/config/model.env
 ```
 
-Edit `dsh-standalone/config/model.env` with any OpenAI-compatible provider:
+Edit `dsh-standalone/config/model.env`:
 
 ```env
 DEEPSEEK_API_KEY=<your-api-key>
@@ -89,23 +144,36 @@ DEEPSEEK_BASE_URL=<your-openai-compatible-base-url>
 MIRROR_DEFAULT_MODEL=deepseek-v4.1-flash
 ```
 
-### 3. Start MioAgent
+#### 3. Build optional sandbox images
 
 ```bash
-# (Optional) Start the Cloud Chrome Sandbox service (port 8902)
+# Cloud Real-Chrome desktop image (requires base image dockerdemo/chrome-node:latest)
+docker build -t dockerdemo/chrome-desktop:latest -f examples/python-sandbox-images/chrome-desktop.Dockerfile .
+
+# Offline script sandbox image
+docker build -t dockerdemo/mio-script-sandbox:latest -f Dockerfile.script-sandbox .
+```
+
+#### 4. Launch services
+
+```bash
+# (Optional) Start Cloud Real-Chrome Sandbox service on port 8902
 npm run start:sandbox-browser
 
-# Start MioAgent v4 (port 8790, 2 warm DSH workers)
+# Start MioAgent Demo server on port 8790 (2 warm DeepSeek Harness workers)
 MIO_DSH_POOL_SIZE=2 npm run start:node
 ```
 
-Open **`http://127.0.0.1:8790`** in your browser. Health endpoints are exposed at `/healthz` on both `8790` and `8902`.
+Visit **`http://127.0.0.1:8790`**. Health checks are exposed at `/healthz` on both `8790` and `8902`.
 
-## 🏗️ Architecture
+### Distributed &amp; Custom Deployment
 
-MioAgent keeps its core clean and upgrade-friendly: a single Node.js control plane manages auth, quotas, SQLite state, MCP credentials, and sandbox lifecycle, while a persistent DSH worker pool runs agent loops with zero-stdio in-process tools. The upstream `dsh-standalone/` runtime is never patched.
-
-![MioAgent v4 Architecture](docs/v4-architecture.svg)
+| Deployment Profile | File | When to Use |
+| :--- | :--- | :--- |
+| **Single-Host Demo** | [`boot.mjs`](boot.mjs) + `npm run start:sandbox-browser` | Local evaluation, personal cloud server, live reference demo |
+| **Single-Server Docker** | [`deploy/docker-compose.core.yml`](deploy/docker-compose.core.yml) | Team server with SQLite + Docker sandboxes |
+| **Multi-Node Distributed** | [`deploy/docker-compose.enterprise.yml`](deploy/docker-compose.enterprise.yml) | High-concurrency production: Nginx gateway, multiple control-plane nodes (`brain-a` / `brain-b`), PostgreSQL, Redis, MinIO, standalone MCP &amp; sandbox services |
+| **Embed Into Your App** | [`examples/restaurant-booking/`](examples/restaurant-booking/) | Sample vertical integration connecting an existing business service over Model Context Protocol |
 
 <details>
 <summary><b>Deep Dive: KV-Cache Prompt Layering &amp; Stateless Flows</b></summary>
@@ -113,85 +181,56 @@ MioAgent keeps its core clean and upgrade-friendly: a single Node.js control pla
 
 ![KV-Cache Prompt Layering and Stateless Flows](docs/v4-prompt-and-flows.svg)
 
-- **Shared static prefix**: DSH assembles `harness:identity` (`-1000`), `deployment:persona-prefix` (`0`, interpolating `{{model}}`), and a compact `mio:runtime-prefix` (`150`) ahead of the 13 in-process tool schemas — keeping same-model multi-tenant prefixes byte-identical.
-- **Append-only deltas**: User persona, skills, memory, and MCP catalogs freeze once per session; subsequent turns append compact deltas and native `model-selection` notices on model switches.
-- **Zero-wait choice cards**: Interactive choice cards live in SQLite (`pending → answered | skipped | dismissed`, `409` on duplicate submit). Submitting sends the choice as the next turn to any available worker.
-- **Strict fork isolation**: Branching a conversation never reuses parent subagents.
+- **Shared static prefix**: DeepSeek Harness assembles `harness:identity` (`-1000`), `deployment:persona-prefix` (`0`, interpolating `{{model}}`), and a compact `mio:runtime-prefix` (`150`) ahead of the 13 in-process tool schemas so same-model tenants share a byte-identical prefix.
+- **Incremental turn deltas**: Session persona, skills, memory, and connector catalogs freeze once; subsequent turns append compact deltas and native `model-selection` notices on model switches.
+- **Zero-wait choice cards**: Saved in SQLite (`pending → answered | skipped | dismissed`, `409` on duplicate submit) and routed to any shared worker when answered.
 
 </details>
 
 <details>
-<summary><b>Project Structure, Environment Variables &amp; Operations</b></summary>
+<summary><b>Environment Variables, Upgrades &amp; Testing</b></summary>
 <br />
-
-#### Repository Layout
-
-| Path | Role |
-| :--- | :--- |
-| [`boot.mjs`](boot.mjs) | Unified pure-Node.js entrypoint (port `8790`) |
-| [`apps/mio-node/src/`](apps/mio-node/src/) | Control plane, DSH pool wrapper, SQLite store, MCP gateway, subagent orchestrator, and plugins |
-| [`packages/l1_dsh_engine/bridges/`](packages/l1_dsh_engine/bridges/) | DSH warm-pool bridge, in-process tool plugin, and shared system prompt |
-| [`services/sandbox-browser/`](services/sandbox-browser/) | Multi-profile Cloud Chrome desktop & CDP service (port `8902`) |
-| [`web/`](web/) | Editorial frontend (Warm Paper × Nocturne, offline KaTeX) |
-| [`dsh-standalone/`](dsh-standalone/) | Upgradable DSH runtime config templates & updater scripts |
-| [`tests/v4/`](tests/v4/) | Architecture, concurrency stress, and E2E test suites |
-
-#### Common Environment Variables
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `DEEPSEEK_API_KEY` | Upstream model API key | — |
 | `DEEPSEEK_BASE_URL` | Upstream OpenAI-compatible base URL | `https://api.deepseek.com/v1` |
-| `MIRROR_DEFAULT_MODEL` | Default model ID (`deepseek-v4.1-flash`, `kimi-k3.2-flash`, `minimax-m4`) | `deepseek-v4.1-flash` |
-| `MIRROR_HOST` / `MIRROR_PORT` | Server bind address & port | `127.0.0.1` / `8790` |
-| `MIRROR_DATA_DIR` | SQLite & workspace directory | `./.mio-node-data` |
-| `MIO_DSH_POOL_SIZE` | Persistent warm DSH worker count | `1` *(recommend `>= 2`)* |
-| `SANDBOX_BROWSER_URL` | Cloud Chrome sandbox service URL | `http://127.0.0.1:8902` |
-| `MIO_COMPACT_THRESHOLD_RATIO` | Auto-compaction threshold ratio | `0.14` |
-| `MIO_COMPACT_RETAIN_TOKENS` | Tokens retained on auto-compaction | `16384` |
-
-#### Optional Sandbox Images
+| `MIRROR_DEFAULT_MODEL` | Default model ID | `deepseek-v4.1-flash` |
+| `MIRROR_HOST` / `MIRROR_PORT` | Bind host &amp; port for `boot.mjs` | `127.0.0.1` / `8790` |
+| `MIRROR_DATA_DIR` | SQLite &amp; workspace storage directory | `./.mio-node-data` |
+| `MIO_DSH_POOL_SIZE` | Warm DeepSeek Harness worker count | `1` *(recommend `>= 2`)* |
+| `SANDBOX_BROWSER_URL` | Cloud Chrome Sandbox service URL | `http://127.0.0.1:8902` |
+| `MIO_COMPACT_THRESHOLD_RATIO` | Automatic compaction threshold ratio | `0.14` |
+| `MIO_COMPACT_RETAIN_TOKENS` | Tokens retained on automatic compaction | `16384` |
 
 ```bash
-docker build -t dockerdemo/chrome-desktop:latest -f examples/python-sandbox-images/chrome-desktop.Dockerfile .
-docker build -t dockerdemo/mio-script-sandbox:latest -f Dockerfile.script-sandbox .
-```
-
-#### Upgrade DSH &amp; Run Tests
-
-```bash
-# Upgrade DSH runtime cleanly (no patches required)
+# Upgrade upstream DeepSeek Harness runtime without patching
 node dsh-standalone/scripts/update-dsh.mjs
 
-# Architecture, security invariants, 1,000-tenant stress test & live DSH smoke test
+# Architecture, security invariants, 1,000-tenant stress test & live pool smoke test
 npm run test:v4:arch
 
-# End-to-end v4 test suite
+# End-to-end test suite
 npm run test:v4
 ```
 
 </details>
 
-## 🔒 Security by Design
-
-- **Verified tenant isolation**: Gateway-signed HMAC capability tokens authorize internal tool calls; user text claims and spoofed catalog tags are never trusted.
-- **Human-in-the-loop sandboxes**: Browser launches and offline script runs always require explicit user approval (`RL-01`); system connectors remain permanently read-only (`RL-03`).
-- **Safe web &amp; MCP access**: `curl_fetch` and remote MCP connectors enforce SSRF checks with DNS pinning, and tenant MCP credentials are encrypted at rest with AES-256-GCM.
-- **Clean secret hygiene**: Keys, databases, and runtime state (`.env`, `model.env`, `.mcp_master.key`, `.mio-node-data/`, `*.sqlite*`) are excluded by [`.gitignore`](.gitignore).
-
 ## 🗺️ Roadmap
 
-- [x] Pure Node.js v4 runtime with warm DSH worker pool & zero-stdio in-process tools
-- [x] Single-container multi-profile Cloud Chrome sandbox with live takeover & recovery
-- [x] Native `{{model}}` prompt layering, mid-session `model-selection`, and offline KaTeX
-- [x] Parallel subagents with real-time bidirectional consultation (`ask_parent` / `reply_subagent`)
-- [x] DB-persisted zero-wait interactive choice cards & daily token quotas (10M guest / 30M account)
-- [ ] Multi-agent group chat workspace with shared Kanban board & instant inter-agent messaging
-- [ ] Production PostgreSQL & Redis adapters for horizontal multi-node deployments
-- [ ] Extensible plugin & tool-pack marketplace
+- [x] Distributed DeepSeek Harness warm pool &amp; service-separated architecture
+- [x] Single-container multi-profile Cloud Real-Chrome Sandbox with live takeover &amp; recovery
+- [x] Three-tier network boundary (`curl_fetch` outside sandbox, online Chrome sandbox, offline script sandbox)
+- [x] Two-tier Model Context Protocol mapping with AES-256-GCM encrypted credentials
+- [x] Parallel subagents with bidirectional consultation &amp; DB-persisted choice cards
+- [ ] Multi-agent group chat workspace with shared Kanban board &amp; instant inter-agent messaging
+- [ ] Turnkey enterprise intranet templates (Git, CI/CD, internal ticket &amp; database connectors)
+- [ ] Expanded vertical app integration samples alongside restaurant booking
 
-## 🤝 Contributing &amp; Acknowledgments
+## 🤝 Contributing &amp; Further Reading
 
-Issues, PRs, and feedback are warmly welcome. Deep-dive docs live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md).
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Architecture overview
+- [`docs/LAYER-CONTRACTS.md`](docs/LAYER-CONTRACTS.md) — Service &amp; layer contracts
+- [`docs/v4-high-concurrency-architecture-plan.md`](docs/v4-high-concurrency-architecture-plan.md) — High-concurrency design plan
 
-Built on the shoulders of **DeepSeek Harness (DSH)**, **Playwright**, and **KaTeX**.
+Built on **DeepSeek Harness**, **Playwright**, **Model Context Protocol**, and **KaTeX**.
