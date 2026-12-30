@@ -86,3 +86,4 @@ old/
 *.webp
 !web/assets/*.svg
 !web/favicon.svg
+!docs/assets/*.png
