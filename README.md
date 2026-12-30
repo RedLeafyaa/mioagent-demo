@@ -68,7 +68,7 @@ Instead of relying solely on bare headless scripts, MioAgent Demo runs **real de
 
 - **Live visual desktop stream**: Watch the real Chrome window update in real time right beside the chat via X11 desktop streaming, with zoom and full-screen expand controls.
 - **Single-container multi-profile isolation**: One container hosts up to 3 isolated Chrome `--profile-directory` slots, letting users choose between **Shared Login** (keep cookies/sessions across chats) and **Isolated Profile** (clean throwaway session per conversation).
-- **Structured element interaction**: Controlled via `playwright-core` (`connectOverCDP`, without Playwright's bundled browser) attached to the container's real desktop Chrome, returning cross-iframe accessibility snapshots (`[ref=eN]`) so agents click and type accurately through iframes and cookie dialogs.
+- **Structured element interaction**: Uses `playwright-core` over Chrome DevTools Protocol (`connectOverCDP`) to attach to the container's desktop Chrome and return cross-iframe accessibility snapshots (`[ref=eN]`) so agents click and type accurately through iframes and cookie dialogs.
 - **Human-in-the-loop takeover & recovery**: Take control of the browser with one click for logins, confirmations, or payment steps (payment pages automatically pause and request human takeover), plus one-click recovery if a window is closed.
 
 ### 2. Service Separation &amp; Distributed Architecture
@@ -222,7 +222,7 @@ npm run test:v4
 | Project | Role |
 | :--- | :--- |
 | **DeepSeek Harness** | Core agent harness runtime (`dsh-standalone/`, unmodified upstream) |
-| **[`playwright-core`](https://github.com/microsoft/playwright)** | Lightweight Chrome DevTools Protocol client only (no bundled Playwright browser); attaches to real desktop Chrome for cross-iframe accessibility tree interaction |
+| **[Playwright](https://github.com/microsoft/playwright)** | Uses `playwright-core` as a Chrome DevTools Protocol client (`connectOverCDP`) to attach to desktop Chrome for cross-iframe accessibility tree interaction |
 | **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** ([GitHub](https://github.com/modelcontextprotocol)) | Standardized connector and tool-calling protocol |
 | **[Node.js](https://nodejs.org/)** | Server runtime and built-in `node:sqlite` storage |
 
