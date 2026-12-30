@@ -111,7 +111,7 @@
   <!-- Upper Dashed Reference: 1 Full Docker Container per Window -->
   <path d="M92,426 L918,133.2" fill="none" stroke="#b44a32" stroke-width="1.7" stroke-dasharray="6 4" opacity="0.62"/>
 
-  <!-- Solid Curve 1: Separate --user-data-dir Instances (Measured) -->
+  <!-- Solid Curve 1: Separate user-data-dir Instances (Measured) -->
   <path d="M92,426 L133.3,413.3 L215.9,381.7 L298.5,353.9 L505,287.6 L711.5,220.9 L918,162.1" fill="none" stroke="#c25d3a" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
 
   <!-- Solid Curve 2: Single Container Multi-Window (Measured) -->
