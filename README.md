@@ -8,7 +8,7 @@
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-agentdemo.mioai.cloud-c25d3a?style=flat-square)](https://agentdemo.mioai.cloud/)
 [![DeepSeek Harness](https://img.shields.io/badge/Built%20on-DeepSeek%20Harness-1f7a5c?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
-[![Cloud Chrome Sandbox](https://img.shields.io/badge/Sandbox-Real%20Chrome%20Desktop-2d5a7b?style=flat-square)](#1-real-chrome-cloud-browser-sandbox)
+[![Cloud Chrome Sandbox](https://img.shields.io/badge/Sandbox-Real%20Chrome%20Desktop-2d5a7b?style=flat-square)](#1-real-chrome-cloud-browser-sandbox-flagship)
 [![Service-Separated](https://img.shields.io/badge/Architecture-Service--Separated-6e6459?style=flat-square)](#architecture--deployment)
 
 [Live Demo](https://agentdemo.mioai.cloud/) · [Positioning](#-positioning--design-inspirations) · [Core Capabilities](#-core-capabilities) · [Caching Architecture](#-kv-cache--context-caching-architecture) · [Memory &amp; Concurrency](#-memory--concurrency-optimization) · [Architecture &amp; Deployment](#-architecture--deployment) · [Open-Source Projects](#-open-source-projects--links)
