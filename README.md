@@ -142,18 +142,21 @@ Bringing local-first [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-
 
 ### 2. Dual-Mode Single-Container Chrome: More Concurrent Sessions per User, Lower Server Cost
 
-- **Why 1-container-per-chat doesn't scale**: Conventional browser sandboxes launch a full desktop Chrome Docker container (`~200–300 MB` each) per conversation. Running 20 concurrent browser windows requires 20 full containers (`~4–6 GB`), forcing most platforms to cap each user to a single browser session.
-- **1 container × 3 profile slots with two user-selectable modes**: Inside a single `dockerdemo/chrome-desktop` container, MioAgent Demo shares one Chrome engine and virtual desktop across up to **3 independent `--profile-directory` window slots** (each streams independently to its own conversation with one-click human takeover). An extra **Isolated Per-Chat** mode lets users run multiple isolated browser sessions simultaneously without spawning extra Docker containers:
-  - **Stay Signed In (`Default` profile)**: Separate windows and tabs per conversation while sharing login state — ideal for daily browsing without repeatedly signing in.
-  - **Isolated Per-Chat (`Iso_<n>` profile)**: Dedicated profile directory per conversation with isolated cookies, storage, and login sessions (wiped on close) — ideal for multi-account workflows or privacy tasks, still sharing the same lightweight container base (plus zero in-memory log retention and a 10-minute idle reaper).
+- **Measured Scaling (1 User, `W = 0 → 20` Real Websites)**: Measured inside Docker using non-reclaimable cgroup working memory (`anon`) across 5 live external sites (`example.com`, Hacker News, Wikipedia, httpbin, IANA):
+  - **Separate `--user-data-dir` Instances / 1 Container per Window**: Each extra independent instance adds **`~154 MB` and `12` Chrome processes**; `20` windows reach **`3,065.0 MB` (242 processes)** — or **`~3.40 GB`** with `20` separate containers (adding `~21.7 MB` Xvfb + Fluxbox each).
+  - **Single Container Multi-Window (1 Container)**: The base container is **`150.1 MB`** (Xvfb + Fluxbox alone is just `21.7 MB`), and each extra live website window adds only **`~34.5 MB`**. Running **`20` live windows inside 1 container** uses just **`805.2 MB` (31 processes)** — **`3.8×` less RAM (−73.7%, saving `2.26 GB`)**.
+- **Deliberate Product Safety Cap (`W ≤ 3`) &amp; Dual Modes**: For Docker security isolation and host fairness, **MioAgent Demo caps each user container at `3` concurrent windows** (`1` for guests, `3` for logged-in accounts) — a deliberate policy cap rather than a container ceiling — while offering two modes via `--profile-directory` inside that single container (plus zero in-memory log retention and a 10-minute idle reaper):
+  - **Stay Signed In (`Default` profile)**: Separate windows and tabs per conversation while sharing login state (`~242 MB` measured at `W = 3`), ideal for everyday browsing without re-authenticating.
+  - **Isolated Per-Chat (`Iso_<n>` profile)**: Dedicated cookies, storage, and login state per conversation, wiped on close (`323 MB` measured at `W = 3`), ideal for multi-account workflows or privacy tasks without spawning extra Docker containers.
 
-![Cloud Real-Chrome Memory Scaling Curve — Windows W from 0 to 20](docs/v4-bench-browser.svg)
+![Single-User Cloud Chrome Memory Curve — Windows W from 0 to 20](docs/v4-bench-browser.svg)
 
-| Dimension | 1 Container per Chat (`C = W`) | MioAgent Demo Single-Container × 3 Slots (`C = ⌈W/3⌉`) |
-| :--- | :--- | :--- |
-| **Container Density &amp; Modes** | 1 window = 1 container, single isolation mode | Up to **3 windows share 1 container**, dual mode (**Stay Signed In** + **Isolated Per-Chat**) |
-| **3 Concurrent Windows (Measured)** | 3 containers · `~600–900 MB` *(mid `750 MB`)* | 1 container · **`~323 MB` measured** *(~57%–64% RAM saved)* |
-| **20 Concurrent Windows (Extrapolated)** | 20 containers · `~5.00 GB` *(range `4–6 GB`)* | 7 containers · **`~2.21 GB`** *(65% fewer containers, ~56%–60% less RAM)* |
+| Single-User Windows `W` | Separate `--user-data-dir` (Measured `anon`) | Single Container Multi-Window (Measured `anon`) | Ratio / Savings |
+| :--- | :--- | :--- | :--- |
+| **`W = 1`** | `147.0 MB` (11 procs) | `150.1 MB` (11 procs) | `1.0×` |
+| **`W = 3` (Product Safety Cap)** | `514.5 MB` (39 procs) | Shared **`~242 MB`** / Isolated **`323 MB`** | **`2.1×`** *(−37% even isolated)* |
+| **`W = 10`** | `1,607.6 MB` (127 procs) | **`508.1 MB`** (22 procs) | **`3.2×`** |
+| **`W = 20` (Stress Test)** | **`3,065.0 MB`** (242 procs; `~3.40 GB` w/ 20c) | **`805.2 MB`** (31 procs, 1 container) | **`3.8×` (−2.26 GB / −73.7%)** |
 
 ---
 
