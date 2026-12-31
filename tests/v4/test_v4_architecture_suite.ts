@@ -183,7 +183,10 @@ test('Phase 2: SSRF+DNS guard, cross-tenant MCP isolation, progressive catalog, 
 
   const tmpDir = makeTempDir('mio-p2-');
   const secret = 'phase2-secret-key-000000000000';
-  const app = createMioNodeServer({ repoRoot: REPO_ROOT, dataDir: tmpDir, internalSecret: secret, allowLoopbackMcp: true, serveWeb: false });
+  const app = createMioNodeServer({
+    repoRoot: REPO_ROOT, dataDir: tmpDir, internalSecret: secret, allowLoopbackMcp: true, serveWeb: false,
+    taskExecutor: { async run() { throw new Error('MCP test must not run a model'); } },
+  });
   const baseUrl = await listenServer(app.server);
 
   // Register Tenant A and Tenant B
@@ -700,6 +703,96 @@ test('Resilience: short lease renewal/expiry, clientRequestId idempotency, zombi
   assert.ok(drainEvents.some((e) => e.type === 'task.completed'), 'In-flight turn must finish cleanly during gracefulShutdown');
 });
 
+async function waitUntil(predicate: () => boolean, message: string, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) assert.fail(message);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test('Production startup warms without traffic, distinguishes liveness and readiness, and drains open SSE', async (t) => {
+  const root = makeTempDir('mio-ready-');
+  const bin = path.join(root, 'worker.mjs');
+  const marker = path.join(root, 'started');
+  const gate = path.join(root, 'allow-ready');
+  const old = { bin: process.env.MIRROR_DSH_BIN, size: process.env.MIO_DSH_POOL_SIZE };
+  process.env.MIRROR_DSH_BIN = bin;
+  process.env.MIO_DSH_POOL_SIZE = '1';
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+fs.appendFileSync(${JSON.stringify(marker)}, 'spawn\\n');
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(gate)})) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({type:'ready'}));
+}, 10);
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const c = JSON.parse(line);
+  if (c.op === 'shutdown') process.exit(0);
+  if (c.op === 'ping') console.log(JSON.stringify({ type:'pong', id:c.id }));
+  if (c.op === 'run') {
+    fs.appendFileSync(${JSON.stringify(marker)}, 'run\\n');
+    console.log(JSON.stringify({ type:'final', taskId:c.taskId, text:'ok' }));
+  }
+});
+`, { mode: 0o755 });
+  const app = createMioNodeServer({ repoRoot: root, dataDir: path.join(root, 'data'), serveWeb: false });
+  const pool = app.runner.dshPool;
+  let stopped = false;
+  const stream = new AbortController();
+  t.after(async () => {
+    stream.abort();
+    if (!stopped) await app.shutdown();
+    if (app.server.listening) app.server.close();
+    if (old.bin === undefined) delete process.env.MIRROR_DSH_BIN; else process.env.MIRROR_DSH_BIN = old.bin;
+    if (old.size === undefined) delete process.env.MIO_DSH_POOL_SIZE; else process.env.MIO_DSH_POOL_SIZE = old.size;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  assert.equal(pool.isPoolHealthy(), false);
+  assert.equal(app.runner.getDshStatus().ok, false);
+  const url = await listenServer(app.server);
+  await waitUntil(() => fs.existsSync(marker), 'listen did not start a worker');
+  assert.equal(pool.getStats().startingWorkers, 1);
+  assert.equal((await reqJson(url, '/livez')).status, 200);
+  for (const route of ['/readyz', '/healthz', '/api/mirror/health']) {
+    const h = await reqJson(url, route);
+    assert.equal(h.status, 503);
+    assert.equal(h.json.ready, false);
+    assert.equal(h.json.poolHealthy, false);
+  }
+  fs.writeFileSync(gate, 'ready');
+  await waitUntil(() => pool.isPoolHealthy(), 'startup did not finish without an explicit warmup call');
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'spawn\n');
+  for (const route of ['/readyz', '/healthz', '/api/mirror/health']) {
+    const h = await reqJson(url, route);
+    assert.equal(h.status, 200);
+    assert.equal(h.json.ready, true);
+    assert.equal(h.json.poolHealthy, true);
+  }
+  assert.equal(pool.getStats().activeWorkers, 1);
+  assert.equal(pool.getStats().totalHandledTasks, 0);
+  const result = await pool.runTask({
+    taskId: 'first', conversationKey: 't:u:c', conversationId: 'c', tenantId: 't', userId: 'u', ownerKey: 't:u',
+    capabilityToken: 'test', scope: 'full', depth: 0, model: 'stub', prompt: 'hello', cwd: root,
+  }, () => {});
+  assert.equal(result.text, 'ok');
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'spawn\nrun\n');
+  const sse = await fetch(`${url}/api/events/stream`, { signal: stream.signal });
+  assert.equal(sse.status, 200);
+  app.beginDrain();
+  assert.equal((await reqJson(url, '/readyz')).status, 503);
+  assert.equal((await reqJson(url, '/livez')).status, 200);
+  assert.equal((await reqJson(url, '/api/mirror/tasks', { method: 'POST', body: {} })).status, 503);
+  const limit = setTimeout(() => stream.abort(), 3000);
+  try { await app.gracefulShutdown(); } finally { clearTimeout(limit); }
+  stopped = true;
+  assert.equal(stream.signal.aborted, false, 'open SSE must not block shutdown');
+  assert.equal(pool.isPoolHealthy(), false);
+  await assert.rejects(pool.warmUpAll(), /DSH_POOL_CLOSED/);
+});
+
 test('DSH Pool: watchdog kills deadlocked worker, unhealthy /healthz 503, hot runtime pointer rotation & MIO_DSH_EXTRA_PATCH', async (t) => {
   const tmpDir = makeTempDir('mio-pool-wd-');
   const origBin = process.env.MIRROR_DSH_BIN;
@@ -795,6 +888,10 @@ rl.on('line', (line) => {
     const h = await reqJson(wdUrl, '/healthz');
     assert.equal(h.status, 503);
     assert.equal(h.json.poolHealthy, false);
+    process.env.MOCK_DEADLOCK = '0';
+    await waitUntil(() => deadPool.isPoolHealthy(), 'watchdog did not replenish worker without traffic');
+    assert.equal((await reqJson(wdUrl, '/healthz')).status, 200);
+    assert.equal((await deadPool.pingSlot()).type, 'pong');
   } finally {
     await wdApp.shutdown();
     await deadPool.shutdown();
@@ -815,16 +912,117 @@ rl.on('line', (line) => {
     watchdogIntervalMs: 5000,
   });
   try {
+    await rotPool.warmUpAll();
+    const oldPid = (await rotPool.statsSlot()).pid;
     const p1 = await rotPool.pingSlot(0);
     assert.equal(p1.type, 'pong');
     assert.equal(rotPool.checkRuntimeUpdate(), false);
     process.env.MIRROR_DSH_BIN = mockBin2;
     assert.equal(rotPool.checkRuntimeUpdate(), true, 'Must detect runtime binary change and rotate slot');
-    await new Promise((r) => setTimeout(r, 80));
-    assert.equal(rotPool.getStats().activeWorkers, 0, 'Old slot should shut down cleanly after rotation');
+    assert.equal(rotPool.isPoolHealthy(), false, 'Retiring worker must not receive new requests');
+    await waitUntil(() => rotPool.getStats().activeWorkers === 1, 'replacement not warmed after rotation');
+    assert.notEqual((await rotPool.statsSlot()).pid, oldPid);
+    assert.equal(rotPool.checkRuntimeUpdate(), false);
+    // A new request may itself discover the switch before the idle sweep.
+    process.env.MIRROR_DSH_BIN = mockBin1;
+    assert.equal(rotPool.checkRuntimeUpdate(), true);
+    const replacements = await Promise.all(Array.from({ length: 12 }, () => rotPool.statsSlot()));
+    assert.equal(new Set(replacements.map((s) => s.pid)).size, 1);
+    assert.ok(replacements.every((s) => s.type === 'stats' && s.pid !== oldPid));
   } finally {
     await rotPool.shutdown();
   }
+});
+
+test('A partially ready pool uses the live slot and stops pending replenishment on shutdown', async (t) => {
+  const root = makeTempDir('mio-partial-');
+  const bin = path.join(root, 'worker.mjs');
+  const old = process.env.MIRROR_DSH_BIN;
+  const starts = path.join(root, 'starts');
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const slot = process.argv[3].match(/mio-dsh-pool-\\d+-(\\d+)-/)[1];
+fs.appendFileSync(${JSON.stringify(starts)}, slot+'\\n');
+if (slot === '0') process.exit(1);
+console.log(JSON.stringify({ type:'ready' }));
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const c = JSON.parse(line);
+  if (c.op === 'shutdown') process.exit(0);
+  if (c.op === 'run') console.log(JSON.stringify({ type:'final', taskId:c.taskId, text:slot }));
+});
+`, { mode: 0o755 });
+  process.env.MIRROR_DSH_BIN = bin;
+  const pool = new DshWarmPool({ repoRoot: root, poolSize: 2, loopbackUrl: '', internalSecret: 'test', llmBaseUrl: '', llmApiKey: '', defaultModel: 'stub' });
+  t.after(async () => {
+    await pool.shutdown();
+    if (old === undefined) delete process.env.MIRROR_DSH_BIN; else process.env.MIRROR_DSH_BIN = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const attempts = await Promise.allSettled([pool.warmUpAll(), pool.warmUpAll()]);
+  assert.ok(attempts.every((x) => x.status === 'rejected'));
+  await waitUntil(() => pool.isPoolHealthy(), 'remaining slot did not become ready');
+  assert.equal(pool.getStats().activeWorkers, 1);
+  assert.equal(pool.getStats().unhealthyWorkers, 1);
+  await assert.rejects(pool.pingSlot(0), /DSH_WORKER_UNAVAILABLE/);
+  const result = await pool.runTask({
+    // This key hashes to unavailable slot 0; the task must run on the ready peer.
+    taskId: 'partial', conversationKey: 't:u:b', conversationId: 'b', tenantId: 't', userId: 'u', ownerKey: 't:u',
+    capabilityToken: 'test', scope: 'full', depth: 0, model: 'stub', prompt: 'hello', cwd: root,
+  }, () => {});
+  assert.equal(result.text, '1');
+  await pool.shutdown();
+  assert.equal(pool.isPoolHealthy(), false);
+  assert.deepEqual(fs.readFileSync(starts, 'utf8').trim().split('\n').sort(), ['0', '1']);
+  assert.ok((pool as any).slots.every((s: any) => !s.retryTimer && !s.proc && !s.retiring));
+});
+
+test('Injected task executors need no worker to be ready', async (t) => {
+  const root = makeTempDir('mio-external-');
+  const app = createMioNodeServer({
+    repoRoot: root, dataDir: path.join(root, 'data'),
+    taskExecutor: { async run() { throw new Error('must not run'); } },
+  });
+  t.after(async () => {
+    await app.gracefulShutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const url = await listenServer(app.server);
+  const h = await reqJson(url, '/healthz');
+  assert.equal(h.status, 200);
+  assert.equal(h.json.dsh.ok, true);
+  assert.equal(h.json.poolHealthy, false);
+  assert.equal(h.json.dsh.pool.activeWorkers, 0);
+  assert.equal(h.json.dsh.pool.startingWorkers, 0);
+  assert.equal(h.json.dsh.pool.unhealthyWorkers, 0);
+});
+
+test('Missing DSH recovers without chat traffic', async (t) => {
+  const root = makeTempDir('mio-retry-');
+  const old = process.env.MIRROR_DSH_BIN;
+  delete process.env.MIRROR_DSH_BIN;
+  const pool = new DshWarmPool({ repoRoot: root, poolSize: 1, loopbackUrl: '', internalSecret: 'test', llmBaseUrl: '', llmApiKey: '', defaultModel: 'stub' });
+  t.after(async () => {
+    await pool.shutdown();
+    if (old === undefined) delete process.env.MIRROR_DSH_BIN; else process.env.MIRROR_DSH_BIN = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await assert.rejects(pool.warmUpAll(), /DSH_RUNTIME_MISSING/);
+  assert.equal(pool.isPoolHealthy(), false);
+  assert.equal(pool.getStats().unhealthyWorkers, 1);
+  const bin = path.join(root, 'retry.mjs');
+  process.env.MIRROR_DSH_BIN = bin;
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+import readline from 'node:readline';
+console.log(JSON.stringify({ type:'ready' }));
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  if (JSON.parse(line).op === 'shutdown') process.exit(0);
+});
+`, { mode: 0o755 });
+  await waitUntil(() => pool.isPoolHealthy(), 'pool failed to warm after install');
+  assert.equal(pool.getStats().totalHandledTasks, 0);
+  await pool.shutdown();
+  assert.equal(pool.getStats().activeWorkers, 0);
 });
 
 test('Phase 4 Live DSH Smoke Check: real DshWarmPool boots 0.3.0-rc.4 with O(1) bridge + in-process tools plugin', async () => {

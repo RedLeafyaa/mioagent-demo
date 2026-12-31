@@ -153,6 +153,8 @@ interface PoolSlot {
   ready: boolean;
   draining: boolean;
   startPromise: Promise<void> | null;
+  retryTimer: NodeJS.Timeout | null;
+  retiring: Promise<void> | null;
   patchPath: string | null;
   inflight: number;
   handledTasks: number;
@@ -163,7 +165,6 @@ interface PoolSlot {
   intentionalStop: boolean;
   activeBin: string | null;
   activeVersion: string | null;
-  stderrTail: string;
   handlers: Map<string, (ev: DshPoolEvent) => void>;
   ctrlWaiters: Map<string, { resolve: (ev: DshPoolEvent) => void; timer: NodeJS.Timeout }>;
 }
@@ -187,6 +188,7 @@ export class DshWarmPool {
   private onCompactionCommitted?: (ev: { conversationKey: string; conversationId: string; ownerKey: string; summary: string; taskId?: string }) => void;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private watchdogBusy = false;
+  private keepWarm = false;
   private closed = false;
 
   constructor(opts: DshWarmPoolOptions) {
@@ -206,6 +208,8 @@ export class DshWarmPool {
         ready: false,
         draining: false,
         startPromise: null,
+        retryTimer: null,
+        retiring: null,
         patchPath: null,
         inflight: 0,
         handledTasks: 0,
@@ -216,7 +220,6 @@ export class DshWarmPool {
         intentionalStop: false,
         activeBin: null,
         activeVersion: null,
-        stderrTail: '',
         handlers: new Map(),
         ctrlWaiters: new Map(),
       });
@@ -231,10 +234,14 @@ export class DshWarmPool {
     if (this.closed || this.watchdogBusy) return;
     this.watchdogBusy = true;
     try {
+      if (this.keepWarm) this.checkRuntimeUpdate();
       await Promise.all(this.slots.map(async (slot) => {
-        if (this.closed || !slot.proc || !slot.ready || slot.draining || slot.proc.killed) return;
+        // Even retiring workers need watchdog coverage until their last turn finishes.
+        if (!slot.proc || !slot.ready || slot.proc.killed || slot.intentionalStop) return;
+        const proc = slot.proc;
         try {
           const ev = await this.sendCtrl(slot, 'ping', this.watchdogPingTimeoutMs);
+          if (slot.proc !== proc) return;
           if (ev.type === 'pong') {
             slot.consecutivePingMisses = 0;
             slot.consecutiveCrashes = 0;
@@ -243,7 +250,7 @@ export class DshWarmPool {
           }
           throw new Error('UNEXPECTED_PONG');
         } catch {
-          if (this.closed || !slot.proc || slot.intentionalStop) return;
+          if (this.closed || !slot.proc || slot.proc !== proc || slot.intentionalStop) return;
           slot.consecutivePingMisses += 1;
           if (slot.consecutivePingMisses >= this.maxConsecutivePingMisses) {
             const backoffMs = Math.min(15_000, 2_000 * Math.pow(2, Math.max(0, slot.consecutivePingMisses - this.maxConsecutivePingMisses)));
@@ -258,9 +265,45 @@ export class DshWarmPool {
     }
   }
 
+  private isReady(slot: PoolSlot): boolean {
+    const p = slot.proc;
+    return !this.closed && slot.ready && !slot.draining && !slot.intentionalStop &&
+      slot.unhealthyUntil <= Date.now() && !!p && !p.killed && p.exitCode === null &&
+      p.signalCode === null && p.stdin.writable;
+  }
+
   isPoolHealthy(): boolean {
-    const now = Date.now();
-    return this.slots.some((s) => s.unhealthyUntil <= now);
+    return this.slots.some((s) => this.isReady(s));
+  }
+
+  // Only explicitly warmed pools are maintained. One retry per slot, including
+  // failures before spawn (e.g. the runtime has not been installed yet).
+  private scheduleRestart(slot: PoolSlot, failed: boolean): void {
+    if (this.closed || slot.retryTimer) return;
+    if (failed) {
+      slot.consecutiveCrashes += 1;
+      const delay = Math.min(30_000, 1000 * 2 ** Math.min(5, slot.consecutiveCrashes - 1));
+      slot.unhealthyUntil = Math.max(slot.unhealthyUntil, Date.now() + delay);
+    }
+    if (!this.keepWarm) return;
+    const delay = Math.max(0, slot.unhealthyUntil - Date.now());
+    if (failed) console.warn(`[dsh-pool] worker=${slot.id} unavailable retryInMs=${delay}`);
+    slot.retryTimer = setTimeout(() => {
+      slot.retryTimer = null;
+      if (this.closed || !this.keepWarm || slot.proc || slot.startPromise) return;
+      if (slot.unhealthyUntil > Date.now()) return this.scheduleRestart(slot, false);
+      // ensureSlotReady schedules the next attempt on failure.
+      void this.ensureSlotReady(slot).catch(() => {});
+    }, delay);
+    slot.retryTimer.unref();
+  }
+
+  stopMaintaining(): void {
+    this.keepWarm = false;
+    for (const slot of this.slots) {
+      if (slot.retryTimer) clearTimeout(slot.retryTimer);
+      slot.retryTimer = null;
+    }
   }
 
   checkRuntimeUpdate(): boolean {
@@ -268,7 +311,7 @@ export class DshWarmPool {
     if (!rt) return false;
     let rotated = false;
     for (const slot of this.slots) {
-      if (!slot.proc || !slot.activeBin) continue;
+      if (!slot.proc || !slot.activeBin || slot.draining || !slot.ready) continue;
       if (slot.activeBin !== rt.bin || slot.activeVersion !== rt.version) {
         slot.draining = true;
         rotated = true;
@@ -287,7 +330,8 @@ export class DshWarmPool {
     const now = Date.now();
     return {
       poolSize: this.poolSize,
-      activeWorkers: this.slots.filter((s) => s.proc && s.ready && !s.draining && s.unhealthyUntil <= now).length,
+      activeWorkers: this.slots.filter((s) => this.isReady(s)).length,
+      startingWorkers: this.slots.filter((s) => s.startPromise && !s.ready).length,
       drainingWorkers: this.slots.filter((s) => s.draining).length,
       unhealthyWorkers: this.slots.filter((s) => s.unhealthyUntil > now).length,
       totalInflight: this.slots.reduce((acc, s) => acc + s.inflight, 0),
@@ -336,11 +380,13 @@ export class DshWarmPool {
 
   private pickSlot(convKey: string): PoolSlot {
     const now = Date.now();
-    const isHealthy = (s: PoolSlot) => !s.draining && s.unhealthyUntil <= now;
     const preferred = this.slots[hashSlot(convKey, this.slots.length)];
-    if (preferred && isHealthy(preferred)) return preferred;
-    const healthy = this.slots.filter(isHealthy);
-    const pool = healthy.length ? healthy : this.slots;
+    if (this.isReady(preferred)) return preferred;
+    const ready = this.slots.filter((s) => this.isReady(s));
+    const canStart = (s: PoolSlot) => !s.draining && s.unhealthyUntil <= now;
+    if (!ready.length && canStart(preferred)) return preferred;
+    const pool = ready.length ? ready : this.slots.filter(canStart);
+    if (!pool.length) return preferred;
     let best = pool[0];
     for (const s of pool) {
       if (s.inflight < best.inflight) best = s;
@@ -357,8 +403,17 @@ export class DshWarmPool {
 
   async ensureSlotReady(slot: PoolSlot): Promise<void> {
     if (this.closed) throw new Error('DSH_POOL_CLOSED');
-    if (slot.proc && slot.ready && !slot.proc.killed) return;
+    if (this.isReady(slot)) return;
     if (slot.startPromise) return slot.startPromise;
+    if (slot.retiring) {
+      // Concurrent requests share the same wait during a runtime switch.
+      await slot.retiring;
+      return this.ensureSlotReady(slot);
+    }
+    if (slot.proc || slot.draining || slot.unhealthyUntil > Date.now()) throw new Error('DSH_WORKER_UNAVAILABLE');
+    if (slot.retryTimer) clearTimeout(slot.retryTimer);
+    slot.retryTimer = null;
+    const started = performance.now();
 
     slot.startPromise = (async () => {
       const rt = resolveDshRuntime(this.opts.repoRoot);
@@ -376,7 +431,6 @@ export class DshWarmPool {
       this.cleanupPatch(slot);
       const patchPath = this.buildDaemonPatch(slot.id);
       slot.patchPath = patchPath;
-      slot.stderrTail = '';
       slot.draining = false;
 
       const env: Record<string, string> = {
@@ -419,7 +473,7 @@ export class DshWarmPool {
           if (settled) return;
           settled = true;
           try { child.kill('SIGKILL'); } catch {}
-          reject(new Error(`DSH_POOL_START_TIMEOUT: ${slot.stderrTail.slice(-300)}`));
+          reject(new Error('DSH_POOL_START_TIMEOUT'));
         }, this.startupTimeoutMs);
 
         const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -429,17 +483,22 @@ export class DshWarmPool {
           let ev: DshPoolEvent;
           try { ev = JSON.parse(s) as DshPoolEvent; } catch { return; }
 
-          if (ev.type === 'ready' && !settled) {
+          if (ev.type === 'ready' && !settled && !this.closed && !child.killed && !slot.intentionalStop) {
             settled = true;
             clearTimeout(timer);
             slot.ready = true;
+            console.info(`[dsh-pool] worker=${slot.id} ready warmupMs=${Math.round(performance.now() - started)}`);
             resolve();
             return;
           }
-          if (ev.type === 'fatal' && !settled) {
-            settled = true;
-            clearTimeout(timer);
-            reject(new Error(String((ev as any).message || 'DSH_DAEMON_FATAL')));
+          if (ev.type === 'fatal') {
+            slot.ready = false;
+            child.kill('SIGKILL');
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error('DSH_DAEMON_FATAL'));
+            }
             return;
           }
           if ((ev.type === 'pong' || ev.type === 'stats' || ev.type === 'compact_result') && typeof (ev as any).id === 'string') {
@@ -472,28 +531,32 @@ export class DshWarmPool {
           }
         });
 
-        child.stderr.on('data', (chunk) => {
-          slot.stderrTail = (slot.stderrTail + chunk.toString('utf8')).slice(-2000);
+        // Do not forward daemon diagnostics (potentially sensitive) to chat clients.
+        child.stderr.resume();
+        child.stdin.on('error', () => {
+          if (slot.proc !== child) return;
+          slot.ready = false;
+          if (!child.killed) child.kill('SIGKILL');
+        });
+        child.on('error', () => {
+          if (slot.proc !== child) return;
+          slot.ready = false;
+          if (!settled) { settled = true; clearTimeout(timer); reject(new Error('DSH_SPAWN_FAILED')); }
         });
 
-        child.on('error', (err) => {
-          if (!settled) { settled = true; clearTimeout(timer); reject(err); }
-        });
-
-        child.on('exit', (code) => {
+        // 'close' also fires on spawn failures where 'exit' is never emitted.
+        child.once('close', (code) => {
+          if (slot.proc !== child) return;
           const wasIntentional = slot.intentionalStop;
+          slot.retiring = null;
           slot.intentionalStop = false;
           slot.ready = false;
+          slot.draining = false;
           slot.proc = null;
+          slot.lastRssBytes = 0;
+          slot.handledTasks = 0;
           slot.activeBin = null;
           slot.activeVersion = null;
-          if (!this.closed && !wasIntentional) {
-            slot.consecutiveCrashes += 1;
-            if (slot.consecutiveCrashes >= 3) {
-              const backoffMs = Math.min(15_000, 2_000 * Math.pow(2, slot.consecutiveCrashes - 3));
-              slot.unhealthyUntil = Math.max(slot.unhealthyUntil, Date.now() + backoffMs);
-            }
-          }
           this.cleanupPatch(slot);
           for (const [tid, cb] of slot.handlers.entries()) {
             this.taskToSlot.delete(tid);
@@ -509,11 +572,18 @@ export class DshWarmPool {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            reject(new Error(`DSH_DAEMON_EXITED_${code}: ${slot.stderrTail.slice(-300)}`));
+            reject(new Error(`DSH_DAEMON_EXITED_${code}`));
           }
+          this.scheduleRestart(slot, !wasIntentional);
         });
       });
-    })().finally(() => {
+    })().catch((err) => {
+      if (!slot.proc && !slot.retryTimer && slot.unhealthyUntil <= Date.now()) {
+        this.cleanupPatch(slot);
+        this.scheduleRestart(slot, true);
+      }
+      throw err;
+    }).finally(() => {
       slot.startPromise = null;
     });
 
@@ -536,6 +606,8 @@ export class DshWarmPool {
   }
 
   async warmUpAll(): Promise<void> {
+    if (this.closed) throw new Error('DSH_POOL_CLOSED');
+    this.keepWarm = true;
     await Promise.all(this.slots.map((s) => this.ensureSlotReady(s)));
   }
 
@@ -552,15 +624,20 @@ export class DshWarmPool {
   }
 
   private maybeRotate(slot: PoolSlot): void {
-    if (this.closed) return;
-    if (slot.handledTasks >= this.maxTasksPerWorker || (slot.lastRssBytes > 0 && slot.lastRssBytes > this.maxRssBytes)) {
+    if (this.closed || slot.intentionalStop) return;
+    if (slot.handledTasks >= this.maxTasksPerWorker || slot.lastRssBytes > this.maxRssBytes) {
       slot.draining = true;
     }
     if (slot.draining && slot.inflight === 0 && slot.proc) {
+      const child = slot.proc;
       slot.intentionalStop = true;
-      try { slot.proc.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`); } catch {}
-      slot.handledTasks = 0;
-      slot.draining = false;
+      slot.ready = false;
+      slot.retiring = new Promise<void>((resolve) => {
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        timer.unref();
+        child.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      try { child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`); } catch { child.kill('SIGKILL'); }
     }
   }
 
@@ -569,9 +646,14 @@ export class DshWarmPool {
     onEvent: (ev: DshPoolEvent) => void,
     signal?: AbortSignal,
   ): Promise<{ text: string; reason?: { kind?: string; error?: { message?: string } }; usage?: Record<string, unknown> }> {
+    const started = performance.now();
     this.checkRuntimeUpdate();
     const slot = this.pickSlot(req.conversationKey);
     await this.ensureSlotReady(slot);
+    const worker = this.isReady(slot) ? slot.proc : null;
+    if (!worker) throw new Error('DSH_WORKER_UNAVAILABLE');
+    const first = slot.handledTasks === 0 && slot.inflight === 0;
+    const waitMs = Math.round(performance.now() - started);
     if (signal?.aborted) {
       return { text: '', reason: { kind: 'cancelled' } };
     }
@@ -616,7 +698,7 @@ export class DshWarmPool {
           }
         });
 
-        slot.proc?.stdin.write(`${JSON.stringify({
+        worker.stdin.write(`${JSON.stringify({
           op: 'run',
           taskId: req.taskId,
           conversationKey: req.conversationKey,
@@ -639,12 +721,17 @@ export class DshWarmPool {
       });
     } finally {
       signal?.removeEventListener('abort', onAbort);
-      slot.inflight = Math.max(0, slot.inflight - 1);
-      slot.handledTasks += 1;
-      if (slot.handledTasks % 50 === 0 && slot.proc && slot.ready && !slot.draining) {
-        this.sendCtrl(slot, 'stats', 3000).then(() => this.maybeRotate(slot)).catch(() => {});
-      } else {
-        this.maybeRotate(slot);
+      if (first) console.info(`[dsh-pool] worker=${slot.id} firstTaskMs=${Math.round(performance.now() - started)} workerWaitMs=${waitMs}`);
+      if (slot.proc === worker) {
+        slot.inflight = Math.max(0, slot.inflight - 1);
+        slot.handledTasks += 1;
+        if (slot.handledTasks % 50 === 0 && this.isReady(slot)) {
+          this.sendCtrl(slot, 'stats', 3000).then(() => {
+            if (slot.proc === worker) this.maybeRotate(slot);
+          }).catch(() => {});
+        } else {
+          this.maybeRotate(slot);
+        }
       }
     }
   }
@@ -727,16 +814,18 @@ export class DshWarmPool {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    this.stopMaintaining();
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
     await Promise.allSettled(this.slots.map((slot) => new Promise<void>((resolve) => {
       slot.intentionalStop = true;
+      if (slot.retiring) return resolve(slot.retiring);
       if (!slot.proc) { this.cleanupPatch(slot); return resolve(); }
       const p = slot.proc;
       const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} this.cleanupPatch(slot); resolve(); }, 3000);
-      p.once('exit', () => { clearTimeout(timer); this.cleanupPatch(slot); resolve(); });
+      p.once('close', () => { clearTimeout(timer); this.cleanupPatch(slot); resolve(); });
       try { p.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`); } catch { try { p.kill('SIGTERM'); } catch {} }
     })));
   }

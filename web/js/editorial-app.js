@@ -79,6 +79,8 @@ const I18N = {
     tabApprovals: '審批',
     tabDocs: '文件',
     tabTrace: '執行記錄',
+    engineChecking: '正在檢查連線',
+    engineWarming: '引擎準備中',
     engineOnline: '服務在線',
     engineOffline: '服務離線',
     engineBusy: '運行中',
@@ -310,6 +312,8 @@ const I18N = {
     tabApprovals: '审批',
     tabDocs: '文档',
     tabTrace: '执行记录',
+    engineChecking: '正在检查连接',
+    engineWarming: '引擎准备中',
     engineOnline: '已连接',
     engineOffline: '服务离线',
     engineBusy: '运行中',
@@ -541,6 +545,8 @@ const I18N = {
     tabApprovals: 'Approvals',
     tabDocs: 'Docs',
     tabTrace: 'Activity',
+    engineChecking: 'Checking connection',
+    engineWarming: 'Engine starting',
     engineOnline: 'Agent Connected',
     engineOffline: 'Offline',
     engineBusy: 'Running task',
@@ -1434,6 +1440,7 @@ async function connectControlWs(forceReconnect = false) {
     es.addEventListener('open', () => {
       if (gen !== controlWsGen) { settle(); return; }
       controlBackoffMs = 2000;
+      if (state.health !== null) void refreshEngineHealth();
       void syncPendingSandbox();
       settle();
     });
@@ -1455,6 +1462,7 @@ async function connectControlWs(forceReconnect = false) {
       try { es.close(); } catch { /* ignore */ }
       controlSse = null;
       controlSseToken = '';
+      void refreshEngineHealth();
       settle();
       const delay = controlBackoffMs;
       controlBackoffMs = Math.min(15000, Math.round(controlBackoffMs * 1.5));
@@ -3179,6 +3187,7 @@ async function sendPrompt(rawText, opts = {}) {
   } catch (err) {
     rt.running = false;
     rt.phase = 'error';
+    if (err?.status === 503) void refreshEngineHealth();
     const msg = describeApiError(err);
     const friendly = msg || (state.lang === 'en'
       ? 'Failed to send request. Please try again.'
@@ -4520,7 +4529,10 @@ function updateTopbarStatus() {
     statusTextEl.textContent = en
       ? `Collaborating · ${runningBg.length}`
       : `后台协作中 · ${runningBg.length}`;
-  } else if (state.health === null || state.health?.ok !== false) {
+  } else if (state.health === null || state.health.warming) {
+    statusPillEl.classList.add('busy');
+    statusTextEl.textContent = t(state.health === null ? 'engineChecking' : 'engineWarming');
+  } else if (state.health.ok === true) {
     statusPillEl.classList.add('online');
     statusTextEl.textContent = t('engineOnline');
   } else {
@@ -8864,9 +8876,30 @@ function renderAll() {
 /* ==========================================================================
    Boot & Global Shortcuts
    ========================================================================== */
+let healthRetryTimer = null;
+let checkingHealth = false;
+async function refreshEngineHealth() {
+  if (checkingHealth) return;
+  checkingHealth = true;
+  clearTimeout(healthRetryTimer);
+  try {
+    const result = await api.getHealth();
+    state.health = { ok: result?.ok === true };
+  } catch (err) {
+    const warming = err?.status === 503 && err.payload?.poolHealthy === false && !err.payload?.draining;
+    state.health = { ok: false, warming };
+  } finally {
+    checkingHealth = false;
+  }
+  updateTopbarStatus();
+  if (!state.health.ok) {
+    healthRetryTimer = setTimeout(refreshEngineHealth, state.health.warming ? 2000 : 10000);
+  }
+}
+
 async function bootRemoteMeta() {
-  const [healthRes, modelsRes, inboxRes, welcomeRes, personasRes, approvalsRes, quotaRes] = await Promise.allSettled([
-    api.getHealth(),
+  void refreshEngineHealth();
+  const [modelsRes, inboxRes, welcomeRes, personasRes, approvalsRes, quotaRes] = await Promise.allSettled([
     api.getModels(),
     api.listInbox({ unreadOnly: true }),
     fetch(`/api/welcome/cards?lang=${encodeURIComponent(state.lang)}`, { credentials: 'same-origin' }).then((r) => r.json()),
@@ -8900,13 +8933,6 @@ async function bootRemoteMeta() {
     needChatMessagesRefresh = true;
   }
 
-  if (healthRes.status === 'fulfilled') {
-    state.health = healthRes.value || { ok: true };
-    updateTopbarStatus();
-  } else if (modelsRes.status === 'fulfilled' || welcomeRes.status === 'fulfilled') {
-    state.health = { ok: true };
-    updateTopbarStatus();
-  }
   if (state.activeThreadId) {
     void hydrateThreadActivity(state.activeThreadId);
   }

@@ -217,7 +217,7 @@ npm run start:sandbox-browser
 MIO_DSH_POOL_SIZE=2 npm run start:node
 ```
 
-Visit **`http://127.0.0.1:8790`**. Health checks are exposed at `/healthz` on both `8790` and `8902`.
+Visit **`http://127.0.0.1:8790`**. The main server warms DSH workers on listen without sending model requests. Use `/livez` for HTTP liveness. `/readyz`, `/healthz` and `/api/mirror/health` return 200 when at least one worker is ready, or 503 while none are ready or the server is draining. Readiness does not validate upstream credentials or quota. Failed or rotated workers are replaced automatically, with backoff on failures. The sandbox browser still uses `/healthz`.
 
 ### Distributed &amp; Custom Deployment
 
@@ -238,7 +238,7 @@ Visit **`http://127.0.0.1:8790`**. Health checks are exposed at `/healthz` on bo
 | `MIRROR_DEFAULT_MODEL` | Default model ID | `deepseek-v4.1-flash` |
 | `MIRROR_HOST` / `MIRROR_PORT` | Bind host &amp; port for `boot.mjs` | `127.0.0.1` / `8790` |
 | `MIRROR_DATA_DIR` | SQLite &amp; workspace storage directory | `./.mio-node-data` |
-| `MIO_DSH_POOL_SIZE` | Warm DeepSeek Harness worker count | `1` *(recommend `>= 2`)* |
+| `MIO_DSH_POOL_SIZE` | Warm DeepSeek Harness workers on the single-host server | `2` (set `1` on low-memory hosts) |
 | `SANDBOX_BROWSER_URL` | Cloud Chrome Sandbox service URL | `http://127.0.0.1:8902` |
 | `MIO_COMPACT_THRESHOLD_RATIO` | Automatic compaction threshold ratio | `0.14` |
 | `MIO_COMPACT_RETAIN_TOKENS` | Tokens retained on automatic compaction | `16384` |

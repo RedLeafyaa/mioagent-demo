@@ -67,6 +67,12 @@ export class ControlWsHub {
 
   close(): void {
     if (this.unsubBus) { this.unsubBus(); this.unsubBus = null; }
+    for (const clients of this.sseByOwner.values()) {
+      for (const { res } of clients) {
+        if (!res.writableEnded) res.end();
+      }
+    }
+    this.sseByOwner.clear();
   }
 
   acceptUpgrade(req: http.IncomingMessage, socket: net.Socket, ownerKey: string, convId: string): WsClient | null {

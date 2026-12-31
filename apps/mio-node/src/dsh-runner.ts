@@ -712,7 +712,7 @@ export class NodeAgentRunner implements SubagentExecutor {
   getDshStatus() {
     const rt = resolveDshRuntime(this.deps.repoRoot);
     return {
-      ok: Boolean(rt) || Boolean(this.deps.taskExecutor),
+      ok: Boolean(this.deps.taskExecutor) || this.dshPool.isPoolHealthy(),
       runtime: this.deps.taskExecutor ? 'injected-executor' : 'deepseek-harness-warm-pool',
       nodeVersion: process.version,
       dshVersion: rt?.version || null,

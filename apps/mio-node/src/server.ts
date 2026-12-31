@@ -694,6 +694,29 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       const u = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const p = u.pathname;
 
+      // Liveness is independent of worker startup. Readiness is never inferred from an idle slot.
+      if (method === 'GET' && p === '/livez') {
+        return sendJson(res, 200, { ok: true, draining }, { 'cache-control': 'no-store' });
+      }
+      if (method === 'GET' && (p === '/readyz' || p === '/healthz' || p === '/api/mirror/health')) {
+        const poolHealthy = runner.dshPool.isPoolHealthy();
+        const ready = !draining && (Boolean(opts.taskExecutor) || poolHealthy);
+        const status = { ok: ready, ready, draining, poolHealthy };
+        const headers = { 'cache-control': 'no-store' };
+        if (p === '/readyz') return sendJson(res, ready ? 200 : 503, status, headers);
+        const health = { ...status, nodeId, activeTenantTurns: limiter.getTotalActive() };
+        if (!ready) return sendJson(res, 503, health, headers);
+        return sendJson(res, 200, {
+          ...health,
+          runtime: 'node-v4-pure',
+          pythonFree: true,
+          zeroStdioMcp: true,
+          nodeVersion: process.version,
+          dsh: runner.getDshStatus(),
+          v4BrowserUrl,
+        }, headers);
+      }
+
       // ---- Capability-Token-Protected Internal Tool Endpoints (Zero stdio-mcp subprocesses) ----
       if (method === 'POST' && p.startsWith('/api/internal/')) {
         const cap = resolveInternalCapability(req);
@@ -1006,33 +1029,6 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
 
       const ctx = resolveCtx(req, storage, internalSecret);
-
-      // ---- Health ----
-      if (method === 'GET' && (p === '/healthz' || p === '/api/mirror/health')) {
-        const poolHealthy = runner.dshPool.isPoolHealthy();
-        if (draining || !poolHealthy) {
-          return sendJson(res, 503, {
-            ok: false,
-            draining,
-            poolHealthy,
-            nodeId,
-            activeTenantTurns: limiter.getTotalActive(),
-          });
-        }
-        return sendJson(res, 200, {
-          ok: true,
-          draining: false,
-          poolHealthy: true,
-          nodeId,
-          runtime: 'node-v4-pure',
-          pythonFree: true,
-          zeroStdioMcp: true,
-          nodeVersion: process.version,
-          activeTenantTurns: limiter.getTotalActive(),
-          dsh: runner.getDshStatus(),
-          v4BrowserUrl,
-        });
-      }
 
       // ---- Auth ----
       if (method === 'GET' && p === '/api/auth/me') {
@@ -1440,6 +1436,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       }
       const mSchedRun = p.match(/^\/api\/mirror\/scheduled\/([^/]+)\/run$/);
       if (method === 'POST' && mSchedRun) {
+        if (draining) return sendJson(res, 503, { ok: false, error: 'DRAINING' });
         const jobId = decodeURIComponent(mSchedRun[1]);
         const r = workspace.runScheduled(ctx, jobId);
         if (r.status !== 200 || !r.body?.job) return sendJson(res, r.status, r.body);
@@ -1967,6 +1964,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
       const mQAns = p.match(/^\/api\/mirror\/questions\/([^/]+)\/answer$/);
       if (method === 'POST' && mQAns) {
         const b = await readJsonBody(req);
+        if (draining && b.autoContinue === true) return sendJson(res, 503, { ok: false, error: 'DRAINING' });
         const qLang: 'en' | 'zh-CN' = String(b.lang || ctx.lang || 'zh-CN').toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
         const r = questions.answer(ctx.ownerKey, decodeURIComponent(mQAns[1]), b.answers, Boolean(b.skipped), qLang);
         if (r.body.ok && b.autoContinue === true) {
@@ -2071,6 +2069,7 @@ export function createMioNodeServer(opts: NodeServerOpts) {
 
       // ---- Multiplexed SSE Event Stream (/api/events/stream) ----
       if (method === 'GET' && p === '/api/events/stream') {
+        if (draining) return sendJson(res, 503, { ok: false, error: 'DRAINING' });
         const qTok = u.searchParams.get('sessionToken');
         let sseCtx = ctx;
         if (qTok && !ctx.authenticated) {
@@ -2084,11 +2083,13 @@ export function createMioNodeServer(opts: NodeServerOpts) {
 
       // ---- Agent Tasks (Warm Pool + Async Streaming + Cross-Container Cancel) ----
       if (method === 'POST' && p === '/api/mirror/tasks') {
+        if (draining) return sendJson(res, 503, { ok: false, error: 'DRAINING' });
         const q = computeOwnerQuota(ctx);
         if (q.quota.exceeded) {
           return handleQuotaExceeded(ctx, res, q);
         }
         const b = await readJsonBody(req);
+        if (draining) return sendJson(res, 503, { ok: false, error: 'DRAINING' });
         const taskId = String(b.taskId || `task-${crypto.randomBytes(5).toString('hex')}`);
         const convId = String(b.conversationId || ctx.conversationId || 'conv-default');
         questions.dismissPendingForConversation(ctx.ownerKey, convId);
@@ -2219,11 +2220,24 @@ export function createMioNodeServer(opts: NodeServerOpts) {
     socket.destroy();
   });
 
+  // The owner of an injected pool controls its lifecycle. Real servers warm
+  // immediately on listen, without blocking the UI or sending a model request.
+  const ownsRuntime = !opts.taskExecutor && !opts.dshPool;
+  server.once('listening', () => {
+    if (ownsRuntime && !draining) {
+      void runner.dshPool.warmUpAll().catch(() => {
+        if (!draining) console.warn('[dsh-pool] initial warmup incomplete; retrying unavailable workers');
+      });
+    }
+  });
+
   function beginDrain(): void {
     draining = true;
+    if (ownsRuntime) runner.dshPool.stopMaintaining();
   }
 
   async function shutdown() {
+    beginDrain();
     delegation.stopWatchdog();
     await runner.shutdown();
     wsHub.close();
@@ -2232,8 +2246,10 @@ export function createMioNodeServer(opts: NodeServerOpts) {
   }
 
   async function gracefulShutdown(drainTimeoutMs = 30_000): Promise<void> {
-    draining = true;
+    beginDrain();
     await runner.waitForDrain(drainTimeoutMs);
+    // Long-lived event streams otherwise keep server.close() waiting indefinitely.
+    wsHub.close();
     await new Promise<void>((resolve) => {
       if (!server.listening) return resolve();
       server.close(() => resolve());
