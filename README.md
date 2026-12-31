@@ -219,6 +219,8 @@ MIO_DSH_POOL_SIZE=2 npm run start:node
 
 Visit **`http://127.0.0.1:8790`**. The main server warms DSH workers on listen without sending model requests. Use `/livez` for HTTP liveness. `/readyz`, `/healthz` and `/api/mirror/health` return 200 when at least one worker is ready, or 503 while none are ready or the server is draining. Readiness does not validate upstream credentials or quota. Failed or rotated workers are replaced automatically, with backoff on failures. The sandbox browser still uses `/healthz`.
 
+Start with two workers and tune for available memory, concurrency, and measured latency. With multiple warm workers, runtime upgrades replace one worker at a time. If a replacement fails to become ready, the remaining workers keep serving the previous version. A pool of one is an option for resource-constrained deployments, but it has no standby and may briefly report not ready during a switch.
+
 ### Distributed &amp; Custom Deployment
 
 | Deployment Profile | File | When to Use |
@@ -238,7 +240,7 @@ Visit **`http://127.0.0.1:8790`**. The main server warms DSH workers on listen w
 | `MIRROR_DEFAULT_MODEL` | Default model ID | `deepseek-v4.1-flash` |
 | `MIRROR_HOST` / `MIRROR_PORT` | Bind host &amp; port for `boot.mjs` | `127.0.0.1` / `8790` |
 | `MIRROR_DATA_DIR` | SQLite &amp; workspace storage directory | `./.mio-node-data` |
-| `MIO_DSH_POOL_SIZE` | Warm DeepSeek Harness workers on the single-host server | `2` (set `1` on low-memory hosts) |
+| `MIO_DSH_POOL_SIZE` | Warm DeepSeek Harness workers on the single-host server (`1–8`, independent of CPU count) | `2` |
 | `SANDBOX_BROWSER_URL` | Cloud Chrome Sandbox service URL | `http://127.0.0.1:8902` |
 | `MIO_COMPACT_THRESHOLD_RATIO` | Automatic compaction threshold ratio | `0.14` |
 | `MIO_COMPACT_RETAIN_TOKENS` | Tokens retained on automatic compaction | `16384` |

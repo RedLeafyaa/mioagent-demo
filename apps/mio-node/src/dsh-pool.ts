@@ -307,18 +307,31 @@ export class DshWarmPool {
   }
 
   checkRuntimeUpdate(): boolean {
+    if (this.closed) return false;
     const rt = resolveDshRuntime(this.opts.repoRoot);
     if (!rt) return false;
-    let rotated = false;
-    for (const slot of this.slots) {
-      if (!slot.proc || !slot.activeBin || slot.draining || !slot.ready) continue;
-      if (slot.activeBin !== rt.bin || slot.activeVersion !== rt.version) {
+    const outdated = this.slots.filter((slot) => this.isReady(slot) &&
+      (slot.activeBin !== rt.bin || slot.activeVersion !== rt.version));
+    if (!outdated.length) return false;
+
+    if (this.keepWarm) {
+      // Start one replacement at a time. If the new build cannot boot, retain
+      // the other workers instead of taking the entire pool out of service.
+      if (!this.slots.every((slot) => this.isReady(slot))) return false;
+      const next = outdated.find((slot) => slot.inflight === 0) ?? outdated[0];
+      // With no standby, defer the switch until idle rather than rejecting a
+      // concurrent turn. The watchdog also checks when there is no traffic.
+      if (this.slots.length === 1 && next.inflight > 0) return false;
+      next.draining = true;
+      this.maybeRotate(next);
+    } else {
+      // Standalone, on-demand pools have no background replenishment loop.
+      for (const slot of outdated) {
         slot.draining = true;
-        rotated = true;
         this.maybeRotate(slot);
       }
     }
-    return rotated;
+    return true;
   }
 
   getRuntimeInfo(): DshRuntimeInfo | null {

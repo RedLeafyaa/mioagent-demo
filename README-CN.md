@@ -219,6 +219,8 @@ MIO_DSH_POOL_SIZE=2 npm run start:node
 
 访问 **`http://127.0.0.1:8790`**。主服务监听后立即在后台启动 DSH，不发送模型请求。`/livez` 检查 HTTP 进程是否存活；`/readyz`、`/healthz` 和 `/api/mirror/health` 在至少一个工作进程就绪后返回 200，全部未就绪或服务排空时返回 503。就绪不代表上游密钥或额度有效。启动失败、进程退出或轮换时会自动补热，连续失败时退避重试。浏览器服务仍使用 `/healthz`。
 
+工作进程数按可用内存、并发量和实测延迟调整，通常从 2 个开始。多个进程预热完成后，主服务检测到 DSH 版本变更会逐个轮换；替换进程未就绪时，不继续轮换其余进程。仅在资源受限时才考虑设置为 1，此时没有备用进程，切换期间可能短暂未就绪。
+
 ### 分布式与定制化部署方式
 
 | 部署模式 | 入口 / 配置 | 适用场景 |
@@ -238,13 +240,13 @@ MIO_DSH_POOL_SIZE=2 npm run start:node
 | `MIRROR_DEFAULT_MODEL` | 默认模型 ID | `deepseek-v4.1-flash` |
 | `MIRROR_HOST` / `MIRROR_PORT` | 服务监听地址与端口 | `127.0.0.1` / `8790` |
 | `MIRROR_DATA_DIR` | SQLite 与工作区数据目录 | `./.mio-node-data` |
-| `MIO_DSH_POOL_SIZE` | 单机主服务预热的 DeepSeek Harness 工作进程数 | `2`（小内存机器建议显式设为 `1`） |
+| `MIO_DSH_POOL_SIZE` | 单机主服务预热的 DeepSeek Harness 工作进程数，范围 `1–8`，与 CPU 核数不是一一对应关系 | `2` |
 | `SANDBOX_BROWSER_URL` | 云端 Chrome 沙盒服务地址 | `http://127.0.0.1:8902` |
 | `MIO_COMPACT_THRESHOLD_RATIO` | 自动上下文压缩触发比例 | `0.14` |
 | `MIO_COMPACT_RETAIN_TOKENS` | 自动压缩保留最近 Token 数 | `16384` |
 
 ```bash
-# 平滑升级上游 DeepSeek Harness 运行时（无需重新打补丁）
+# 升级上游 DeepSeek Harness 运行时（无需重新打补丁）
 node dsh-standalone/scripts/update-dsh.mjs
 
 # 架构契约、安全不变量、1000 租户并发压测与真实热池冒烟测试

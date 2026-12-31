@@ -934,6 +934,78 @@ rl.on('line', (line) => {
   }
 });
 
+for (const size of [1, 2, 4]) {
+  test(`DSH runtime upgrade preserves service with ${size} worker(s)`, { timeout: 15_000 }, async (t) => {
+    const root = makeTempDir('mio-rolling-');
+    const oldBin = process.env.MIRROR_DSH_BIN;
+    const oldSize = process.env.MIO_DSH_POOL_SIZE;
+    const previous = path.join(root, 'previous.mjs');
+    const next = path.join(root, 'next.mjs');
+    const broken = path.join(root, 'broken.mjs');
+    const worker = `#!/usr/bin/env node
+import readline from 'node:readline';
+import path from 'node:path';
+const version = path.basename(process.argv[1]);
+const send = data => console.log(JSON.stringify(data));
+send({ type: 'ready' });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const c = JSON.parse(line);
+  if (c.op === 'shutdown') process.exit(0);
+  if (c.op === 'stats') send({ type:'stats', id:c.id, version });
+  if (c.op === 'ping') send({ type:'pong', id:c.id });
+  if (c.op === 'run' && c.taskId === 'held') send({ type:'status', taskId:c.taskId });
+  else if (c.op === 'run' || c.op === 'steer') send({ type:'final', taskId:c.taskId, text:version });
+});
+`;
+    for (const bin of [previous, next]) fs.writeFileSync(bin, worker, { mode: 0o755 });
+    fs.writeFileSync(broken, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    process.env.MIRROR_DSH_BIN = previous;
+    delete process.env.MIO_DSH_POOL_SIZE;
+    const pool = new DshWarmPool({
+      repoRoot: root, poolSize: size === 2 ? undefined : size, watchdogIntervalMs: 60_000,
+      loopbackUrl: '', internalSecret: 'test', llmBaseUrl: '', llmApiKey: '', defaultModel: 'stub',
+    });
+    t.after(async () => {
+      await pool.shutdown();
+      if (oldBin === undefined) delete process.env.MIRROR_DSH_BIN; else process.env.MIRROR_DSH_BIN = oldBin;
+      if (oldSize === undefined) delete process.env.MIO_DSH_POOL_SIZE; else process.env.MIO_DSH_POOL_SIZE = oldSize;
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const run = (id: string, started = () => {}) => pool.runTask({
+      taskId: id, conversationKey: id, conversationId: id, tenantId: 't', userId: 'u', ownerKey: 't:u',
+      capabilityToken: 'test', scope: 'full', depth: 0, model: 'stub', prompt: 'test', cwd: root,
+    }, (event) => { if (event.type === 'status') started(); });
+    await pool.warmUpAll();
+    assert.equal(pool.getStats().activeWorkers, size);
+    let busy = false;
+    const held = run('held', () => { busy = true; });
+    await waitUntil(() => busy, 'no active task on old runtime');
+    process.env.MIRROR_DSH_BIN = next;
+    assert.equal(pool.checkRuntimeUpdate(), size > 1);
+    assert.equal(pool.getStats().activeWorkers, Math.max(1, size - 1));
+    assert.equal(pool.checkRuntimeUpdate(), false, 'do not overlap replacements');
+    assert.equal((await run('concurrent')).text, 'previous.mjs');
+    assert.ok(pool.steerTask('held', 'held', 'finish'));
+    assert.equal((await held).text, 'previous.mjs');
+    for (let rotations = size === 1 ? 0 : 1; rotations < size; rotations++) {
+      await waitUntil(() => pool.getStats().activeWorkers === size, 'replacement did not warm');
+      assert.equal(pool.checkRuntimeUpdate(), true);
+      assert.equal(pool.getStats().activeWorkers, size - 1);
+    }
+    await waitUntil(() => pool.getStats().activeWorkers === size, 'upgrade did not finish');
+    for (let i = 0; i < size; i++) assert.equal((await pool.statsSlot(i)).version, 'next.mjs');
+    assert.equal(pool.checkRuntimeUpdate(), false);
+    if (size > 1) {
+      process.env.MIRROR_DSH_BIN = broken;
+      assert.equal(pool.checkRuntimeUpdate(), true);
+      await waitUntil(() => pool.getStats().unhealthyWorkers === 1, 'failed build not detected');
+      assert.equal(pool.checkRuntimeUpdate(), false, 'a failing build must not drain the other workers');
+      assert.equal(pool.getStats().activeWorkers, size - 1);
+      assert.equal((await run('fallback')).text, 'next.mjs');
+    }
+  });
+}
+
 test('A partially ready pool uses the live slot and stops pending replenishment on shutdown', async (t) => {
   const root = makeTempDir('mio-partial-');
   const bin = path.join(root, 'worker.mjs');
